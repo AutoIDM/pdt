@@ -172,8 +172,8 @@ A web app (`app_profile: web`) that greets the person who signed in.
 - [Choosing where apps run](docs/platforms.md): AWS, Azure, Google Cloud, Windows Task Scheduler, cloud builds, and custom Dockerfiles
 - [Deploying and operating](docs/deploy.md): plan, deploy, run, pause, secrets, destroy, CI, and troubleshooting
 - [Keeping files between runs](docs/storage.md): app storage, locked state sync, querying files with DuckDB, and reading another app's files
-- [Alerts](docs/alerts.md): send deploy and run notifications to Slack or Microsoft Teams
-- [Sending email](docs/email.md): send mail from an app over SMTP, Microsoft Graph, SES, or Resend
+- [Alerts](docs/alerts.md): send deploy and run notifications to Slack, Microsoft Teams, or email
+- [Sending email](docs/email.md): get alerts by email, and send a report from an app with `alert.emit`
 - [The dashboard](docs/dashboard.md): `pdt gui`, the local browser view of every app's runs, logs, files, and SQL workbench
 
 ### Reference and AI agents
