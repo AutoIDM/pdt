@@ -108,7 +108,6 @@ from pdt.deploy_common import (
     store_plan_lines, store_suffix, target_labels, warn_if_locked)
 from pdt import runs_cli
 from pdt import storage_cli
-from pdt.utils import email_auth
 from pdt.utils.storage import Store
 
 GCLOUD = "gcloud"
@@ -688,7 +687,7 @@ def require_managed(resource: dict | None, label: str) -> None:
 
 
 def can_ask() -> bool:
-    return email_auth.can_prompt(None)
+    return config.can_prompt(None)
 
 
 def gcloud_path() -> str:
