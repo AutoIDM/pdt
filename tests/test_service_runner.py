@@ -897,7 +897,9 @@ def windows(monkeypatch) -> None:
     monkeypatch.setattr(register_cli, "os", types.SimpleNamespace(**{**vars(os), "name": "nt"}))
 
 
-def test_unregister_with_no_service_revokes_and_deletes_the_files(machine, portal, capsys):
+def test_unregister_with_no_service_revokes_and_deletes_the_files(
+        machine, portal, capsys, monkeypatch):
+    monkeypatch.setattr(register_cli.service_access, "is_admin", lambda: True)
     service.settings_path().unlink()
     assert register_cli.unregister(None, assume_yes=True) == 0
     assert [(path, body) for path, body, _auth in portal.seen] == [
@@ -925,12 +927,14 @@ def test_unregister_removes_the_service_of_that_customer_first(machine, portal, 
 
 def test_unregister_on_windows_needs_an_administrator(machine, portal, capsys, monkeypatch):
     windows(monkeypatch)
+    monkeypatch.setattr(register_cli.service_access, "is_admin", lambda: False)
     assert register_cli.unregister(None, assume_yes=True) == 1
     assert "Run as administrator" in " ".join(capsys.readouterr().out.split())
     assert portal.seen == [] and all(path.exists() for path in autoidm.files(CUSTOMER))
 
 
-def test_unregister_keeps_the_service_of_another_customer(machine, portal):
+def test_unregister_keeps_the_service_of_another_customer(machine, portal, monkeypatch):
+    monkeypatch.setattr(register_cli.service_access, "is_admin", lambda: True)
     second_registration(portal)
     assert register_cli.unregister(SECOND_CUSTOMER, assume_yes=True) == 0
     assert settings()["customer"] == CUSTOMER
@@ -940,6 +944,7 @@ def test_unregister_keeps_the_service_of_another_customer(machine, portal):
 
 def test_unregister_of_two_registrations_needs_the_customer(machine, portal, capsys,
                                                             monkeypatch, tmp_path):
+    monkeypatch.setattr(register_cli.service_access, "is_admin", lambda: True)
     service.settings_path().unlink()
     second_registration(portal)
     monkeypatch.chdir(tmp_path)
@@ -956,7 +961,8 @@ def test_unregister_of_two_registrations_needs_the_customer(machine, portal, cap
 
 
 def test_unregister_of_an_installation_autoidm_already_revoked_deletes_the_files(
-        machine, portal, capsys):
+        machine, portal, capsys, monkeypatch):
+    monkeypatch.setattr(register_cli.service_access, "is_admin", lambda: True)
     service.settings_path().unlink()
     portal.routes["/v1/unregister"] = lambda _body: (401, {"error": "unauthorized"})
     assert register_cli.unregister(None, assume_yes=True) == 0
@@ -965,7 +971,8 @@ def test_unregister_of_an_installation_autoidm_already_revoked_deletes_the_files
 
 
 def test_unregister_keeps_the_key_when_autoidm_cannot_be_reached_unless_forced(
-        machine, portal, capsys):
+        machine, portal, capsys, monkeypatch):
+    monkeypatch.setattr(register_cli.service_access, "is_admin", lambda: True)
     service.settings_path().unlink()
     portal.routes["/v1/unregister"] = lambda _body: (500, {"error": "internal"})
     assert register_cli.unregister(None, assume_yes=True) == 1
@@ -976,7 +983,8 @@ def test_unregister_keeps_the_key_when_autoidm_cannot_be_reached_unless_forced(
     assert not any(path.exists() for path in autoidm.files(CUSTOMER))
 
 
-def test_a_forced_unregister_deletes_a_registration_pdt_cannot_read(machine, portal):
+def test_a_forced_unregister_deletes_a_registration_pdt_cannot_read(machine, portal, monkeypatch):
+    monkeypatch.setattr(register_cli.service_access, "is_admin", lambda: True)
     service.settings_path().unlink()
     autoidm.files(CUSTOMER)[1].write_text("not a key")
     assert register_cli.unregister(None, assume_yes=True) == 1
@@ -986,6 +994,7 @@ def test_a_forced_unregister_deletes_a_registration_pdt_cannot_read(machine, por
 
 
 def test_unregister_with_no_one_to_answer_changes_nothing(machine, portal, capsys, monkeypatch):
+    monkeypatch.setattr(register_cli.service_access, "is_admin", lambda: True)
     monkeypatch.setattr(register_cli, "can_prompt", lambda interactive: False)
     assert register_cli.unregister(None) == 1
     out = " ".join(capsys.readouterr().out.split())
