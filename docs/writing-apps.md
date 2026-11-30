@@ -28,6 +28,8 @@ def main() -> int:
 
 pdt parses `run.py` and other `.py` files in the app folder automatically to discover env vars: `os.environ["NAME"]` is treated as required, and `os.environ.get("NAME")` or `os.getenv("NAME")` as optional. Names starting with `PDT_` are skipped by the scan, so list any `PDT_` env vars your app needs under `env:` in `pdt.yml`.
 
+Each run gets an empty folder in `PDT_OUTPUT_DIR`. When the run ends, pdt copies every file the app left there to `runs/<time>-<run id>/` in the app's data store, on your computer and in every deployed job, so `pdt storage APP ls runs` lists them. An app that sends its own run folder with `storage.sync()` keeps that folder, and pdt does not send the files again.
+
 ## PowerShell apps
 
 A folder of `.ps1` files with no `run.py` is a PowerShell job: pdt scans the scripts to find required modules and `$env:NAME` reads, then runs the entry scripts in name order through `pwsh`. Before `pdt run` starts the scripts on your computer, pdt installs any missing or mismatched module versions into its own folder (`~/.local/share/pdt/powershell-modules`, or `%LOCALAPPDATA%\pdt\powershell-modules` on Windows), so local runs match deployed runs without altering other PowerShell sessions.

@@ -9,9 +9,12 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 | `pdt init [DIR]` | Create a project here or in `DIR` (or change provider in an existing project) |
 | `pdt examples` | List the bundled example apps |
 | `pdt new APP [--from EXAMPLE \| --from-scripts]` | Add an app from an example, or scaffold `run.py` and `requirements.psd1` for PowerShell scripts |
+| `pdt register [--code CODE] [--yes]` | Connect this computer to the pdt portal (browser approval or one-time code), optionally install the Windows service, and open cloud grant links |
+| `pdt unregister [--customer CUS] [--yes] [--force]` | Disconnect this computer from AutoIDM, remove the Windows service if it serves that customer, revoke this installation, and delete local registration files |
+| `pdt service install\|status\|start\|remove` | Manage the Windows `pdt-service` background service so authorized portal users can deploy, run, and manage apps on this computer |
 | `pdt list [--names \| --json]` | Show every app with its profile, schedule, platform, enabled, and paused state |
 | `pdt validate [--json]` | Check project/app config files, PowerShell modules, and required env vars |
-| `pdt run APP [--deployed [--follow]]` | Run an app locally, or trigger/open a deployed app |
+| `pdt run APP [--deployed [--follow] \| --kill]` | Run an app locally, trigger/open a deployed app, or stop a running deployed job |
 | `pdt deploy APP [--plan \| --yes \| --run \| --rebuild]` | Preview or deploy an app (`--all [--skip-failures]` for all enabled apps) |
 | `pdt destroy APP [--yes]` | Remove all deployed resources for an app (`--all [--skip-failures]` for all deployed apps) |
 | `pdt login APP` | Sign in again to the app's cloud provider |
@@ -35,11 +38,20 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 - **`pdt upgrade`** — Upgrade `pdt-cli` to the newest PyPI release (when installed via `uv tool`, the MSI, or winget) and raise the `pdt-cli` version pinned in each app's `run.py`. On Windows the upgrade finishes in a new window once the command exits. Deployed apps pick up the new version on their next `pdt deploy`.
 - **`pdt completion [SHELL] [--script]`** — Enable tab completion for your shell (auto-detected when `SHELL` is omitted). Add `--script` to print the completion script instead of editing shell config files.
 
+## Manage your apps from the pdt portal
+
+- **`pdt register [--code CODE] [--yes]`** — Connect this computer to the pdt portal: approve it in a browser, or pass `--code CODE` with a one-time enrollment code from AutoIDM. On a Windows computer that runs the project's jobs (provider `windows`, or no cloud provider), it also installs the service after one confirmation (`--yes` accepts); on macOS and Linux it notes that portal commands cannot reach the computer. Then it opens the portal Connect page of each cloud place in the project that has no active grant and waits until AutoIDM finds it active (`--yes` prints the pages without waiting).
+- **`pdt unregister [--customer CUS] [--yes] [--force]`** — Disconnect this computer from AutoIDM on Windows, macOS, or Linux: remove `pdt-service` when it serves that customer, revoke this computer's installation at AutoIDM, and delete `<customer>.json` and `<customer>.key`. Picks `--customer`, else the current project's `managed_services.customer`, else the only registration on the computer. An installation AutoIDM already revoked still loses its local files; when AutoIDM cannot be reached the key stays unless `--force` is passed. Apps deployed to a cloud keep running and sending to AutoIDM.
+- **`pdt service install [--projects DIR] [--proxy URL] [--yes]`** — Install the Windows service `pdt-service` (LocalSystem, automatic start) so authorized users in your organization and AutoIDM can deploy, run, and manage your pdt apps on this computer, with no open port. Refuses on macOS and Linux; asks once before installing; run again to repair.
+- **`pdt service status [--json]`** — Show the service, its last checks, the projects, and running commands.
+- **`pdt service start`** — Start the installed service through its service manager (`net start pdt-service` on Windows).
+- **`pdt service remove [--yes]`** — Stop the service and any running commands, and remove the Windows service `pdt-service` and its settings. This computer stays registered to AutoIDM; use `pdt unregister` to disconnect it.
+
 ## Run and validate
 
 - **`pdt list [--names | --json]`** — Show every app in the project with its profile, schedule, platform, `enabled`, and `paused` status. `--names` prints only enabled app names (one per line). `--json` prints a JSON array of objects with `name`, `profile`, `schedule`, `platform`, `enabled`, `paused`, and `error` (string or `null`).
 - **`pdt validate [--json]`** — Validate `pdt.yml` files, scan PowerShell scripts and modules, verify required env vars, and check email config. Exits `1` if any problem is found. `--json` prints `{"ok": true|false, "problems": [{"app": "..."|null, "message": "..."}]}`.
-- **`pdt run APP [--deployed [--follow]]`** — Run `APP` locally using the project's config, `.env`, and `.pdt/storage/APP/`. For a web app, serves locally on `http://127.0.0.1:<port>/` and opens the browser. With `--deployed`, starts one run of a deployed job immediately (or opens a deployed web app's URL). Add `--follow` with `--deployed` on a job to stream its log until completion and exit with the run's exit code (`0` on success, `1` on failure).
+- **`pdt run APP [--deployed [--follow] | --kill]`** — Run `APP` locally using the project's config, `.env`, and `.pdt/storage/APP/`. For a web app, serves locally on `http://127.0.0.1:<port>/` and opens the browser. With `--deployed`, starts one run of a deployed job immediately (or opens a deployed web app's URL). Add `--follow` with `--deployed` on a job to stream its log until completion and exit with the run's exit code (`0` on success, `1` on failure). With `--kill`, stops any currently running deployed job execution (exits `0` even if nothing is running).
 
 ## Deploy
 
@@ -49,7 +61,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
   - `--rebuild` forces an image rebuild and push even when the app did not change.
   - `--plan` prints the plan and monthly cost estimate and exits `0` without changing any cloud resource, `pdt.yml`, or `.pdt/state`, signing in, or installing tools (except enabling free required Google Cloud APIs needed to price the project; local uv/price/scan caches may be written). Cannot be combined with `--all`, `--yes`, `--run`, or `--rebuild`.
 - **`pdt deploy --all [--yes] [--skip-failures] [--run] [--rebuild]`** — Deploy every enabled app in order. Skips an app if you decline its plan; asks whether to skip and disable a failing app unless `--skip-failures` is set. With `--run`, runs and follows each deployed job one at a time after all deploys complete.
-- **`pdt destroy APP [--yes]`** — Print every cloud or Windows resource pdt will remove for `APP`, ask to confirm, and delete them (cleaning up shared resources once no app uses them). Leaves stored data in place; use `pdt storage APP destroy` to delete stored files.
+- **`pdt destroy APP [--yes]`** — Print every cloud or Windows resource pdt will remove for `APP`, ask to confirm, and delete them (cleaning up shared resources once no app uses them). With `managed_services:` in `pdt.yml`, first revokes the app's AutoIDM cloud registration (warns and continues if AutoIDM cannot be reached). Leaves stored data in place; use `pdt storage APP destroy` to delete stored files.
 - **`pdt destroy --all [--yes] [--skip-failures]`** — Destroy every deployed app in order, confirming per app unless `--yes` is set.
 - **`pdt login APP`** — Sign in again to the app's cloud provider, or switch cloud accounts.
 - **`pdt pause APP` / `pdt unpause APP`** — Write `pause: true` or `pause: false` into the app's `pdt.yml` and apply it immediately: stops or resumes a job's deployed schedule (manual `pdt run APP --deployed` still works while paused), or stops/starts a web app's server.
@@ -72,10 +84,10 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
   - `diff` shows which `.env` values differ from the deployed app without printing secret values.
   - `save` uploads your local `.env` values to the deployed app's cloud secret store.
   - `get` copies deployed values into a `.env.<provider>` file in the app folder (never read automatically by pdt).
-  - `set NAME` reads a single value from stdin and updates `NAME` in the deployed app's secrets.
+  - `set NAME` reads a single value from stdin and updates `NAME` in the deployed app's secrets (on `windows`, updates the app folder's `.env` file).
 - **`pdt storage APP ls\|get\|query\|unlock\|destroy`** — Inspect and manage the app's persistent data store (see [Keeping files between runs](storage.md)):
   - `ls [PATH] [--recursive] [--json]` — List folders and files with counts and sizes.
-  - `get PATH [DEST] [--open]` — Download a file or folder (with `--open`, opens the saved file; on Windows, Tab completes paths after `ls` and `get`).
+  - `get PATH [DEST] [--open]` — Download a file or folder (with `--open`, opens the saved file; on Windows, Tab completes paths after `ls` and `get`). Use `get --run N [DEST]` to download the output folder of run `N`.
   - `query SQL` — Run a DuckDB SQL query against stored CSV/Parquet/JSON files referenced in single quotes.
   - `unlock [--yes]` — Release a stale state lock left behind by a crashed run.
   - `destroy [--yes]` — Delete all stored files for `APP` (the only command that deletes storage data).
