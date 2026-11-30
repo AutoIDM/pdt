@@ -524,11 +524,149 @@ def test_register_keeps_a_pdt_yml_that_names_another_customer(backend, tmp_path,
     text = "managed_services:\n  customer: cus_0000000002\n"
     (project / "pdt.yml").write_text(text)
     monkeypatch.chdir(project)
-    monkeypatch.chdir(project)
+    monkeypatch.setattr(register_cli, "can_prompt", lambda _interactive: False)
     answers.append((200, {"installation_id": "ins_4f8a1c2e9b", "customer_id": CUSTOMER}))
     assert register_cli.register("KQ7M-2RTX", url) == 0
     assert (project / "pdt.yml").read_text() == text
-    assert "names another customer" in " ".join(capsys.readouterr().out.split())
+    out = " ".join(capsys.readouterr().out.split())
+    assert "cus_0000000002" in out
+    assert CUSTOMER in out
+    assert f"is linked to cus_0000000002 in managed_services:, not {CUSTOMER}" in out
+
+
+def test_register_updates_another_customer_when_confirmed(backend, tmp_path, monkeypatch, capsys):
+    url, _seen, answers = backend
+    asked = answer_questions(monkeypatch, [True, False])
+    project = tmp_path / "project"
+    found = register_in(
+        monkeypatch, project, url, answers,
+        "managed_services:\n"
+        "    customer: cus_0000000002  # previous tenant\n"
+        "    send_logs: [report]\n"
+        "    send_artifacts: true  # keep\n\n"
+        "apps: []\n",
+    )
+    path = project / "pdt.yml"
+    assert asked == [
+        (f"{path} is currently linked to cus_0000000002, not {CUSTOMER}. "
+         f"Update managed_services.customer to {CUSTOMER}?", False),
+        ("Send the start, the end, and the result of each run to AutoIDM?", True),
+    ]
+    assert found == {"customer": CUSTOMER, "send_logs": ["report"], "send_artifacts": True,
+                     "send_run_history": False}
+    text = path.read_text()
+    assert f"    customer: {CUSTOMER}  # previous tenant\n" in text
+    assert "    send_artifacts: true  # keep\n    send_run_history: false\n\napps: []\n" in text
+    out = " ".join(capsys.readouterr().out.split())
+    assert f"Saved managed_services: with customer: {CUSTOMER}, send_run_history: false to" in out
+
+
+def test_register_keeps_another_customer_when_declined(backend, tmp_path, monkeypatch, capsys):
+    url, _seen, answers = backend
+    asked = answer_questions(monkeypatch, [False])
+    project = tmp_path / "project"
+    project.mkdir()
+    text = "managed_services:\n  customer: cus_0000000002\n  send_logs: true\n"
+    (project / "pdt.yml").write_text(text)
+    monkeypatch.chdir(project)
+    answers.append((200, {"installation_id": "ins_4f8a1c2e9b", "customer_id": CUSTOMER}))
+    assert register_cli.register("KQ7M-2RTX", url, install_service=False) == 0
+    assert len(asked) == 1
+    assert asked[0][1] is False
+    assert (project / "pdt.yml").read_text() == text
+    out = " ".join(capsys.readouterr().out.split())
+    assert "cus_0000000002" in out
+    assert CUSTOMER in out
+
+
+def test_register_keeps_another_customer_on_confirm_eof(tmp_path, monkeypatch, capsys):
+    project = tmp_path / "project"
+    project.mkdir()
+    text = "managed_services:\n  customer: cus_0000000002\n"
+    (project / "pdt.yml").write_text(text)
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(register_cli, "can_prompt", lambda _interactive: True)
+
+    def eof(*_args, **_kwargs):
+        raise EOFError
+
+    monkeypatch.setattr(register_cli.console, "confirm", eof)
+    register_cli.save_customer(CUSTOMER, assume_yes=False)
+    assert (project / "pdt.yml").read_text() == text
+    out = " ".join(capsys.readouterr().out.split())
+    assert "cus_0000000002" in out
+    assert CUSTOMER in out
+
+
+@pytest.mark.parametrize("assume_yes, interactive", [
+    (False, False),
+    (True, True),
+    (None, True),
+])
+def test_save_customer_never_overwrites_another_customer_silently(
+        tmp_path, monkeypatch, capsys, assume_yes, interactive):
+    project = tmp_path / "project"
+    project.mkdir()
+    text = "managed_services:\n  customer: cus_0000000002\n  send_logs: true\n"
+    (project / "pdt.yml").write_text(text)
+    monkeypatch.chdir(project)
+    asked = []
+
+    def fail_confirm(question, default=False, choices=""):
+        asked.append((question, default))
+        return True
+
+    monkeypatch.setattr(register_cli, "can_prompt", lambda _interactive: interactive)
+    monkeypatch.setattr(register_cli.console, "confirm", fail_confirm)
+    register_cli.save_customer(CUSTOMER, assume_yes=assume_yes)
+    assert asked == []
+    assert (project / "pdt.yml").read_text() == text
+    out = " ".join(capsys.readouterr().out.split())
+    assert "cus_0000000002" in out
+    assert CUSTOMER in out
+
+
+def test_save_customer_malformed_managed_services_uses_fallback_warning(
+        tmp_path, monkeypatch, capsys):
+    project = tmp_path / "project"
+    project.mkdir()
+    text = "managed_services: cus_0000000002\n"
+    (project / "pdt.yml").write_text(text)
+    monkeypatch.chdir(project)
+    asked = answer_questions(monkeypatch, [])
+    register_cli.save_customer(CUSTOMER, assume_yes=False)
+    assert asked == []
+    assert (project / "pdt.yml").read_text() == text
+    out = " ".join(capsys.readouterr().out.split())
+    assert "names another customer" in out
+    assert CUSTOMER in out
+
+
+def test_save_managed_services_updates_inline_and_missing_customer(tmp_path, monkeypatch):
+    inline_project = tmp_path / "inline"
+    inline_project.mkdir()
+    (inline_project / "pdt.yml").write_text(
+        "managed_services: {customer: cus_0000000002, send_logs: true}  # inline\napps: []\n"
+    )
+    monkeypatch.chdir(inline_project)
+    config.save_managed_services(CUSTOMER, {"send_artifacts": False}, update_customer=True)
+    assert config.load_yaml(inline_project / "pdt.yml") == {
+        "managed_services": {"customer": CUSTOMER, "send_logs": True, "send_artifacts": False},
+        "apps": [],
+    }
+    assert "managed_services:  # inline\n" in (inline_project / "pdt.yml").read_text()
+
+    missing_project = tmp_path / "missing"
+    missing_project.mkdir()
+    (missing_project / "pdt.yml").write_text(
+        "managed_services:\n  # keep\n  send_logs: true\n\napps: []\n"
+    )
+    monkeypatch.chdir(missing_project)
+    config.save_managed_services(CUSTOMER, {"send_artifacts": False}, update_customer=True)
+    assert (missing_project / "pdt.yml").read_text() == (
+        f"managed_services:\n  customer: {CUSTOMER}\n  # keep\n  send_logs: true\n"
+        "  send_artifacts: false\n\napps: []\n"
+    )
 
 
 def test_register_outside_a_project_says_where_it_looked(backend, tmp_path, monkeypatch, capsys):

@@ -568,17 +568,42 @@ def save_customer(customer: str, assume_yes: bool | None = None) -> None:
                                              "history of that project")])
         return
     found = config.load_yaml(path).get(managed_services.KEY)
+    update_customer = False
     if found is not None and (not isinstance(found, dict) or found.get("customer") != customer):
-        console.warn(f"{console.value(path)} names another customer in "
-                     f"{console.value('managed_services:')}, so this project does not send to "
-                     f"AutoIDM for {console.value(customer)}.")
-        return
+        existing = found.get("customer") if isinstance(found, dict) else None
+        if (assume_yes is False and can_prompt(None) and isinstance(found, dict)
+                and isinstance(existing, str) and existing):
+            try:
+                update_customer = console.confirm(
+                    f"{path} is currently linked to {existing}, not {customer}. "
+                    f"Update managed_services.customer to {customer}?",
+                    False,
+                )
+            except EOFError:
+                update_customer = False
+        if not update_customer:
+            if isinstance(existing, str) and existing:
+                console.warn(
+                    f"{console.value(path)} is linked to {console.value(existing)} in "
+                    f"{console.value('managed_services:')}, not {console.value(customer)}, "
+                    f"so this project does not send to AutoIDM for {console.value(customer)}."
+                )
+            else:
+                console.warn(
+                    f"{console.value(path)} names another customer in "
+                    f"{console.value('managed_services:')}, so this project does not send to "
+                    f"AutoIDM for {console.value(customer)}."
+                )
+            return
     asked = [] if assume_yes is None else [key for key in SEND_QUESTIONS
                                            if key not in (found or {})]
     sends = {key: ask_send(key, assume_yes) for key in asked}
-    if found is None or sends:
-        config.save_managed_services(customer, sends)
-        saved = [f"customer: {customer}"] if found is None else []
+    if found is None or update_customer or sends:
+        if update_customer:
+            config.save_managed_services(customer, sends, update_customer=True)
+        else:
+            config.save_managed_services(customer, sends)
+        saved = [f"customer: {customer}"] if (found is None or update_customer) else []
         saved += [f"{key}: {'true' if value else 'false'}" for key, value in sends.items()]
         console.done(f"Saved {console.value('managed_services:')} with "
                      f"{', '.join(console.value(item) for item in saved)} to "

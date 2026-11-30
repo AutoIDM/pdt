@@ -551,21 +551,63 @@ def save_root_alerts(alerts: list[dict]) -> Path:
     return path
 
 
-def save_managed_services(customer: str, sends: dict[str, bool]) -> Path:
-    """Add a managed_services block with the customer and `sends`, or add `sends` to the block
-    that pdt.yml has. A block on one line (`managed_services: {...}`) stays as it is."""
+def _trailing_comment(text: str) -> str:
+    quote = None
+    escaped = False
+    for i, ch in enumerate(text):
+        if escaped:
+            escaped = False
+        elif quote == '"' and ch == "\\":
+            escaped = True
+        elif quote:
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "#" and (i == 0 or text[i - 1] in (" ", "\t")):
+            start = i
+            while start > 0 and text[start - 1] in (" ", "\t"):
+                start -= 1
+            return text[start:] if start > 0 else " " + text[i:]
+    return ""
+
+
+def save_managed_services(customer: str, sends: dict[str, bool], *,
+                          update_customer: bool = False) -> Path:
+    """Add a managed_services block with the customer and `sends`, or update the block that
+    pdt.yml has. When `update_customer` is true, also replace or insert `customer:` (expanding
+    a single-line `managed_services: {...}` block if needed)."""
     path = find_project() / PROJECT_FILE
     with locked(path):
         lines = path.read_text(encoding="utf-8-sig").splitlines()
         start = next((i for i, line in enumerate(lines)
                       if line.split("#")[0].rstrip() == "managed_services:"), None)
-        if start is None and any(line.startswith("managed_services:") for line in lines):
-            return path
-        if start is None:
+        inline = next((i for i, line in enumerate(lines)
+                       if line.startswith("managed_services:")), None) if start is None else None
+        if inline is not None:
+            if not update_customer:
+                return path
+            import yaml
+            try:
+                parsed = yaml.safe_load(lines[inline])
+            except yaml.YAMLError:
+                return path
+            existing = parsed.get("managed_services") if isinstance(parsed, dict) else None
+            updated: dict = {"customer": customer}
+            if isinstance(existing, dict):
+                for key, value in existing.items():
+                    if key != "customer":
+                        updated[key] = value
+            updated.update(sends)
+            comment = _trailing_comment(lines[inline][len("managed_services:"):])
+            dumped = yaml.safe_dump({"managed_services": updated}, sort_keys=False).splitlines()
+            dumped[0] += comment
+            lines[inline:inline + 1] = dumped
+        elif start is None:
             lines += ([""] if lines and lines[-1].strip() else []) + [
                 "managed_services:", f"  customer: {_yaml_scalar(customer)}",
                 *(f"  {key}: {'true' if value else 'false'}" for key, value in sends.items())]
-        elif sends:
+        elif update_customer or sends:
             end = start + 1
             while end < len(lines) and (lines[end].startswith((" ", "\t")) or not lines[end].strip()):
                 end += 1
@@ -574,8 +616,23 @@ def save_managed_services(customer: str, sends: dict[str, bool]) -> Path:
             first = next((i for i in range(start + 1, end)
                           if lines[i].strip() and not lines[i].strip().startswith("#")), None)
             indent = _indent(lines[first]) if first is not None else "  "
-            lines[end:end] = [f"{indent}{key}: {'true' if value else 'false'}"
-                              for key, value in sends.items()]
+            if update_customer:
+                customer_line = next(
+                    (i for i in range(start + 1, end)
+                     if _indent(lines[i]) == indent
+                     and re.match(r"""(?:customer|"customer"|'customer')\s*:""",
+                                  lines[i][len(indent):])),
+                    None,
+                )
+                if customer_line is not None:
+                    comment = _trailing_comment(lines[customer_line].split(":", 1)[1])
+                    lines[customer_line] = f"{indent}customer: {_yaml_scalar(customer)}{comment}"
+                else:
+                    lines.insert(start + 1, f"{indent}customer: {_yaml_scalar(customer)}")
+                    end += 1
+            if sends:
+                lines[end:end] = [f"{indent}{key}: {'true' if value else 'false'}"
+                                  for key, value in sends.items()]
         else:
             return path
         write_text_atomically(path, "\n".join(lines) + "\n")
