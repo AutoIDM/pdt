@@ -1,50 +1,109 @@
 # Commands
 
-| Command | What it does |
-| --- | --- |
-| `pdt init [DIR]` | create a project here, or in DIR |
-| `pdt examples` | list the example apps bundled with pdt |
-| `pdt new APP` | add an empty app to the project |
-| `pdt register [--code CODE] [--yes]` | connect this computer to the pdt portal: approve it in a browser, or pass `--code CODE` with a one-time enrollment code from AutoIDM; on a Windows computer that runs the project's jobs (provider `windows`, or no cloud provider), it also installs the service, after one question that `--yes` accepts; the service runs only on Windows, so on macOS and Linux it says that portal commands cannot reach the computer; then it opens the portal Connect page of each cloud place of the project that has no active grant, and waits until AutoIDM finds the grant active; `--yes` prints the pages and does not wait |
-| `pdt unregister [--customer CUS] [--yes] [--force]` | disconnect this computer from AutoIDM on Windows, macOS, or Linux: remove the service when it serves that customer, revoke this computer's installation at AutoIDM, and delete `<customer>.json` and `<customer>.key`; the customer is `--customer`, else the current project's `managed_services.customer`, else the only registration on the computer; an installation AutoIDM already revoked still loses its files; when AutoIDM cannot be reached the key stays, and `--force` deletes the files anyway; apps deployed to a cloud keep running and sending to AutoIDM |
-| `pdt service install [--projects DIR] [--proxy URL] [--yes]` | install the Windows service `pdt-service` (LocalSystem, automatic start, started again 5 seconds after a failure, and 60 seconds after the third failure of a day and each later one) so authorized users in your organization and AutoIDM can deploy, run, and manage your pdt apps on this computer, with no open port; on macOS and Linux it refuses, because the service runs only on Windows; asks once before installing; one computer serves one customer; run it again to repair the service |
-| `pdt service status [--json]` | show the service, its last checks, the projects, and the running commands |
-| `pdt service start` | start the installed service through its service manager; on Windows it is the same as `net start pdt-service` |
-| `pdt service remove [--yes]` | stop the service and each command it runs, and remove the Windows service `pdt-service` and its settings; this computer stays registered to AutoIDM, and `pdt unregister` disconnects it |
-| `pdt list` | show every app with its profile, schedule, and platform; `--names` prints only the enabled app names; `--json` prints one object per app with `name`, `profile`, `schedule`, `platform`, `enabled`, `paused`, and `error` (a config problem, or `null`) |
-| `pdt validate` | check the config files and the required env vars; exits 1 when it finds a problem; `--json` prints `{"ok": ..., "problems": [{"app": ..., "message": ...}]}`, where `app` is `null` for a problem of the project or of more than one app |
-| `pdt run APP` | run an app on this machine |
-| `pdt run APP --deployed` | start one run of the deployed job now, on its platform |
-| `pdt run APP --deployed --follow` | start one run of the deployed job, follow its log, and exit 0 when it succeeds or 1 when it fails |
-| `pdt run APP --kill` | stop each run of the deployed job that runs now: AWS terminates each Batch job from `SUBMITTED` to `RUNNING`, Azure stops each running execution, Google Cloud cancels each running execution, and Windows asks the run of the task `pdt-APP` to stop, so it sends its end event, and after 30 seconds stops the task, whose job object ends every process the run started; exits 0 also when nothing runs; it also finds a deployed app that has `enabled: false` |
-| `pdt deploy APP` | deploy an app to its configured platform, then ask whether to start a run and follow its log |
-| `pdt deploy APP --run` | deploy, then start a run and follow its log with no question |
-| `pdt deploy APP --rebuild` | deploy, and build and push the image even when the app did not change |
-| `pdt deploy APP --plan` | show the plan and the monthly cost estimate, then stop; asks nothing and takes each default that `--yes` takes; creates or changes no cloud resource, except that on Google Cloud it enables each required API that is not enabled, which costs nothing, so it can read and price the project; changes no `pdt.yml` or `.pdt/state`; signs in to nothing; installs no tool, such as PowerShell or the Google Cloud CLI; can write local caches: the uv cache of the Python packages of the provider script, the price cache of pdt, and a temporary folder of PowerShell scans that pdt deletes when it exits |
-| `pdt deploy --all` | deploy every enabled app, in order; skips an app whose plan you decline; asks whether to skip and disable an app that fails; add `--yes --skip-failures` to run unattended |
-| `pdt destroy APP` | remove everything deploy created; with `managed_services:` in `pdt.yml`, it first revokes the app's AutoIDM cloud registration, and a failure to reach AutoIDM only warns |
-| `pdt destroy --all` | destroy every deployed app, in order; each app shows its plan and asks; asks whether to skip an app that fails; add `--yes --skip-failures` to run unattended |
-| `pdt pause APP` | stop the deployed schedule from starting runs, or stop a web app's server; writes `pause: true` into the app's own `pdt.yml` |
-| `pdt unpause APP` | let the schedule start runs again, or start a paused web app's server; writes `pause: false` |
-| `pdt secrets APP` | show which `.env` values differ from the deployed app |
-| `pdt secrets APP save` | send your `.env` values to the deployed app; the next run uses them |
-| `pdt secrets APP get` | copy the deployed values into a `.env.<provider>` file |
-| `pdt secrets APP set NAME` | put one value, read from stdin, into the deployed app's secrets; with the `windows` provider it adds or replaces the `NAME=` line of the app folder's `.env` file |
-| `pdt login APP` | sign in again to the app's platform |
-| `pdt storage APP ls\|get\|query\|unlock\|destroy` | look at, fetch, query, unlock, or delete the app's stored files; `ls` shows the number of files and the size under each folder; `ls PATH --recursive` lists every file under a folder, and `ls --json` prints the list as JSON; `get PATH [DEST]` saves a file, or every file under a folder; `get --run N [DEST]` saves the output folder of run N (the run numbers of `pdt runs APP` and `pdt logs APP N`) into DEST, by default a new folder named after the run, without the `_done` marker; `get` asks before it writes into a folder that exists, and `--yes` skips the question; on Windows, Tab completes the path after `ls` and `get`; `--open` opens the app's storage folder (File Explorer on Windows, the cloud console otherwise), and `get ... --open` opens what `get` saved |
-| `pdt runs APP` | list the deployed app's runs with each run's exit code: the 10 newest, or with `--since 3d` (or `12h`, `2w`, `2026-09-20`, `2026-09-20T14:00`) every run since then, `--span 1d` keeping only the runs within that long after `--since` and `--count N` keeping only the N newest; a run's number is its place among every run pdt can still find, so it stays the same whichever runs print; `--open` opens the runs in Task Scheduler on Windows, or in the cloud console |
-| `pdt logs APP [N]` | read the log of run N as `pdt runs` numbers it; with no N, the newest run, `--failed` picks the newest failed run instead, and `--id ID` picks a run by the id `pdt runs` shows (repeat it to read several runs; their `--json` is then an object keyed by id); `--since`, `--span`, and `--count` limit which runs those two choose from, `--errors` leaves out DEBUG and INFO lines; the last 20 lines print, `--lines N` prints N instead, `--head` prints the first lines instead of the last, `--full` prints every line, and `--follow` keeps printing new lines, in time order, until the run ends and its log has the run's exit line; a running run's lines come from a live tail of its log (the container's log stream on Azure, a Cloud Logging tail on Google Cloud, CloudWatch Logs Live Tail on AWS), because the log store shows a line seconds to minutes after the job writes it; a run that is still running, or whose lines have not reached the log store yet, says so; on Windows, `pdt logs` names the log file it reads; `--open` opens the app's logs (the logs folder on Windows, the cloud console otherwise), or one run's log with N, `--failed`, or `--id` |
-| `pdt logs APP --list` | list each run log, for the same runs as `pdt runs` (`--since`, `--span`, `--count`, and `--json` work the same way) |
-| `pdt health [APP] [--all]` | show whether each app's last run succeeded; exits 1 when one failed; inside an app folder it checks only that app, and `--all` checks every app |
-| `pdt gui` | open the project's dashboard in your browser: every app's health, each app's run history, and each run's log and files, with buttons for pause, unpause, and run now; `--background` keeps the server up after the command returns and `pdt gui --stop` ends it; `--port N` and `--no-browser` are there for the rare case |
-| `pdt aws ...` | run the AWS CLI that pdt installs |
-| `pdt az ...` | run the Azure CLI that pdt installs |
-| `pdt gcloud ...` | run the Google Cloud CLI that pdt installs |
-| `pdt upgrade` | move pdt to the newest release, and raise the `pdt-cli` version each app's `run.py` pins to it; on Windows the upgrade finishes in a new window once the command ends; a deployed app gets the new pdt at its next `pdt deploy` |
-| `pdt completion [SHELL]` | turn on tab completion for a shell |
-
 Inside an app folder, or any folder below it, leave `APP` off any command that takes one and pdt uses that app. For example, `pdt logs 3` in the `hello-world` folder reads run 3 of `hello-world`. Anywhere else, leave `APP` off or mistype it and pdt lists the apps in the project so you can pick one; a mistyped name also gets the closest app name. A mistyped command or option gets the closest one too, for example `pdt lgos` asks "Did you mean `pdt logs`?".
 
-With `--json`, `pdt list`, `pdt validate`, `pdt runs`, `pdt logs`, `pdt health`, and `pdt storage APP ls` print only JSON on stdout, and every other line, such as an error or a sign-in question, on stderr. In a project with no enabled apps, `pdt runs`, `pdt logs`, `pdt health`, and `pdt storage APP ls` print `[]`. A command that has no JSON to print exits with a code other than 0 and prints nothing on stdout.
+## Quick reference
 
-`pdt aws`, `pdt az`, and `pdt gcloud` hand your arguments straight to the cloud tool, and install it first if it is missing. For example, `pdt az account list`.
+| Command | What it does |
+| --- | --- |
+| `pdt init [DIR]` | Create a project here or in `DIR` (or change provider in an existing project) |
+| `pdt examples` | List the bundled example apps |
+| `pdt new APP [--from EXAMPLE \| --from-scripts]` | Add an app from an example, or scaffold `run.py` and `requirements.psd1` for PowerShell scripts |
+| `pdt register [--code CODE] [--yes]` | Connect this computer to the pdt portal (browser approval or one-time code), optionally install the Windows service, and open cloud grant links |
+| `pdt unregister [--customer CUS] [--yes] [--force]` | Disconnect this computer from AutoIDM, remove the Windows service if it serves that customer, revoke this installation, and delete local registration files |
+| `pdt service install\|status\|start\|remove` | Manage the Windows `pdt-service` background service so authorized portal users can deploy, run, and manage apps on this computer |
+| `pdt list [--names \| --json]` | Show every app with its profile, schedule, platform, enabled, and paused state |
+| `pdt validate [--json]` | Check project/app config files, PowerShell modules, and required env vars |
+| `pdt run APP [--deployed [--follow] \| --kill]` | Run an app locally, trigger/open a deployed app, or stop a running deployed job |
+| `pdt deploy APP [--plan \| --yes \| --run \| --rebuild]` | Preview or deploy an app (`--all [--skip-failures]` for all enabled apps) |
+| `pdt destroy APP [--yes]` | Remove all deployed resources for an app (`--all [--skip-failures]` for all deployed apps) |
+| `pdt login APP` | Sign in again to the app's cloud provider |
+| `pdt pause APP` / `pdt unpause APP` | Pause or resume a job's schedule, or stop/start a web app |
+| `pdt health [APP \| --all] [--json]` | Check whether each deployed app's last run succeeded (exits 1 on failure) |
+| `pdt runs APP [--since ...] [--span ...] [--count N] [--open \| --json]` | List a deployed app's recent runs and exit codes |
+| `pdt logs APP [N] [--failed] [--id ID] [--errors] [--follow] [--json]` | Read or tail logs for a deployed app (or `--list` to list run logs) |
+| `pdt alerts setup` / `pdt alerts test` | Configure or test Slack and Microsoft Teams notifications |
+| `pdt gui [--port N] [--background] [--no-browser] [--stop]` | Open the local browser dashboard and DuckDB SQL workbench |
+| `pdt secrets APP [diff \| save \| get \| set NAME] [--yes]` | Compare, push, fetch, or set a deployed app's secrets |
+| `pdt storage APP ls\|get\|query\|unlock\|destroy` | Browse, download, query with SQL, unlock state, or delete an app's stored files |
+| `pdt aws ...` / `pdt az ...` / `pdt gcloud ...` | Run the managed AWS, Azure, or Google Cloud CLI (installs if missing) |
+| `pdt upgrade` | Upgrade `pdt-cli` and raise the `pdt-cli` pin in every app's `run.py` |
+| `pdt completion [SHELL] [--script]` | Install or print shell tab-completion scripts |
+
+## Get started
+
+- **`pdt init [DIR] [--yes]`** — Create a project in `DIR` (or the current folder) with `pdt.yml`, `.env`, `.gitignore`, `AGENTS.md`, and `CLAUDE.md`. In an empty folder, also adds the `hello-world` starter app. Running `pdt init` in an existing project lets you switch providers and choose which deployed apps to move. `--yes` accepts defaults without asking.
+- **`pdt examples`** — List every example app bundled with pdt and its summary.
+- **`pdt new APP [--from EXAMPLE | --from-scripts]`** — Copy an example (default `hello-world`) into `APP/`. With `--from-scripts`, scans existing `.ps1` files in `APP/` and writes pinned `requirements.psd1` and `run.py` files so you can customize module versions or execution.
+- **`pdt upgrade`** — Upgrade `pdt-cli` to the newest PyPI release (when installed via `uv tool`, the MSI, or winget) and raise the `pdt-cli` version pinned in each app's `run.py`. On Windows the upgrade finishes in a new window once the command exits. Deployed apps pick up the new version on their next `pdt deploy`.
+- **`pdt completion [SHELL] [--script]`** — Enable tab completion for your shell (auto-detected when `SHELL` is omitted). Add `--script` to print the completion script instead of editing shell config files.
+
+## Manage your apps from the pdt portal
+
+- **`pdt register [--code CODE] [--yes]`** — Connect this computer to the pdt portal: approve it in a browser, or pass `--code CODE` with a one-time enrollment code from AutoIDM. On a Windows computer that runs the project's jobs (provider `windows`, or no cloud provider), it also installs the service after one confirmation (`--yes` accepts); on macOS and Linux it notes that portal commands cannot reach the computer. Then it opens the portal Connect page of each cloud place in the project that has no active grant and waits until AutoIDM finds it active (`--yes` prints the pages without waiting).
+- **`pdt unregister [--customer CUS] [--yes] [--force]`** — Disconnect this computer from AutoIDM on Windows, macOS, or Linux: remove `pdt-service` when it serves that customer, revoke this computer's installation at AutoIDM, and delete `<customer>.json` and `<customer>.key`. Picks `--customer`, else the current project's `managed_services.customer`, else the only registration on the computer. An installation AutoIDM already revoked still loses its local files; when AutoIDM cannot be reached the key stays unless `--force` is passed. Apps deployed to a cloud keep running and sending to AutoIDM.
+- **`pdt service install [--projects DIR] [--proxy URL] [--yes]`** — Install the Windows service `pdt-service` (LocalSystem, automatic start) so authorized users in your organization and AutoIDM can deploy, run, and manage your pdt apps on this computer, with no open port. Refuses on macOS and Linux; asks once before installing; run again to repair.
+- **`pdt service status [--json]`** — Show the service, its last checks, the projects, and running commands.
+- **`pdt service start`** — Start the installed service through its service manager (`net start pdt-service` on Windows).
+- **`pdt service remove [--yes]`** — Stop the service and any running commands, and remove the Windows service `pdt-service` and its settings. This computer stays registered to AutoIDM; use `pdt unregister` to disconnect it.
+
+## Run and validate
+
+- **`pdt list [--names | --json]`** — Show every app in the project with its profile, schedule, platform, `enabled`, and `paused` status. `--names` prints only enabled app names (one per line). `--json` prints a JSON array of objects with `name`, `profile`, `schedule`, `platform`, `enabled`, `paused`, and `error` (string or `null`).
+- **`pdt validate [--json]`** — Validate `pdt.yml` files, scan PowerShell scripts and modules, verify required env vars, and check email config. Exits `1` if any problem is found. `--json` prints `{"ok": true|false, "problems": [{"app": "..."|null, "message": "..."}]}`.
+- **`pdt run APP [--deployed [--follow] | --kill]`** — Run `APP` locally using the project's config, `.env`, and `.pdt/storage/APP/`. For a web app, serves locally on `http://127.0.0.1:<port>/` and opens the browser. With `--deployed`, starts one run of a deployed job immediately (or opens a deployed web app's URL). Add `--follow` with `--deployed` on a job to stream its log until completion and exit with the run's exit code (`0` on success, `1` on failure). With `--kill`, stops any currently running deployed job execution (exits `0` even if nothing is running).
+
+## Deploy
+
+- **`pdt deploy APP [--yes] [--plan] [--run] [--rebuild]`** — Validate, print a resource plan and monthly cost estimate, ask to proceed, build the image (or configure Task Scheduler on Windows), sync secrets, and reconcile cloud resources.
+  - `--yes` (`-y`) skips confirmation prompts and starts no post-deploy run.
+  - `--run` starts one run of a deployed job after deploy and follows its log without asking.
+  - `--rebuild` forces an image rebuild and push even when the app did not change.
+  - `--plan` prints the plan and monthly cost estimate and exits `0` without changing any cloud resource, `pdt.yml`, or `.pdt/state`, signing in, or installing tools (except enabling free required Google Cloud APIs needed to price the project; local uv/price/scan caches may be written). Cannot be combined with `--all`, `--yes`, `--run`, or `--rebuild`.
+- **`pdt deploy --all [--yes] [--skip-failures] [--run] [--rebuild]`** — Deploy every enabled app in order. Skips an app if you decline its plan; asks whether to skip and disable a failing app unless `--skip-failures` is set. With `--run`, runs and follows each deployed job one at a time after all deploys complete.
+- **`pdt destroy APP [--yes]`** — Print every cloud or Windows resource pdt will remove for `APP`, ask to confirm, and delete them (cleaning up shared resources once no app uses them). With `managed_services:` in `pdt.yml`, first revokes the app's AutoIDM cloud registration (warns and continues if AutoIDM cannot be reached). Leaves stored data in place; use `pdt storage APP destroy` to delete stored files.
+- **`pdt destroy --all [--yes] [--skip-failures]`** — Destroy every deployed app in order, confirming per app unless `--yes` is set.
+- **`pdt login APP`** — Sign in again to the app's cloud provider, or switch cloud accounts.
+- **`pdt pause APP` / `pdt unpause APP`** — Write `pause: true` or `pause: false` into the app's `pdt.yml` and apply it immediately: stops or resumes a job's deployed schedule (manual `pdt run APP --deployed` still works while paused), or stops/starts a web app's server.
+
+## Check a deployed app
+
+- **`pdt health [APP] [--all] [--json]`** — Show whether each deployed app's last run succeeded (or whether a web app is healthy); exits `1` when any checked app failed. Inside an app folder, checks only that app unless `--all` is passed.
+- **`pdt runs APP [--since WINDOW] [--span DURATION] [--count N] [--open] [--json]`** — List recent runs of a deployed app with exit codes. Defaults to the 10 newest runs. `--since` accepts `12h`, `3d`, `2w`, `2026-09-20`, or `2026-09-20T14:00`; `--span` limits runs to a duration after `--since` (`12h`, `3d`, `2w`); `--count N` keeps at most `N` newest runs. Run numbers stay stable across filters. `--open` opens the runs view in Task Scheduler or the cloud console.
+- **`pdt logs APP [N] [--id ID] [--failed] [--errors] [--since ...] [--span ...] [--count N] [--lines N] [--head] [--full] [--follow] [--list] [--open] [--json]`** — Read the log of run `N` as `pdt runs` numbers it (default `1`, the newest).
+  - Selection: `--failed` picks the newest failed run; `--id ID` picks by run ID (repeatable; `--json` returns an object keyed by ID); `--list` lists available run logs with the same window flags as `pdt runs`.
+  - Filtering & paging: `--errors` omits `DEBUG` and `INFO` lines; defaults to the last 20 lines (`--lines N`, `--head` for first lines, `--full` for all lines).
+  - Live tailing: `--follow` streams lines in time order until the run finishes (using Azure container log stream, Cloud Logging tail, or CloudWatch Logs Live Tail while running).
+  - Opening: `--open` opens the logs folder on Windows or the cloud console (for the app, or for a specific run when given `N`, `--failed`, or `--id`).
+- **`pdt alerts setup` / `pdt alerts test`** — Interactively configure Slack or Microsoft Teams alert entries in `pdt.yml` and save webhook URLs in `.env`, or send a test notification to every configured alert. See [Alerts](alerts.md).
+- **`pdt gui [--port N] [--background] [--no-browser] [--stop]`** — Start the local browser dashboard (`--background` leaves it running; `--stop` ends a background server). See [The dashboard](dashboard.md).
+
+## Manage app data
+
+- **`pdt secrets APP [diff | save | get | set NAME] [--yes]`** — Manage deployed secrets for `APP` (default action is `diff`):
+  - `diff` shows which `.env` values differ from the deployed app without printing secret values.
+  - `save` uploads your local `.env` values to the deployed app's cloud secret store.
+  - `get` copies deployed values into a `.env.<provider>` file in the app folder (never read automatically by pdt).
+  - `set NAME` reads a single value from stdin and updates `NAME` in the deployed app's secrets (on `windows`, updates the app folder's `.env` file).
+- **`pdt storage APP ls\|get\|query\|unlock\|destroy`** — Inspect and manage the app's persistent data store (see [Keeping files between runs](storage.md)):
+  - `ls [PATH] [--recursive] [--json]` — List folders and files with counts and sizes.
+  - `get PATH [DEST] [--open]` — Download a file or folder (with `--open`, opens the saved file; on Windows, Tab completes paths after `ls` and `get`). Use `get --run N [DEST]` to download the output folder of run `N`.
+  - `query SQL` — Run a DuckDB SQL query against stored CSV/Parquet/JSON files referenced in single quotes.
+  - `unlock [--yes]` — Release a stale state lock left behind by a crashed run.
+  - `destroy [--yes]` — Delete all stored files for `APP` (the only command that deletes storage data).
+  - `--open` (with no subcommand) — Open the app's storage folder in File Explorer or the cloud console.
+
+## Cloud CLIs
+
+- **`pdt aws ...` / `pdt az ...` / `pdt gcloud ...`** — Forward arguments straight to the cloud provider CLI that pdt manages, installing it first if missing. For example, `pdt az account list`.
+
+## JSON output and exit codes
+
+With `--json`, `pdt list`, `pdt validate`, `pdt runs`, `pdt logs`, `pdt health`, and `pdt storage APP ls` print only JSON on stdout and send all other output (status lines, warnings, errors, sign-in prompts) to stderr. In a project with no enabled apps, `pdt runs`, `pdt logs`, `pdt health`, and `pdt storage APP ls` print `[]`. A command that has no JSON to print exits non-zero with stdout empty.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Success (all checks valid, run/deploy succeeded, or all checked apps healthy) |
+| `1` | Operational error, validation problem, failed run, declined confirmation, or unhealthy app |
+| `2` | Invalid CLI arguments or unknown command/option |
+| `130` | Interrupted by `Ctrl+C` |
