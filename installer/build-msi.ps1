@@ -7,21 +7,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$UvVersion = '0.13.5'
-$UvSha256 = 'a38b8d1902b7cfbc76b423ba1bb456f623f42064cdc72628b6075b89afd1019a'
-
 $work = Join-Path ([IO.Path]::GetTempPath()) "pdt-msi-$([guid]::NewGuid())"
 $payload = Join-Path $work 'payload'
-New-Item -ItemType Directory -Force $payload | Out-Null
-
-$zip = Join-Path $work 'uv.zip'
-Invoke-WebRequest "https://github.com/astral-sh/uv/releases/download/$UvVersion/uv-x86_64-pc-windows-msvc.zip" -OutFile $zip
-$hash = (Get-FileHash $zip -Algorithm SHA256).Hash
-if ($hash -ne $UvSha256) { throw "uv $UvVersion zip has SHA256 $hash, not $UvSha256" }
-Expand-Archive $zip (Join-Path $work 'uv')
-Copy-Item (Join-Path $work 'uv\uv.exe') $payload
-# uv's MIT license requires every copy of uv.exe to carry its license text.
-Invoke-WebRequest "https://raw.githubusercontent.com/astral-sh/uv/$UvVersion/LICENSE-MIT" -OutFile (Join-Path $payload 'uv-LICENSE-MIT.txt')
+& (Join-Path $PSScriptRoot 'get-uv.ps1') -Out $payload
 Copy-Item $Launcher (Join-Path $payload 'pdt.exe')
 
 $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath

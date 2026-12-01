@@ -62,14 +62,23 @@ bool pdt_at_least_launcher_version(const std::wstring& home) {
     return ok;
 }
 
-std::wstring find_uv() {
+// The folder that holds this program. winget starts it through a symbolic link, so this follows the link.
+std::wstring own_folder() {
     wchar_t self[MAX_PATH];
     DWORD length = GetModuleFileNameW(nullptr, self, MAX_PATH);
-    if (length && length < MAX_PATH) {
-        std::wstring bundled(self, length);
-        bundled = bundled.substr(0, bundled.find_last_of(L'\\') + 1) + L"uv.exe";
-        if (is_file(bundled)) return bundled;
-    }
+    if (!length || length >= MAX_PATH) return L"";
+    HANDLE file = CreateFileW(self, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return L"";
+    wchar_t target[MAX_PATH];
+    length = GetFinalPathNameByHandleW(file, target, MAX_PATH, FILE_NAME_NORMALIZED);
+    CloseHandle(file);
+    if (!length || length >= MAX_PATH) return L"";
+    std::wstring folder(target, length);
+    if (folder.rfind(L"\\\\?\\", 0) == 0) folder.erase(0, 4);
+    return folder.substr(0, folder.find_last_of(L'\\') + 1);
+}
+
+std::wstring find_uv() {
     std::wstring path = environment(L"PATH");
     wchar_t found[MAX_PATH];
     if (!path.empty() && SearchPathW(path.c_str(), L"uv.exe", nullptr, MAX_PATH, found, nullptr)) return found;
@@ -189,6 +198,12 @@ int wmain() {
         return 1;
     }
     std::wstring home = local + L"\\AutoIDM\\pdt";
+    // pdt runs uv from the PATH, so the x64 uv beside the launcher goes first: it gives an x64 Python,
+    // which has a wheel for every package pdt needs, also on Windows ARM64.
+    std::wstring folder = own_folder();
+    if (!folder.empty() && is_file(folder + L"uv.exe")) {
+        SetEnvironmentVariableW(L"PATH", (folder.substr(0, folder.size() - 1) + L";" + environment(L"PATH")).c_str());
+    }
     if (!pdt_at_least_launcher_version(home)) {
         std::wstring uv = find_uv();
         if (uv.empty()) {

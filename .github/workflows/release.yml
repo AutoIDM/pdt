@@ -124,7 +124,8 @@ jobs:
       - id: zip
         shell: pwsh
         run: |
-          Compress-Archive -Path dist/launcher/pdt.exe -DestinationPath pdt-windows-x64.zip
+          installer/get-uv.ps1 -Out dist/launcher
+          Compress-Archive -Path dist/launcher/pdt.exe, dist/launcher/uv.exe, dist/launcher/uv-LICENSE-MIT.txt -DestinationPath pdt-windows-x64.zip
           $hash = (Get-FileHash pdt-windows-x64.zip -Algorithm SHA256).Hash
           "version=$(uv version --short)" >> $env:GITHUB_OUTPUT
           "sha256=$hash" >> $env:GITHUB_OUTPUT
