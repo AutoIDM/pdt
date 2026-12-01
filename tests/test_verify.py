@@ -102,6 +102,13 @@ def test_classify_reads_a_batch_log_group_path():
     assert classify(resource, APPS) == "app-two"
 
 
+def test_classify_reads_the_account_of_a_google_cloud_job():
+    resource = Resource("iam.googleapis.com/ServiceAccount",
+                        "projects/p/serviceAccounts/pdt-job-app-two@p.iam.gserviceaccount.com",
+                        tagged(), "pdt-job-app-two")
+    assert classify(resource, APPS) == "app-two"
+
+
 def test_classify_calls_an_ambiguous_name_shared():
     resource = Resource("group", "pdt-app-one-pdt-app-two", tagged())
     assert classify(resource, APPS) == "shared"
