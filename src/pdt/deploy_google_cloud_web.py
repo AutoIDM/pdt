@@ -75,7 +75,6 @@ APIS = (*(api for api in gc.APIS if api != "cloudscheduler.googleapis.com"),
         "monitoring.googleapis.com")
 DESTROY_APIS = tuple(api for api in gc.DESTROY_APIS if api != "cloudscheduler.googleapis.com")
 IAP_ROLE = "roles/iap.httpsResourceAccessor"
-READ_ROLE = "roles/storage.objectViewer"
 # Service annotations that mark a stopped service: manual scaling with 0 instances.
 SCALING_MODE = "run.googleapis.com/scalingMode"
 MANUAL_COUNT = "run.googleapis.com/manualInstanceCount"
@@ -171,46 +170,6 @@ def iap_changes(current: list[str], wanted: list[str]) -> tuple[list[str], list[
     remove = [member for member in current
               if member not in wanted and member.split(":", 1)[0] in ("domain", "group")]
     return add, remove
-
-
-def read_grant_exists(bucket: str, other: str, sa: str) -> bool:
-    policy = gc.folder_policy(bucket, other)
-    return any(binding.get("role") == READ_ROLE
-               and f"serviceAccount:{sa}" in (binding.get("members") or [])
-               for binding in policy.get("bindings") or [])
-
-
-def held_reads(bucket: str, sa: str, own: str) -> list[str]:
-    """The app folders of the bucket, other than the app's own, on which `sa` holds the read
-    role: what a deploy or a destroy must check, whatever the config says now. A bucket that
-    does not exist holds none."""
-    folders = gc.rest_list(f"{gc.STORAGE_API}/b/{bucket}/managedFolders", "items",
-                           lambda: gc.list_json("storage", "managed-folders", "list",
-                                                f"gs://{bucket}/"))
-    names = [str(folder.get("name") or "").rstrip("/") for folder in folders]
-    others = [other for other in names if other and other != own]
-    with ThreadPoolExecutor(gc.READ_THREADS) as pool:
-        reads = [gc.submit(pool, read_grant_exists, bucket, other, sa) for other in others]
-        return [other for other, read in zip(others, reads) if read()]
-
-
-def grant_store_read(bucket: str, other: str, sa: str) -> None:
-    console.step(f"granting {console.value(sa)} read access to "
-                 f"{console.value(f'{bucket}/{other}/')}")
-    # The other app may not have deployed yet; its folder must exist to carry a grant.
-    folder = gc.store_url(bucket, other)
-    if gc.describe_json("storage", "managed-folders", "describe", folder) is None:
-        gc.run_quiet("storage", "managed-folders", "create", folder)
-    gc.run_quiet("storage", "managed-folders", "add-iam-policy-binding",
-                 folder, "--member", f"serviceAccount:{sa}", "--role", READ_ROLE)
-
-
-def revoke_store_read(bucket: str, other: str, sa: str) -> None:
-    console.step(f"removing {console.value(sa)} read access to "
-                 f"{console.value(f'{bucket}/{other}/')}")
-    gc.run_quiet("storage", "managed-folders", "remove-iam-policy-binding",
-                 gc.store_url(bucket, other), "--member", f"serviceAccount:{sa}",
-                 "--role", READ_ROLE)
 
 
 @dataclass
@@ -565,7 +524,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         accounts_read = gc.submit(pool, gc.service_accounts, project)
         builds_read = gc.submit(pool, gc.bucket_or_none, builds) if cloud else None
         bucket_read = gc.submit(pool, gc.bucket_or_none, bucket)
-        held_read = gc.submit(pool, held_reads, bucket, sa, name)
+        held_read = gc.submit(pool, gc.held_reads, bucket, sa, name)
         folder_read = (gc.submit(pool, gc.folder_grant_exists, bucket, name, sa)
                        if not app["storage"] else None)
         other_read = gc.submit(pool, gc.other_profile, app, project, region)
@@ -596,8 +555,11 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         gc.require_managed(described, f"bucket {console.value(bucket)}")
         bucket_exists = described is not None
         # Grants an earlier deploy made that the config no longer names.
-        stale_reads = [other for other in (held_read() if bucket_exists else [])
-                       if other not in app["storage_read"]]
+        held, unread = held_read() if bucket_exists else ([], "")
+        if unread:
+            fail(f"reading who may use {console.value(f'{bucket}/{unread}/')} failed; fix the "
+                 "problem above and re-run the deploy")
+        stale_reads = [other for other in held if other not in app["storage_read"]]
         stale_folder = bucket_exists and not app["storage"] and folder_read()
         usage = (store.usage() if bucket_exists else (0, 0)) if store else None
         gc.refuse_profile_change(app, other_read(), "deploy")
@@ -733,9 +695,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if store:
         gc.grant_store_access(bucket, name, sa)
     for other in app["storage_read"]:
-        grant_store_read(bucket, other, sa)
+        gc.grant_store_read(bucket, other, sa)
     for other in stale_reads:
-        revoke_store_read(bucket, other, sa)
+        gc.revoke_store_read(bucket, other, sa)
     if stale_folder:
         gc.revoke_store_access(bucket, name, sa, True, False)
     if secret_state == "create":
@@ -863,13 +825,21 @@ def destroy(app: dict, assume_yes: bool) -> int:
                          and gc.folder_grant_exists(bucket, name, sa))
         revoke_bucket = (bucket_present and not keep_grant
                          and gc.bucket_grant_exists(bucket, name, sa))
-        revoke_reads = ([other for other in held_reads(bucket, sa, name)
-                         if (sa, other) not in pairs]
-                        if bucket_present and not incomplete and not secret_unread else [])
+        held, unread = (gc.held_reads(bucket, sa, name)
+                        if bucket_present and not incomplete and not secret_unread else ([], ""))
+        # An account whose read grants cannot all be read stays, with what it holds.
+        revoke_reads = [] if unread else [other for other in held if (sa, other) not in pairs]
+        delete_account = delete_account and not unread
+        if unread:
+            revoke_folder = revoke_bucket = False
+            revoke_secret = []
 
     if incomplete:
         console.note(f"The list of Cloud Run jobs and services in other regions is incomplete "
                      f"({console.escape(incomplete)}); keeping what apps share across regions")
+    if unread:
+        console.note(f"Reading who may use {console.value(f'{bucket}/{unread}/')} failed; "
+                     f"keeping {console.value(sa)} and its access")
     if revoke_secret is None:
         console.note(f"Reading who may use secret {console.value(sid)} failed; keeping "
                      f"{console.value(sa)} and its access")
@@ -936,7 +906,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
     if revoke_folder or revoke_bucket:
         gc.revoke_store_access(bucket, name, sa, revoke_folder, revoke_bucket)
     for other in revoke_reads:
-        revoke_store_read(bucket, other, sa)
+        gc.revoke_store_read(bucket, other, sa)
     if revoke_secret:
         console.step(f"removing {console.value(sa)} access to secret {console.value(sid)}")
         for role in revoke_secret:

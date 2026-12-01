@@ -68,7 +68,7 @@ storage:
     - other-app
 ```
 
-- **Scheduled jobs (Azure only):** Read another app's folder with `storage.store(app="other-app")`, or fetch a single file without a lock only when it changed using `storage.read_only("other-app").fetch(...)`:
+- **Scheduled jobs (Azure and Google Cloud only):** Read another app's folder with `storage.store(app="other-app")`, or fetch a single file without a lock only when it changed using `storage.read_only("other-app").fetch(...)`:
 
 ```python
 from pathlib import Path
