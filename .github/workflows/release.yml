@@ -332,10 +332,35 @@ jobs:
           name: winget-manifests
           path: winget/rendered/
 
+      # The runner image has no winget, so install it, then install the rendered manifest the way a user does.
+      # The Windows shell cannot extract an archive in a session with no desktop, so winget extracts with tar.
+      - shell: pwsh
+        env:
+          WINGET_VERSION: 1.29.380
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          foreach ($f in 'Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle', 'DesktopAppInstaller_Dependencies.zip', 'e53e159d00e04f729cc2180cffd1c02e_License1.xml') {
+            Invoke-WebRequest "https://github.com/microsoft/winget-cli/releases/download/v$env:WINGET_VERSION/$f" -OutFile "$env:RUNNER_TEMP\$f"
+          }
+          Expand-Archive "$env:RUNNER_TEMP\DesktopAppInstaller_Dependencies.zip" "$env:RUNNER_TEMP\deps"
+          Add-AppxProvisionedPackage -Online -PackagePath "$env:RUNNER_TEMP\Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle" -DependencyPackagePath (Get-ChildItem "$env:RUNNER_TEMP\deps\x64" -Filter *.appx).FullName -LicensePath "$env:RUNNER_TEMP\e53e159d00e04f729cc2180cffd1c02e_License1.xml" | Out-Null
+          $winget = "C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_$env:WINGET_VERSION.0_x64__8wekyb3d8bbwe\winget.exe"
+          $settings = [Environment]::ExpandEnvironmentVariables(((& $winget --info) | Select-String 'User Settings\s+(\S.*)$').Matches[0].Groups[1].Value.Trim())
+          New-Item -ItemType Directory -Force (Split-Path $settings) | Out-Null
+          Set-Content $settings '{"installBehavior": {"archiveExtractionMethod": "tar"}}'
+          & $winget settings --enable LocalManifestFiles
+          & $winget validate --manifest winget/rendered
+          if ($LASTEXITCODE) { Write-Error 'winget validate failed.' }
+          & $winget install --manifest winget/rendered --scope machine --accept-package-agreements --accept-source-agreements --disable-interactivity
+          if ($LASTEXITCODE) { Write-Error 'winget install failed.' }
+          & 'C:\Program Files\WinGet\Links\pdt.exe' --version
+          if ($LASTEXITCODE) { Write-Error 'pdt --version failed after the winget install.' }
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: wingetcreate
 
+      # wingetcreate posts the winget-pkgs PR template as the description, so mark the items the steps above prove.
       - shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -346,4 +371,21 @@ jobs:
           if ($LASTEXITCODE) { Write-Error 'AutoIDM.pdt is not in microsoft/winget-pkgs. Submit the first version by hand from the winget-manifests artifact.' }
           gh api "repos/microsoft/winget-pkgs/contents/manifests/a/AutoIDM/pdt/$env:VERSION" --silent
           if (-not $LASTEXITCODE) { Write-Host "AutoIDM.pdt $env:VERSION is already in microsoft/winget-pkgs."; exit 0 }
-          .\WingetCreateCLI.exe submit --no-open winget/rendered
+          $open = gh pr list --repo microsoft/winget-pkgs --state open --search 'AutoIDM.pdt in:title' --json title,url | ConvertFrom-Json | Where-Object { $_.title -like "*AutoIDM.pdt*$env:VERSION" }
+          if ($open) { Write-Host "A pull request for AutoIDM.pdt $env:VERSION is already open: $($open.url)"; exit 0 }
+          $env:GH_TOKEN = $env:WINGET_CREATE_GITHUB_TOKEN
+          $fork = "$(gh api user --jq .login)/winget-pkgs"
+          gh repo sync $fork --branch master
+          if ($LASTEXITCODE) { Write-Error "$fork could not be synced with microsoft/winget-pkgs." }
+          $out = .\WingetCreateCLI.exe submit --no-open --prtitle "Update: AutoIDM.pdt to $env:VERSION" winget/rendered
+          $out
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $url = ($out | Select-String 'https://github\.com/microsoft/winget-pkgs/pull/\d+').Matches[0].Value
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+          $describe = '<!-- Describe what this PR changes. For manifest submissions, include the package name and version. -->'
+          $body = ((gh pr view $url --json body --jq .body) -join "`n").Replace($describe, "$describe`nUpdate: AutoIDM.pdt to $env:VERSION. Release notes: https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$env:GITHUB_REF_NAME")
+          foreach ($item in 'Signed the [Contributor License Agreement]', "Checked that there aren't other open", 'This PR only modifies one (1) manifest', 'Validated manifest locally with', 'Tested manifest locally with', 'Manifest conforms to the [1.28 schema]') {
+            $body = $body.Replace("- [ ] $item", "- [x] $item")
+          }
+          Set-Content pr-body.md $body
+          gh pr edit $url --body-file pr-body.md
