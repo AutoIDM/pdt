@@ -16,7 +16,7 @@ uv tool update-shell
 Paste these lines into PowerShell. They install `uv` and pdt, and they work in the window you type them in:
 
 ```powershell
-winget install --id astral-sh.uv -e
+winget install --id astral-sh.uv -e --architecture x64
 $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
 uv tool install pdt-cli
 uv tool update-shell
@@ -24,7 +24,7 @@ $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Env
 pdt --version
 ```
 
-`winget` and `uv tool update-shell` change the PATH for new windows only. Each `$env:Path = ...` line reads the new PATH into the current window. Another PowerShell window that was open before the install does not find `uv` or `pdt` until you paste the same line into it or open a new window.
+`--architecture x64` installs the x64 `uv` also on Windows ARM64, because an x64 Python has a wheel for every package pdt needs and an ARM64 Python does not. `winget` and `uv tool update-shell` change the PATH for new windows only. Each `$env:Path = ...` line reads the new PATH into the current window. Another PowerShell window that was open before the install does not find `uv` or `pdt` until you paste the same line into it or open a new window.
 
 ## The Windows installer
 
