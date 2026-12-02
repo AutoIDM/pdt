@@ -173,12 +173,12 @@ def test_a_deploy_that_fails_at_the_job_writes_no_tag(monkeypatch):
     assert writes == []
 
 
-def test_the_target_covers_each_place_value_and_not_the_token():
+def test_the_target_covers_each_place_value_and_not_the_token_or_the_deployer():
     values = azure.place_values(settings())
     assert values["environment"] == repr(SHARED)
     assert {"subscription", "region", "resource_group", "identity", "workspace", "registry",
-            "vault", "deployer_object_id"} < values.keys()
-    assert "token" not in values
+            "vault"} < values.keys()
+    assert "token" not in values and "deployer_object_id" not in values
 
 
 def test_a_first_deploy_registers_providers_and_creates_and_reads_what_it_needs(monkeypatch):

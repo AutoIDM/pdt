@@ -1023,7 +1023,7 @@ def place_values(settings: dict) -> dict[str, str]:
     return {"environment": repr(settings["environment"]),
             **{key: settings[key] for key in (
                 "subscription", "region", "resource_group", "identity", "workspace", "registry",
-                "vault", "deployer_object_id")}}
+                "vault")}}
 
 
 def write_tags(settings: dict, job: str, tags: dict[str, str]) -> bool:
