@@ -114,6 +114,17 @@ The tool downloads the Google Cloud CLI, the PowerShell modules a local run need
 - A verify account may also hold other pdt apps, so a run checks only what its own apps make. It starts by destroying each of its apps, so a leftover of an earlier run is logged and removed, never a failure. It fails when a resource of its apps survives that destroy, because a user would hit the same orphan; fix destroy so it reaches it. After the last destroy, the account must hold exactly what it held before the first deploy, so a run that deletes another app's resource also fails.
 - The cloud jobs create and destroy real resources and cost real money. Their concurrency groups never cancel a running job, because a cancelled run leaks what it made.
 
+## Verifying a change by hand
+
+A proof for a pull request runs pdt on the merge base and on the branch with the same input. These runs must not change a real cloud account.
+
+- pdt runs the Azure CLI as `python -m azure.cli` from its own script environment, downloads its own Google Cloud CLI, and reads the sign-in on the computer (`~/.azure`, `~/.config/gcloud`, `~/.aws`). A fake `az` or `gcloud` on the `PATH` does not stop it. A subscription of zeros does not stop it either: `deploy_azure.preflight` treats `PLACEHOLDER_SUBSCRIPTION` as not set and uses the default subscription of the sign-in.
+- Use a scratch project with no `platform.provider`: a command that needs a provider stops before any cloud call. Use the `windows` provider for a local run.
+- For a provider path, call the function in Python with `subprocess.run` or the REST call mocked, as `tests/` does.
+- When a command must run with a cloud provider set, point `AZURE_CONFIG_DIR`, `CLOUDSDK_CONFIG`, `AWS_CONFIG_FILE`, and `AWS_SHARED_CREDENTIALS_FILE` at empty folders. Run `pdt runs APP` first: it must fail with no sign-in. Then run the command.
+- These commands change a cloud account or the AutoIDM backend: `deploy`, `destroy`, `pause`, `unpause`, `move`, `run --deployed`, `register`, and `unregister`. Never run them with a real sign-in for a proof.
+- A full `pytest` run starts many `pwsh` processes. Run `uptime` first, and start the run only when the 1-minute load average is below the number of CPU cores.
+
 ## Writing Markdown
 
 Do not hard-wrap prose at a column. Write each paragraph and each list item as one long line and let the editor wrap it. A line break exists only where the document needs one: between blocks, inside a fenced code block, or between table rows. This keeps a one-word edit from reflowing a whole paragraph in the diff.
