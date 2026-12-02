@@ -78,6 +78,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -280,7 +281,14 @@ def arm_url(path: str) -> str:
 
 def arm_get(token: str, url: str, az_command: tuple[str, ...],
             missing: tuple[int, ...] = (404,)) -> dict | None:
-    request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+    return read_json(urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"}),
+                     az_command, missing)
+
+
+def read_json(request: urllib.request.Request, az_command: tuple[str, ...],
+              missing: tuple[int, ...] = (404,)) -> dict | None:
+    """The JSON answer to `request`, or None when its status is in `missing`. Raises ReadError,
+    which names `az_command`, the command that reads the same thing."""
     try:
         return fetch_json(request, timeout=30, open_url=READ_OPENER.open)
     except (FatalAPIError, RetriableAPIError) as exc:
@@ -637,7 +645,37 @@ def set_key_vault_secret(vault: str, name: str, payload: str, app_name: str) -> 
         Path(filename).unlink(missing_ok=True)
 
 
+READ_ROLES: dict[tuple[str, str, str], list[dict]] = {}
+ROLES_API_VERSION = "2022-04-01"
+
+
+def read_roles(token: str, wanted: list[tuple[str, str, str]]) -> None:
+    """Read the role assignments of each (scope, principal id, role) in `wanted` at the same
+    time over ARM, as `az role assignment list` reads one: the assignments at the scope, of
+    that principal and role. A read that fails is left to `role_assignments`."""
+    def read(key: tuple[str, str, str]) -> list[dict] | None:
+        scope, principal_id, role = key
+        try:
+            found = arm_list(token, f"{MANAGEMENT_API}{scope}/providers/Microsoft.Authorization/"
+                             f"roleAssignments?$filter=atScope()&api-version={ROLES_API_VERSION}",
+                             ("role", "assignment", "list"))
+        except ReadError:
+            return None
+        return [{"id": item["id"], **item["properties"]} for item in found or []
+                if item["properties"]["scope"].lower() == scope.lower()
+                and item["properties"]["principalId"] == principal_id
+                and item["properties"]["roleDefinitionId"].endswith(f"/{ROLE_IDS[role]}")]
+
+    with ThreadPoolExecutor(max(len(wanted), 1)) as pool:
+        for key, found in zip(wanted, pool.map(read, wanted)):
+            if found is not None:
+                READ_ROLES[key] = found
+
+
 def role_assignments(scope: str, principal_id: str, role: str) -> list[dict]:
+    held = READ_ROLES.pop((scope, principal_id, role), None)
+    if held is not None:
+        return held
     return az_json(
         "role", "assignment", "list", "--assignee-object-id", principal_id,
         "--role", ROLE_IDS[role], "--scope", scope,

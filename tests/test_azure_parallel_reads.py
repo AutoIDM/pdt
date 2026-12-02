@@ -76,7 +76,8 @@ def opener(monkeypatch, status: dict[str, int] | None = None):
 
 def read(secret: bool = True) -> dict:
     locks = azure.shared_locks(SETTINGS, azure.lock_owner("report"))
-    return azure.read_state(SETTINGS, JOB, LEGACY, SID, secret, locks, STORE, Deployer(), "USD")
+    return azure.read_state(SETTINGS, JOB, LEGACY, azure.job_resource_or_none(SETTINGS, JOB), SID,
+                            secret, locks, STORE, Deployer(), "USD")
 
 
 def test_every_read_finds_what_exists(monkeypatch):

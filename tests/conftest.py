@@ -98,6 +98,8 @@ def plain(lines):
 
 
 def fake_azure_reads(monkeypatch, read):
+    """Azure reads that `read` answers by az command, role checks that read one at a time, and
+    a deploy target that no job's tag holds, so a deploy never skips."""
     from pdt import deploy_azure, deploy_azure_container_apps
 
     def get(token, url, az_command, missing=(404,)):
@@ -107,6 +109,12 @@ def fake_azure_reads(monkeypatch, read):
         monkeypatch.setattr(module, "arm_get", get)
         monkeypatch.setattr(module, "arm_list", get)
         monkeypatch.setattr(module, "access_token", lambda resource="": "token")
+    monkeypatch.setattr(deploy_azure_container_apps, "registry_reader",
+                        lambda settings, repository: lambda path: read("acr", "manifest", path))
+    monkeypatch.setattr(deploy_azure_container_apps, "read_held_roles", lambda *args: None)
+    monkeypatch.setattr(deploy_azure_container_apps, "place_values", lambda settings: {})
+    monkeypatch.setattr(deploy_azure_container_apps, "target_labels",
+                        lambda *args: {deploy_common.DEPLOY_TAG: "target"})
     monkeypatch.setattr(deploy_azure_container_apps, "price_list",
                         lambda region, currency, secrets, storage: (
                             {"vCPU": 1.0, "memory": 1.0, "registry": 1.0, "Key Vault": 1.0,

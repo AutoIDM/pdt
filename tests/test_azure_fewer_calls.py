@@ -5,6 +5,7 @@ import pytest
 from conftest import built_image, fake_azure_reads
 from pdt import deploy_azure
 from pdt import deploy_azure_container_apps as azure
+from pdt.deploy_common import DEPLOY_TAG, FORCE_ENV, REBUILD_ENV, SECRET_TAG
 
 SUBSCRIPTION = "11111111-1111-1111-1111-111111111111"
 SHARED = deploy_azure.Environment("pdt-shared", "pdt-eastus2", True)
@@ -41,7 +42,7 @@ def settings() -> dict:
 MISSING = {("identity", "create"): {"id": "/identity", "principalId": "runner"}}
 
 
-def deploy(monkeypatch, answers, job_after=None):
+def deploy(monkeypatch, answers, job_after=None, plan_only=False, reconcile=None, target=None):
     """Run deploy against a fake az and return every az command it ran, reads and writes."""
     calls = []
 
@@ -55,6 +56,8 @@ def deploy(monkeypatch, answers, job_after=None):
         return "Registered" if args[:2] == ("provider", "show") else "value"
 
     fake_azure_reads(monkeypatch, lambda *command: answer(command))
+    if target:
+        monkeypatch.setattr(azure, "target_labels", lambda *args: target)
     for module in (azure, deploy_azure):
         monkeypatch.setattr(module, "az_json", lambda *args: answer(args))
         monkeypatch.setattr(module, "az_tsv", tsv)
@@ -70,8 +73,8 @@ def deploy(monkeypatch, answers, job_after=None):
     monkeypatch.setattr(azure, "build_image", lambda *args: None)
     monkeypatch.setattr(azure, "ensure_image", built_image)
     monkeypatch.setattr(azure, "pushed_image", lambda settings, name: f"{name}@sha256:1")
-    monkeypatch.setattr(azure, "reconcile_job", lambda *args: job_after)
-    assert azure.deploy(APP, True) == 0
+    monkeypatch.setattr(azure, "reconcile_job", reconcile or (lambda *args: job_after))
+    assert azure.deploy(APP, True, plan_only) == 0
     return calls
 
 
@@ -88,9 +91,94 @@ def test_a_deploy_with_everything_in_place_makes_no_redundant_call(monkeypatch):
     assert ran(calls, "acr", "config") == []
     assert [call[4] for call in ran(calls, "containerapp", "job", "show")] == [
         azure.job_name(settings(), "report")]
-    assert ran(calls, "rest") == []
+    assert [json.loads(call[6]) for call in ran(calls, "rest")] == [
+        {"tags": azure.job_tags("report", "f" * 32) | {DEPLOY_TAG: "target"}}]
     assert [call for call in calls if call[:2] == ("role", "assignment")
             and call[2] != "list"] == []
+
+
+def tagged(value: str) -> dict:
+    """PRESENT, with a job that holds DEPLOY_TAG `value`, and a job that accepts new tags."""
+    return PRESENT | {("containerapp", "job", "show"): JOB | {"tags": JOB["tags"] | {DEPLOY_TAG: value}},
+                      ("rest", "--method", "patch"): {}}
+
+
+@pytest.mark.parametrize("plan_only", [False, True])
+def test_an_app_unchanged_since_its_last_deploy_reads_one_job_and_writes_nothing(
+        monkeypatch, capsys, plan_only):
+    monkeypatch.delenv(FORCE_ENV, raising=False)
+    monkeypatch.delenv(REBUILD_ENV, raising=False)
+    calls = deploy(monkeypatch, tagged("target"), plan_only=plan_only)
+    assert calls == [("containerapp", "job", "show", "--name", azure.job_name(settings(), "report"))]
+    out = " ".join(capsys.readouterr().out.split())
+    if plan_only:
+        assert "report is unchanged since its last deploy, so a deploy would change nothing." in out
+    else:
+        assert "report is unchanged since its last deploy; nothing was changed." in out
+
+
+@pytest.mark.parametrize("env, value", [(None, "0" * 32), (FORCE_ENV, "target"),
+                                        (REBUILD_ENV, "target")])
+def test_a_full_deploy_removes_the_tag_after_its_reads_and_writes_it_last(monkeypatch, env, value):
+    monkeypatch.delenv(FORCE_ENV, raising=False)
+    monkeypatch.delenv(REBUILD_ENV, raising=False)
+    if env:
+        monkeypatch.setenv(env, "1")
+    calls = deploy(monkeypatch, tagged(value), job_after=JOB)
+    writes = ran(calls, "rest", "--method", "patch")
+    assert [json.loads(write[6]) for write in writes] == [
+        {"tags": JOB["tags"]},
+        {"tags": azure.job_tags("report", "f" * 32) | {DEPLOY_TAG: "target"}}]
+    assert {write[4] for write in writes} == {azure.job_url(settings(), azure.job_name(settings(),
+                                                                                     "report"))}
+    assert all({"show", "list"} & set(call[:4]) for call in calls[:calls.index(writes[0])])
+    assert calls[-1] == writes[1]
+
+
+@pytest.mark.parametrize("plan_only", [False, True])
+def test_a_change_of_env_values_alone_writes_the_secret_and_the_tags(monkeypatch, plan_only):
+    monkeypatch.delenv(FORCE_ENV, raising=False)
+    monkeypatch.delenv(REBUILD_ENV, raising=False)
+    answers = PRESENT | {("containerapp", "job", "show"): JOB | {"tags": JOB["tags"] | {
+        DEPLOY_TAG: "target", SECRET_TAG: "old"}}, ("rest", "--method", "patch"): {}}
+    calls = deploy(monkeypatch, answers, plan_only=plan_only,
+                   target={DEPLOY_TAG: "target", SECRET_TAG: "new"})
+    writes = [call[:3] for call in calls[1:]]
+    if plan_only:
+        assert writes == []
+        return
+    assert writes == [("keyvault", "secret", "set"), ("keyvault", "secret", "list-versions"),
+                      ("rest", "--method", "patch")]
+    assert json.loads(calls[-1][6]) == {
+        "tags": JOB["tags"] | {DEPLOY_TAG: "target", SECRET_TAG: "new"}}
+
+
+def test_a_full_deploy_removes_the_secret_tag_too(monkeypatch):
+    answers = PRESENT | {("containerapp", "job", "show"): JOB | {"tags": JOB["tags"] | {
+        DEPLOY_TAG: "old", SECRET_TAG: "old"}}, ("rest", "--method", "patch"): {}}
+    calls = deploy(monkeypatch, answers, job_after=JOB, target={DEPLOY_TAG: "new", SECRET_TAG: "s"})
+    [removed, written] = [json.loads(call[6]) for call in ran(calls, "rest", "--method", "patch")]
+    assert removed == {"tags": JOB["tags"]}
+    assert written == {"tags": azure.job_tags("report", "f" * 32) | {DEPLOY_TAG: "new",
+                                                                    SECRET_TAG: "s"}}
+
+
+def test_a_deploy_that_fails_at_the_job_writes_no_tag(monkeypatch):
+    writes = []
+    monkeypatch.setattr(azure, "write_tags",
+                        lambda settings, job, tags: writes.append(tags) or True)
+    monkeypatch.setattr(azure, "report_job_failure", lambda settings, job: None)
+    with pytest.raises(SystemExit):
+        deploy(monkeypatch, PRESENT, reconcile=lambda *args: azure.fail("refused"))
+    assert writes == []
+
+
+def test_the_target_covers_each_place_value_and_not_the_token_or_the_deployer():
+    values = azure.place_values(settings())
+    assert values["environment"] == repr(SHARED)
+    assert {"subscription", "region", "resource_group", "identity", "workspace", "registry",
+            "vault"} < values.keys()
+    assert "token" not in values and "deployer_object_id" not in values
 
 
 def test_a_first_deploy_registers_providers_and_creates_and_reads_what_it_needs(monkeypatch):
@@ -218,3 +306,39 @@ def test_a_held_assignment_is_revoked_by_its_id(monkeypatch):
     monkeypatch.setattr(deploy_azure, "run_quiet", lambda *args, **kwargs: calls.append(args))
     deploy_azure.revoke_role("/scope", "principal", deploy_azure.SECRET_ROLE)
     assert calls == [("role", "assignment", "delete", "--ids", "/assignment")]
+
+
+def test_roles_read_together_are_filtered_as_az_filters_them_and_used_once(monkeypatch):
+    role = deploy_azure.ROLE_IDS["AcrPull"]
+    found = [{"id": f"/a{index}", "properties": {
+        "scope": scope, "principalId": principal, "condition": None,
+        "roleDefinitionId": f"/subscriptions/s/providers/Microsoft.Authorization/roleDefinitions/{role_id}"}}
+        for index, (scope, principal, role_id) in enumerate([
+            ("/SCOPE", "runner", role), ("/scope/child", "runner", role), ("/scope", "other", role),
+            ("/scope", "runner", deploy_azure.ROLE_IDS["Key Vault Secrets User"])])]
+    urls = []
+    monkeypatch.setattr(deploy_azure, "arm_list", lambda token, url, command: urls.append(url) or found)
+    monkeypatch.setattr(deploy_azure, "READ_ROLES", {})
+    deploy_azure.read_roles("t", [("/scope", "runner", "AcrPull")])
+    assert urls == [f"{deploy_azure.MANAGEMENT_API}/scope/providers/Microsoft.Authorization/"
+                    "roleAssignments?$filter=atScope()&api-version=2022-04-01"]
+    monkeypatch.setattr(deploy_azure, "az_json", lambda *args: [{"id": "/from-az"}])
+    assert deploy_azure.role_assignments("/scope", "runner", "AcrPull") == [
+        {"id": "/a0", **found[0]["properties"]}]
+    assert deploy_azure.role_assignments("/scope", "runner", "AcrPull") == [{"id": "/from-az"}]
+
+
+def test_a_redeploy_reads_each_role_it_checks_at_once_and_a_first_deploy_reads_none(monkeypatch):
+    wanted = []
+    monkeypatch.setattr(azure, "read_roles", lambda token, keys: wanted.append(keys))
+    store = deploy_azure.store_settings(settings())
+    identity = {"properties": {"principalId": "runner"}}
+    azure.read_held_roles(settings(), "pdt-report-env", {"TOKEN": "a"}, store, True, True,
+                          identity, JOB)
+    azure.read_held_roles(settings(), "pdt-report-env", {"TOKEN": "a"}, store, False, False,
+                          None, None)
+    assert [(principal, role) for _scope, principal, role in wanted[0]] == [
+        ("deployer", "Key Vault Secrets Officer"), ("runner", "AcrPull"),
+        ("runner", "Key Vault Secrets User"), ("deployer", deploy_azure.STORE_ROLE),
+        ("job-principal", "Key Vault Secrets Officer"), ("job-principal", deploy_azure.STORE_ROLE)]
+    assert wanted[1] == []

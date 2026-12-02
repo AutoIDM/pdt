@@ -47,7 +47,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
   - `--yes` (`-y`) skips confirmation prompts and starts no post-deploy run.
   - `--run` starts one run of a deployed job after deploy and follows its log without asking.
   - `--rebuild` builds and pushes the image again, and deploys the app even when it is unchanged.
-  - `--force` deploys the app even when it is unchanged. On AWS and Google Cloud, deploy skips unchanged apps.
+  - `--force` deploys the app even when it is unchanged. On AWS, Azure, and Google Cloud, deploy skips unchanged apps.
   - `--plan` prints the plan and monthly cost estimate and exits `0` without changing any cloud resource, `pdt.yml`, or `.pdt/state`, signing in, or installing tools (except enabling free required Google Cloud APIs needed to price the project; local uv/price/scan caches may be written). Cannot be combined with `--all`, `--yes`, `--run`, or `--rebuild`. With `--force`, it shows the full plan of an unchanged app.
 - **`pdt deploy --all [--yes] [--skip-failures] [--run] [--rebuild] [--force]`** — Deploy every enabled app in order. Skips an app if you decline its plan; asks whether to skip and disable a failing app unless `--skip-failures` is set. With `--run`, runs and follows each deployed job one at a time after all deploys complete.
 - **`pdt destroy APP [--yes]`** — Print every cloud or Windows resource pdt will remove for `APP`, ask to confirm, and delete them (cleaning up shared resources once no app uses them). Leaves stored data in place; use `pdt storage APP destroy` to delete stored files.
