@@ -142,7 +142,6 @@ READ_ROLE = "roles/storage.objectViewer"
 SECRET_ROLES = ("roles/secretmanager.secretAccessor", "roles/secretmanager.secretVersionManager")
 # A label or annotation that Cloud Run or gcloud sets, which a deploy keeps as it is.
 SYSTEM_KEY = re.compile(r"[^/]*(googleapis\.com|knative\.dev)/")
-# Measured in December 2026: Cloud Run checked a job written over REST within 1 s.
 JOB_READY_SECONDS = 120
 JOB_SA_DISPLAY_NAME = "pdt job runner"
 SA_ID_MAX = 30
@@ -952,7 +951,6 @@ def deployer_store(project: str, app_name: str) -> Store:
 
 
 def folder_url(bucket: str, app_name: str) -> str:
-    """The Cloud Storage REST address of the app's managed folder."""
     return f"{STORAGE_API}/b/{bucket}/managedFolders/{urllib.parse.quote(app_name + '/', safe='')}"
 
 
@@ -1023,7 +1021,6 @@ def folder_grant(bucket: str, folder: str, sa: str, role: str) -> tuple[Callable
 
 
 def grant_store_access(bucket: str, app_name: str, sa: str) -> tuple[Callable, Callable]:
-    """Prints the step, and returns the change for write_all."""
     console.step(f"granting {console.value(sa)} write access to "
                  f"{console.value(f'{bucket}/{app_name}/')}")
     return folder_grant(bucket, app_name, sa, STORE_ROLE)
@@ -1086,14 +1083,12 @@ def held_reads(bucket: str, sa: str, own: str) -> tuple[list[str], str]:
 
 
 def grant_store_read(bucket: str, other: str, sa: str) -> tuple[Callable, Callable]:
-    """Prints the step, and returns the change for write_all."""
     console.step(f"granting {console.value(sa)} read access to "
                  f"{console.value(f'{bucket}/{other}/')}")
     return folder_grant(bucket, other, sa, READ_ROLE)
 
 
 def revoke_store_read(bucket: str, other: str, sa: str) -> tuple[Callable, Callable]:
-    """Prints the step, and returns the change for write_all."""
     console.step(f"removing {console.value(sa)} read access to "
                  f"{console.value(f'{bucket}/{other}/')}")
     member = f"serviceAccount:{sa}"
@@ -1829,8 +1824,6 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     with console.waiting("reading: resources"), ThreadPoolExecutor(READ_THREADS) as pool:
         repository_read = submit(pool, repository_or_none, project, region, repo)
         usage_read = submit(pool, store_usage, project, name) if store else None
-        # Grants an earlier deploy made that the config no longer names. A shared account
-        # from PDT_CLOUD_RUN_SERVICE_ACCOUNT may hold another app's grants, so they stay.
         held_read = submit(pool, held_reads, bucket, sa, name) if not override else None
         accounts_read = submit(pool, service_accounts, project)
         builds_read = submit(pool, bucket_or_none, builds) if cloud else None
