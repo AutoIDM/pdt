@@ -262,17 +262,23 @@ class Wait:
 def waiting(message: str, once: bool = False) -> Iterator[Wait]:
     """On a terminal that can animate, a spinner line under the output that names the wait and
     counts its seconds. Otherwise, or with JSON output, one plain line on stderr; with `once`, only the first time a process waits
-    for `message`, as for a price read. `message` has the form `<action>: details`. A wait in
+    for `message`, as for a price read. A wait of 1 s or more then ends with a second line that
+    gives its seconds, so a CI log shows how long each phase took. `message` has the form `<action>: details`. A wait in
     a worker thread shows no spinner, since the thread that started it may show one."""
     wait = Wait(message)
     if _data is not None and not sys.stderr.isatty():
         yield wait
         return
     if not _console.is_interactive or _data is not None:
-        if not once or message not in _warned:
-            _warned.add(message)
-            _print(f"[dim]{message}[/]", stderr=True)
+        if once and message in _warned:
+            yield wait
+            return
+        _warned.add(message)
+        _print(f"[dim]{message}[/]", stderr=True)
         yield wait
+        seconds = round(monotonic() - wait.start)
+        if seconds >= 1:
+            _print(f"[dim]{wait.message} ({seconds}s)[/]", stderr=True)
         return
     if threading.current_thread() is not threading.main_thread():
         yield wait

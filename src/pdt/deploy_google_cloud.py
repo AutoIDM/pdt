@@ -39,6 +39,11 @@ Shared across apps, created only by a deploy that builds in the cloud:
 
 If gcloud is not installed, pdt/gcloud_sdk.py downloads a
 pinned copy to the pdt data folder and every call here uses that copy.
+With no gcloud installed and a key file in GOOGLE_APPLICATION_CREDENTIALS,
+pdt signs in with that file through google-auth and downloads gcloud only
+when a step runs it. A read or a change goes over the Google REST API with
+the token pdt holds; on a failure it runs the same command through gcloud,
+which waits out an API that was enabled a moment ago and names the problem.
 
 Deploy reconciles: it creates what is missing and updates what changed,
 so it is safe to re-run after a failure. Secrets and the image build
@@ -55,6 +60,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 import datetime
 import hashlib
 import http.client
@@ -133,6 +139,10 @@ DESTROY_APIS = (
 )
 STORE_ROLE = "roles/storage.objectUser"
 READ_ROLE = "roles/storage.objectViewer"
+SECRET_ROLES = ("roles/secretmanager.secretAccessor", "roles/secretmanager.secretVersionManager")
+# A label or annotation that Cloud Run or gcloud sets, which a deploy keeps as it is.
+SYSTEM_KEY = re.compile(r"[^/]*(googleapis\.com|knative\.dev)/")
+JOB_READY_SECONDS = 120
 JOB_SA_DISPLAY_NAME = "pdt job runner"
 SA_ID_MAX = 30
 # pdt 0.1.15 and earlier ran every job as this one account. A deploy moves the job to its
@@ -197,10 +207,16 @@ TRANSIENT = re.compile(r"SERVICE_DISABLED|ABORTED|Service account \S+ does not e
 # job that signs as an account this deploy created waits that out too.
 NEW_ACCOUNT_TRANSIENT = re.compile(f"{TRANSIENT.pattern}|NOT_FOUND")
 RETRY_WAITS = (10, 20, 40, 60, 60, 60)
+POLICY_RETRY_WAITS = (0.5, 1, 2, 4)
+POLICY_CONFLICTS = (409, 412)
 # gcloud hands out a token that stays valid for 300 s or more
 # (_CREDENTIALS_EXPIRY_WINDOW in googlecloudsdk/core/credentials/store.py).
 TOKEN_REUSE_SECONDS = 240
 ACCESS_TOKEN = ("", 0.0)
+CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
+KEY_CREDENTIALS = None
+TOKEN_LOCK = threading.Lock()
+GCLOUD_READY = False
 
 
 def gcloud(*args: str, data: str | None = None, slow: str = "",
@@ -209,7 +225,7 @@ def gcloud(*args: str, data: str | None = None, slow: str = "",
     with console.wait_on(console.value("pdt gcloud " + " ".join(args[:4])), "done",
                          slow, result=False) as wait:
         for seconds in (*RETRY_WAITS, None):
-            proc = subprocess.run([GCLOUD, *args], capture_output=True, text=True, **stdin)
+            proc = subprocess.run([gcloud_path(), *args], capture_output=True, text=True, **stdin)
             if proc.returncode == 0:
                 return proc
             if seconds is None or not transient.search(proc.stderr):
@@ -262,7 +278,12 @@ def list_json(*args: str) -> list:
 
 
 class ApiReadError(Exception):
-    """A Google API read failed in a way that the same read through gcloud may get past."""
+    """A Google API read failed in a way that the same read through gcloud may get past.
+    `status` is the HTTP status of the answer, or 0 when no answer came."""
+
+    def __init__(self, url: str, status: int = 0):
+        super().__init__(url)
+        self.status = status
 
 
 class NeedsMainThread(Exception):
@@ -345,7 +366,7 @@ def api_json(url: str, data: bytes | None = None, method: str | None = None):
             with API_OPENER.open(request, timeout=30) as response:
                 answer = json.load(response)
         except urllib.error.HTTPError as exc:
-            answer = None if exc.code == 404 else ApiReadError(url)
+            answer = None if exc.code == 404 else ApiReadError(url, exc.code)
         except (OSError, http.client.HTTPException, ValueError):
             answer = ApiReadError(url)
         if answers is not None:
@@ -363,6 +384,84 @@ def rest_json(url: str, fallback: Callable, data: bytes | None = None):
     except ApiReadError:
         main_thread_only()
         return fallback()
+
+
+def rest_write(url: str, body: dict, fallback: Callable, method: str | None = None):
+    """The answer of the Google API to `body` sent to `url`, or, when the API refuses it or does
+    not find the resource, `fallback()`: the same change through gcloud, which waits out an API
+    that was enabled a moment ago and prints the reason, such as the role the user lacks."""
+    try:
+        answer = api_json(url, json.dumps(body).encode(), method)
+    except ApiReadError:
+        answer = None
+    if answer is None:
+        main_thread_only()
+        return fallback()
+    return answer
+
+
+def change_policy(url: str, member: str, roles: tuple[str, ...], add: bool) -> bool:
+    """Adds `member` to each of `roles` in the IAM policy of the resource at `url`, or with
+    `add` False removes it, and writes the policy only when that changes it. False when the
+    resource does not exist. Two apps that deploy at the same time can change one policy, so a
+    write that meets a newer policy (409, or 412 from Cloud Storage) reads it again and retries.
+    Raises ApiReadError on any other failure."""
+    storage = url.startswith(STORAGE_API)
+    read_url = (f"{url}/iam?optionsRequestedPolicyVersion=3" if storage
+                else f"{url}:getIamPolicy?options.requestedPolicyVersion=3")
+    for seconds in (*POLICY_RETRY_WAITS, None):
+        policy = api_json(read_url)
+        if policy is None:
+            return False
+        bindings = policy.get("bindings") or []
+        changed = False
+        for role in roles:
+            binding = next((item for item in bindings
+                            if item.get("role") == role and not item.get("condition")), None)
+            members = (binding or {}).get("members") or []
+            if add and member not in members:
+                if binding is None:
+                    bindings.append({"role": role, "members": [member]})
+                else:
+                    binding["members"] = [*members, member]
+                changed = True
+            elif not add and member in members:
+                binding["members"] = [item for item in members if item != member]
+                changed = True
+        if not changed:
+            return True
+        policy["bindings"] = [item for item in bindings if item.get("members")]
+        try:
+            if storage:
+                written = api_json(f"{url}/iam", json.dumps(policy).encode(), "PUT")
+            else:
+                written = api_json(f"{url}:setIamPolicy", json.dumps({"policy": policy}).encode())
+        except ApiReadError as exc:
+            if exc.status not in POLICY_CONFLICTS or seconds is None:
+                raise
+            time.sleep(seconds)
+            continue
+        if written is None:
+            raise ApiReadError(url, 404)
+        return True
+
+
+def write_all(changes: list[tuple[Callable, Callable]]) -> None:
+    """Runs the REST call of each (call, fallback) pair at the same time. A call that fails or
+    returns False runs its fallback, the same change through gcloud, in this thread and in list
+    order, so its wait lines and errors print in that order."""
+    if not changes:
+        return
+    access_token()
+    with ThreadPoolExecutor(READ_THREADS) as pool:
+        futures = [pool.submit(call) for call, _ in changes]
+        for future, (_, fallback) in zip(futures, changes):
+            try:
+                done = future.result()
+            except (ApiReadError, NeedsMainThread):
+                done = False
+            if not done:
+                fallback()
 
 
 def rest_list(url: str, key: str, fallback: Callable) -> list:
@@ -413,6 +512,88 @@ def run_or_none(kind: str, name: str, region: str, project: str) -> dict | None:
 
 def run_labels(resource: dict | None) -> dict:
     return ((resource or {}).get("metadata") or {}).get("labels") or {}
+
+
+def run_job_body(current: dict | None, job: str, project: str, image: str, sa: str,
+                 labels: dict[str, str], env_vars: list[tuple[str, str]], sid: str) -> dict | None:
+    """The Cloud Run job that `gcloud run jobs deploy` makes from `current` (None for a new job)
+    with these flags, or None when `current` already is that job. As with gcloud, the env vars
+    that hold a value, or those from secret `sid`, stay as they are when the deploy sets none of
+    that kind, and each label and annotation of Cloud Run stays."""
+    body = copy.deepcopy(current) if current else {
+        "apiVersion": "run.googleapis.com/v1", "kind": "Job",
+        "metadata": {"name": job, "namespace": project}}
+    body.pop("status", None)
+    metadata = body.setdefault("metadata", {})
+    metadata.pop("resourceVersion", None)
+    template = body.setdefault("spec", {}).setdefault("template", {})
+    task = template.setdefault("spec", {}).setdefault("template", {}).setdefault("spec", {})
+    if not task.get("containers"):
+        task["containers"] = [{}]
+    container = task["containers"][0]
+    env = container.get("env") or []
+    value_env = [item for item in env if "valueFrom" not in item]
+    secret_env = [item for item in env if "valueFrom" in item]
+    if env_vars:
+        value_env = [{"name": key, "value": value} for key, value in env_vars]
+    if sid:
+        secret_env = [{"name": "PDT_ENV_JSON",
+                       "valueFrom": {"secretKeyRef": {"key": "latest", "name": sid}}}]
+    found_labels = {key: value for key, value in (metadata.get("labels") or {}).items()
+                    if key not in (DEPLOY_TAG, SECRET_TAG)}
+    template_labels = (template.get("metadata") or {}).get("labels") or {}
+    new_labels = {**{key: value for key, value in found_labels.items() if SYSTEM_KEY.match(key)},
+                  **labels}
+    new_template_labels = {**{key: value for key, value in template_labels.items()
+                              if SYSTEM_KEY.match(key)}, **labels}
+    if (current and container.get("image") == image and task.get("serviceAccountName") == sa
+            and task.get("maxRetries") == 0 and env == value_env + secret_env
+            and found_labels == new_labels and template_labels == new_template_labels):
+        return None
+    container["image"] = image
+    container["env"] = value_env + secret_env
+    task["serviceAccountName"] = sa
+    task["maxRetries"] = 0
+    metadata["labels"] = new_labels
+    template.setdefault("metadata", {})["labels"] = new_template_labels
+    return body
+
+
+def wait_for_job(job: str, region: str, project: str, written: dict) -> None:
+    """Waits, as `gcloud run jobs deploy` does, until Cloud Run has checked the job it answered
+    with `written`, and stops the deploy when Cloud Run says that the job cannot run."""
+    generation = (written.get("metadata") or {}).get("generation")
+    deadline = time.monotonic() + JOB_READY_SECONDS
+    resource = written
+    while True:
+        status = resource.get("status") or {}
+        ready = next((condition for condition in status.get("conditions") or []
+                      if condition.get("type") == "Ready"), {})
+        if status.get("observedGeneration") == generation and ready.get("status") != "Unknown":
+            break
+        if time.monotonic() > deadline:
+            fail(f"Cloud Run did not finish checking job {console.value(job)} in "
+                 f"{console.value(JOB_READY_SECONDS)} s; run the deploy again")
+        time.sleep(0.5)
+        resource = run_or_none("jobs", job, region, project) or {}
+    if ready.get("status") == "False":
+        fail(f"Cloud Run cannot run job {console.value(job)}: "
+             f"{console.escape(ready.get('message') or ready.get('reason') or '')}; fix the "
+             "problem and re-run the deploy")
+
+
+def scheduler_matches(found: dict | None, schedule: dict) -> bool:
+    """Whether the Cloud Scheduler job `found` already starts the Cloud Run job as `schedule`
+    says, so the deploy writes nothing to it."""
+    if found is None:
+        return False
+    target = found.get("httpTarget") or {}
+    wanted = schedule["httpTarget"]
+    return (all(found.get(key) == schedule[key] for key in ("description", "schedule", "timeZone"))
+            and target.get("uri") == wanted["uri"]
+            and target.get("httpMethod") == wanted["httpMethod"]
+            and (target.get("oauthToken") or {}).get("serviceAccountEmail")
+            == wanted["oauthToken"]["serviceAccountEmail"])
 
 
 def deployed_labels(kind: str, name: str, region: str, project: str) -> dict:
@@ -482,6 +663,43 @@ def can_ask() -> bool:
     return email_auth.can_prompt(None)
 
 
+def gcloud_path() -> str:
+    """The Google Cloud CLI, which pdt installs the first time a step needs it."""
+    global GCLOUD, GCLOUD_READY
+    if not GCLOUD_READY:
+        main_thread_only()
+        try:
+            GCLOUD = gcloud_sdk.ensure_gcloud()
+        except gcloud_sdk.GcloudError as e:
+            fail(console.escape(str(e)))
+        GCLOUD_READY = True
+    return GCLOUD
+
+
+def sign_in_with_key_file() -> bool:
+    """Signs in with the key file in GOOGLE_APPLICATION_CREDENTIALS through google-auth, so a
+    deploy downloads no Google Cloud CLI until a step runs gcloud; each gcloud command then uses
+    the same file. False when no key file is set or the key file gives no token."""
+    global KEY_CREDENTIALS
+    import google.auth
+    import google.auth.exceptions
+    import google.auth.transport.requests
+
+    key_file = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+    if key_file == "" or not Path(key_file).is_file():
+        return False
+    try:
+        credentials, _ = google.auth.load_credentials_from_file(key_file,
+                                                                scopes=[CLOUD_PLATFORM_SCOPE])
+        credentials.refresh(google.auth.transport.requests.Request())
+    except (google.auth.exceptions.GoogleAuthError, OSError, ValueError):
+        return False
+    console.status(f"Signed in to Google Cloud with {console.value(key_file)}.")
+    KEY_CREDENTIALS = credentials
+    os.environ["CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"] = key_file
+    return True
+
+
 def have_credentials() -> bool:
     global ACCESS_TOKEN
     proc = subprocess.run([GCLOUD, "auth", "print-access-token"],
@@ -493,6 +711,13 @@ def have_credentials() -> bool:
 
 def access_token() -> str:
     global ACCESS_TOKEN
+    if KEY_CREDENTIALS is not None:
+        import google.auth.transport.requests
+
+        with TOKEN_LOCK:
+            if not KEY_CREDENTIALS.valid:
+                KEY_CREDENTIALS.refresh(google.auth.transport.requests.Request())
+            return KEY_CREDENTIALS.token
     token, read_at = ACCESS_TOKEN
     if token == "" or time.monotonic() - read_at >= TOKEN_REUSE_SECONDS:
         main_thread_only()
@@ -535,12 +760,12 @@ def ensure_credentials() -> None:
 
 
 def preflight(app: dict, project: str, assume_yes: bool) -> str:
-    global GCLOUD
-    try:
-        GCLOUD = gcloud_sdk.ensure_gcloud()
-    except gcloud_sdk.GcloudError as e:
-        fail(console.escape(str(e)))
-    ensure_credentials()
+    """Signs in, and returns the project. With no Google Cloud CLI installed and a key file in
+    GOOGLE_APPLICATION_CREDENTIALS, pdt signs in with that file and installs the CLI only when a
+    step runs gcloud; a person who signed in with `gcloud auth login` has the CLI installed."""
+    if gcloud_sdk.installed() or not sign_in_with_key_file():
+        gcloud_path()
+        ensure_credentials()
     if project in ("", "my-project"):
         project = choose_project(app, project)
     return project
@@ -642,11 +867,7 @@ def create_project(project: str) -> None:
 
 
 def relogin(assume_yes: bool) -> int:
-    global GCLOUD
-    try:
-        GCLOUD = gcloud_sdk.ensure_gcloud()
-    except gcloud_sdk.GcloudError as e:
-        fail(console.escape(str(e)))
+    gcloud_path()
     console.status("Revoking the cached Google Cloud logins on this computer...")
     subprocess.run([GCLOUD, "auth", "revoke", "--all"], stdin=subprocess.DEVNULL,
                    capture_output=True, text=True)
@@ -726,15 +947,28 @@ def store_condition(bucket: str, app_name: str) -> str:
 def deployer_store(project: str, app_name: str) -> Store:
     from google.oauth2.credentials import Credentials
 
-    token = run_quiet("auth", "print-access-token").strip()
-    return Store(store_url(store_bucket(project), app_name), Credentials(token))
+    return Store(store_url(store_bucket(project), app_name), Credentials(access_token()))
+
+
+def folder_url(bucket: str, app_name: str) -> str:
+    return f"{STORAGE_API}/b/{bucket}/managedFolders/{urllib.parse.quote(app_name + '/', safe='')}"
+
+
+def store_usage(project: str, app_name: str) -> tuple[int, int]:
+    """Object count and total bytes under the app folder, as Store.usage counts them, from the
+    Cloud Storage object list; 0 and 0 when the bucket does not exist."""
+    objects = rest_list(f"{STORAGE_API}/b/{store_bucket(project)}/o?prefix="
+                        f"{urllib.parse.quote(app_name + '/', safe='')}"
+                        "&fields=items(name,size),nextPageToken", "items", lambda: None)
+    if objects is None:
+        return deployer_store(project, app_name).usage()
+    files = [item for item in objects if not str(item.get("name") or "").endswith("/")]
+    return len(files), sum(int(item.get("size") or 0) for item in files)
 
 
 def folder_policy(bucket: str, app_name: str) -> dict:
     """The IAM policy of the app's managed folder, or {} when pdt cannot read it."""
-    return rest_json(f"{STORAGE_API}/b/{bucket}/managedFolders/"
-                     f"{urllib.parse.quote(app_name + '/', safe='')}/iam"
-                     "?optionsRequestedPolicyVersion=3",
+    return rest_json(f"{folder_url(bucket, app_name)}/iam?optionsRequestedPolicyVersion=3",
                      lambda: describe_json("storage", "managed-folders", "get-iam-policy",
                                            store_url(bucket, app_name))) or {}
 
@@ -747,7 +981,9 @@ def folder_grant_exists(bucket: str, app_name: str, sa: str) -> bool:
 
 
 def bucket_grant_exists(bucket: str, app_name: str, sa: str) -> bool:
-    policy = describe_json("storage", "buckets", "get-iam-policy", f"gs://{bucket}") or {}
+    policy = rest_json(f"{STORAGE_API}/b/{bucket}/iam?optionsRequestedPolicyVersion=3",
+                       lambda: describe_json("storage", "buckets", "get-iam-policy",
+                                             f"gs://{bucket}")) or {}
     for binding in policy.get("bindings") or []:
         condition = binding.get("condition") or {}
         if (binding.get("role") == STORE_ROLE
@@ -757,14 +993,37 @@ def bucket_grant_exists(bucket: str, app_name: str, sa: str) -> bool:
     return False
 
 
-def grant_store_access(bucket: str, app_name: str, sa: str) -> None:
-    folder = store_url(bucket, app_name)
+def folder_grant(bucket: str, folder: str, sa: str, role: str) -> tuple[Callable, Callable]:
+    """The REST call and the gcloud fallback (for write_all) that give `sa` `role` on the
+    managed folder `folder`. The folder must exist to carry a grant, and another app may not
+    have deployed yet, so each one creates the folder when it is missing."""
+    member = f"serviceAccount:{sa}"
+
+    def call() -> bool:
+        if change_policy(folder_url(bucket, folder), member, (role,), True):
+            return True
+        try:
+            api_json(f"{STORAGE_API}/b/{bucket}/managedFolders",
+                     json.dumps({"name": f"{folder}/"}).encode())
+        except ApiReadError as exc:
+            # 409: another deploy created the folder a moment ago.
+            if exc.status != 409:
+                raise
+        return change_policy(folder_url(bucket, folder), member, (role,), True)
+
+    def fallback() -> None:
+        url = store_url(bucket, folder)
+        if describe_json("storage", "managed-folders", "describe", url) is None:
+            run_quiet("storage", "managed-folders", "create", url)
+        run_quiet("storage", "managed-folders", "add-iam-policy-binding", url,
+                  "--member", member, "--role", role)
+    return call, fallback
+
+
+def grant_store_access(bucket: str, app_name: str, sa: str) -> tuple[Callable, Callable]:
     console.step(f"granting {console.value(sa)} write access to "
                  f"{console.value(f'{bucket}/{app_name}/')}")
-    if describe_json("storage", "managed-folders", "describe", folder) is None:
-        run_quiet("storage", "managed-folders", "create", folder)
-    run_quiet("storage", "managed-folders", "add-iam-policy-binding", folder,
-              "--member", f"serviceAccount:{sa}", "--role", STORE_ROLE)
+    return folder_grant(bucket, app_name, sa, STORE_ROLE)
 
 
 def revoke_store_access(bucket: str, app_name: str, sa: str,
@@ -786,9 +1045,7 @@ def read_grant_exists(bucket: str, other: str, sa: str) -> bool | None:
     """Whether `sa` holds the read role on the folder of `other`, or None when its policy
     cannot be read for a reason other than a missing folder."""
     try:
-        policy = api_json(f"{STORAGE_API}/b/{bucket}/managedFolders/"
-                          f"{urllib.parse.quote(other + '/', safe='')}/iam"
-                          "?optionsRequestedPolicyVersion=3") or {}
+        policy = api_json(f"{folder_url(bucket, other)}/iam?optionsRequestedPolicyVersion=3") or {}
     except ApiReadError:
         main_thread_only()
         proc = gcloud("storage", "managed-folders", "get-iam-policy", store_url(bucket, other),
@@ -825,23 +1082,19 @@ def held_reads(bucket: str, sa: str, own: str) -> tuple[list[str], str]:
     return held, ""
 
 
-def grant_store_read(bucket: str, other: str, sa: str) -> None:
+def grant_store_read(bucket: str, other: str, sa: str) -> tuple[Callable, Callable]:
     console.step(f"granting {console.value(sa)} read access to "
                  f"{console.value(f'{bucket}/{other}/')}")
-    # The other app may not have deployed yet; its folder must exist to carry a grant.
-    folder = store_url(bucket, other)
-    if describe_json("storage", "managed-folders", "describe", folder) is None:
-        run_quiet("storage", "managed-folders", "create", folder)
-    run_quiet("storage", "managed-folders", "add-iam-policy-binding",
-              folder, "--member", f"serviceAccount:{sa}", "--role", READ_ROLE)
+    return folder_grant(bucket, other, sa, READ_ROLE)
 
 
-def revoke_store_read(bucket: str, other: str, sa: str) -> None:
+def revoke_store_read(bucket: str, other: str, sa: str) -> tuple[Callable, Callable]:
     console.step(f"removing {console.value(sa)} read access to "
                  f"{console.value(f'{bucket}/{other}/')}")
-    run_quiet("storage", "managed-folders", "remove-iam-policy-binding",
-              store_url(bucket, other), "--member", f"serviceAccount:{sa}",
-              "--role", READ_ROLE)
+    member = f"serviceAccount:{sa}"
+    return (lambda: change_policy(folder_url(bucket, other), member, (READ_ROLE,), False),
+            lambda: run_quiet("storage", "managed-folders", "remove-iam-policy-binding",
+                              store_url(bucket, other), "--member", member, "--role", READ_ROLE))
 
 
 def scheduler_description(app_name: str) -> str:
@@ -958,7 +1211,7 @@ def build_image(stage: Path, image: str, region: str) -> None:
     if not google_host(registry):
         fail(f"pdt sends the Google Cloud access token only to Google API hosts, not to "
              f"{console.value(registry)}")
-    token = run_quiet("auth", "print-access-token").strip()
+    token = access_token()
     run_build(["docker", "login", "--username", "oauth2accesstoken", "--password-stdin",
                registry], data=token, quiet=True)
     # Cloud Run runs only linux/amd64 images.
@@ -969,9 +1222,18 @@ def build_image(stage: Path, image: str, region: str) -> None:
 
 def pushed_image(image: str, project: str) -> str | None:
     """`image` by the digest the registry holds for its tag, or None when it holds no such tag."""
-    described = read_json_or_none("artifacts", "docker", "images", "describe", image,
-                                  "--project", project)
-    return ((described or {}).get("image_summary") or {}).get("fully_qualified_digest")
+    path, tag = image.rsplit(":", 1)
+    host, image_project, repo, package = path.split("/", 3)
+    try:
+        found = api_json(f"{ARTIFACT_API}/projects/{image_project}/locations/"
+                         f"{host.removesuffix('-docker.pkg.dev')}/repositories/{repo}/packages/"
+                         f"{urllib.parse.quote(package, safe='')}/tags/{tag}")
+    except ApiReadError:
+        described = read_json_or_none("artifacts", "docker", "images", "describe", image,
+                                      "--project", project)
+        return ((described or {}).get("image_summary") or {}).get("fully_qualified_digest")
+    version = (found or {}).get("version")
+    return f"{path}@{version.rsplit('/', 1)[-1]}" if version else None
 
 
 def cloud_build_config(image: str, bucket: str) -> dict:
@@ -1010,7 +1272,7 @@ def cloud_build_image(stage: Path, image: str, project: str, region: str,
     build_config = stage / "cloudbuild.json"
     build_config.write_text(json.dumps(cloud_build_config(image, bucket)))
     proc = subprocess.run(
-        [GCLOUD, "builds", "submit", str(stage), "--config", str(build_config),
+        [gcloud_path(), "builds", "submit", str(stage), "--config", str(build_config),
          "--region", region, "--project", project,
          "--service-account", f"projects/{project}/serviceAccounts/{builder}",
          "--gcs-source-staging-dir", f"gs://{bucket}/source"],
@@ -1051,13 +1313,44 @@ def refuse_profile_change(app: dict, found: str, command: str) -> None:
              f"{console.value(f'pdt {command} {app['name']}')} again")
 
 
+def run_job_iam(project: str, region: str, job: str) -> str:
+    """The Cloud Run Admin API v2 address of a job, which holds its IAM policy."""
+    return f"https://run.googleapis.com/v2/projects/{project}/locations/{region}/jobs/{job}"
+
+
+def regional_run_list(project: str, region: str, kind: str, selector: str = "") -> list[dict]:
+    """Every Cloud Run job, execution, or service (`kind`) in `region`, as `gcloud run ... list
+    --format=json` shows them; `selector` is a label selector."""
+    group = "serving.knative.dev" if kind == "services" else "run.googleapis.com"
+    url = f"https://{region}-run.googleapis.com/apis/{group}/v1/namespaces/{project}/{kind}"
+    items = []
+    page = ""
+    try:
+        while True:
+            query = urllib.parse.urlencode({key: value for key, value in
+                                            (("labelSelector", selector), ("continue", page))
+                                            if value})
+            answer = api_json(f"{url}?{query}" if query else url) or {}
+            items += answer.get("items") or []
+            page = (answer.get("metadata") or {}).get("continue") or ""
+            if not page:
+                return items
+    except ApiReadError:
+        main_thread_only()
+        if kind == "executions":
+            return describe_json("run", "jobs", "executions", "list", "--job",
+                                 selector.removeprefix("run.googleapis.com/job="),
+                                 "--region", region, "--project", project) or []
+        return list_json("run", kind, "list", "--region", region, "--project", project)
+
+
 def cloud_run_list(project: str, kind: str) -> tuple[list[dict], list[str], str]:
     """Every Cloud Run job, job execution, or service (`kind` "jobs", "executions", or
     "services") in the project, in every region; the regions that did not answer; and the error
     that stopped the list, or "". The REST call names the regions that did not answer;
     `gcloud run ... list` only warns."""
     group = "serving.knative.dev" if kind == "services" else "run.googleapis.com"
-    token = run_quiet("auth", "print-access-token").strip()
+    token = access_token()
     items = []
     unreachable = []
     page = ""
@@ -1090,10 +1383,8 @@ def remaining_deploys(project: str, kind: str, resource: str, region: str
     regions = sorted(set(job_regions + service_regions) - {region})
     reasons = [f"no answer from {', '.join(regions)}"] if regions else []
     reasons += [error for error in (job_error, service_error) if error]
-    jobs = (list_json("run", "jobs", "list", "--region", region, "--project", project)
-            + other_region_items(jobs, region))
-    services = (list_json("run", "services", "list", "--region", region, "--project", project)
-                + other_region_items(services, region))
+    jobs = regional_run_list(project, region, "jobs") + other_region_items(jobs, region)
+    services = regional_run_list(project, region, "services") + other_region_items(services, region)
     if kind == "jobs":
         jobs = [item for item in jobs if run_job_identity(item) != (resource, region)]
     else:
@@ -1157,13 +1448,18 @@ def runs_hold(project: str, account: str) -> str:
 
 def secret_roles(project: str, sid: str, sa: str) -> list[str] | None:
     """The roles `sa` holds on secret `sid`, or None when the policy cannot be read."""
-    proc = gcloud("secrets", "get-iam-policy", sid, "--project", project, "--format=json")
-    if proc.returncode != 0:
-        if not_found(proc.stderr):
-            return []
-        console.say(console.escape(proc.stderr.strip()))
-        return None
-    policy = json.loads(proc.stdout or "null") or {}
+    try:
+        policy = api_json(f"{SECRET_API}/projects/{project}/secrets/{sid}:getIamPolicy"
+                          "?options.requestedPolicyVersion=3") or {}
+    except ApiReadError:
+        main_thread_only()
+        proc = gcloud("secrets", "get-iam-policy", sid, "--project", project, "--format=json")
+        if proc.returncode != 0:
+            if not_found(proc.stderr):
+                return []
+            console.say(console.escape(proc.stderr.strip()))
+            return None
+        policy = json.loads(proc.stdout or "null") or {}
     return [binding.get("role") for binding in policy.get("bindings") or []
             if f"serviceAccount:{sa}" in (binding.get("members") or [])]
 
@@ -1212,11 +1508,15 @@ def ensure_builder(project: str, region: str, repo: str, builder: str, bucket: s
         run_quiet("storage", "buckets", "update", f"gs://{bucket}",
                   "--update-labels", "managed-by=pdt")
     member = f"serviceAccount:{builder}"
-    run_quiet("artifacts", "repositories", "add-iam-policy-binding", repo,
-              "--location", region, "--project", project,
-              "--member", member, "--role", BUILD_PUSH_ROLE)
-    run_quiet("storage", "buckets", "add-iam-policy-binding", f"gs://{bucket}",
-              "--member", member, "--role", BUILD_BUCKET_ROLE)
+    write_all([
+        (lambda: change_policy(f"{ARTIFACT_API}/projects/{project}/locations/{region}"
+                               f"/repositories/{repo}", member, (BUILD_PUSH_ROLE,), True),
+         lambda: run_quiet("artifacts", "repositories", "add-iam-policy-binding", repo,
+                           "--location", region, "--project", project,
+                           "--member", member, "--role", BUILD_PUSH_ROLE)),
+        (lambda: change_policy(f"{STORAGE_API}/b/{bucket}", member, (BUILD_BUCKET_ROLE,), True),
+         lambda: run_quiet("storage", "buckets", "add-iam-policy-binding", f"gs://{bucket}",
+                           "--member", member, "--role", BUILD_BUCKET_ROLE))])
 
 
 def billing_list(path: str, key: str, project: str, currency: str = "") -> list:
@@ -1272,9 +1572,13 @@ def per_month(usage_unit: str) -> float:
 
 
 def average_run_seconds(job: str, region: str, project: str) -> float | None:
-    execs = describe_json("run", "jobs", "executions", "list", "--job", job,
-                          "--region", region, "--project", project,
-                          "--limit", str(RECENT_RUNS)) or []
+    """The mean length of the RECENT_RUNS newest runs that ended. `gcloud run jobs executions
+    list` sorts the same way: runs that have not started first, then the newest start."""
+    execs = sorted(regional_run_list(project, region, "executions", f"run.googleapis.com/job={job}"),
+                   key=lambda item: ((item.get("status") or {}).get("startTime") is None,
+                                     (item.get("status") or {}).get("startTime")
+                                     or (item.get("metadata") or {}).get("creationTimestamp", "")),
+                   reverse=True)[:RECENT_RUNS]
     durations = []
     for execution in execs:
         status = execution.get("status") or {}
@@ -1320,12 +1624,20 @@ def cost_estimate(project: str, region: str, cron: str, job: str,
             basis = f"{seconds / 60:.1f} min avg of recent runs"
         ids = {}
         skus = {}
+        services = ["Cloud Run", "Cloud Scheduler", *(["Secret Manager"] if num_secrets else []),
+                    *(["Cloud Storage"] if store_usage is not None else [])]
 
         def price(service: str, description: str, prefer: str = "") -> tuple[float, str]:
             def read() -> list:
                 if not ids:
                     ids.update((s.get("displayName"), s.get("serviceId"))
                                for s in billing_list("services", "services", project))
+                    found = [name for name in services if name in ids]
+                    access_token()
+                    with ThreadPoolExecutor(READ_THREADS) as pool:
+                        skus.update(zip(found, pool.map(
+                            lambda name: billing_list(f"services/{ids[name]}/skus", "skus",
+                                                      project, currency), found)))
                 if service not in skus:
                     skus[service] = billing_list(f"services/{ids[service]}/skus", "skus", project,
                                                  currency)
@@ -1394,8 +1706,40 @@ def cost_estimate(project: str, region: str, cron: str, job: str,
                         "excludes Artifact Registry storage", currency)
 
 
+def secret_grant(project: str, sid: str, sa: str, roles: tuple[str, ...],
+                 add: bool) -> tuple[Callable, Callable]:
+    """The REST call and the gcloud fallback (for write_all) that add `sa` to `roles` on secret
+    `sid`, or with `add` False remove it."""
+    member = f"serviceAccount:{sa}"
+
+    def fallback() -> None:
+        for role in roles:
+            run_quiet("secrets", "add-iam-policy-binding" if add else "remove-iam-policy-binding",
+                      sid, "--project", project, "--member", member, "--role", role)
+    return (lambda: change_policy(f"{SECRET_API}/projects/{project}/secrets/{sid}", member, roles,
+                                  add), fallback)
+
+
+def add_secret_version(project: str, sid: str, payload: str) -> None:
+    rest_write(f"{SECRET_API}/projects/{project}/secrets/{sid}:addVersion",
+               {"payload": {"data": base64.b64encode(payload.encode()).decode()}},
+               lambda: run_quiet("secrets", "versions", "add", sid, "--project", project,
+                                 "--data-file", "-", data=payload))
+
+
 def destroy_old_secret_versions(project: str, sid: str) -> None:
     """The job reads `latest`, and every older version is billed, so none is kept."""
+    try:
+        listed = api_json(f"{SECRET_API}/projects/{project}/secrets/{sid}/versions"
+                          "?pageSize=100") or {}
+        versions = sorted((version for version in listed.get("versions") or []
+                           if version.get("state") != "DESTROYED"),
+                          key=lambda version: version.get("createTime", ""), reverse=True)
+        for version in versions[1:]:
+            api_json(f"{SECRET_API}/{version['name']}:destroy", b"{}")
+        return
+    except ApiReadError:
+        main_thread_only()
     versions = read_json_or_none(
         "secrets", "versions", "list", sid, "--project", project,
         "--filter", "state!=DESTROYED", "--sort-by", "~createTime") or []
@@ -1416,8 +1760,7 @@ def secrets(app: dict, action: str, assume_yes: bool, name: str | None = None) -
 
     def write(values: dict[str, str]) -> None:
         console.step(f"updating secret {console.value(sid)}")
-        run_quiet("secrets", "versions", "add", sid, "--project", project,
-                  "--data-file", "-", data=json.dumps(values, sort_keys=True))
+        add_secret_version(project, sid, json.dumps(values, sort_keys=True))
         destroy_old_secret_versions(project, sid)
 
     return run_secrets(action, app, current, write, assume_yes, name)
@@ -1436,8 +1779,7 @@ def deploy_secret(name: str, values: dict[str, str], region: str, project: str,
         console.warn("Aborted; nothing was changed.")
         return DECLINED
     console.step(f"updating secret {console.value(sid)}")
-    run_quiet("secrets", "versions", "add", sid, "--project", project,
-              "--data-file", "-", data=json.dumps(values, sort_keys=True))
+    add_secret_version(project, sid, json.dumps(values, sort_keys=True))
     destroy_old_secret_versions(project, sid)
     record_deploy("jobs", f"pdt-{name}", region, project, target)
     console.done(f"Deployed {console.value(name)}.")
@@ -1472,7 +1814,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     sa = override or job_service_account(project, name)
     runner = f"{SHARED_RUNNER}@{project}.iam.gserviceaccount.com"
     bucket = store_bucket(project)
-    store = deployer_store(project, name) if app["storage"] else None
+    store = app["storage"]
 
     builder = builder_email(project)
     builds = build_bucket(project)
@@ -1481,6 +1823,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                    f"({console.value(region)})...")
     with console.waiting("reading: resources"), ThreadPoolExecutor(READ_THREADS) as pool:
         repository_read = submit(pool, repository_or_none, project, region, repo)
+        usage_read = submit(pool, store_usage, project, name) if store else None
+        held_read = submit(pool, held_reads, bucket, sa, name) if not override else None
         accounts_read = submit(pool, service_accounts, project)
         builds_read = submit(pool, bucket_or_none, builds) if cloud else None
         bucket_read = submit(pool, bucket_or_none, bucket)
@@ -1518,7 +1862,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             bucket_exists = described is not None
         # With storage off, the bucket may still hold grants an earlier deploy made.
         bucket_present = described is not None
-        usage = (store.usage() if bucket_exists else (0, 0)) if store else None
+        usage = (usage_read() if bucket_exists else (0, 0)) if store else None
         refuse_profile_change(app, other_read(), "deploy")
         run_job = job_read()
         require_managed(run_job, f"Cloud Run job {console.value(job)}")
@@ -1545,13 +1889,25 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         runner_kept = ""
         runner_account = next((item for item in accounts if item.get("email") == runner), None)
         if runner != sa and service_account_owned(runner_account):
-            other_jobs, other_services, incomplete = remaining_deploys(project, "jobs", job,
-                                                                       region)
+            deploys_read = submit(pool, remaining_deploys, project, "jobs", job, region)
+            runner_roles_read = (submit(pool, secret_roles, project, sid, runner)
+                                 if secret is not None else None)
+            folder_read = (submit(pool, folder_grant_exists, bucket, name, runner)
+                           if bucket_present else None)
+            bucket_grant_read = (submit(pool, bucket_grant_exists, bucket, name, runner)
+                                 if bucket_present else None)
+            job_policy_read = (submit(pool, rest_json, f"{run_job_iam(project, region, job)}"
+                                      ":getIamPolicy?options.requestedPolicyVersion=3",
+                                      lambda: describe_json("run", "jobs", "get-iam-policy", job,
+                                                            "--region", region, "--project",
+                                                            project))
+                               if job_exists else None)
+            other_jobs, other_services, incomplete = deploys_read()
             same_app = {run_account(item) for item in [*other_jobs, *other_services]
                         if run_job_identity(item)[0] == job}
             held = None
             if not incomplete:
-                held = (secret_roles(project, sid, runner)
+                held = (runner_roles_read()
                         if secret is not None and runner not in same_app else [])
             if incomplete:
                 runner_kept = (f"The list of Cloud Run jobs and services in other regions is "
@@ -1563,12 +1919,11 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             else:
                 used, pairs = deploy_uses([*other_jobs, *other_services])
                 if bucket_present and (runner, name) not in pairs:
-                    runner_folder = folder_grant_exists(bucket, name, runner)
-                    runner_bucket = bucket_grant_exists(bucket, name, runner)
+                    runner_folder = folder_read()
+                    runner_bucket = bucket_grant_read()
                 runner_secret_roles = held
                 if job_exists:
-                    policy = describe_json("run", "jobs", "get-iam-policy", job, "--region",
-                                           region, "--project", project) or {}
+                    policy = job_policy_read() or {}
                     runner_job_roles = [binding.get("role")
                                         for binding in policy.get("bindings") or []
                                         if f"serviceAccount:{runner}" in
@@ -1576,10 +1931,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                 delete_runner = runner not in used
         runner_cleanup = bool(runner_folder or runner_bucket or runner_secret_roles
                               or runner_job_roles or delete_runner)
-        # Grants an earlier deploy made that the config no longer names. A shared account
-        # from PDT_CLOUD_RUN_SERVICE_ACCOUNT may hold another app's grants, so they stay.
-        held, unread = (held_reads(bucket, sa, name) if bucket_present and not override
-                        else ([], ""))
+        held, unread = held_read() if bucket_present and not override else ([], "")
         if unread:
             fail(f"reading who may use {console.value(f'{bucket}/{unread}/')} failed; fix the "
                  "problem above and re-run the deploy")
@@ -1687,9 +2039,14 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             fail(f"CLOUD_RUN_SERVICE_ACCOUNT {console.value(sa)} does not exist in project "
                  f"{console.value(project)}")
         console.step(f"creating service account {console.value(sa)}")
-        run_quiet("iam", "service-accounts", "create", job_service_account_id(name),
-                  "--project", project, "--display-name", f"{JOB_SA_DISPLAY_NAME} {name}",
-                  "--description", "Managed by PDT")
+        rest_write(f"{IAM_API}/projects/{project}/serviceAccounts",
+                   {"accountId": job_service_account_id(name),
+                    "serviceAccount": {"displayName": f"{JOB_SA_DISPLAY_NAME} {name}",
+                                       "description": "Managed by PDT"}},
+                   lambda: run_quiet("iam", "service-accounts", "create",
+                                     job_service_account_id(name), "--project", project,
+                                     "--display-name", f"{JOB_SA_DISPLAY_NAME} {name}",
+                                     "--description", "Managed by PDT"))
     if store:
         if not bucket_exists:
             console.step(f"creating bucket {console.value(bucket)}")
@@ -1698,68 +2055,97 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                       "--uniform-bucket-level-access", "--public-access-prevention")
             run_quiet("storage", "buckets", "update", f"gs://{bucket}", "--update-labels",
                       ",".join(f"{key}={value}" for key, value in STORE_TAGS.items()))
-        grant_store_access(bucket, name, sa)
-        for other in app["storage_read"]:
-            grant_store_read(bucket, other, sa)
-    for other in stale_reads:
-        revoke_store_read(bucket, other, sa)
+    write_all([*((grant_store_access(bucket, name, sa),
+                  *(grant_store_read(bucket, other, sa) for other in app["storage_read"]))
+                 if store else ()),
+               *(revoke_store_read(bucket, other, sa) for other in stale_reads)])
     if secret_state:
         if secret_state == "create":
             console.step(f"creating secret {console.value(sid)}")
-            run_quiet("secrets", "create", sid, "--project", project,
-                      "--replication-policy", "automatic",
-                      "--labels", "managed-by=pdt",
-                      "--data-file", "-", data=payload)
+            rest_write(f"{SECRET_API}/projects/{project}/secrets?secretId={sid}",
+                       {"replication": {"automatic": {}}, "labels": {"managed-by": "pdt"}},
+                       lambda: run_quiet("secrets", "create", sid, "--project", project,
+                                         "--replication-policy", "automatic",
+                                         "--labels", "managed-by=pdt"))
+            add_secret_version(project, sid, payload)
         elif secret_state == "update":
             console.step(f"updating secret {console.value(sid)}")
-            run_quiet("secrets", "versions", "add", sid, "--project", project,
-                      "--data-file", "-", data=payload)
+            add_secret_version(project, sid, payload)
             destroy_old_secret_versions(project, sid)
     if values:
-        run_quiet("secrets", "add-iam-policy-binding", sid, "--project", project,
-                  "--member", f"serviceAccount:{sa}",
-                  "--role", "roles/secretmanager.secretAccessor")
-        run_quiet("secrets", "add-iam-policy-binding", sid, "--project", project,
-                  "--member", f"serviceAccount:{sa}",
-                  "--role", "roles/secretmanager.secretVersionManager")
-    console.step(f"deploying Cloud Run job {console.value(job)}")
-    args = ["run", "jobs", "deploy", job, "--image", pinned, "--region", region,
-            "--project", project, "--service-account", sa, "--max-retries", "0",
-            "--labels", f"managed-by=pdt,{BUILD_TAG}={fingerprint}"]
-    if values:
-        args += ["--set-secrets", f"PDT_ENV_JSON={sid}:latest"]
+        write_all([secret_grant(project, sid, sa, SECRET_ROLES, True)])
     env_vars = []
     if values:
-        env_vars.append(f"PDT_ENV_SECRET_RESOURCE=projects/{project}/secrets/{sid}")
+        env_vars.append(("PDT_ENV_SECRET_RESOURCE", f"projects/{project}/secrets/{sid}"))
     if store:
-        env_vars.append(f"PDT_STORAGE_URL={store.url}")
-    if env_vars:
-        args += ["--set-env-vars", ",".join(env_vars)]
-    proc = gcloud(*args, slow=f"deploying: Cloud Run job {console.value(job)}")
-    if proc.returncode != 0:
-        console.say(console.escape(proc.stderr.strip()))
-        if "PERMISSION_DENIED" in proc.stderr and ACT_AS.search(proc.stderr):
-            fail(f"Cloud Run refused to run {console.value(job)} as {console.value(sa)} for your "
-                 f"Google account; add the role {console.value('roles/iam.serviceAccountUser')} "
-                 f"for your account on service account {console.value(sa)}")
-        fail(f"{console.value('pdt gcloud ' + ' '.join(args[:4]))} failed; fix the problem above "
-             "and re-run the deploy")
-    run_quiet("run", "jobs", "add-iam-policy-binding", job, "--region", region,
-              "--project", project, "--member", f"serviceAccount:{sa}",
-              "--role", "roles/run.invoker")
-    console.step(f'scheduling {console.value(job)}: "{console.value(cron)}" '
-                 f'({console.value(timezone)})')
+        env_vars.append(("PDT_STORAGE_URL", store_url(bucket, name)))
+    labels = {"managed-by": "pdt", BUILD_TAG: fingerprint}
+    body = run_job_body(run_job, job, project, pinned, sa, labels, env_vars,
+                        sid if values else "")
+
+    def deploy_through_gcloud() -> None:
+        args = ["run", "jobs", "deploy", job, "--image", pinned, "--region", region,
+                "--project", project, "--service-account", sa, "--max-retries", "0",
+                "--labels", ",".join(f"{key}={value}" for key, value in labels.items())]
+        if values:
+            args += ["--set-secrets", f"PDT_ENV_JSON={sid}:latest"]
+        if env_vars:
+            args += ["--set-env-vars", ",".join(f"{key}={value}" for key, value in env_vars)]
+        proc = gcloud(*args, slow=f"deploying: Cloud Run job {console.value(job)}")
+        if proc.returncode != 0:
+            console.say(console.escape(proc.stderr.strip()))
+            if "PERMISSION_DENIED" in proc.stderr and ACT_AS.search(proc.stderr):
+                fail(f"Cloud Run refused to run {console.value(job)} as {console.value(sa)} for "
+                     f"your Google account; add the role "
+                     f"{console.value('roles/iam.serviceAccountUser')} for your account on "
+                     f"service account {console.value(sa)}")
+            fail(f"{console.value('pdt gcloud ' + ' '.join(args[:4]))} failed; fix the problem "
+                 "above and re-run the deploy")
+
+    if body is None:
+        console.done(f"Cloud Run job {console.value(job)} is unchanged; skipped the update.")
+    else:
+        console.step(f"deploying Cloud Run job {console.value(job)}")
+        url = run_url("jobs", job, region, project)
+        with console.waiting(f"deploying: Cloud Run job {console.value(job)}"):
+            written = rest_write(url if job_exists else url.rsplit("/", 1)[0], body,
+                                 deploy_through_gcloud, "PUT" if job_exists else None)
+            if isinstance(written, dict):
+                wait_for_job(job, region, project, written)
     uri = (f"https://{region}-run.googleapis.com/apis/run.googleapis.com"
            f"/v1/namespaces/{project}/jobs/{job}:run")
-    verb = "update" if sched_exists else "create"
-    run_quiet("scheduler", "jobs", verb, "http", job,
-              "--location", region, "--project", project,
-              "--description", scheduler_description(name),
-              "--schedule", cron, "--time-zone", timezone,
-              "--uri", uri, "--http-method", "POST",
-              "--oauth-service-account-email", sa,
-              transient=TRANSIENT if sa_exists else NEW_ACCOUNT_TRANSIENT)
-    set_scheduler_paused(project, region, job, app["pause"])
+    schedule = {"description": scheduler_description(name), "schedule": cron,
+                "timeZone": timezone, "httpTarget": {"uri": uri, "httpMethod": "POST",
+                                                     "oauthToken": {"serviceAccountEmail": sa}}}
+    changes = [(lambda: change_policy(run_job_iam(project, region, job), f"serviceAccount:{sa}",
+                                      ("roles/run.invoker",), True),
+                lambda: run_quiet("run", "jobs", "add-iam-policy-binding", job, "--region",
+                                  region, "--project", project, "--member",
+                                  f"serviceAccount:{sa}", "--role", "roles/run.invoker"))]
+    if scheduler_matches(scheduler, schedule):
+        console.done(f"Cloud Scheduler job {console.value(job)} is unchanged; skipped the "
+                     "update.")
+    else:
+        console.step(f'scheduling {console.value(job)}: "{console.value(cron)}" '
+                     f'({console.value(timezone)})')
+        jobs_url = f"{SCHEDULER_API}/projects/{project}/locations/{region}/jobs"
+        changes.append((
+            (lambda: api_json(f"{jobs_url}/{job}?updateMask=description,schedule,timeZone,"
+                              "httpTarget", json.dumps(schedule).encode(), "PATCH"))
+            if sched_exists else
+            (lambda: api_json(jobs_url, json.dumps(
+                {"name": f"projects/{project}/locations/{region}/jobs/{job}",
+                 **schedule}).encode())),
+            lambda: run_quiet("scheduler", "jobs", "update" if sched_exists else "create",
+                              "http", job, "--location", region, "--project", project,
+                              "--description", scheduler_description(name),
+                              "--schedule", cron, "--time-zone", timezone,
+                              "--uri", uri, "--http-method", "POST",
+                              "--oauth-service-account-email", sa,
+                              transient=TRANSIENT if sa_exists else NEW_ACCOUNT_TRANSIENT)))
+    write_all(changes)
+    if ((scheduler or {}).get("state") == "PAUSED") != app["pause"]:
+        set_scheduler_paused(project, region, job, app["pause"])
     if runner_cleanup:
         held_by_runs = runs_hold(project, runner)
         if held_by_runs:
@@ -1768,18 +2154,25 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             runner_secret_roles, runner_job_roles = [], []
     if runner_folder or runner_bucket:
         revoke_store_access(bucket, name, runner, runner_folder, runner_bucket)
-    member = ("--member", f"serviceAccount:{runner}")
+    removals = []
     if runner_secret_roles:
         console.step(f"removing {console.value(runner)} access to secret {console.value(sid)}")
-    for role in runner_secret_roles:
-        run_quiet("secrets", "remove-iam-policy-binding", sid, "--project", project,
-                  *member, "--role", role)
+        removals.append(secret_grant(project, sid, runner, tuple(runner_secret_roles), False))
     if runner_job_roles:
         console.step(f"removing {console.value(runner)} access to Cloud Run job "
                      f"{console.value(job)}")
-    for role in runner_job_roles:
-        run_quiet("run", "jobs", "remove-iam-policy-binding", job, "--region", region,
-                  "--project", project, *member, "--role", role)
+
+        def remove_job_roles_through_gcloud() -> None:
+            for role in runner_job_roles:
+                run_quiet("run", "jobs", "remove-iam-policy-binding", job, "--region", region,
+                          "--project", project, "--member", f"serviceAccount:{runner}",
+                          "--role", role)
+
+        removals.append((lambda: change_policy(run_job_iam(project, region, job),
+                                               f"serviceAccount:{runner}",
+                                               tuple(runner_job_roles), False),
+                         remove_job_roles_through_gcloud))
+    write_all(removals)
     if delete_runner:
         console.step(f"deleting service account {console.value(runner)}")
         run_quiet("iam", "service-accounts", "delete", runner, "--project", project, "--quiet")
@@ -2013,8 +2406,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
         for role in revoke_secret:
             run_quiet("secrets", "remove-iam-policy-binding", sid, "--project", project,
                       "--member", f"serviceAccount:{sa}", "--role", role)
-    for email, other in revoke_reads:
-        revoke_store_read(bucket, other, email)
+    write_all([revoke_store_read(bucket, other, email) for email, other in revoke_reads])
     if delete_scheduler:
         console.step(f"deleting Cloud Scheduler job {console.value(job)}")
         run_quiet("scheduler", "jobs", "delete", job,

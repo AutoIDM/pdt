@@ -79,7 +79,8 @@ def test_granting_store_access_binds_the_existing_folder(monkeypatch):
         (["storage", "managed-folders", "describe"], Result(0, "{}")),
         (["storage", "managed-folders", "add-iam-policy-binding"], Result(0)),
     ])
-    deploy_google_cloud.grant_store_access("pdt-data-abc", "hello-world", SA)
+    deploy_google_cloud.write_all([deploy_google_cloud.grant_store_access("pdt-data-abc",
+                                                                          "hello-world", SA)])
     assert calls == [["storage", "managed-folders", "describe", FOLDER, "--format=json"], GRANT]
 
 
@@ -88,7 +89,8 @@ def test_granting_store_access_creates_a_missing_folder_first(monkeypatch):
         (["storage", "managed-folders", "create"], Result(0)),
         (["storage", "managed-folders", "add-iam-policy-binding"], Result(0)),
     ])
-    deploy_google_cloud.grant_store_access("pdt-data-abc", "hello-world", SA)
+    deploy_google_cloud.write_all([deploy_google_cloud.grant_store_access("pdt-data-abc",
+                                                                          "hello-world", SA)])
     assert calls == [["storage", "managed-folders", "describe", FOLDER, "--format=json"],
                      ["storage", "managed-folders", "create", FOLDER], GRANT]
 
@@ -152,8 +154,9 @@ def test_the_read_grant_scan_stops_at_a_policy_it_cannot_read(monkeypatch):
 
 def test_a_read_grant_binds_the_viewer_role_on_the_other_folder(monkeypatch):
     calls = record_gcloud(monkeypatch, [(["storage"], Result(0, "{}"))])
-    deploy_google_cloud.grant_store_read("pdt-data-abc", "client1", SA)
-    deploy_google_cloud.revoke_store_read("pdt-data-abc", "client1", SA)
+    deploy_google_cloud.write_all([deploy_google_cloud.grant_store_read("pdt-data-abc", "client1", SA)])
+    deploy_google_cloud.write_all([deploy_google_cloud.revoke_store_read("pdt-data-abc", "client1",
+                                                                         SA)])
     member = ["--member", f"serviceAccount:{SA}", "--role", "roles/storage.objectViewer"]
     assert calls[1:] == [
         ["storage", "managed-folders", "add-iam-policy-binding", "gs://pdt-data-abc/client1/",

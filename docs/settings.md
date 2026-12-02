@@ -483,7 +483,7 @@ Set the last five of these only to use a resource with another name. Each defaul
 | `PDT_GOOGLE_CLOUD_REGION` | A Google Cloud region name. | Not set. | Selects the region when `platform.region` is empty. The deploy then asks no region question. |
 | `PDT_ARTIFACT_REGISTRY_REPO` | An Artifact Registry repository name. | `pdt` | Names the image repository. |
 | `PDT_CLOUD_RUN_SERVICE_ACCOUNT` | A service account email address. | `pdt-job-<app>@<project>.iam.gserviceaccount.com`, one for each app | Names the service account that jobs run as. |
-| `GOOGLE_APPLICATION_CREDENTIALS` | The path of a key file. | Not set. | pdt signs in with this file when you have no other sign-in. |
+| `GOOGLE_APPLICATION_CREDENTIALS` | The path of a key file. | Not set. | pdt signs in with this file when you have no other sign-in. When the Google Cloud CLI is not installed, as in CI, pdt reads the file itself and installs the CLI only when a step needs it, such as a Cloud Build build. |
 | `CLOUDSDK_CONFIG` | A folder path. | `~/.config/gcloud`, or `%APPDATA%\gcloud` on Windows. | Names the gcloud settings folder that pdt reads to suggest a region. |
 | `CLOUDSDK_ACTIVE_CONFIG_NAME` | A gcloud configuration name. | The active gcloud configuration. | Selects the gcloud configuration that pdt reads to suggest a region. |
 | `CLOUDSDK_PYTHON` | The path of a Python interpreter. | On macOS and Linux, the Python that runs pdt. | Names the Python that the gcloud copy pdt downloaded runs with. pdt keeps your value. |
