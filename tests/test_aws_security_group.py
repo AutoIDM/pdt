@@ -2,6 +2,7 @@ import pytest
 
 from conftest import plain
 from pdt.deploy import DECLINED
+from pdt.deploy_common import DEPLOY_TAG
 from pdt import deploy_aws_batch as batch_deploy
 from pdt.deploy_aws_batch import (
     COMPUTE_ENVIRONMENT, SECURITY_GROUP, ensure_compute_environment, ensure_security_group,
@@ -115,6 +116,7 @@ def plan(monkeypatch):
         "aws_settings": lambda app, session: ("123456789012", "us-east-1"),
         "preflight": lambda *args: ("123456789012", lambda: None),
         "gather_secrets": lambda app: {},
+        "target_labels": lambda *args: {DEPLOY_TAG: "0" * 32},
         "cost_estimate_for": lambda *args: None,
         "resource_exists": lambda *args, **kwargs: False,
         "confirm": confirm,

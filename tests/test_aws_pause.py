@@ -76,6 +76,17 @@ def test_ensure_schedule_creates_a_paused_schedule_disabled():
     assert scheduler.created[1]["State"] == "ENABLED"
 
 
+def test_ensure_schedule_writes_a_schedule_only_when_it_differs():
+    scheduler = FakeScheduler({**schedule("ENABLED"), "Target": {
+        **TARGET, "RetryPolicy": {"MaximumRetryAttempts": 1, "MaximumEventAgeInSeconds": 86400}}})
+    deploy_aws.ensure_schedule(scheduler, "pdt-my-app", "cron(0 6 * * ? *)", "Etc/UTC",
+                               TARGET["RoleArn"], {"Arn": TARGET["Arn"]})
+    assert scheduler.updated == []
+    deploy_aws.ensure_schedule(scheduler, "pdt-my-app", "cron(0 7 * * ? *)", "Etc/UTC",
+                               TARGET["RoleArn"], {"Arn": TARGET["Arn"]})
+    assert scheduler.updated[0]["ScheduleExpression"] == "cron(0 7 * * ? *)"
+
+
 def test_pause_updates_the_schedule_with_its_own_fields_and_the_new_state(capsys):
     scheduler = FakeScheduler(schedule("ENABLED"))
     app = {"name": "my-app"}
