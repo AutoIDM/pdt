@@ -20,7 +20,7 @@ A deploy to AWS, Azure, or Google Cloud builds the app's image with Docker on yo
 
 pdt builds the image again only when something in it changed: the app folder, the Dockerfile, or the app's own settings. A change to another app's entry in the project `pdt.yml`, or to a schedule, does not build the image again, and neither does a newer pdt by itself.
 
-On Google Cloud, deploy skips unchanged apps. When only the `.env` values of a job changed, deploy updates only its secret. Add `--force` to deploy an app anyway, for example after someone changed a resource in the Google Cloud console.
+On AWS and Google Cloud, deploy skips unchanged apps. When only the `.env` values of a job changed, deploy updates only its secret. Add `--force` to deploy an app anyway, for example after someone changed a resource in the cloud console.
 
 The cost estimate shows prices in the currency of your computer's regional setting, or in US dollars when pdt cannot read it. pdt takes the price in that currency from the cloud when the cloud lists one. Otherwise it converts from US dollars at the cloud's own exchange rate, or at the European Central Bank's daily reference rate, and the estimate names the rate it used.
 
