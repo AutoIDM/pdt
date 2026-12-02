@@ -76,7 +76,7 @@ def opener(monkeypatch, status: dict[str, int] | None = None):
 
 def read(secret: bool = True) -> dict:
     locks = azure.shared_locks(SETTINGS, azure.lock_owner("report"))
-    return azure.read_state(SETTINGS, JOB, LEGACY, azure.job_resource_or_none(SETTINGS, JOB), SID,
+    return azure.read_state(SETTINGS, JOB, LEGACY, azure.job_resource_or_none(SETTINGS, JOB), "report",
                             secret, locks, STORE, Deployer(), "USD")
 
 
@@ -170,6 +170,15 @@ def test_every_read_uses_the_token_preflight_read_and_one_vault_token(monkeypatc
     assert tokens == [deploy_azure.VAULT_RESOURCE]
     for end, header in requests:
         assert header == ("Bearer vault-token" if end.startswith("/secrets/") else "Bearer arm-token")
+
+
+def test_a_latest_secret_version_with_the_app_tags_owns_the_secret_without_a_versions_read(
+        monkeypatch):
+    latest = {"value": "{}", **MANAGED}
+    monkeypatch.setitem(FOUND, f"/secrets/{SID}", latest)
+    requests, _ = opener(monkeypatch)
+    assert read()["secret"] == (MANAGED, latest, [latest])
+    assert f"/secrets/{SID}/versions" not in [end for end, _ in requests]
 
 
 def test_an_app_with_no_secret_reads_no_secret_and_asks_for_no_vault_token(monkeypatch):

@@ -797,19 +797,22 @@ def check_shared_names(settings: dict[str, str], group_resources: list | None) -
 SECRET_MISSING_OR_NOT_GRANTED = (403, 404)
 
 
-def secret_reads(settings: dict[str, str], vault_token: str, sid: str,
+def secret_reads(settings: dict[str, str], vault_token: str, app_name: str,
                  wanted: bool) -> tuple[dict | None, dict | None, list]:
     vault = arm_get(settings["token"], arm_url(resource_id(
         settings, "Microsoft.KeyVault", "vaults", settings["vault"])),
         ("keyvault", "show", "--name", settings["vault"]))
     if vault is None or not wanted:
         return vault, None, []
+    sid = secret_name(app_name)
     url = f"https://{settings['vault']}.vault.azure.net/secrets/{sid}"
     current = arm_get(vault_token, f"{url}?api-version={VAULT_API_VERSION}",
                       ("keyvault", "secret", "show", "--vault-name", settings["vault"]),
                       missing=SECRET_MISSING_OR_NOT_GRANTED)
     if current is None:
         return vault, None, []
+    if owned_by(current, app_name):
+        return vault, current, [current]
     return vault, current, secret_versions(settings, vault_token, sid)
 
 
