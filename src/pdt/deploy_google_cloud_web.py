@@ -531,6 +531,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         builds_read = gc.submit(pool, gc.bucket_or_none, builds) if cloud else None
         bucket_read = gc.submit(pool, gc.bucket_or_none, bucket)
         held_read = gc.submit(pool, gc.held_reads, bucket, sa, name)
+        usage_read = gc.submit(pool, gc.store_usage, project, name) if store else None
         folder_read = (gc.submit(pool, gc.folder_grant_exists, bucket, name, sa)
                        if not app["storage"] else None)
         other_read = gc.submit(pool, gc.other_profile, app, project, region)
@@ -567,7 +568,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                  "problem above and re-run the deploy")
         stale_reads = [other for other in held if other not in app["storage_read"]]
         stale_folder = bucket_exists and not app["storage"] and folder_read()
-        usage = (store.usage() if bucket_exists else (0, 0)) if store else None
+        usage = (usage_read() if bucket_exists else (0, 0)) if store else None
         gc.refuse_profile_change(app, other_read(), "deploy")
         current = service_read()
         gc.require_managed(current, f"Cloud Run service {console.value(service)}")
@@ -702,12 +703,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                      "--uniform-bucket-level-access", "--public-access-prevention")
         gc.run_quiet("storage", "buckets", "update", f"gs://{bucket}", "--update-labels",
                      ",".join(f"{key}={value}" for key, value in STORE_TAGS.items()))
-    if store:
-        gc.grant_store_access(bucket, name, sa)
-    for other in app["storage_read"]:
-        gc.grant_store_read(bucket, other, sa)
-    for other in stale_reads:
-        gc.revoke_store_read(bucket, other, sa)
+    gc.write_all([*((gc.grant_store_access(bucket, name, sa),) if store else ()),
+                  *(gc.grant_store_read(bucket, other, sa) for other in app["storage_read"]),
+                  *(gc.revoke_store_read(bucket, other, sa) for other in stale_reads)])
     if stale_folder:
         gc.revoke_store_access(bucket, name, sa, True, False)
     if secret_state == "create":
@@ -916,8 +914,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
 
     if revoke_folder or revoke_bucket:
         gc.revoke_store_access(bucket, name, sa, revoke_folder, revoke_bucket)
-    for other in revoke_reads:
-        gc.revoke_store_read(bucket, other, sa)
+    gc.write_all([gc.revoke_store_read(bucket, other, sa) for other in revoke_reads])
     if revoke_secret:
         console.step(f"removing {console.value(sa)} access to secret {console.value(sid)}")
         for role in revoke_secret:

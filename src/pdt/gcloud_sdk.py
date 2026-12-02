@@ -85,6 +85,11 @@ def quiet_notices() -> None:
     os.environ.setdefault("CLOUDSDK_SURVEY_DISABLE_PROMPTS", "true")
 
 
+def installed() -> bool:
+    """Whether a Google Cloud CLI is on the PATH or in the pdt data folder; installs nothing."""
+    return shutil.which("gcloud") is not None or LOCAL_GCLOUD.is_file()
+
+
 def ensure_gcloud() -> str:
     quiet_notices()
     found = shutil.which("gcloud")

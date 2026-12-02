@@ -24,8 +24,7 @@ def pinned(digest):
 def fake_build(monkeypatch, tmp_path, build):
     stage = tmp_path / "stage"
     stage.mkdir()
-    monkeypatch.setattr(google, "run_quiet", lambda *args: "ya29.token\n"
-                        if args == ("auth", "print-access-token") else pytest.fail(args))
+    monkeypatch.setattr(google, "access_token", lambda: "ya29.token")
     monkeypatch.setattr(google, "run_build", build)
     return stage
 
@@ -374,12 +373,11 @@ def test_a_full_deploy_removes_the_label_first_and_writes_it_last(project, monke
     if env:
         monkeypatch.setenv(env, "1")
     assert google.deploy(app, True) == 0
-    [(removed, before), (written, after)] = puts
+    [(removed, _), (updated, before), (written, after)] = puts
     assert DEPLOY_TAG not in removed and written[DEPLOY_TAG] == target_of(app)[DEPLOY_TAG]
-    assert not [call for call in before if call[:3] == ["run", "jobs", "deploy"]]
+    assert DEPLOY_TAG not in updated and not fake.ran("run", "jobs", "deploy")
+    assert ["scheduler", "jobs", "create"] not in [call[:3] for call in before]
     assert after[-1][:3] == ["scheduler", "jobs", "create"]
-    [deploy] = fake.ran("run", "jobs", "deploy")
-    assert DEPLOY_TAG not in deploy[deploy.index("--labels") + 1]
 
 
 @pytest.mark.parametrize("plan_only", [False, True])
@@ -421,11 +419,18 @@ def test_a_deploy_that_fails_after_the_job_update_leaves_no_label(project, monke
     app = deploy_app(project, monkeypatch, fake, cloud=False)
     monkeypatch.setattr(google, "build_image", lambda *args: None)
     monkeypatch.setattr(google, "set_scheduler_paused", lambda *args: google.fail("refused"))
+    app["pause"] = True
     puts = label_api(monkeypatch, fake, {"managed-by": "pdt"})
     with pytest.raises(SystemExit):
         google.deploy(app, True)
-    assert len(fake.ran("run", "jobs", "deploy")) == 1
-    assert puts == []
+    [(updated, _)] = puts
+    assert DEPLOY_TAG not in updated
+
+
+def recorded(calls):
+    """A stand-in for a function that prints a step and returns its change: each call lands in
+    `calls`, and the change does nothing."""
+    return lambda *args: calls.append(args[1:]) or (lambda: True, lambda: None)
 
 
 def destroy_fake(builder=True, bucket=True, other_jobs=()):
@@ -754,7 +759,7 @@ def test_destroy_deletes_the_jobs_account_unless_the_app_runs_in_another_region(
     app = destroy_app(project, monkeypatch, fake)
     monkeypatch.setattr(google, "held_reads", lambda bucket, sa, own: (["warehouse"], ""))
     reads = []
-    monkeypatch.setattr(google, "revoke_store_read", lambda *args: reads.append(args[1:]))
+    monkeypatch.setattr(google, "revoke_store_read", recorded(reads))
     assert google.destroy(app, True) == 0
     deleted = [call[3] for call in fake.ran("iam", "service-accounts", "delete")]
     assert deleted == ([] if elsewhere else [OWN])
@@ -771,7 +776,7 @@ def test_destroy_removes_the_read_grants_of_each_account_it_deletes(project, mon
     app = destroy_app(project, monkeypatch, fake)
     monkeypatch.setattr(google, "held_reads", lambda bucket, sa, own: (["warehouse"], ""))
     reads = []
-    monkeypatch.setattr(google, "revoke_store_read", lambda *args: reads.append(args[1:]))
+    monkeypatch.setattr(google, "revoke_store_read", recorded(reads))
     assert google.destroy(app, True) == 0
     assert [call[3] for call in fake.ran("iam", "service-accounts", "delete")] == [OWN]
     assert reads == [("warehouse", OWN)]
@@ -787,7 +792,7 @@ def test_destroy_removes_a_read_grant_on_the_apps_own_folder(project, monkeypatc
         {"role": google.READ_ROLE, "members": [f"serviceAccount:{OWN}"]}]}
     app = destroy_app(project, monkeypatch, fake)
     reads = []
-    monkeypatch.setattr(google, "revoke_store_read", lambda *args: reads.append(args[1:]))
+    monkeypatch.setattr(google, "revoke_store_read", recorded(reads))
     assert google.destroy(app, True) == 0
     assert [call[3] for call in fake.ran("iam", "service-accounts", "delete")] == [OWN]
     assert reads == [("report", OWN)]
@@ -804,7 +809,7 @@ def test_a_deploy_with_storage_off_removes_the_read_grants_it_made(project, monk
     assert app["storage"] is False
     monkeypatch.setattr(google, "held_reads", lambda bucket, sa, own: (["warehouse"], ""))
     reads = []
-    monkeypatch.setattr(google, "revoke_store_read", lambda *args: reads.append(args[1:]))
+    monkeypatch.setattr(google, "revoke_store_read", recorded(reads))
     assert google.deploy(app, True) == 0
     assert reads == [("warehouse", OWN)]
 

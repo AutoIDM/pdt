@@ -1,4 +1,5 @@
 import sys
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -35,7 +36,9 @@ def google_reads_through_gcloud(monkeypatch):
         raise deploy_google_cloud.ApiReadError(url)
 
     monkeypatch.setattr(deploy_google_cloud, "api_json", no_api)
-    monkeypatch.setattr(deploy_google_cloud, "ACCESS_TOKEN", ("", 0.0))
+    monkeypatch.setattr(deploy_google_cloud, "ACCESS_TOKEN", ("ya29.test", time.monotonic()))
+    # A test fakes gcloud, so none installs the Google Cloud CLI.
+    monkeypatch.setattr(deploy_google_cloud, "GCLOUD_READY", True)
 
 
 @pytest.fixture(autouse=True)
