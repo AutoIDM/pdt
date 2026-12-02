@@ -1,5 +1,9 @@
 import copy
+import io
 import json
+import urllib.error
+import urllib.parse
+import urllib.response
 
 import pytest
 
@@ -152,6 +156,7 @@ def test_a_removed_secret_is_written_with_no_secrets_and_no_secret_env(monkeypat
     (CONFIG + ("registries", 0, "identity"), IDENTITY.upper()),
     (("identity", "type"), "SystemAssigned,UserAssigned"),
     (CONTAINER + ("env", 0), {"name": "PDT_ENV_JSON", "secretRef": "pdt-env", "value": ""}),
+    (("tags", "pdt-deploy"), "a" * 32),
 ])
 def test_the_same_setting_in_another_form_is_not_written(monkeypatch, path, value):
     assert reconcile(monkeypatch, changed(path, value)).calls == []
@@ -200,19 +205,49 @@ def test_a_new_job_is_created_with_the_cli(monkeypatch):
     assert tags == ("managed-by=pdt", "pdt-app=report", f"pdt-build={FINGERPRINT}")
 
 
+def registry(monkeypatch, answers: dict) -> None:
+    monkeypatch.setattr(azure, "registry_reader",
+                        lambda settings, repository: lambda path: answers[path])
+
+
 def test_the_job_runs_the_amd64_manifest_of_a_pushed_index(monkeypatch):
     index = {"manifests": [
         {"digest": "sha256:attestation", "platform": {"architecture": "unknown", "os": "unknown"}},
         {"digest": "sha256:amd64", "platform": {"architecture": "amd64", "os": "linux"}}]}
-    monkeypatch.setattr(azure, "run_quiet", lambda *args: json.dumps(index))
-    monkeypatch.setattr(azure, "az_tsv", lambda *args: pytest.fail("read the tag digest"))
+    registry(monkeypatch, {"/v2/report/manifests/latest": index})
     assert azure.pushed_image(SETTINGS, "report") == "pdtregistry.azurecr.io/report@sha256:amd64"
 
 
 def test_the_job_runs_the_tag_digest_of_a_pushed_manifest(monkeypatch):
-    monkeypatch.setattr(azure, "run_quiet", lambda *args: json.dumps({"layers": []}))
-    monkeypatch.setattr(azure, "az_tsv", lambda *args: "sha256:single")
+    registry(monkeypatch, {"/v2/report/manifests/latest": {"layers": []},
+                           "/acr/v1/report/_tags/latest": {"tag": {"digest": "sha256:single"}}})
     assert azure.pushed_image(SETTINGS, "report") == "pdtregistry.azurecr.io/report@sha256:single"
+
+
+def test_the_registry_reads_with_a_token_made_from_the_arm_token(monkeypatch):
+    sent = []
+
+    def open_url(request, timeout):
+        sent.append(request)
+        path = request.full_url.removeprefix("https://pdtregistry.azurecr.io")
+        if path.endswith("/manifests/sha256:gone"):
+            raise urllib.error.HTTPError(request.full_url, 404, "gone", {}, io.BytesIO(b"{}"))
+        body = {"/oauth2/exchange": {"refresh_token": "refresh"},
+                "/oauth2/token": {"access_token": "access"}}.get(path, {"layers": []})
+        return urllib.response.addinfourl(io.BytesIO(json.dumps(body).encode()), {},
+                                          request.full_url, 200)
+
+    monkeypatch.setattr(deploy_azure.READ_OPENER, "open", open_url)
+    read = azure.registry_reader(SETTINGS | {"token": "arm", "tenant": "tenant-1"}, "report")
+    assert read("/v2/report/manifests/sha256:aaa") == {"layers": []}
+    assert read("/v2/report/manifests/sha256:gone") is None
+    exchange, token, *gets = sent
+    assert urllib.parse.parse_qs(exchange.data.decode()) == {
+        "service": ["pdtregistry.azurecr.io"], "grant_type": ["access_token"],
+        "tenant": ["tenant-1"], "access_token": ["arm"]}
+    assert urllib.parse.parse_qs(token.data.decode())["scope"] == [
+        "repository:report:pull,metadata_read"]
+    assert {request.get_header("Authorization") for request in gets} == {"Bearer access"}
 
 
 

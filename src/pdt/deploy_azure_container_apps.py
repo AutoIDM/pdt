@@ -9,6 +9,14 @@ one environment per region, unless the user names an environment of their
 own. Each app owns one tagged job, named by `job_name`. A job named the
 old way, by `legacy_job_name`, is deleted on the next deploy of its app.
 
+The job holds DEPLOY_TAG and SECRET_TAG (`deploy_common.target_labels`),
+which deploy removes before its first write and writes as its last step, in
+a PATCH of the tags alone, so Azure starts no update of the job. A deploy
+that finds the tags it would write stops after one read of the job and
+changes nothing; the locks below stay as they are. When only the env values
+changed, deploy writes the Key Vault secret and the tags and nothing else,
+because the job reads its secret at the start of each run.
+
 The shared identity pulls the image and reads the app's Key Vault
 secret. Each job's own system-assigned identity holds the grants that
 name one app: its secret, and its folder of the data store.
@@ -63,15 +71,16 @@ from pdt.deploy_azure import (
     ensure_secret, ensure_store, ensure_workspace, group_can_be_deleted, held_token_store, list_remaining,
     managed_by_pdt, managed_secret, note_if_unreadable, other_pdt_apps, owned_by, preflight,
     portal_url, purge_secret, purge_vault, report_shared_kept, require_managed, resource_id, retail_price,
-    revoke_role, run_basis, run_quiet, secret_actions, secret_name,
-    secret_reads, secret_scope, secret_state, secret_versions, store_condition, store_description,
-    store_exists, store_plan, store_reads, store_settings, store_url, store_usage, workspace_keys,
-    workspace_resource,
+    read_json, read_roles, revoke_role, run_basis, run_quiet, secret_actions, secret_name,
+    secret_reads, secret_scope, secret_state, secret_versions, set_key_vault_secret,
+    store_condition, store_description, store_exists, store_plan, store_reads, store_settings,
+    store_url, store_usage, workspace_keys, workspace_resource,
 )
 from pdt.deploy_common import (
-    BUILD_TAG, CostEstimate, build_in_cloud, convert_from_usd, ensure_image, fail, gather_secrets,
-    image_action, run_build, run_secrets, ssh_build_args, store_cost_label, store_kept_line,
-    warn_if_locked)
+    BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, convert_from_usd,
+    ensure_image, fail, gather_secrets, image_action, only_secrets_changed, run_build,
+    run_secrets, secret_contents, skip_unchanged, ssh_build_args, store_cost_label,
+    store_kept_line, target_labels, warn_if_locked)
 
 PROVIDERS = ("Microsoft.App", "Microsoft.ContainerRegistry",
              "Microsoft.OperationalInsights")
@@ -104,6 +113,40 @@ def build_image(stage: Path, settings: dict, image_name: str, cloud: bool) -> No
     run_build(["docker", "push", image])
 
 
+# What a manifest read accepts: an index, as a Docker build pushes, or one image's manifest.
+MANIFEST_TYPES = ", ".join((
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json"))
+
+
+def registry_reader(settings: dict, repository: str) -> Callable[[str], dict | None]:
+    """A read of a path of the ACR's own API for `repository`, which answers None when the ACR
+    does not hold it.
+
+    The token for the ACR comes from the ARM token in two requests (the exchange and the
+    token endpoints of "Azure Container Registry authentication with tokens"). `az acr
+    manifest show` makes the same requests after it lists every resource of the subscription
+    to find the registry, which took 1 to 5 seconds a call.
+    """
+    server = f"{settings['registry']}.azurecr.io"
+    command = ("acr", "manifest", "show", "--registry", settings["registry"])
+
+    def token(endpoint: str, **fields: str) -> str:
+        form = urllib.parse.urlencode({"service": server, **fields}).encode()
+        answer = read_json(urllib.request.Request(f"https://{server}/oauth2/{endpoint}", form),
+                           command) or {}
+        return answer.get("refresh_token") or answer.get("access_token") or ""
+
+    refresh = token("exchange", grant_type="access_token", tenant=settings["tenant"],
+                    access_token=settings["token"])
+    access = token("token", grant_type="refresh_token", refresh_token=refresh,
+                   scope=f"repository:{repository}:pull,metadata_read")
+    return lambda path: read_json(urllib.request.Request(f"https://{server}{path}", headers={
+        "Authorization": f"Bearer {access}", "Accept": MANIFEST_TYPES}), command)
+
+
 def pushed_image(settings: dict, image_name: str) -> str:
     """The image the job runs, by the digest of its linux/amd64 manifest.
 
@@ -112,13 +155,15 @@ def pushed_image(settings: dict, image_name: str) -> str:
     digest changes only with the image. A build that pushes no index has its tag's digest.
     """
     registry = settings["registry"]
-    manifest = json.loads(run_quiet("acr", "manifest", "show", "--registry", registry,
-                                    "--name", f"{image_name}:latest", "--output", "json"))
+    read = registry_reader(settings, image_name)
+    manifest = read(f"/v2/{image_name}/manifests/latest") or {}
     digests = [entry["digest"] for entry in manifest.get("manifests") or []
                if (entry.get("platform") or {}).get("architecture") == "amd64"]
-    digest = digests[0] if digests else az_tsv(
-        "acr", "repository", "show", "--name", registry, "--image", f"{image_name}:latest",
-        "--query", "digest")
+    digest = digests[0] if digests else (
+        (read(f"/acr/v1/{image_name}/_tags/latest") or {}).get("tag") or {}).get("digest")
+    if not digest:
+        fail(f"ACR {console.value(registry)} holds no image {console.value(image_name)}:latest "
+             "after the build")
     return f"{registry}.azurecr.io/{image_name}@{digest}"
 
 
@@ -318,7 +363,7 @@ def job_body(registry: str, job: str, image: str, cron: str, identity_id: str,
     return {
         "identity": {"type": "SystemAssigned,UserAssigned",
                      "userAssignedIdentities": {identity_id: {}}},
-        "tags": {"managed-by": "pdt", "pdt-app": app_name, BUILD_TAG: fingerprint},
+        "tags": job_tags(app_name, fingerprint),
         "properties": {
             "configuration": {
                 "triggerType": "Schedule", "replicaTimeout": 1800, "replicaRetryLimit": 0,
@@ -355,7 +400,7 @@ def normalized_job(resource: dict) -> dict:
     return {
         "identity": sorted(part.strip() for part in (identity.get("type") or "").split(",")),
         "user_identities": sorted(key.lower() for key in identity.get("userAssignedIdentities") or {}),
-        "tags": resource.get("tags") or {},
+        "tags": without_target(resource.get("tags") or {}),
         "trigger": configuration.get("triggerType"),
         "replica_timeout": configuration.get("replicaTimeout"),
         "retry_limit": configuration.get("replicaRetryLimit"),
@@ -959,8 +1004,7 @@ def legacy_job_name(app_name: str) -> str:
 def find_job(settings: dict[str, str], app_name: str) -> tuple[str, dict | None]:
     """The app's job under its current name, else under the name pdt used before `job_name`."""
     job = job_name(settings, app_name)
-    current = arm_get(settings["token"], job_url(settings, job),
-                      ("containerapp", "job", "show", "--name", job))
+    current = job_resource_or_none(settings, job)
     if current is None:
         legacy = legacy_job_name(app_name)
         old = arm_get(settings["token"], job_url(settings, legacy),
@@ -970,6 +1014,30 @@ def find_job(settings: dict[str, str], app_name: str) -> tuple[str, dict | None]
     return job, current
 
 
+def without_target(tags: dict[str, str]) -> dict[str, str]:
+    return {key: tag for key, tag in tags.items() if key not in (DEPLOY_TAG, SECRET_TAG)}
+
+
+def place_values(settings: dict) -> dict[str, str]:
+    """Each value of `settings` that changes what a deploy writes, for `target_labels`."""
+    return {"environment": repr(settings["environment"]),
+            **{key: settings[key] for key in (
+                "subscription", "region", "resource_group", "identity", "workspace", "registry",
+                "vault", "deployer_object_id")}}
+
+
+def write_tags(settings: dict, job: str, tags: dict[str, str]) -> bool:
+    """Replace the job's tags with `tags`. A PATCH of the tags alone starts no update of the
+    job. The tags API is not used: right after a job update it wrote back the tags the job
+    had before the update. False when the write failed."""
+    return az_json("rest", "--method", "patch", "--url", job_url(settings, job),
+                   "--body", json.dumps({"tags": tags})) is not None
+
+
+def job_tags(app_name: str, fingerprint: str) -> dict[str, str]:
+    return {"managed-by": "pdt", "pdt-app": app_name, BUILD_TAG: fingerprint}
+
+
 @dataclasses.dataclass(frozen=True)
 class JobReads:
     current: dict | None
@@ -977,9 +1045,14 @@ class JobReads:
     executions: list
 
 
-def job_reads(settings: dict, job: str, legacy: str) -> JobReads:
+def job_resource_or_none(settings: dict, job: str) -> dict | None:
+    return arm_get(settings["token"], job_url(settings, job),
+                   ("containerapp", "job", "show", "--name", job))
+
+
+def job_reads(settings: dict, job: str, legacy: str, current: dict | None) -> JobReads:
+    """The reads that follow `current`, the job as `job_resource_or_none` read it."""
     token = settings["token"]
-    current = arm_get(token, job_url(settings, job), ("containerapp", "job", "show", "--name", job))
     if current is None:
         old = arm_get(token, job_url(settings, legacy), (
             "containerapp", "job", "show", "--name", legacy)) if legacy != job else None
@@ -997,8 +1070,9 @@ def store_state(token: str, store: dict, deployer) -> tuple[tuple, tuple[int, in
 READ_THREADS = 12
 
 
-def read_state(settings: dict, job: str, legacy: str, sid: str, wanted_secret: bool,
-               locks: list[Lock], store: dict | None, deployer, currency: str) -> dict:
+def read_state(settings: dict, job: str, legacy: str, current: dict | None, sid: str,
+               wanted_secret: bool, locks: list[Lock], store: dict | None, deployer,
+               currency: str) -> dict:
     token = settings["token"]
     rg = settings["resource_group"]
     environment = settings["environment"]
@@ -1021,13 +1095,36 @@ def read_state(settings: dict, job: str, legacy: str, sid: str, wanted_secret: b
             reads["shared_group"] = pool.submit(arm_get, token, arm_url(shared_group_id(settings)), (
                 "group", "show", "--name", environment.resource_group))
             reads["workspace"] = pool.submit(workspace_resource, settings)
-        reads["job"] = pool.submit(job_reads, settings, job, legacy)
+        reads["job"] = pool.submit(job_reads, settings, job, legacy, current)
         reads["missing_locks"] = pool.submit(
             lambda: [lock for lock in locks if not lock.exists(token)])
         reads["secret"] = pool.submit(secret_reads, settings, vault_token, sid, wanted_secret)
         if store:
             reads["store"] = pool.submit(store_state, token, store, deployer)
     return {**{key: read.result() for key, read in reads.items()}, "price_read": price_read}
+
+
+def read_held_roles(settings: dict, sid: str, values: dict, store: dict | None,
+                    store_present: bool, vault_exists: bool, identity: dict | None,
+                    job: dict | None) -> None:
+    """Read at the same time each role assignment that the deploy checks and whose scope and
+    principal exist before it writes (`read_roles`), so each check reads nothing."""
+    vault_id = resource_id(settings, "Microsoft.KeyVault", "vaults", settings["vault"])
+    deployer = settings["deployer_object_id"]
+    runner = ((identity or {}).get("properties") or {}).get("principalId")
+    principal = ((job or {}).get("identity") or {}).get("principalId")
+    held = [(vault_id, deployer, SECRET_ROLE)] if vault_exists else []
+    if runner:
+        held += [(resource_id(settings, "Microsoft.ContainerRegistry", "registries",
+                              settings["registry"]), runner, "AcrPull"),
+                 (vault_id, runner, "Key Vault Secrets User")]
+    if store and store_present:
+        held.append((store["container_id"], deployer, STORE_ROLE))
+    if principal and values:
+        held.append((secret_scope(settings, sid), principal, SECRET_ROLE))
+    if principal and store and store_present:
+        held.append((store["container_id"], principal, STORE_ROLE))
+    read_roles(settings["token"], held)
 
 
 def retire_job(settings: dict[str, str], job: str, current: dict, store: dict | None,
@@ -1066,14 +1163,47 @@ def secrets(app: dict, action: str, assume_yes: bool, name: str | None = None) -
     return run_secrets(action, app, current, write, assume_yes, name)
 
 
+def deploy_secret(settings: dict, name: str, job: str, values: dict[str, str],
+                  tags: dict[str, str], assume_yes: bool, plan_only: bool) -> int:
+    """The deploy of a job whose env values are its one change: a new version of its Key Vault
+    secret, which the job reads at the start of each run. `tags` are the job's tags with the
+    new DEPLOY_TAG and SECRET_TAG."""
+    sid = secret_name(name)
+    actions = [console.Markup(f"update Key Vault secret {console.value(sid)} "
+                              f"({secret_contents(values)})")]
+    if plan_only:
+        return show_plan(actions)
+    if not confirm(actions, assume_yes):
+        console.warn("Aborted; nothing was changed.")
+        return DECLINED
+    console.step(f"writing Key Vault secret {console.value(sid)}")
+    set_key_vault_secret(settings["vault"], sid, json.dumps(values, sort_keys=True), name)
+    disable_old_secret_versions(settings, sid)
+    if not write_tags(settings, job, tags):
+        console.warn(f"Writing tag {console.value(DEPLOY_TAG)} on Container Apps Job "
+                     f"{console.value(job)} failed, so the next deploy deploys every resource "
+                     "again.")
+    console.done(f"Deployed {console.value(name)}.")
+    return 0
+
+
 def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
-    cloud = build_in_cloud(app, "ACR Tasks", "linux/amd64")
     console.status("Checking your Azure sign-in...")
     settings = preflight(app, azure_settings(app))
     name = app["name"]
     job = job_name(settings, name)
-    cron = config.cron_expression(app["schedule"])
     values = gather_secrets(app)
+    target = target_labels(app, "linux/amd64", values, place_values(settings))
+    with console.waiting(f"reading: Container Apps Job {console.value(job)}"):
+        current_job = job_resource_or_none(settings, job)
+    held_tags = (current_job or {}).get("tags") or {}
+    if skip_unchanged(app, held_tags, target, plan_only):
+        return 0
+    if only_secrets_changed(held_tags, target):
+        return deploy_secret(settings, name, job, values, without_target(held_tags) | target,
+                             assume_yes, plan_only)
+    cloud = build_in_cloud(app, "ACR Tasks", "linux/amd64")
+    cron = config.cron_expression(app["schedule"])
     payload = json.dumps(values, sort_keys=True)
     sid = secret_name(name)
     rg = settings["resource_group"]
@@ -1084,7 +1214,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     locks = shared_locks(settings, lock_owner(name))
     legacy = legacy_job_name(name)
     store = store_settings(settings) if app["storage"] else None
-    state = read_state(settings, job, legacy, sid, bool(values), locks, store,
+    state = read_state(settings, job, legacy, current_job, sid, bool(values), locks, store,
                        held_token_store(settings, name, access_token(STORAGE_RESOURCE))
                        if store else None, regions.local_currency())
     check_shared_names(settings, state["resources"])
@@ -1179,6 +1309,12 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         console.warn("Aborted; nothing was changed.")
         return DECLINED
 
+    if without_target(held_tags) != held_tags and not write_tags(settings, job,
+                                                                 without_target(held_tags)):
+        fail(f"removing tag {console.value(DEPLOY_TAG)} from Container Apps Job "
+             f"{console.value(job)} failed; nothing was changed. Run the deploy again.")
+    read_held_roles(settings, sid, values, store, store_present, vault_exists, identity,
+                    current_job)
     found = {"Microsoft.App": environment_exists or current_job is not None,
              "Microsoft.ContainerRegistry": registry_exists,
              "Microsoft.OperationalInsights": logs_exist,
@@ -1224,8 +1360,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     pinned = containers[0].get("image") or ""
 
     def current() -> bool:
-        return az_json("acr", "manifest", "show", "--registry", settings["registry"],
-                       "--name", pinned.rpartition("/")[2]) is not None
+        repository, _, digest = pinned.rpartition("/")[2].partition("@")
+        return registry_reader(settings, repository)(
+            f"/v2/{repository}/manifests/{digest}") is not None
 
     def build(stage: Path) -> None:
         nonlocal pinned
@@ -1255,6 +1392,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if store:
         assign_role(store["container_id"], principal, STORE_ROLE,
                     condition=store_condition(name, config.storage_read(app)))
+    if not write_tags(settings, job, job_tags(name, fingerprint) | target):
+        console.warn(f"Writing tag {console.value(DEPLOY_TAG)} on Container Apps Job "
+                     f"{console.value(job)} failed, so the next deploy deploys every resource "
+                     "again.")
     console.done(f"Deployed {console.value(name)}.")
     return 0
 
