@@ -326,8 +326,9 @@ API_OPENER = urllib.request.build_opener(GoogleRedirects)
 
 def api_json(url: str, data: bytes | None = None, method: str | None = None):
     """The answer of the Google API at `url`, read with the token pdt holds, or None when the API
-    answers 404. `method` is the HTTP method when it is not GET, or POST with `data`. Raises ApiReadError on any other failure. It sends one request and prints
-    nothing, so a read in a worker thread is silent; the gcloud fallback waits out a busy API and
+    answers 404. `method` is the HTTP method when it is not GET, or POST with `data`. Raises
+    ApiReadError on any other failure. It sends one request and prints nothing, so a read in a
+    worker thread is silent; the gcloud fallback waits out a busy API and
     names the problem. Inside a submitted read it keeps each answer, so a run again of that read
     sends no request twice."""
     if not google_host(url):
@@ -398,7 +399,6 @@ def service_account_or_none(project: str, email: str) -> dict | None:
 
 
 def run_url(kind: str, name: str, region: str, project: str) -> str:
-    """The Cloud Run REST address of a job or service (`kind` jobs or services)."""
     group = "serving.knative.dev" if kind == "services" else "run.googleapis.com"
     return (f"https://{region}-run.googleapis.com/apis/{group}/v1/namespaces/{project}"
             f"/{kind}/{name}")
@@ -426,7 +426,6 @@ def deployed_label(kind: str, name: str, region: str, project: str) -> str | Non
 
 
 def record_deploy(kind: str, name: str, region: str, project: str, target: str) -> None:
-    """The last write of a deploy: DEPLOY_TAG `target` on the Cloud Run job or service."""
     resource = run_or_none(kind, name, region, project)
     if resource is None or not write_deploy_label(kind, name, resource, region, project, target):
         console.warn(f"Writing label {console.value(DEPLOY_TAG)} on Cloud Run "

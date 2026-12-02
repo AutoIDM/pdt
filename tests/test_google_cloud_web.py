@@ -144,8 +144,6 @@ def env_of(value: str) -> dict[str, str]:
 
 
 def label_api(monkeypatch, fake, labels):
-    """The Cloud Run REST API for the service, which holds `labels`. Each PUT is kept with the
-    gcloud commands that ran before it."""
     puts = []
 
     def api(url, data=None, method=None):

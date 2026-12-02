@@ -158,11 +158,7 @@ BUILD_TAG = "pdt-build"
 REBUILD_ENV = "PDT_REBUILD"
 DEPLOY_TAG = "pdt-deploy"
 FORCE_ENV = "PDT_FORCE"
-# Keys of an app's config that only a deploy reads (the schedule and its state). The image holds
-# config files without them, so a change of one builds no new image.
 DEPLOY_ONLY_KEYS = ("schedule", "timezone", "pause", "enabled", "job")
-# Iterations of the PBKDF2 over the secret payload in target_state_hash. A label is readable by
-# anyone who may read the resource, so a guess of a secret value must cost time.
 SECRET_HASH_ITERATIONS = 200_000
 STORE_PREFIX = "pdt-data"
 STORE_TAGS = {"managed-by": "pdt", "pdt-lifecycle": "retain"}

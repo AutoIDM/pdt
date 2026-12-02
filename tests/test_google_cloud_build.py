@@ -324,8 +324,6 @@ def test_a_changed_app_or_a_gone_image_builds(project, monkeypatch):
 
 
 def label_api(monkeypatch, fake, labels):
-    """The Cloud Run REST API for the job, which holds `labels`. Each PUT is kept with the gcloud
-    commands that ran before it."""
     puts = []
 
     def api(url, data=None, method=None):

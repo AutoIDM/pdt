@@ -251,7 +251,7 @@ def test_the_target_state_hash_changes_with_each_input(project, monkeypatch, cha
     assert target_of(app, secrets, settings, image_platform) != first
 
 
-def test_the_target_state_hash_holds_no_secret_and_no_folder_path(project, tmp_path):
+def test_the_target_state_hash_fits_a_label_and_ignores_the_folder_path(project, tmp_path):
     app = app_in(project)
     first = target_of(app)
     assert len(first) == 32 and set(first) <= set("0123456789abcdef")
