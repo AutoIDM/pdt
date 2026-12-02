@@ -40,4 +40,5 @@ Exit codes: `0` success, `1` operational/validation/health error, `2` CLI usage 
   - `app_profile: web` serves HTTP on `0.0.0.0` at `PDT_PORT`, must NOT set `schedule:`, requires `web.auth` (`provider: google` with `allowed_domains` and/or `allowed_groups`), and deploys only to `google-cloud`.
 - **Never edit `.pdt/state`:** pdt manages `.pdt/state` to know where each app is deployed. To move an app to another provider or region, destroy it first (`pdt destroy APP`) or run `pdt init` in the project root.
 - **Keep `pdt.yml` clean:** App-level settings go in `<app>/pdt.yml` (the deprecated `config.yml` name should be renamed to `pdt.yml`). Never set `name:` inside an example or unless it matches the app folder name.
+- **Build a Meltano app the standard way:** Follow [Meltano apps](platforms.md#meltano-apps) for the connectors, `run.py`, the `Dockerfile`, bookmarks, and `PDT_STEPS`.
 - **No pdt server:** Standalone pdt needs no external server—everything runs locally or inside the user's own cloud account.

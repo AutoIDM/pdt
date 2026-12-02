@@ -84,6 +84,23 @@ A `RUN --mount=type=ssh` step in your own `Dockerfile` can install a private git
 
 The Windows provider never builds an image, so `pdt validate` reports a Dockerfile in an app that uses it.
 
+## Meltano apps
+
+A Meltano app is a Python app whose `run.py` starts [Meltano](https://docs.meltano.com/). Build each one the same way:
+
+- **The app folder is a complete Meltano project.** It holds `run.py`, `pdt.yml`, `meltano.yml`, and the connectors (taps and targets) that have no release on PyPI. `meltano run` works in the folder without pdt.
+- **Each connector has a fixed version.** Use a pinned release from PyPI (`pip_url: target-jsonl==0.1.4`), or keep a copy of the connector in the app folder (`pip_url: -e ./extract/tap-example`). A connector in the app folder needs `namespace`, `executable`, and `capabilities` in `meltano.yml`; without `state` in `capabilities`, Meltano gives it no bookmark. A `pip_url` that names a git repository needs `git` in the image, which the generated Dockerfile does not install.
+- **`run.py` only starts Meltano.** Its script header pins `pdt-cli` and `meltano`. It checks the env vars, starts `meltano run <jobs>` in the app folder, and gives Meltano's exit code back. With `--install-only` it runs `meltano install` and stops. Keep each API call in a tap or a target, and each rule in the transform, not in `run.py`.
+- **A cloud app has a `Dockerfile` that installs the plugins when the image builds.** Start from the generated file in [Bringing your own Dockerfile](#bringing-your-own-dockerfile), copy `run.py` from the app folder in place of `.pdt-script`, and add one line after `COPY . /workspace`:
+
+  ```dockerfile
+  RUN uv run --script run.py --install-only
+  ```
+
+  Without this line the app still runs, because `meltano run` installs a plugin that is missing, but a cloud run starts from the image, so it installs every plugin again in each run. Keep the user, the `lifecycle.py` lines, and the `ENTRYPOINT` of the generated file, and compare the file with the generated one after `pdt upgrade`. Put `.meltano` in the app's `.dockerignore`. An app on the Windows provider needs no `Dockerfile`; its first run installs the plugins.
+- **Bookmarks and other files between runs go in `state/`.** Pull `state/` with `pdt.utils.storage` before Meltano starts (see [Keeping files between runs](storage.md)), point `MELTANO_STATE_BACKEND_URI` at a folder in that copy, and push it back after the run. Push after a failed run too, so the bookmarks of the jobs that succeeded stay and the state lock is released.
+- **A run with no `PDT_STEPS` changes nothing outside pdt.** `PDT_STEPS` names the Meltano jobs to run, for example `extract transform load`. With no `PDT_STEPS`, `run.py` runs each job that only reads (`extract`, `transform`) on a copy of `state/`, does not run a job that writes to another system (`load`), and does not push `state/` back. So `pdt run <name>` on your computer is a test run by default. List `PDT_STEPS` under `env: optional:` in the app's `pdt.yml`, leave it out of `.env`, and give the deployed job its value with `pdt secrets <name> set PDT_STEPS`. An app that only reads, and writes only to its own data store, has no job to leave out and needs no `PDT_STEPS`.
+
 ## Windows Task Scheduler
 
 ```yaml
