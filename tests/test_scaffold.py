@@ -382,7 +382,7 @@ class Cloud:
         monkeypatch.setattr(scaffold.deploy, "dispatch", self.dispatch)
 
     def dispatch(self, provider, command, app_name, assume_yes, extra=None, rebuild=False,
-                 platform=None):
+                 platform=None, force=False):
         if app_name in self.failing:
             return 1
         self.destroyed.append((app_name, command, provider, assume_yes))

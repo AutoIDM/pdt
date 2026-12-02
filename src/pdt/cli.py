@@ -313,26 +313,26 @@ def cmd_deploy(args) -> int:
         if args.app is not None:
             console.error("pick an app or --all, not both")
             return 1
-        return deploy_all(args.yes, args.skip_failures, args.run, args.rebuild)
+        return deploy_all(args.yes, args.skip_failures, args.run, args.rebuild, args.force)
     name = choose_app(args.app, "deploy")
     if name is None:
         return 1
     return deploy.deploy(name, assume_yes=args.yes, run=args.run or None, rebuild=args.rebuild,
-                         plan_only=args.plan)
+                         plan_only=args.plan, force=args.force)
 
 
 ALL_WORDS = {"deploy": ("Deploying", "deployed"), "destroy": ("Destroying", "destroyed")}
 
 
 def deploy_all(assume_yes: bool, skip_failures: bool, run: bool = False,
-               rebuild: bool = False) -> int:
+               rebuild: bool = False, force: bool = False) -> int:
     names = config.find_apps()
     if not names:
         say_no_apps()
         return 1
     return each_app("deploy", names,
                     lambda name: deploy.deploy(name, assume_yes=assume_yes, run=False,
-                                               rebuild=rebuild),
+                                               rebuild=rebuild, force=force),
                     assume_yes, skip_failures, run)
 
 
@@ -698,7 +698,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="after the deploy, start a run and follow its log without asking; "
                         "with --all, run each app that deployed")
     p.add_argument("--rebuild", action="store_true",
-                   help="build and push the image even when the app did not change")
+                   help="build and push the image and deploy every resource again, "
+                        "even when the app did not change")
+    p.add_argument("--force", action="store_true",
+                   help="deploy every resource again, even when the app did not change "
+                        "since its last deploy; builds the image only when it changed")
     p.add_argument("--plan", action="store_true",
                    help="show the plan and the monthly cost estimate, then stop; "
                         "deploys nothing and saves no config file")

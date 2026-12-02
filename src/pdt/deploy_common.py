@@ -12,6 +12,10 @@ it and no other, through `pdt.utils.env_secret`.
 
 A build context holds the app directory, pdt.yml, and in .pdt-lifecycle
 this pdt's lifecycle.py with the pdt modules it imports (LIFECYCLE_MODULES).
+The project pdt.yml and the app's own pdt.yml are written again by
+`runtime_config`: the project file keeps only this app's `apps:` entry, and
+neither keeps DEPLOY_ONLY_KEYS, which no code in the image reads, so a change
+to another app or to a schedule builds no new image.
 Every generated image copies that folder to /opt/pdt-lifecycle and starts
 the app through it, so the job prints the lifecycle events of the pdt that
 deployed it, as the Windows task does. The folder is not on the app's
@@ -49,6 +53,8 @@ builds it from an upload of the staged context. The `docker-build` key
 deploy.
 
 The job records `context_fingerprint` of its image's context under BUILD_TAG (`pdt-build`). `ensure_image` skips the build when the fingerprint is the same and the registry still holds the job's image, unless `pdt deploy --rebuild` sets REBUILD_ENV.
+
+A provider that skips an unchanged app records `target_labels` (DEPLOY_TAG `pdt-deploy` and, for an app with env values, SECRET_TAG `pdt-secret`) as the last write of a deploy, and removes them at the first write, so a deploy that fails partway leaves no label. The next deploy compares the labels with new hashes before it reads anything else, and `skip_unchanged` stops it on a match. When `only_secrets_changed`, a provider whose app reads its secret at the start of each run writes the secret and the labels and nothing else. pdt trusts the labels and reads no grant to check them; `pdt deploy --force` (FORCE_ENV) and `--rebuild` deploy every resource again.
 
 A local build forwards the deploying machine's SSH agent when one is
 running, so a RUN step marked `--mount=type=ssh` can install a private
@@ -150,6 +156,11 @@ BUILD_EXCLUDES = (
 )
 BUILD_TAG = "pdt-build"
 REBUILD_ENV = "PDT_REBUILD"
+DEPLOY_TAG = "pdt-deploy"
+SECRET_TAG = "pdt-secret"
+FORCE_ENV = "PDT_FORCE"
+DEPLOY_ONLY_KEYS = ("schedule", "timezone", "pause", "enabled", "job")
+SECRET_HASH_ITERATIONS = 200_000
 STORE_PREFIX = "pdt-data"
 STORE_TAGS = {"managed-by": "pdt", "pdt-lifecycle": "retain"}
 
@@ -250,13 +261,13 @@ def image_action(app: dict, what: console.Markup, cloud_builder: str = "") -> co
 
 
 def context_fingerprint(stage: Path, image_platform: str) -> str:
-    """32 hex characters of a sha256 over pdt's version, the platform, and the staged context.
+    """32 hex characters of a sha256 over the platform and the staged context.
 
     Every file adds its path, size, and bytes, and every link its path and target, in sorted
-    path order. Modes and mtimes do not count.
+    path order. Modes and mtimes do not count. pdt's version is not an input: each part of pdt
+    the image holds is in the context (the Dockerfile with BASE_IMAGE and, for a PowerShell app,
+    the pdt-cli version; .pdt-lifecycle; the pdt-cli pin in run.py).
     """
-    from pdt import __version__
-
     digest = hashlib.sha256()
 
     def add(*fields: str | bytes) -> None:
@@ -264,7 +275,7 @@ def context_fingerprint(stage: Path, image_platform: str) -> str:
             data = field.encode() if isinstance(field, str) else field
             digest.update(f"{len(data)}:".encode() + data)
 
-    add(__version__, image_platform)
+    add(image_platform)
     entries = []
     for folder, dirs, files in os.walk(stage, followlinks=False):
         for name in dirs + files:
@@ -306,6 +317,73 @@ def ensure_image(app: dict, image: str, image_platform: str, cloud_builder: str,
     finally:
         shutil.rmtree(stage, ignore_errors=True)
     return fingerprint
+
+
+def target_labels(app: dict, image_platform: str, secrets: dict[str, str],
+                  settings: dict[str, str]) -> dict[str, str]:
+    """The labels that say what a deploy of `app` writes to the cloud, each 32 hex characters.
+
+    A provider stores them on the app's main cloud resource as the last step of a deploy that
+    succeeded. When the next deploy computes the same labels, the cloud already holds this
+    target state, and `skip_unchanged` stops that deploy before it reads or writes anything
+    else. DEPLOY_TAG is a sha256 over pdt's version, the image's `context_fingerprint`, the
+    merged app config without its folder path, whether the app has env values, and `settings`:
+    each place value and environment variable the provider reads that changes what it writes
+    (a project, a region, a repository name, a service account). A missing input gives a stale
+    deploy, so a provider passes each value it is not sure of. SECRET_TAG, only for an app with
+    env values, is a PBKDF2 of the secret payload (never the payload): anyone who may read the
+    resource can read a label, so a guess of a value must cost time.
+    """
+    from pdt import __version__
+
+    stage = stage_build_context(app, note=False)
+    try:
+        write_dockerfile(stage, app)
+        image = context_fingerprint(stage, image_platform)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+    state = {"version": __version__, "image": image, "secrets": bool(secrets),
+             "settings": settings,
+             "app": {key: value for key, value in app.items() if key != "dir"}}
+    labels = {DEPLOY_TAG: hashlib.sha256(
+        json.dumps(state, sort_keys=True, default=str).encode()).hexdigest()[:32]}
+    if secrets:
+        payload = json.dumps(secrets, sort_keys=True).encode()
+        labels[SECRET_TAG] = hashlib.pbkdf2_hmac(
+            "sha256", payload, app["name"].encode(), SECRET_HASH_ITERATIONS).hex()[:32]
+    return labels
+
+
+def forced() -> bool:
+    return bool(os.environ.get(FORCE_ENV) or os.environ.get(REBUILD_ENV))
+
+
+def skip_unchanged(app: dict, deployed: dict, target: dict[str, str], plan_only: bool) -> bool:
+    """Whether the deploy stops because the resource's labels `deployed` hold `target`.
+
+    `pdt deploy --force` (FORCE_ENV) and `--rebuild` (REBUILD_ENV) never stop. Prints the
+    result and the command that deploys every resource again.
+    """
+    if forced() or any(deployed.get(tag) != target.get(tag) for tag in (DEPLOY_TAG, SECRET_TAG)):
+        return False
+    name = app["name"]
+    if plan_only:
+        console.done(f"{console.value(name)} is unchanged since its last deploy, so a deploy "
+                     "would change nothing.")
+        console.command(f"pdt deploy {name} --plan --force", "show the plan of a full deploy")
+    else:
+        console.done(f"{console.value(name)} is unchanged since its last deploy; nothing was "
+                     "changed.")
+        console.command(f"pdt deploy {name} --force", "deploy every resource again")
+    return True
+
+
+def only_secrets_changed(deployed: dict, target: dict[str, str]) -> bool:
+    """Whether the env values are the one difference between the resource's labels `deployed`
+    and `target`, with no `--force` and no `--rebuild`."""
+    return (not forced() and deployed.get(DEPLOY_TAG) == target[DEPLOY_TAG]
+            and SECRET_TAG in deployed and SECRET_TAG in target
+            and deployed[SECRET_TAG] != target[SECRET_TAG])
 
 
 def fail(message: str) -> None:
@@ -851,7 +929,18 @@ def env_line(name: str, value: str) -> str:
     return f'{name}="{escaped}"'
 
 
-def stage_build_context(app: dict) -> Path:
+def runtime_config(cfg: dict, app_name: str) -> dict:
+    """A config file's mapping as the image holds it: without DEPLOY_ONLY_KEYS, and with only
+    the `apps:` entry of `app_name`, so a change to another app's entry builds no new image."""
+    kept = {key: value for key, value in cfg.items() if key not in DEPLOY_ONLY_KEYS}
+    if "apps" in kept:
+        entry = config.root_app_entry(cfg, app_name)
+        kept["apps"] = [runtime_config(entry, app_name)] if entry else []
+    return kept
+
+
+def stage_build_context(app: dict, note: bool = True) -> Path:
+    import yaml
     app_dir = Path(app["dir"]).resolve()
     skip = shutil.ignore_patterns(*BUILD_EXCLUDES)
     for folder, dirs, files in os.walk(app_dir):
@@ -867,8 +956,12 @@ def stage_build_context(app: dict) -> Path:
     try:
         shutil.copytree(app_dir, stage / app["name"], ignore=skip, symlinks=True)
         project_file = config.find_project() / config.PROJECT_FILE
-        if project_file.is_file():
-            shutil.copy(project_file, stage / config.PROJECT_FILE)
+        for source, target in [(project_file, stage / config.PROJECT_FILE),
+                               *((app_dir / name, stage / app["name"] / name)
+                                 for name in (config.APP_FILE, config.OLD_APP_FILE))]:
+            if source.is_file() and not target.is_symlink():
+                target.write_text(yaml.safe_dump(
+                    runtime_config(config.load_yaml(source), app["name"]), sort_keys=True))
         for module in LIFECYCLE_MODULES:
             target = stage / ".pdt-lifecycle" / "pdt" / module
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -877,7 +970,7 @@ def stage_build_context(app: dict) -> Path:
         shutil.rmtree(stage, ignore_errors=True)
         raise
     left_out = sorted(skip(app_dir, os.listdir(app_dir)))
-    if left_out:
+    if left_out and note:
         console.note("left out of the image: "
                      f"{', '.join(console.value(name) for name in left_out)}")
     return stage

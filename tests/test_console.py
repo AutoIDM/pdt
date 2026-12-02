@@ -184,7 +184,7 @@ def test_a_line_waits_until_a_provider_script_has_asked_and_ended(monkeypatch, t
         terminal.write("y\n")
         return subprocess.CompletedProcess(args, 0)
 
-    monkeypatch.setattr(deploy, "provider_env", lambda extra, rebuild: {})
+    monkeypatch.setattr(deploy, "provider_env", lambda extra, rebuild, force: {})
     monkeypatch.setattr(deploy, "run_provider", provider)
     assert deploy.dispatch("aws", "deploy", "report", False) == 0
     console.say("Deployed.")

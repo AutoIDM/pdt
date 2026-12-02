@@ -12,7 +12,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 | `pdt list [--names \| --json]` | Show every app with its profile, schedule, platform, enabled, and paused state |
 | `pdt validate [--json]` | Check project/app config files, PowerShell modules, and required env vars |
 | `pdt run APP [--deployed [--follow]]` | Run an app locally, or trigger/open a deployed app |
-| `pdt deploy APP [--plan \| --yes \| --run \| --rebuild]` | Preview or deploy an app (`--all [--skip-failures]` for all enabled apps) |
+| `pdt deploy APP [--plan \| --yes \| --run \| --rebuild \| --force]` | Preview or deploy an app (`--all [--skip-failures]` for all enabled apps) |
 | `pdt destroy APP [--yes]` | Remove all deployed resources for an app (`--all [--skip-failures]` for all deployed apps) |
 | `pdt login APP` | Sign in again to the app's cloud provider |
 | `pdt pause APP` / `pdt unpause APP` | Pause or resume a job's schedule, or stop/start a web app |
@@ -43,12 +43,13 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 
 ## Deploy
 
-- **`pdt deploy APP [--yes] [--plan] [--run] [--rebuild]`** — Validate, print a resource plan and monthly cost estimate, ask to proceed, build the image (or configure Task Scheduler on Windows), sync secrets, and reconcile cloud resources.
+- **`pdt deploy APP [--yes] [--plan] [--run] [--rebuild] [--force]`** — Validate, print a resource plan and monthly cost estimate, ask to proceed, build the image (or configure Task Scheduler on Windows), sync secrets, and reconcile cloud resources.
   - `--yes` (`-y`) skips confirmation prompts and starts no post-deploy run.
   - `--run` starts one run of a deployed job after deploy and follows its log without asking.
-  - `--rebuild` forces an image rebuild and push even when the app did not change.
-  - `--plan` prints the plan and monthly cost estimate and exits `0` without changing any cloud resource, `pdt.yml`, or `.pdt/state`, signing in, or installing tools (except enabling free required Google Cloud APIs needed to price the project; local uv/price/scan caches may be written). Cannot be combined with `--all`, `--yes`, `--run`, or `--rebuild`.
-- **`pdt deploy --all [--yes] [--skip-failures] [--run] [--rebuild]`** — Deploy every enabled app in order. Skips an app if you decline its plan; asks whether to skip and disable a failing app unless `--skip-failures` is set. With `--run`, runs and follows each deployed job one at a time after all deploys complete.
+  - `--rebuild` builds and pushes the image again, and deploys the app even when it is unchanged.
+  - `--force` deploys the app even when it is unchanged. On Google Cloud, deploy skips unchanged apps.
+  - `--plan` prints the plan and monthly cost estimate and exits `0` without changing any cloud resource, `pdt.yml`, or `.pdt/state`, signing in, or installing tools (except enabling free required Google Cloud APIs needed to price the project; local uv/price/scan caches may be written). Cannot be combined with `--all`, `--yes`, `--run`, or `--rebuild`. With `--force`, it shows the full plan of an unchanged app.
+- **`pdt deploy --all [--yes] [--skip-failures] [--run] [--rebuild] [--force]`** — Deploy every enabled app in order. Skips an app if you decline its plan; asks whether to skip and disable a failing app unless `--skip-failures` is set. With `--run`, runs and follows each deployed job one at a time after all deploys complete.
 - **`pdt destroy APP [--yes]`** — Print every cloud or Windows resource pdt will remove for `APP`, ask to confirm, and delete them (cleaning up shared resources once no app uses them). Leaves stored data in place; use `pdt storage APP destroy` to delete stored files.
 - **`pdt destroy --all [--yes] [--skip-failures]`** — Destroy every deployed app in order, confirming per app unless `--yes` is set.
 - **`pdt login APP`** — Sign in again to the app's cloud provider, or switch cloud accounts.

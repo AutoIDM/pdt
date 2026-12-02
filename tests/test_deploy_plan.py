@@ -47,7 +47,7 @@ def test_the_plan_asks_nothing_saves_nothing_and_starts_the_provider_with_plan(
     monkeypatch.setattr(regions, "can_prompt", lambda _interactive: False, raising=False)
     monkeypatch.setattr(regions, "region_suggestion",
                         lambda provider, platform: ("us-east-1", "a test says so"))
-    monkeypatch.setattr(deploy, "dispatch", lambda *args: seen.append(
+    monkeypatch.setattr(deploy, "dispatch", lambda *args, **kwargs: seen.append(
         (args, config.unsaved())) or 0)
     monkeypatch.setattr(deploy.alerts_cli, "offer", lambda *args: pytest.fail("offered alerts"))
     monkeypatch.setattr(deploy, "offer_run", lambda *args: pytest.fail("offered a run"))

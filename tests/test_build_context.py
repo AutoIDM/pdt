@@ -1,14 +1,17 @@
 import os
 import tempfile
+from contextlib import chdir
 from pathlib import Path
 
 import pytest
+import yaml
 
 import pdt
 from conftest import add_app
-from pdt import deploy_common
+from pdt import config, deploy_common
 from pdt.deploy_common import (
-    LIFECYCLE_MODULES, REBUILD_ENV, context_fingerprint, ensure_image, stage_build_context)
+    DEPLOY_TAG, LIFECYCLE_MODULES, REBUILD_ENV, SECRET_TAG, context_fingerprint, ensure_image,
+    stage_build_context)
 
 
 @pytest.fixture(autouse=True)
@@ -93,7 +96,7 @@ def test_the_fingerprint_ignores_mtimes_and_left_out_files(project):
     assert fingerprint_of(app) == first
 
 
-@pytest.mark.parametrize("change", ["content", "new file", "pdt.yml", "platform", "version",
+@pytest.mark.parametrize("change", ["content", "new file", "pdt.yml", "own entry", "platform",
                                     "link"])
 def test_the_fingerprint_changes_with_what_the_image_gets(project, monkeypatch, change):
     app = app_in(project)
@@ -106,15 +109,60 @@ def test_the_fingerprint_changes_with_what_the_image_gets(project, monkeypatch, 
     elif change == "new file":
         (app["dir"] / "helper.py").write_text("")
     elif change == "pdt.yml":
-        (project / "pdt.yml").write_text((project / "pdt.yml").read_text() + "\n# note\n")
+        (project / "pdt.yml").write_text("platform:\n  provider: azure\n  region: eastus\n")
+    elif change == "own entry":
+        (project / "pdt.yml").write_text("platform:\n  provider: azure\napps:\n"
+                                         "  - name: my-report\n    config:\n      days: 7\n")
     elif change == "platform":
         platform = "linux/arm64"
-    elif change == "version":
-        monkeypatch.setattr(pdt, "__version__", "0.0.0-other")
     else:
         (app["dir"] / "entry.py").unlink()
         (app["dir"] / "entry.py").symlink_to("other.py")
     assert fingerprint_of(app, platform) != first
+
+
+ROOT = ("platform:\n  provider: azure\nalerts: false\napps:\n"
+        "  - name: my-report\n    schedule: daily\n    config:\n      days: 7\n"
+        "  - name: other\n    schedule: daily\n")
+
+
+@pytest.mark.parametrize("change", ["comment", "other app", "schedule", "own schedule", "pause",
+                                    "version"])
+def test_the_fingerprint_ignores_what_no_code_in_the_image_reads(project, monkeypatch, change):
+    (project / "pdt.yml").write_text(ROOT)
+    app = app_in(project)
+    (app["dir"] / "pdt.yml").write_text("schedule: daily\nstorage: false\n")
+    first = fingerprint_of(app)
+    if change == "comment":
+        (project / "pdt.yml").write_text("# my jobs\n" + ROOT)
+    elif change == "other app":
+        (project / "pdt.yml").write_text(ROOT + "    pause: true\n  - name: third\n")
+    elif change == "schedule":
+        (project / "pdt.yml").write_text(ROOT.replace("schedule: daily", "schedule: hourly"))
+    elif change == "own schedule":
+        (app["dir"] / "pdt.yml").write_text("schedule: '0 6 * * *'\nstorage: false\n")
+    elif change == "pause":
+        (app["dir"] / "pdt.yml").write_text("schedule: daily\nstorage: false\npause: true\n")
+    else:
+        monkeypatch.setattr(pdt, "__version__", "0.0.0-other")
+    assert fingerprint_of(app) == first
+
+
+def test_the_image_gets_the_config_its_code_reads(project):
+    (project / "pdt.yml").write_text(ROOT)
+    app = app_in(project)
+    (app["dir"] / "pdt.yml").write_text("schedule: daily\nstorage: false\nconfig:\n  a: 1\n")
+    stage = stage_build_context(app)
+    root = yaml.safe_load((stage / "pdt.yml").read_text())
+    assert root == {"platform": {"provider": "azure"}, "alerts": False,
+                    "apps": [{"name": "my-report", "config": {"days": 7}}]}
+    assert yaml.safe_load((stage / "my-report" / "pdt.yml").read_text()) == {
+        "storage": False, "config": {"a": 1}}
+    for key in ("platform", "config", "env", "storage", "storage_read", "alerts", "app_profile",
+                "run_scripts", "continue_on_error", "web", "auth"):
+        with chdir(stage):
+            in_image = config.merged_app("my-report")[key]
+        assert in_image == config.merged_app("my-report")[key], key
 
 
 @pytest.fixture
@@ -176,3 +224,89 @@ def test_a_failed_build_removes_the_stage_and_returns_nothing(ensure):
     with pytest.raises(SystemExit):
         ensure(None, fail=True)
     assert len(ensure.stages) == 1 and not ensure.stages[0].exists()
+
+
+def target_of(app, secrets=None, settings=None, image_platform="linux/amd64"):
+    return deploy_common.target_labels(app, image_platform, secrets or {"TOKEN": "one"},
+                                       settings or {"project": "p", "region": "r"})
+
+
+@pytest.mark.parametrize("change, tag", [
+    ("version", DEPLOY_TAG), ("image", DEPLOY_TAG), ("config", DEPLOY_TAG),
+    ("setting", DEPLOY_TAG), ("platform", DEPLOY_TAG), ("secret", SECRET_TAG)])
+def test_each_input_changes_one_target_label(project, monkeypatch, change, tag):
+    app = {**app_in(project), "schedule": "daily", "config": {"days": 7}}
+    first = target_of(app)
+    secrets, settings, image_platform = None, None, "linux/amd64"
+    if change == "version":
+        monkeypatch.setattr(pdt, "__version__", "0.0.0-other")
+    elif change == "image":
+        (app["dir"] / "helper.py").write_text("")
+    elif change == "config":
+        app["schedule"] = "hourly"
+    elif change == "secret":
+        secrets = {"TOKEN": "two"}
+    elif change == "setting":
+        settings = {"project": "p", "region": "other"}
+    else:
+        image_platform = "linux/arm64"
+    changed = target_of(app, secrets, settings, image_platform)
+    assert [key for key in first if changed[key] != first[key]] == [tag]
+
+
+def test_an_app_with_no_env_values_has_no_secret_label_and_another_deploy_label(project):
+    app = app_in(project)
+    without = deploy_common.target_labels(app, "linux/amd64", {}, {})
+    assert set(without) == {DEPLOY_TAG}
+    assert without[DEPLOY_TAG] != deploy_common.target_labels(
+        app, "linux/amd64", {"TOKEN": "one"}, {})[DEPLOY_TAG]
+
+
+def test_the_target_labels_fit_a_label_and_ignore_the_folder_path(project, tmp_path):
+    app = app_in(project)
+    first = target_of(app)
+    assert all(len(value) == 32 and set(value) <= set("0123456789abcdef")
+               for value in first.values())
+    moved = tmp_path / "elsewhere" / "my-report"
+    moved.parent.mkdir()
+    app["dir"].rename(moved)
+    assert target_of({**app, "dir": moved}) == first
+
+
+@pytest.fixture
+def no_force(monkeypatch):
+    monkeypatch.delenv(deploy_common.FORCE_ENV, raising=False)
+    monkeypatch.delenv(REBUILD_ENV, raising=False)
+
+
+TARGET = {DEPLOY_TAG: "a" * 32, SECRET_TAG: "c" * 32}
+
+
+@pytest.mark.parametrize("plan_only, lines", [
+    (False, ["report is unchanged since its last deploy; nothing was changed.",
+             "pdt deploy report --force  deploy every resource again"]),
+    (True, ["report is unchanged since its last deploy, so a deploy would change nothing.",
+            "pdt deploy report --plan --force  show the plan of a full deploy"]),
+])
+def test_matching_labels_skip_the_deploy(no_force, capsys, plan_only, lines):
+    deployed = {"managed-by": "pdt", **TARGET}
+    assert deploy_common.skip_unchanged({"name": "report"}, deployed, TARGET, plan_only)
+    assert [" ".join(line.split()) for line in capsys.readouterr().out.splitlines()] == [
+        " ".join(line.split()) for line in lines]
+
+
+@pytest.mark.parametrize("deployed, env, secrets_only", [
+    ({}, None, False),
+    ({**TARGET, DEPLOY_TAG: "b" * 32}, None, False),
+    ({**TARGET, SECRET_TAG: "d" * 32}, None, True),
+    ({DEPLOY_TAG: "a" * 32}, None, False),
+    (TARGET, deploy_common.FORCE_ENV, False),
+    (TARGET, REBUILD_ENV, False),
+    ({**TARGET, SECRET_TAG: "d" * 32}, deploy_common.FORCE_ENV, False)])
+def test_a_missing_or_other_label_force_or_rebuild_deploys(no_force, monkeypatch, capsys,
+                                                           deployed, env, secrets_only):
+    if env:
+        monkeypatch.setenv(env, "1")
+    assert not deploy_common.skip_unchanged({"name": "report"}, deployed, TARGET, False)
+    assert capsys.readouterr().out == ""
+    assert deploy_common.only_secrets_changed(deployed, TARGET) is secrets_only

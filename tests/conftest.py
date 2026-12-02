@@ -31,7 +31,7 @@ def price_cache(tmp_path, monkeypatch):
 def google_reads_through_gcloud(monkeypatch):
     # Each Google API read fails and takes its gcloud fallback, which a test fakes, so no test
     # reads the network.
-    def no_api(url, data=None):
+    def no_api(url, data=None, method=None):
         raise deploy_google_cloud.ApiReadError(url)
 
     monkeypatch.setattr(deploy_google_cloud, "api_json", no_api)

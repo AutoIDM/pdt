@@ -33,7 +33,7 @@ from pathlib import Path
 from pdt import (__version__, alerts_cli, config, console, lifecycle, powershell, pwsh, regions,
                  runs_cli)
 from pdt.config import ConfigError
-from pdt.deploy_common import REBUILD_ENV, CostEstimate
+from pdt.deploy_common import FORCE_ENV, REBUILD_ENV, CostEstimate
 from pdt.utils.email_auth import can_prompt
 from pdt.utils.send_email import auth_env_file, email_problems, prepare_email_auth
 
@@ -88,12 +88,15 @@ def provider_command(provider: str, command: str, app_name: str, assume_yes: boo
     return args + (extra or [])
 
 
-def provider_env(extra: list[str] | None = None, rebuild: bool = False) -> dict[str, str]:
+def provider_env(extra: list[str] | None = None, rebuild: bool = False,
+                 force: bool = False) -> dict[str, str]:
     env = dict(os.environ, PDT_PROJECT=str(config.find_project()), PDT_CLI_VERSION=__version__)
     if "--json" in (extra or []):
         env["PDT_JSON_OUTPUT"] = "1"
     if rebuild:
         env[REBUILD_ENV] = "1"
+    if force:
+        env[FORCE_ENV] = "1"
     return env
 
 
@@ -130,9 +133,9 @@ def run_provider(args: list[str], **kwargs) -> subprocess.CompletedProcess:
 
 def dispatch(provider: str, command: str, app_name: str, assume_yes: bool,
              extra: list[str] | None = None, rebuild: bool = False,
-             platform: dict | None = None) -> int:
+             platform: dict | None = None, force: bool = False) -> int:
     args = provider_command(provider, command, app_name, assume_yes, extra)
-    env = provider_env(extra, rebuild)
+    env = provider_env(extra, rebuild, force)
     if platform is not None:
         env[config.DEPLOYED_PLATFORM_ENV] = json.dumps({"app": app_name, "platform": platform})
     return run_provider(args, env=env).returncode
@@ -148,7 +151,7 @@ def dispatch_output(provider: str, command: str, app_name: str,
 
 
 def deploy(app_name: str, assume_yes: bool = False, run: bool | None = None,
-           rebuild: bool = False, plan_only: bool = False) -> int:
+           rebuild: bool = False, plan_only: bool = False, force: bool = False) -> int:
     """Deploy one app; then offer to start a run of it.
 
     `run` None asks a person at a terminal and starts nothing with `--yes` or
@@ -157,15 +160,16 @@ def deploy(app_name: str, assume_yes: bool = False, run: bool | None = None,
     or the run's when pdt followed one.
 
     `plan_only` prints the plan and the cost estimate, asks no question, and saves no
-    config file (`config.plan_only`)."""
+    config file (`config.plan_only`). `force` deploys every resource again, also when the
+    provider finds the app unchanged since its last deploy (`deploy_common.skip_unchanged`)."""
     if not plan_only:
-        return _deploy(app_name, assume_yes, run, rebuild, False)
+        return _deploy(app_name, assume_yes, run, rebuild, False, force)
     with config.plan_only():
-        return _deploy(app_name, True, False, False, True)
+        return _deploy(app_name, True, False, False, True, force)
 
 
 def _deploy(app_name: str, assume_yes: bool, run: bool | None, rebuild: bool,
-            plan_only: bool) -> int:
+            plan_only: bool, force: bool) -> int:
     try:
         app, provider = _load(app_name)
     except ConfigError as e:
@@ -207,7 +211,7 @@ def _deploy(app_name: str, assume_yes: bool, run: bool | None, rebuild: bool,
     if code != 0:
         return code
     if plan_only:
-        code = dispatch(provider, "deploy", app_name, True, ["--plan"])
+        code = dispatch(provider, "deploy", app_name, True, ["--plan"], force=force)
         if code == 0:
             console.say()
             console.done("Plan only; nothing was deployed. To deploy this plan, run:")
@@ -216,7 +220,7 @@ def _deploy(app_name: str, assume_yes: bool, run: bool | None, rebuild: bool,
     if config.uses_email(app):
         prepare_email_auth(auth_env_file(app["dir"]))
     alerts_cli.offer(app_name, assume_yes)
-    code = provider_step("deploy", provider, app_name, assume_yes, rebuild)
+    code = provider_step("deploy", provider, app_name, assume_yes, rebuild, force=force)
     if code != 0:
         return code
     if app["app_profile"] == "web":
@@ -393,7 +397,8 @@ STEP_EVENTS = {
 
 
 def provider_step(command: str, provider: str, app_name: str, assume_yes: bool,
-                  rebuild: bool = False, platform: dict | None = None) -> int:
+                  rebuild: bool = False, platform: dict | None = None,
+                  force: bool = False) -> int:
     """Run `deploy` or `destroy` through the provider script between its STEP_EVENTS, and
     record whether the app is now deployed: a deploy records its place before and after the
     script, deploys to a found key the record keeps, and restores the old record when the
@@ -409,7 +414,7 @@ def provider_step(command: str, provider: str, app_name: str, assume_yes: bool,
     lifecycle.emit(started, **params)
     try:
         code = dispatch(provider, command, app_name, assume_yes, rebuild=rebuild,
-                        platform=platform)
+                        platform=platform, force=force)
     except KeyboardInterrupt:
         if command == "deploy":
             record_place(app_name, written)
