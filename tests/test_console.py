@@ -384,6 +384,12 @@ def test_a_wait_off_a_terminal_prints_one_plain_line_on_stderr_each_time(capsys)
                                    "reading: run list\nreading: run list\n")
 
 
+def test_a_wait_off_a_terminal_of_a_second_or_more_ends_with_its_seconds(capsys):
+    with console.waiting("reading: resources") as wait:
+        wait.start -= 3
+    assert capsys.readouterr().err == "reading: resources\nreading: resources (3s)\n"
+
+
 def test_a_wait_with_json_output_and_no_terminal_prints_nothing(monkeypatch, capsys):
     monkeypatch.setattr(console, "_data", io.StringIO())
     with console.waiting("reading: run list"):
