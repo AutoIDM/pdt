@@ -6,7 +6,8 @@ account, the bucket, and the secret code. This module keeps what only a web
 app needs.
 
 Resources per app, in the configured project and region:
-  Cloud Run service      pdt-<app>      (labels managed-by=pdt, pdt-build=<fingerprint>);
+  Cloud Run service      pdt-<app>      (labels managed-by=pdt, pdt-build=<fingerprint>,
+                                         pdt-deploy=<target state hash>);
                          IAP on, no unauthenticated caller
   Secret Manager secret  pdt-<app>-env  (as for a job, when the app has env values)
   service account        pdt-web-<app>  the service's identity, for this app only: it may
@@ -62,9 +63,9 @@ from typing import Callable, Iterator
 from pdt import console, deploy_google_cloud as gc, regions, runs_cli
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_common import (
-    BUILD_TAG, STORE_TAGS, CostEstimate, build_in_cloud, cached_price, ensure_image, fail,
-    fetch_json, gather_secrets, image_action, secret_contents, store_kept_line,
-    store_plan_lines, warn_if_locked)
+    BUILD_TAG, DEPLOY_TAG, STORE_TAGS, CostEstimate, build_in_cloud, cached_price, ensure_image,
+    fail, fetch_json, gather_secrets, image_action, secret_contents, skip_unchanged,
+    store_kept_line, store_plan_lines, target_state_hash, warn_if_locked)
 from pdt import web_app
 
 IAP_API = "iap.googleapis.com"
@@ -488,11 +489,19 @@ def cost_estimate(app: dict, project: str, region: str, use: Use | None = None,
 
 
 def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
-    cloud = build_in_cloud(app, "Cloud Build", "linux/amd64")
     name = app["name"]
     project, region = gc.project_region(app)
     console.status("Checking your Google Cloud sign-in...")
     project = gc.preflight(app, project, assume_yes)
+    service = service_name(name)
+    values = gather_secrets(app)
+    repo = repo_name()
+    target = target_state_hash(app, "linux/amd64", values,
+                               {"project": project, "region": region, "repo": repo})
+    if skip_unchanged(app, gc.deployed_label("services", service, region, project), target,
+                      plan_only):
+        return 0
+    cloud = build_in_cloud(app, "Cloud Build", "linux/amd64")
     gate = web_app.gate(app, "google-cloud")
     apis = (*APIS, *((IAP_API, RESOURCE_MANAGER_API) if gate else ()), *((gc.CLOUD_BUILD_API,) if cloud else ()))
     gc.ensure_apis(project, assume_yes, apis)
@@ -503,9 +512,6 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         for caution in cautions:
             console.warn(f"web.auth: {console.escape(caution)}")
 
-    service = service_name(name)
-    values = gather_secrets(app)
-    repo = repo_name()
     image = f"{region}-docker.pkg.dev/{project}/{repo}/{name}:latest"
     sa = service_account(project, name)
     bucket = gc.store_bucket(project)
@@ -653,6 +659,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         console.warn("Aborted; nothing was changed.")
         return DECLINED
 
+    if DEPLOY_TAG in gc.run_labels(current) and not gc.write_deploy_label(
+            "services", service, current, region, project, ""):
+        fail(f"removing label {console.value(DEPLOY_TAG)} from Cloud Run service "
+             f"{console.value(service)} failed; nothing was changed. Run the deploy again.")
     if not repo_exists:
         console.step(f"creating Artifact Registry repo {console.value(repo)}")
         gc.run_quiet("artifacts", "repositories", "create", repo,
@@ -747,6 +757,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             gc.run_quiet("iap", "web", "remove-iam-policy-binding", "--resource-type=cloud-run",
                          "--service", service, "--region", region, "--project", project,
                          "--member", member, "--role", IAP_ROLE)
+    gc.record_deploy("services", service, region, project, target)
     console.done(f"Deployed {console.value(name)}: {console.value(url)}")
     if app["pause"]:
         console.note(f"{console.value(name)} is paused; {console.value(f'pdt unpause {name}')} "

@@ -12,7 +12,7 @@ import pytest
 
 from conftest import add_app, started
 from pdt import cli, config, console, deploy, lifecycle, powershell, watch
-from pdt.deploy_common import REBUILD_ENV
+from pdt.deploy_common import FORCE_ENV, REBUILD_ENV
 
 
 def run_cli(monkeypatch, *argv):
@@ -390,7 +390,7 @@ def test_health_with_an_app_and_all_is_refused(project, monkeypatch, capsys):
 def fake_deploys(monkeypatch, codes):
     calls = []
 
-    def fake_deploy(name, assume_yes=False, run=None, rebuild=False):
+    def fake_deploy(name, assume_yes=False, run=None, rebuild=False, force=False):
         assert run is False
         calls.append((name, assume_yes))
         return codes.get(name, 0)
@@ -1068,6 +1068,19 @@ def test_rebuild_reaches_the_provider_script_as_pdt_rebuild(project, monkeypatch
         kwargs["env"]) or SimpleNamespace(returncode=0))
     assert run_cli(monkeypatch, "deploy", "hello-world", "--yes", *argv) == 0
     assert [env.get(REBUILD_ENV) for env in envs] == [rebuild]
+
+
+@pytest.mark.parametrize("argv", [("hello-world", "--yes", "--force"), ("--all", "--yes", "--force"),
+                                  ("hello-world", "--plan", "--force")])
+def test_force_reaches_the_provider_script_as_pdt_force(project, monkeypatch, argv):
+    add_app(project, "hello-world", "schedule: daily\nplatform:\n  region: eastus\n")
+    monkeypatch.delenv(FORCE_ENV, raising=False)
+    envs = []
+    monkeypatch.setattr(deploy, "announce_install", lambda script: None)
+    monkeypatch.setattr(deploy, "run_provider", lambda args, **kwargs: envs.append(
+        kwargs["env"]) or SimpleNamespace(returncode=0))
+    assert run_cli(monkeypatch, "deploy", *argv) == 0
+    assert [env.get(FORCE_ENV) for env in envs] == ["1"]
 
 
 def test_run_deployed_follow_starts_the_job_and_follows_its_log(project, monkeypatch, capsys):

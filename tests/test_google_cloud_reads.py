@@ -333,6 +333,8 @@ def test_the_plan_reads_the_resources_at_the_same_time(project, monkeypatch):
     deadline = time.monotonic() + 10
 
     def read(url, data=None):
+        if threading.current_thread() is threading.main_thread():
+            return None  # the read of the deploy label, which runs alone before the others
         with lock:
             running[0] += 1
             if running[0] == 5:

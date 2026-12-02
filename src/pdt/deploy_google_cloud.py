@@ -17,7 +17,8 @@
 """Deploy an app to Google Cloud as a scheduled Cloud Run job.
 
 Resources per app, created in the configured project/region:
-  Cloud Run job          pdt-<app>      (labeled managed-by=pdt)
+  Cloud Run job          pdt-<app>      (labeled managed-by=pdt, pdt-build=<fingerprint>,
+                                         pdt-deploy=<target state hash>)
   Cloud Scheduler job    pdt-<app>      (triggers the Run job)
   Secret Manager secret  pdt-<app>-env  (all env vars as one json blob)
   Service account        pdt-job-<app>  (the job runs as it; the
@@ -92,10 +93,11 @@ from pdt import lifecycle
 from pdt import regions
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_common import (
-    BUILD_TAG, STORE_TAGS, CostEstimate, build_in_cloud, cached_price, convert_from_usd,
-    ensure_image, fail, fetch_json, gather_secrets, image_action, run_build,
-    run_main, run_secrets, secret_contents, ssh_build_args, store_cost_label, store_kept_line,
-    store_name, store_plan_lines, store_suffix, warn_if_locked)
+    BUILD_TAG, DEPLOY_TAG, STORE_TAGS, CostEstimate, build_in_cloud, cached_price,
+    convert_from_usd, ensure_image, fail, fetch_json, gather_secrets, image_action, run_build,
+    run_main, run_secrets, secret_contents, skip_unchanged, ssh_build_args, store_cost_label,
+    store_kept_line, store_name, store_plan_lines, store_suffix, target_state_hash,
+    warn_if_locked)
 from pdt import runs_cli
 from pdt import storage_cli
 from pdt.utils import email_auth
@@ -322,9 +324,9 @@ class GoogleRedirects(urllib.request.HTTPRedirectHandler):
 API_OPENER = urllib.request.build_opener(GoogleRedirects)
 
 
-def api_json(url: str, data: bytes | None = None):
+def api_json(url: str, data: bytes | None = None, method: str | None = None):
     """The answer of the Google API at `url`, read with the token pdt holds, or None when the API
-    answers 404. Raises ApiReadError on any other failure. It sends one request and prints
+    answers 404. `method` is the HTTP method when it is not GET, or POST with `data`. Raises ApiReadError on any other failure. It sends one request and prints
     nothing, so a read in a worker thread is silent; the gcloud fallback waits out a busy API and
     names the problem. Inside a submitted read it keeps each answer, so a run again of that read
     sends no request twice."""
@@ -336,7 +338,7 @@ def api_json(url: str, data: bytes | None = None):
     if answers is not None and (url, data) in answers:
         answer = answers[(url, data)]
     else:
-        request = urllib.request.Request(url, data=data, headers={
+        request = urllib.request.Request(url, data=data, method=method, headers={
             "Authorization": f"Bearer {access_token()}", "Content-Type": "application/json"})
         try:
             with API_OPENER.open(request, timeout=30) as response:
@@ -395,13 +397,57 @@ def service_account_or_none(project: str, email: str) -> dict | None:
                  if account.get("email") == email), None)
 
 
+def run_url(kind: str, name: str, region: str, project: str) -> str:
+    """The Cloud Run REST address of a job or service (`kind` jobs or services)."""
+    group = "serving.knative.dev" if kind == "services" else "run.googleapis.com"
+    return (f"https://{region}-run.googleapis.com/apis/{group}/v1/namespaces/{project}"
+            f"/{kind}/{name}")
+
+
 def run_or_none(kind: str, name: str, region: str, project: str) -> dict | None:
     """The Cloud Run job or service (`kind` jobs or services) as `gcloud run describe` shows it."""
-    group = "serving.knative.dev" if kind == "services" else "run.googleapis.com"
-    return rest_json(f"https://{region}-run.googleapis.com/apis/{group}/v1/namespaces/{project}"
-                     f"/{kind}/{name}",
+    return rest_json(run_url(kind, name, region, project),
                      lambda: read_json_or_none("run", kind, "describe", name, "--region", region,
                                                "--project", project))
+
+
+def run_labels(resource: dict | None) -> dict:
+    return ((resource or {}).get("metadata") or {}).get("labels") or {}
+
+
+def deployed_label(kind: str, name: str, region: str, project: str) -> str | None:
+    """The DEPLOY_TAG of the Cloud Run job or service, from one REST read, or None when it has
+    none or the read failed. Runs before ensure_apis, so a disabled API is no error here."""
+    with console.waiting(f"reading: Cloud Run {console.escape(kind[:-1])} {console.value(name)}"):
+        try:
+            return run_labels(api_json(run_url(kind, name, region, project))).get(DEPLOY_TAG)
+        except ApiReadError:
+            return None
+
+
+def record_deploy(kind: str, name: str, region: str, project: str, target: str) -> None:
+    """The last write of a deploy: DEPLOY_TAG `target` on the Cloud Run job or service."""
+    resource = run_or_none(kind, name, region, project)
+    if resource is None or not write_deploy_label(kind, name, resource, region, project, target):
+        console.warn(f"Writing label {console.value(DEPLOY_TAG)} on Cloud Run "
+                     f"{console.escape(kind[:-1])} {console.value(name)} failed, so the next "
+                     "deploy deploys every resource again.")
+
+
+def write_deploy_label(kind: str, name: str, resource: dict, region: str, project: str,
+                       value: str) -> bool:
+    """Replace the Cloud Run job or service `resource`, as read, with DEPLOY_TAG `value`, or
+    with no DEPLOY_TAG when `value` is "". The spec stays the same, so Cloud Run makes no new
+    revision. False when the write failed."""
+    labels = {key: label for key, label in run_labels(resource).items() if key != DEPLOY_TAG}
+    if value:
+        labels[DEPLOY_TAG] = value
+    body = {**resource, "metadata": {**(resource.get("metadata") or {}), "labels": labels}}
+    try:
+        api_json(run_url(kind, name, region, project), json.dumps(body).encode(), "PUT")
+    except ApiReadError:
+        return False
+    return True
 
 
 def repository_or_none(project: str, region: str, repo: str) -> dict | None:
@@ -1378,11 +1424,19 @@ def secrets(app: dict, action: str, assume_yes: bool, name: str | None = None) -
 
 
 def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
-    cloud = build_in_cloud(app, "Cloud Build", "linux/amd64")
     name = app["name"]
     project, region = project_region(app)
     console.status("Checking your Google Cloud sign-in...")
     project = preflight(app, project, assume_yes)
+    values = gather_secrets(app)
+    job = f"pdt-{name}"
+    repo = os.environ.get("PDT_ARTIFACT_REGISTRY_REPO", "").strip() or "pdt"
+    override = os.environ.get("PDT_CLOUD_RUN_SERVICE_ACCOUNT", "").strip()
+    target = target_state_hash(app, "linux/amd64", values, {
+        "project": project, "region": region, "repo": repo, "service_account": override})
+    if skip_unchanged(app, deployed_label("jobs", job, region, project), target, plan_only):
+        return 0
+    cloud = build_in_cloud(app, "Cloud Build", "linux/amd64")
     # A plan cannot read the project, or price it, before these APIs are on, so a plan enables
     # them the way --yes does. Enabling an API costs nothing.
     billing_confirmed = ensure_apis(project, assume_yes,
@@ -1390,11 +1444,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
 
     cron = config.cron_expression(app["schedule"])
     timezone = app["timezone"]
-    values = gather_secrets(app)
-    job = f"pdt-{name}"
-    repo = os.environ.get("PDT_ARTIFACT_REGISTRY_REPO", "").strip() or "pdt"
     image = f"{region}-docker.pkg.dev/{project}/{repo}/{name}:latest"
-    override = os.environ.get("PDT_CLOUD_RUN_SERVICE_ACCOUNT", "").strip()
     sa = override or job_service_account(project, name)
     runner = f"{SHARED_RUNNER}@{project}.iam.gserviceaccount.com"
     bucket = store_bucket(project)
@@ -1579,6 +1629,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         console.warn("Aborted; nothing was changed.")
         return DECLINED
 
+    if DEPLOY_TAG in run_labels(run_job) and not write_deploy_label("jobs", job, run_job, region,
+                                                                   project, ""):
+        fail(f"removing label {console.value(DEPLOY_TAG)} from Cloud Run job "
+             f"{console.value(job)} failed; nothing was changed. Run the deploy again.")
     if not repo_exists:
         console.step(f"creating Artifact Registry repo {console.value(repo)}")
         run_quiet("artifacts", "repositories", "create", repo,
@@ -1705,6 +1759,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if delete_runner:
         console.step(f"deleting service account {console.value(runner)}")
         run_quiet("iam", "service-accounts", "delete", runner, "--project", project, "--quiet")
+    record_deploy("jobs", job, region, project, target)
     console.done(f"Deployed {console.value(name)}.")
     return 0
 

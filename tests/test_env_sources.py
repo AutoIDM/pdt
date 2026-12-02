@@ -110,7 +110,7 @@ def test_deploy_all_gives_each_app_its_own_dot_env(project, monkeypatch, first_e
     deployed = {}
 
     def fake_dispatch(provider, command, app_name, assume_yes, extra=None, rebuild=False,
-                      platform=None):
+                      platform=None, force=False):
         deployed[app_name] = os.environ.get("PDT_TOKEN")
         return 0
 

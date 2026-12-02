@@ -8,7 +8,9 @@ import pytest
 
 from conftest import add_app, plain
 from pdt import deploy_google_cloud as google
-from pdt.deploy_common import BUILD_TAG, LIFECYCLE_MODULES, CostEstimate, store_suffix
+from pdt.deploy_common import (
+    BUILD_TAG, DEPLOY_TAG, FORCE_ENV, LIFECYCLE_MODULES, REBUILD_ENV, CostEstimate, store_suffix,
+    target_state_hash)
 
 IMAGE = "us-central1-docker.pkg.dev/my-project/pdt/report:latest"
 BUILDER = "pdt-builder@my-project.iam.gserviceaccount.com"
@@ -319,6 +321,78 @@ def test_a_changed_app_or_a_gone_image_builds(project, monkeypatch):
         fake = FakeGcloud(found={("run", "jobs", "describe"): job})
         assert google.deploy(deploy_app(project, monkeypatch, fake, cloud=True), True) == 0
         assert len(fake.ran("builds", "submit")) == 1
+
+
+def label_api(monkeypatch, fake, labels):
+    """The Cloud Run REST API for the job, which holds `labels`. Each PUT is kept with the gcloud
+    commands that ran before it."""
+    puts = []
+
+    def api(url, data=None, method=None):
+        if url != google.run_url("jobs", "pdt-report", "us-central1", "my-project"):
+            raise google.ApiReadError(url)
+        if method == "PUT":
+            puts.append((json.loads(data)["metadata"]["labels"], [*fake.calls]))
+            return {}
+        return {"metadata": {"name": "pdt-report", "labels": labels}}
+
+    monkeypatch.setattr(google, "api_json", api)
+    monkeypatch.delenv(FORCE_ENV, raising=False)
+    monkeypatch.delenv(REBUILD_ENV, raising=False)
+    return puts
+
+
+def target_of(app):
+    return target_state_hash(app, "linux/amd64", {}, {
+        "project": "my-project", "region": "us-central1", "repo": "pdt", "service_account": ""})
+
+
+@pytest.mark.parametrize("plan_only", [False, True])
+def test_an_app_unchanged_since_its_last_deploy_reads_one_job_and_writes_nothing(
+        project, monkeypatch, capsys, plan_only):
+    fake = FakeGcloud()
+    app = deploy_app(project, monkeypatch, fake, cloud=False)
+    monkeypatch.setattr(google, "build_in_cloud", lambda *args: pytest.fail("checked Docker"))
+    puts = label_api(monkeypatch, fake, {"managed-by": "pdt", DEPLOY_TAG: target_of(app)})
+    assert google.deploy(app, True, plan_only) == 0
+    assert fake.calls == [] and puts == []
+    out = " ".join(capsys.readouterr().out.split())
+    if plan_only:
+        assert "report is unchanged since its last deploy, so a deploy would change nothing." in out
+        assert "pdt deploy report --plan --force" in out
+    else:
+        assert "report is unchanged since its last deploy; nothing was changed." in out
+        assert "pdt deploy report --force" in out
+
+
+@pytest.mark.parametrize("env, label", [(None, "0" * 32), (FORCE_ENV, ""), (REBUILD_ENV, "")])
+def test_a_full_deploy_removes_the_label_first_and_writes_it_last(project, monkeypatch, env,
+                                                                  label):
+    fake = FakeGcloud()
+    app = deploy_app(project, monkeypatch, fake, cloud=False)
+    monkeypatch.setattr(google, "build_image", lambda *args: None)
+    puts = label_api(monkeypatch, fake, {"managed-by": "pdt", DEPLOY_TAG: label or target_of(app)})
+    if env:
+        monkeypatch.setenv(env, "1")
+    assert google.deploy(app, True) == 0
+    [(removed, before), (written, after)] = puts
+    assert DEPLOY_TAG not in removed and written[DEPLOY_TAG] == target_of(app)
+    assert not [call for call in before if call[:3] == ["run", "jobs", "deploy"]]
+    assert after[-1][:3] == ["scheduler", "jobs", "create"]
+    [deploy] = fake.ran("run", "jobs", "deploy")
+    assert DEPLOY_TAG not in deploy[deploy.index("--labels") + 1]
+
+
+def test_a_deploy_that_fails_after_the_job_update_leaves_no_label(project, monkeypatch):
+    fake = FakeGcloud()
+    app = deploy_app(project, monkeypatch, fake, cloud=False)
+    monkeypatch.setattr(google, "build_image", lambda *args: None)
+    monkeypatch.setattr(google, "set_scheduler_paused", lambda *args: google.fail("refused"))
+    puts = label_api(monkeypatch, fake, {"managed-by": "pdt"})
+    with pytest.raises(SystemExit):
+        google.deploy(app, True)
+    assert len(fake.ran("run", "jobs", "deploy")) == 1
+    assert puts == []
 
 
 def destroy_fake(builder=True, bucket=True, other_jobs=()):
