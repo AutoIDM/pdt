@@ -9,8 +9,8 @@ import pytest
 from conftest import add_app, plain
 from pdt import deploy_google_cloud as google
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, FORCE_ENV, LIFECYCLE_MODULES, REBUILD_ENV, CostEstimate, store_suffix,
-    target_state_hash)
+    BUILD_TAG, DEPLOY_TAG, FORCE_ENV, LIFECYCLE_MODULES, REBUILD_ENV, SECRET_TAG, CostEstimate,
+    store_suffix, target_labels)
 
 IMAGE = "us-central1-docker.pkg.dev/my-project/pdt/report:latest"
 BUILDER = "pdt-builder@my-project.iam.gserviceaccount.com"
@@ -340,8 +340,8 @@ def label_api(monkeypatch, fake, labels):
     return puts
 
 
-def target_of(app):
-    return target_state_hash(app, "linux/amd64", {}, {
+def target_of(app, values=None):
+    return target_labels(app, "linux/amd64", values or {}, {
         "project": "my-project", "region": "us-central1", "repo": "pdt", "service_account": ""})
 
 
@@ -351,7 +351,7 @@ def test_an_app_unchanged_since_its_last_deploy_reads_one_job_and_writes_nothing
     fake = FakeGcloud()
     app = deploy_app(project, monkeypatch, fake, cloud=False)
     monkeypatch.setattr(google, "build_in_cloud", lambda *args: pytest.fail("checked Docker"))
-    puts = label_api(monkeypatch, fake, {"managed-by": "pdt", DEPLOY_TAG: target_of(app)})
+    puts = label_api(monkeypatch, fake, {"managed-by": "pdt", **target_of(app)})
     assert google.deploy(app, True, plan_only) == 0
     assert fake.calls == [] and puts == []
     out = " ".join(capsys.readouterr().out.split())
@@ -369,16 +369,51 @@ def test_a_full_deploy_removes_the_label_first_and_writes_it_last(project, monke
     fake = FakeGcloud()
     app = deploy_app(project, monkeypatch, fake, cloud=False)
     monkeypatch.setattr(google, "build_image", lambda *args: None)
-    puts = label_api(monkeypatch, fake, {"managed-by": "pdt", DEPLOY_TAG: label or target_of(app)})
+    puts = label_api(monkeypatch, fake,
+                     {"managed-by": "pdt", DEPLOY_TAG: label or target_of(app)[DEPLOY_TAG]})
     if env:
         monkeypatch.setenv(env, "1")
     assert google.deploy(app, True) == 0
     [(removed, before), (written, after)] = puts
-    assert DEPLOY_TAG not in removed and written[DEPLOY_TAG] == target_of(app)
+    assert DEPLOY_TAG not in removed and written[DEPLOY_TAG] == target_of(app)[DEPLOY_TAG]
     assert not [call for call in before if call[:3] == ["run", "jobs", "deploy"]]
     assert after[-1][:3] == ["scheduler", "jobs", "create"]
     [deploy] = fake.ran("run", "jobs", "deploy")
     assert DEPLOY_TAG not in deploy[deploy.index("--labels") + 1]
+
+
+@pytest.mark.parametrize("plan_only", [False, True])
+def test_a_job_whose_env_values_changed_gets_a_new_secret_version_and_no_other_write(
+        project, monkeypatch, capsys, plan_only):
+    fake = FakeGcloud()
+    app = deploy_app(project, monkeypatch, fake, cloud=False)
+    values = {"TOKEN": "new"}
+    monkeypatch.setattr(google, "gather_secrets", lambda app: values)
+    monkeypatch.setattr(google, "confirm", lambda actions, assume_yes, cost=None: True)
+    monkeypatch.setattr(google, "build_in_cloud", lambda *args: pytest.fail("checked Docker"))
+    deployed = {"managed-by": "pdt", **target_of(app, {"TOKEN": "old"})}
+    puts = label_api(monkeypatch, fake, deployed)
+    assert google.deploy(app, True, plan_only) == 0
+    assert "secret pdt-report-env" in " ".join(capsys.readouterr().out.split())
+    if plan_only:
+        assert fake.calls == [] and puts == []
+        return
+    assert [call[:3] for call in fake.calls] == [["secrets", "versions", "add"],
+                                                 ["secrets", "versions", "list"]]
+    [(written, _before)] = puts
+    assert written == {"managed-by": "pdt", **target_of(app, values)}
+
+
+def test_a_secret_write_that_fails_keeps_the_labels_so_the_next_deploy_writes_it_again(
+        project, monkeypatch):
+    fake = FakeGcloud()
+    app = deploy_app(project, monkeypatch, fake, cloud=False)
+    monkeypatch.setattr(google, "gather_secrets", lambda app: {"TOKEN": "new"})
+    monkeypatch.setattr(google, "run_quiet", lambda *args, **kwargs: google.fail("refused"))
+    puts = label_api(monkeypatch, fake, {"managed-by": "pdt", **target_of(app, {"TOKEN": "old"})})
+    with pytest.raises(SystemExit):
+        google.deploy(app, True)
+    assert puts == []
 
 
 def test_a_deploy_that_fails_after_the_job_update_leaves_no_label(project, monkeypatch):

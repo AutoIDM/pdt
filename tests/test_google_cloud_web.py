@@ -12,7 +12,8 @@ import pytest
 
 from conftest import add_app, built_image
 from pdt import config, deploy_google_cloud as gc, deploy_google_cloud_web as gweb
-from pdt.deploy_common import BUILD_TAG, DEPLOY_TAG, FORCE_ENV, REBUILD_ENV, target_state_hash
+from pdt.deploy_common import (
+    BUILD_TAG, DEPLOY_TAG, FORCE_ENV, REBUILD_ENV, SECRET_TAG, target_labels)
 
 PROJECT = "my-project"
 REGION = "us-central1"
@@ -161,8 +162,8 @@ def label_api(monkeypatch, fake, labels):
 
 
 def target_of(app):
-    return target_state_hash(app, "linux/amd64", {"TOKEN": "secret"},
-                             {"project": PROJECT, "region": REGION, "repo": "pdt"})
+    return target_labels(app, "linux/amd64", {"TOKEN": "secret"},
+                         {"project": PROJECT, "region": REGION, "repo": "pdt"})
 
 
 def test_an_unchanged_web_app_reads_one_service_and_writes_nothing(google, monkeypatch, capsys):
@@ -170,7 +171,7 @@ def test_an_unchanged_web_app_reads_one_service_and_writes_nothing(google, monke
     app = web_app(google)
     monkeypatch.setattr(gweb, "build_in_cloud", lambda *args: pytest.fail("checked Docker"))
     monkeypatch.setattr(gc, "ensure_apis", lambda *args: pytest.fail("read the APIs"))
-    puts = label_api(monkeypatch, fake, {"managed-by": "pdt", DEPLOY_TAG: target_of(app)})
+    puts = label_api(monkeypatch, fake, {"managed-by": "pdt", **target_of(app)})
     assert gweb.deploy(app, True) == 0
     assert fake.calls == [] and puts == []
     out = " ".join(capsys.readouterr().out.split())
@@ -183,8 +184,20 @@ def test_a_web_deploy_writes_the_label_after_the_sign_in_grants(google, monkeypa
     puts = label_api(monkeypatch, fake, {"managed-by": "pdt"})
     assert gweb.deploy(app, True) == 0
     [(written, before)] = puts
-    assert written[DEPLOY_TAG] == target_of(app)
+    assert written == {"managed-by": "pdt", **target_of(app)}
     assert list(before[-1][:3]) == ["iap", "web", "add-iam-policy-binding"]
+
+
+def test_a_web_app_whose_env_values_changed_gets_the_full_deploy(google, monkeypatch):
+    fake = fake_cloud(monkeypatch, FakeCloud())
+    app = web_app(google)
+    puts = label_api(monkeypatch, fake,
+                     {"managed-by": "pdt", **target_of(app), SECRET_TAG: "0" * 32})
+    assert gweb.deploy(app, True) == 0
+    [(removed, _), (written, _)] = puts
+    assert DEPLOY_TAG not in removed and SECRET_TAG not in removed
+    assert written[SECRET_TAG] == target_of(app)[SECRET_TAG]
+    assert [call for call in fake.calls if list(call[:3]) == ["run", "deploy", "pdt-dashboard"]]
 
 
 def test_deploy_builds_the_service_behind_iap_with_a_mounted_read_folder(google, monkeypatch, capsys):

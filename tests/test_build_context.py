@@ -10,7 +10,8 @@ import pdt
 from conftest import add_app
 from pdt import config, deploy_common
 from pdt.deploy_common import (
-    LIFECYCLE_MODULES, REBUILD_ENV, context_fingerprint, ensure_image, stage_build_context)
+    DEPLOY_TAG, LIFECYCLE_MODULES, REBUILD_ENV, SECRET_TAG, context_fingerprint, ensure_image,
+    stage_build_context)
 
 
 @pytest.fixture(autouse=True)
@@ -226,13 +227,14 @@ def test_a_failed_build_removes_the_stage_and_returns_nothing(ensure):
 
 
 def target_of(app, secrets=None, settings=None, image_platform="linux/amd64"):
-    return deploy_common.target_state_hash(app, image_platform, secrets or {"TOKEN": "one"},
-                                           settings or {"project": "p", "region": "r"})
+    return deploy_common.target_labels(app, image_platform, secrets or {"TOKEN": "one"},
+                                       settings or {"project": "p", "region": "r"})
 
 
-@pytest.mark.parametrize("change", ["version", "image", "config", "secret", "setting",
-                                    "platform"])
-def test_the_target_state_hash_changes_with_each_input(project, monkeypatch, change):
+@pytest.mark.parametrize("change, tag", [
+    ("version", DEPLOY_TAG), ("image", DEPLOY_TAG), ("config", DEPLOY_TAG),
+    ("setting", DEPLOY_TAG), ("platform", DEPLOY_TAG), ("secret", SECRET_TAG)])
+def test_each_input_changes_one_target_label(project, monkeypatch, change, tag):
     app = {**app_in(project), "schedule": "daily", "config": {"days": 7}}
     first = target_of(app)
     secrets, settings, image_platform = None, None, "linux/amd64"
@@ -248,13 +250,23 @@ def test_the_target_state_hash_changes_with_each_input(project, monkeypatch, cha
         settings = {"project": "p", "region": "other"}
     else:
         image_platform = "linux/arm64"
-    assert target_of(app, secrets, settings, image_platform) != first
+    changed = target_of(app, secrets, settings, image_platform)
+    assert [key for key in first if changed[key] != first[key]] == [tag]
 
 
-def test_the_target_state_hash_fits_a_label_and_ignores_the_folder_path(project, tmp_path):
+def test_an_app_with_no_env_values_has_no_secret_label_and_another_deploy_label(project):
+    app = app_in(project)
+    without = deploy_common.target_labels(app, "linux/amd64", {}, {})
+    assert set(without) == {DEPLOY_TAG}
+    assert without[DEPLOY_TAG] != deploy_common.target_labels(
+        app, "linux/amd64", {"TOKEN": "one"}, {})[DEPLOY_TAG]
+
+
+def test_the_target_labels_fit_a_label_and_ignore_the_folder_path(project, tmp_path):
     app = app_in(project)
     first = target_of(app)
-    assert len(first) == 32 and set(first) <= set("0123456789abcdef")
+    assert all(len(value) == 32 and set(value) <= set("0123456789abcdef")
+               for value in first.values())
     moved = tmp_path / "elsewhere" / "my-report"
     moved.parent.mkdir()
     app["dir"].rename(moved)
@@ -267,24 +279,34 @@ def no_force(monkeypatch):
     monkeypatch.delenv(REBUILD_ENV, raising=False)
 
 
+TARGET = {DEPLOY_TAG: "a" * 32, SECRET_TAG: "c" * 32}
+
+
 @pytest.mark.parametrize("plan_only, lines", [
     (False, ["report is unchanged since its last deploy; nothing was changed.",
              "pdt deploy report --force  deploy every resource again"]),
     (True, ["report is unchanged since its last deploy, so a deploy would change nothing.",
             "pdt deploy report --plan --force  show the plan of a full deploy"]),
 ])
-def test_a_matching_label_skips_the_deploy(no_force, capsys, plan_only, lines):
-    assert deploy_common.skip_unchanged({"name": "report"}, "a" * 32, "a" * 32, plan_only)
+def test_matching_labels_skip_the_deploy(no_force, capsys, plan_only, lines):
+    deployed = {"managed-by": "pdt", **TARGET}
+    assert deploy_common.skip_unchanged({"name": "report"}, deployed, TARGET, plan_only)
     assert [" ".join(line.split()) for line in capsys.readouterr().out.splitlines()] == [
         " ".join(line.split()) for line in lines]
 
 
-@pytest.mark.parametrize("deployed, env", [(None, None), ("b" * 32, None),
-                                           ("a" * 32, deploy_common.FORCE_ENV),
-                                           ("a" * 32, REBUILD_ENV)])
-def test_no_label_another_label_force_or_rebuild_deploys(no_force, monkeypatch, capsys, deployed,
-                                                         env):
+@pytest.mark.parametrize("deployed, env, secrets_only", [
+    ({}, None, False),
+    ({**TARGET, DEPLOY_TAG: "b" * 32}, None, False),
+    ({**TARGET, SECRET_TAG: "d" * 32}, None, True),
+    ({DEPLOY_TAG: "a" * 32}, None, False),
+    (TARGET, deploy_common.FORCE_ENV, False),
+    (TARGET, REBUILD_ENV, False),
+    ({**TARGET, SECRET_TAG: "d" * 32}, deploy_common.FORCE_ENV, False)])
+def test_a_missing_or_other_label_force_or_rebuild_deploys(no_force, monkeypatch, capsys,
+                                                           deployed, env, secrets_only):
     if env:
         monkeypatch.setenv(env, "1")
-    assert not deploy_common.skip_unchanged({"name": "report"}, deployed, "a" * 32, False)
+    assert not deploy_common.skip_unchanged({"name": "report"}, deployed, TARGET, False)
     assert capsys.readouterr().out == ""
+    assert deploy_common.only_secrets_changed(deployed, TARGET) is secrets_only

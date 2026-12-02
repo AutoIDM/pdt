@@ -54,7 +54,7 @@ deploy.
 
 The job records `context_fingerprint` of its image's context under BUILD_TAG (`pdt-build`). `ensure_image` skips the build when the fingerprint is the same and the registry still holds the job's image, unless `pdt deploy --rebuild` sets REBUILD_ENV.
 
-A provider that skips an unchanged app records `target_state_hash` under DEPLOY_TAG (`pdt-deploy`) as the last write of a deploy, and removes it at the first write, so a deploy that fails partway leaves no label. The next deploy compares the label with a new hash before it reads anything else, and `skip_unchanged` stops it on a match. pdt trusts the label and reads no grant to check it; `pdt deploy --force` (FORCE_ENV) and `--rebuild` deploy every resource again.
+A provider that skips an unchanged app records `target_labels` (DEPLOY_TAG `pdt-deploy` and, for an app with env values, SECRET_TAG `pdt-secret`) as the last write of a deploy, and removes them at the first write, so a deploy that fails partway leaves no label. The next deploy compares the labels with new hashes before it reads anything else, and `skip_unchanged` stops it on a match. When `only_secrets_changed`, a provider whose app reads its secret at the start of each run writes the secret and the labels and nothing else. pdt trusts the labels and reads no grant to check them; `pdt deploy --force` (FORCE_ENV) and `--rebuild` deploy every resource again.
 
 A local build forwards the deploying machine's SSH agent when one is
 running, so a RUN step marked `--mount=type=ssh` can install a private
@@ -157,6 +157,7 @@ BUILD_EXCLUDES = (
 BUILD_TAG = "pdt-build"
 REBUILD_ENV = "PDT_REBUILD"
 DEPLOY_TAG = "pdt-deploy"
+SECRET_TAG = "pdt-secret"
 FORCE_ENV = "PDT_FORCE"
 DEPLOY_ONLY_KEYS = ("schedule", "timezone", "pause", "enabled", "job")
 SECRET_HASH_ITERATIONS = 200_000
@@ -318,18 +319,20 @@ def ensure_image(app: dict, image: str, image_platform: str, cloud_builder: str,
     return fingerprint
 
 
-def target_state_hash(app: dict, image_platform: str, secrets: dict[str, str],
-                      settings: dict[str, str]) -> str:
-    """32 hex characters of a sha256 over everything a deploy of `app` writes to the cloud.
+def target_labels(app: dict, image_platform: str, secrets: dict[str, str],
+                  settings: dict[str, str]) -> dict[str, str]:
+    """The labels that say what a deploy of `app` writes to the cloud, each 32 hex characters.
 
-    A provider stores it under DEPLOY_TAG on the app's main cloud resource as the last step of
-    a deploy that succeeded. When the next deploy computes the same value, the cloud already
-    holds this target state, and `skip_unchanged` stops that deploy before it reads or writes
-    anything else. The inputs are pdt's version, the image's `context_fingerprint`, the merged
-    app config without its folder path, a PBKDF2 of the secret payload (never the payload),
-    and `settings`: each place value and environment variable the provider reads that changes
-    what it writes (a project, a region, a repository name, a service account). A missing
-    input gives a stale deploy, so a provider passes each value it is not sure of.
+    A provider stores them on the app's main cloud resource as the last step of a deploy that
+    succeeded. When the next deploy computes the same labels, the cloud already holds this
+    target state, and `skip_unchanged` stops that deploy before it reads or writes anything
+    else. DEPLOY_TAG is a sha256 over pdt's version, the image's `context_fingerprint`, the
+    merged app config without its folder path, whether the app has env values, and `settings`:
+    each place value and environment variable the provider reads that changes what it writes
+    (a project, a region, a repository name, a service account). A missing input gives a stale
+    deploy, so a provider passes each value it is not sure of. SECRET_TAG, only for an app with
+    env values, is a PBKDF2 of the secret payload (never the payload): anyone who may read the
+    resource can read a label, so a guess of a value must cost time.
     """
     from pdt import __version__
 
@@ -339,21 +342,29 @@ def target_state_hash(app: dict, image_platform: str, secrets: dict[str, str],
         image = context_fingerprint(stage, image_platform)
     finally:
         shutil.rmtree(stage, ignore_errors=True)
-    payload = json.dumps(secrets, sort_keys=True).encode()
-    secret = hashlib.pbkdf2_hmac("sha256", payload, app["name"].encode(),
-                                 SECRET_HASH_ITERATIONS).hex()
-    state = {"version": __version__, "image": image, "secret": secret, "settings": settings,
+    state = {"version": __version__, "image": image, "secrets": bool(secrets),
+             "settings": settings,
              "app": {key: value for key, value in app.items() if key != "dir"}}
-    return hashlib.sha256(json.dumps(state, sort_keys=True, default=str).encode()).hexdigest()[:32]
+    labels = {DEPLOY_TAG: hashlib.sha256(
+        json.dumps(state, sort_keys=True, default=str).encode()).hexdigest()[:32]}
+    if secrets:
+        payload = json.dumps(secrets, sort_keys=True).encode()
+        labels[SECRET_TAG] = hashlib.pbkdf2_hmac(
+            "sha256", payload, app["name"].encode(), SECRET_HASH_ITERATIONS).hex()[:32]
+    return labels
 
 
-def skip_unchanged(app: dict, deployed: str | None, target: str, plan_only: bool) -> bool:
-    """Whether the deploy stops because the resource's DEPLOY_TAG `deployed` is `target`.
+def forced() -> bool:
+    return bool(os.environ.get(FORCE_ENV) or os.environ.get(REBUILD_ENV))
+
+
+def skip_unchanged(app: dict, deployed: dict, target: dict[str, str], plan_only: bool) -> bool:
+    """Whether the deploy stops because the resource's labels `deployed` hold `target`.
 
     `pdt deploy --force` (FORCE_ENV) and `--rebuild` (REBUILD_ENV) never stop. Prints the
     result and the command that deploys every resource again.
     """
-    if deployed != target or os.environ.get(FORCE_ENV) or os.environ.get(REBUILD_ENV):
+    if forced() or any(deployed.get(tag) != target.get(tag) for tag in (DEPLOY_TAG, SECRET_TAG)):
         return False
     name = app["name"]
     if plan_only:
@@ -365,6 +376,14 @@ def skip_unchanged(app: dict, deployed: str | None, target: str, plan_only: bool
                      "changed.")
         console.command(f"pdt deploy {name} --force", "deploy every resource again")
     return True
+
+
+def only_secrets_changed(deployed: dict, target: dict[str, str]) -> bool:
+    """Whether the env values are the one difference between the resource's labels `deployed`
+    and `target`, with no `--force` and no `--rebuild`."""
+    return (not forced() and deployed.get(DEPLOY_TAG) == target[DEPLOY_TAG]
+            and SECRET_TAG in deployed and SECRET_TAG in target
+            and deployed[SECRET_TAG] != target[SECRET_TAG])
 
 
 def fail(message: str) -> None:

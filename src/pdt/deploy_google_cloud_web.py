@@ -7,7 +7,7 @@ app needs.
 
 Resources per app, in the configured project and region:
   Cloud Run service      pdt-<app>      (labels managed-by=pdt, pdt-build=<fingerprint>,
-                                         pdt-deploy=<target state hash>);
+                                         pdt-deploy and pdt-secret=<target hashes>);
                          IAP on, no unauthenticated caller
   Secret Manager secret  pdt-<app>-env  (as for a job, when the app has env values)
   service account        pdt-web-<app>  the service's identity, for this app only: it may
@@ -65,7 +65,7 @@ from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, STORE_TAGS, CostEstimate, build_in_cloud, cached_price, ensure_image,
     fail, fetch_json, gather_secrets, image_action, secret_contents, skip_unchanged,
-    store_kept_line, store_plan_lines, target_state_hash, warn_if_locked)
+    store_kept_line, store_plan_lines, target_labels, warn_if_locked)
 from pdt import web_app
 
 IAP_API = "iap.googleapis.com"
@@ -496,9 +496,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     service = service_name(name)
     values = gather_secrets(app)
     repo = repo_name()
-    target = target_state_hash(app, "linux/amd64", values,
-                               {"project": project, "region": region, "repo": repo})
-    if skip_unchanged(app, gc.deployed_label("services", service, region, project), target,
+    target = target_labels(app, "linux/amd64", values,
+                           {"project": project, "region": region, "repo": repo})
+    if skip_unchanged(app, gc.deployed_labels("services", service, region, project), target,
                       plan_only):
         return 0
     cloud = build_in_cloud(app, "Cloud Build", "linux/amd64")
@@ -659,8 +659,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         console.warn("Aborted; nothing was changed.")
         return DECLINED
 
-    if DEPLOY_TAG in gc.run_labels(current) and not gc.write_deploy_label(
-            "services", service, current, region, project, ""):
+    if DEPLOY_TAG in gc.run_labels(current) and not gc.write_deploy_labels(
+            "services", service, current, region, project, {}):
         fail(f"removing label {console.value(DEPLOY_TAG)} from Cloud Run service "
              f"{console.value(service)} failed; nothing was changed. Run the deploy again.")
     if not repo_exists:
