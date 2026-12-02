@@ -674,10 +674,7 @@ def health(app_names: list[str], as_json: bool) -> int:
     return runs_cli.health(app_runs, as_json, services)
 
 
-# At most this many apps deploy at once in `pdt deploy --all`.
 DEPLOY_PARALLEL = 4
-# While apps deploy in parallel, a line names the apps still deploying this often, so a long
-# image build does not look stopped.
 DEPLOY_STATUS_SECONDS = 60
 
 
@@ -732,8 +729,6 @@ def deploy_each(app_names: list[str], assume_yes: bool, rebuild: bool, force: bo
     with ThreadPoolExecutor(DEPLOY_PARALLEL) as pool:
         try:
             while waiting or running:
-                # A deploy starts only after the caller took the last result, so none starts
-                # after the caller stops.
                 while waiting and len(running) < DEPLOY_PARALLEL:
                     app_name = waiting.pop(0)
                     started[app_name] = monotonic()

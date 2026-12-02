@@ -115,8 +115,6 @@ def test_deploy_all_gives_each_app_its_own_dot_env(project, monkeypatch, first_e
         return 0
 
     def child_process(app_name, args, env):
-        # The `pdt deploy APP` process of a parallel deploy starts with the environment pdt
-        # started with, not with the .env of the app deployed before it.
         assert "PDT_TOKEN" not in env
         os.environ.clear()
         os.environ.update(env)
