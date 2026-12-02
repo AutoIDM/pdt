@@ -387,7 +387,9 @@ def test_health_with_an_app_and_all_is_refused(project, monkeypatch, capsys):
     assert "pick an app or --all, not both" in capsys.readouterr().out
 
 
-def fake_deploys(monkeypatch, codes):
+def fake_deploys(monkeypatch, codes, seconds=0.0):
+    """Fake the deploy in this process and the `pdt deploy APP` process of a parallel deploy;
+    each process prints two lines and takes `seconds`, or no time when it fails."""
     calls = []
 
     def fake_deploy(name, assume_yes=False, run=None, rebuild=False, force=False):
@@ -395,21 +397,88 @@ def fake_deploys(monkeypatch, codes):
         calls.append((name, assume_yes))
         return codes.get(name, 0)
 
+    def fake_process(name, args, env):
+        calls.append((name, "--yes" in args))
+        time.sleep(0 if codes.get(name) else seconds)
+        return codes.get(name, 0), f"{name} first line\n{name} last line\n"
+
     monkeypatch.setattr(deploy, "deploy", fake_deploy)
+    monkeypatch.setattr(deploy, "deploy_process", fake_process)
     return calls
 
 
-def test_deploy_all_deploys_every_enabled_app_in_order(project, monkeypatch, capsys):
+def test_deploy_all_at_a_terminal_deploys_every_enabled_app_in_order(project, monkeypatch,
+                                                                       capsys):
     add_app(project, "hello-world")
     add_app(project, "not-ready", "enabled: false\n")
     add_app(project, "daily-report")
     calls = fake_deploys(monkeypatch, {})
-    assert run_cli(monkeypatch, "deploy", "--all", "--yes") == 0
-    assert calls == [("daily-report", True), ("hello-world", True)]
+    answer(monkeypatch)
+    assert run_cli(monkeypatch, "deploy", "--all") == 0
+    assert calls == [("daily-report", False), ("hello-world", False)]
     out = capsys.readouterr().out
     assert "Deploying daily-report (1 of 2)" in out
     assert "Deploying hello-world (2 of 2)" in out
     assert "not-ready" not in out
+
+
+def test_deploy_all_with_yes_deploys_one_app_alone_then_the_rest_in_parallel(project, monkeypatch,
+                                                                              capsys):
+    four_apps(project)
+    calls = fake_deploys(monkeypatch, {})
+    assert run_cli(monkeypatch, "deploy", "--all", "--yes") == 0
+    assert calls[0] == ("alpha", True)
+    assert sorted(calls[1:]) == [("bravo", True), ("charlie", True), ("delta", True)]
+    lines = capsys.readouterr().out.splitlines()
+    assert "Deploying alpha (1 of 4)" in lines
+    assert "Deploying 3 apps, at most 4 at once; the lines of each app print when its deploy ends." in lines
+    for name in ("bravo", "charlie", "delta"):
+        at = lines.index(f"{name} first line")
+        assert lines[at - 1].startswith(f"Deploying {name} (")
+        assert lines[at + 1] == f"{name} last line"
+
+
+def test_a_parallel_deploy_passes_force_and_rebuild_to_each_app(project, monkeypatch):
+    four_apps(project)
+    flags = []
+    monkeypatch.setattr(deploy, "deploy", lambda name, **kwargs: 0)
+    monkeypatch.setattr(deploy, "deploy_process",
+                        lambda name, args, env: (flags.append(args), (0, ""))[1])
+    assert run_cli(monkeypatch, "deploy", "--all", "--yes", "--force") == 0
+    assert run_cli(monkeypatch, "deploy", "--all", "--yes", "--rebuild") == 0
+    assert flags == [["--yes", "--force"]] * 3 + [["--yes", "--rebuild"]] * 3
+
+
+def test_deploy_all_deploys_the_first_app_with_storage_alone(project, monkeypatch):
+    four_apps(project)
+    for name in ("alpha", "bravo"):
+        (project / name / "pdt.yml").write_text("storage: false\n")
+    calls = fake_deploys(monkeypatch, {})
+    monkeypatch.setattr(cli, "can_prompt", lambda interactive: False)
+    assert run_cli(monkeypatch, "deploy", "--all") == 0
+    assert calls[0] == ("charlie", False)
+    assert sorted(calls[1:]) == [("alpha", False), ("bravo", False), ("delta", False)]
+
+
+def test_a_parallel_deploy_names_the_apps_it_waits_for(project, monkeypatch, capsys):
+    add_app(project, "alpha")
+    add_app(project, "bravo")
+    fake_deploys(monkeypatch, {}, seconds=0.3)
+    monkeypatch.setattr(deploy, "DEPLOY_STATUS_SECONDS", 0.1)
+    assert run_cli(monkeypatch, "deploy", "--all", "--yes") == 0
+    assert "still deploying: bravo (0s)" in capsys.readouterr().out
+
+
+def test_a_parallel_deploy_starts_no_app_after_a_failure(project, monkeypatch, capsys):
+    for name in ("alpha", "bravo", "charlie", "delta", "echo"):
+        add_app(project, name)
+    calls = fake_deploys(monkeypatch, {"bravo": 3}, seconds=0.2)
+    monkeypatch.setattr(deploy, "DEPLOY_PARALLEL", 2)
+    monkeypatch.setattr(cli, "can_prompt", lambda interactive: False)
+    assert run_cli(monkeypatch, "deploy", "--all") == 3
+    assert sorted(calls) == [("alpha", False), ("bravo", False), ("charlie", False)]
+    out = capsys.readouterr().out
+    assert out.index("charlie last line") < out.index(STOP_HINT)
 
 
 def answer(monkeypatch, *answers):
@@ -451,7 +520,7 @@ def test_deploy_all_with_skip_failures_runs_unattended(project, monkeypatch, cap
     calls = fake_deploys(monkeypatch, {"bravo": 3})
     questions = answer(monkeypatch)
     assert run_cli(monkeypatch, "deploy", "--all", "--yes", "--skip-failures") == 1
-    assert [name for name, _ in calls] == ["alpha", "bravo", "charlie", "delta"]
+    assert sorted(name for name, _ in calls) == ["alpha", "bravo", "charlie", "delta"]
     assert questions == []
     assert config.is_enabled("bravo")
     out = capsys.readouterr().out
@@ -472,7 +541,7 @@ def test_deploy_all_with_yes_never_disables_an_app(project, monkeypatch, capsys)
     calls = fake_deploys(monkeypatch, {"bravo": 3})
     questions = answer(monkeypatch, True)
     assert run_cli(monkeypatch, "deploy", "--all", "--yes") == 1
-    assert [name for name, _ in calls] == ["alpha", "bravo", "charlie", "delta"]
+    assert sorted(name for name, _ in calls) == ["alpha", "bravo", "charlie", "delta"]
     assert questions == ["Skip the failing app bravo and deploy the rest?"]
     assert config.is_enabled("bravo")
     assert "Not deployed: bravo" in capsys.readouterr().out
@@ -510,11 +579,11 @@ def test_deploy_all_disables_a_skipped_app(project, monkeypatch, capsys):
 
 def test_deploy_all_with_no_terminal_stops_at_the_failure(project, monkeypatch, capsys):
     four_apps(project)
-    calls = fake_deploys(monkeypatch, {"bravo": 3})
+    calls = fake_deploys(monkeypatch, {"alpha": 3})
     questions = answer(monkeypatch)
     monkeypatch.setattr(cli, "can_prompt", lambda interactive: False)
     assert run_cli(monkeypatch, "deploy", "--all") == 3
-    assert calls == [("alpha", False), ("bravo", False)]
+    assert calls == [("alpha", False)]
     assert questions == []
     assert STOP_HINT in capsys.readouterr().out
 
@@ -1043,7 +1112,7 @@ def test_deploy_all_with_run_deploys_every_app_then_runs_each_one(project, monke
     started = []
     monkeypatch.setattr(deploy, "start_run", lambda name: started.append(name) or (2 if name == "charlie" else 0))
     assert run_cli(monkeypatch, "deploy", "--all", "--yes", "--skip-failures", "--run") == 1
-    assert [name for name, _ in calls] == ["alpha", "bravo", "charlie", "delta"]
+    assert sorted(name for name, _ in calls) == ["alpha", "bravo", "charlie", "delta"]
     assert started == ["alpha", "charlie", "delta"]
     out = capsys.readouterr().out
     assert "Running alpha (1 of 3)" in out

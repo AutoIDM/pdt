@@ -18,7 +18,7 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 import rich_argparse
 
@@ -330,10 +330,15 @@ def deploy_all(assume_yes: bool, skip_failures: bool, run: bool = False,
     if not names:
         say_no_apps()
         return 1
+    parallel = None
+    if len(names) > 1 and (assume_yes or not can_prompt(None)):
+        first = deploy.first_alone(names)
+        names = [first, *[name for name in names if name != first]]
+        parallel = lambda rest, env: deploy.deploy_each(rest, assume_yes, rebuild, force, env)
     return each_app("deploy", names,
                     lambda name: deploy.deploy(name, assume_yes=assume_yes, run=False,
                                                rebuild=rebuild, force=force),
-                    assume_yes, skip_failures, run)
+                    assume_yes, skip_failures, run, parallel)
 
 
 def destroy_all(assume_yes: bool, skip_failures: bool) -> int:
@@ -358,19 +363,33 @@ def destroy_all(assume_yes: bool, skip_failures: bool) -> int:
 
 
 def each_app(command: str, names: list[str], act: Callable[[str], int],
-             assume_yes: bool, skip_failures: bool, run: bool = False) -> int:
+             assume_yes: bool, skip_failures: bool, run: bool = False,
+             parallel: Callable[[list[str], dict], Iterator[tuple[str, int]]] | None = None
+             ) -> int:
+    """Act on each app in turn. With `parallel`, act on the first app alone, then hand the
+    other apps and the original environment to `parallel`, which yields each app's name and
+    exit code when it ends."""
     gerund, past = ALL_WORDS[command]
     ask = not skip_failures and can_prompt(None)
     failed: list[str] = []
     deployed: list[str] = []
     failed_runs: list[str] = []
     original_env = os.environ.copy()
-    try:
-        for index, name in enumerate(names, 1):
+
+    def one_by_one(batch: list[str]) -> Iterator[tuple[str, int]]:
+        for index, name in enumerate(batch, 1):
             os.environ.clear()
             os.environ.update(original_env)
             console.heading(f"{gerund} {console.value(name)} ({index} of {len(names)})")
-            code = act(name)
+            yield name, act(name)
+
+    def first_alone_then_parallel() -> Iterator[tuple[str, int]]:
+        yield from one_by_one(names[:1])
+        yield from parallel(names[1:], original_env)
+
+    results = one_by_one(names) if parallel is None else first_alone_then_parallel()
+    try:
+        for index, (name, code) in enumerate(results, 1):
             if code == 0:
                 deployed.append(name)
                 continue
@@ -381,6 +400,7 @@ def each_app(command: str, names: list[str], act: Callable[[str], int],
             if index < len(names) and not skip_failures and not (
                     ask and console.confirm(
                         f"Skip the failing app {name} and {command} the rest?")):
+                results.close()
                 console.say(f"Fix the problem above and run pdt {command} --all again, "
                             "or add --skip-failures to go on past it.")
                 return code
@@ -390,6 +410,7 @@ def each_app(command: str, names: list[str], act: Callable[[str], int],
                 console.done(f"Disabled {console.value(name)} in "
                              f"{console.value(path.relative_to(config.find_project()))}. "
                              "Set enabled: true there to bring it back.")
+        deployed = [name for name in names if name in deployed]
         for index, name in enumerate(deployed if run else [], 1):
             os.environ.clear()
             os.environ.update(original_env)
@@ -400,7 +421,8 @@ def each_app(command: str, names: list[str], act: Callable[[str], int],
         os.environ.clear()
         os.environ.update(original_env)
     if failed:
-        console.warn(f"Not {past}: {', '.join(console.value(name) for name in failed)}")
+        console.warn(f"Not {past}: "
+                     f"{', '.join(console.value(name) for name in names if name in failed)}")
     if failed_runs:
         console.warn(f"Runs that failed: {', '.join(console.value(name) for name in failed_runs)}")
     return 1 if failed or failed_runs else 0
@@ -691,7 +713,8 @@ def build_parser() -> argparse.ArgumentParser:
     app = p.add_argument("app", nargs="?", help=APP_HELP)
     app.completer = completion.apps
     p.add_argument("-y", "--yes", action="store_true", help="skip the confirmation prompt")
-    p.add_argument("--all", action="store_true", help="deploy every enabled app, in order")
+    p.add_argument("--all", action="store_true",
+                   help="deploy every enabled app; with --yes or no terminal, several at once")
     p.add_argument("--skip-failures", action="store_true",
                    help="with --all, go on past an app that fails to deploy instead of asking")
     p.add_argument("--run", action="store_true",

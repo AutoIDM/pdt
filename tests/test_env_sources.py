@@ -114,7 +114,16 @@ def test_deploy_all_gives_each_app_its_own_dot_env(project, monkeypatch, first_e
         deployed[app_name] = os.environ.get("PDT_TOKEN")
         return 0
 
+    def child_process(app_name, args, env):
+        # The `pdt deploy APP` process of a parallel deploy starts with the environment pdt
+        # started with, not with the .env of the app deployed before it.
+        assert "PDT_TOKEN" not in env
+        os.environ.clear()
+        os.environ.update(env)
+        return deploy.deploy(app_name, assume_yes="--yes" in args), ""
+
     monkeypatch.setattr(deploy, "dispatch", fake_dispatch)
+    monkeypatch.setattr(deploy, "deploy_process", child_process)
     monkeypatch.setattr("sys.argv", ["pdt", "deploy", "--all", "--yes"])
     assert cli.main() == 0
     assert deployed == {"alerts": first_token, "vendor_status_alerts": "from-vendor"}

@@ -200,12 +200,17 @@ TAIL_BUFFER = datetime.timedelta(seconds=10)
 
 # A freshly enabled API reports SERVICE_DISABLED for a few minutes, Cloud
 # Scheduler reports ABORTED when a job changed a moment ago, and IAM says a
-# service account created a moment ago does not exist. All three pass, so every
-# gcloud call waits them out.
-TRANSIENT = re.compile(r"SERVICE_DISABLED|ABORTED|Service account \S+ does not exist")
-# Cloud Scheduler answers NOT_FOUND for a service account created a moment ago, so a scheduler
-# job that signs as an account this deploy created waits that out too.
-NEW_ACCOUNT_TRANSIENT = re.compile(f"{TRANSIENT.pattern}|NOT_FOUND")
+# service account created a moment ago does not exist. When two deploys change one
+# IAM policy at the same time, Artifact Registry answers ABORTED and Cloud Storage
+# HTTPError 412, and a new read and write succeeds; IAM refuses more service accounts
+# than its per-minute quota allows. All of these pass, so every gcloud call waits them out.
+TRANSIENT = re.compile(r"SERVICE_DISABLED|ABORTED|Service account \S+ does not exist"
+                       r"|HTTPError 412|quota has been reached .* per minute")
+# Cloud Scheduler answers NOT_FOUND, and Cloud Run refuses to act as an account it says "may not
+# exist", for a service account created a moment ago, so a call that uses an account this deploy
+# created waits that out too.
+NEW_ACCOUNT_TRANSIENT = re.compile(f"{TRANSIENT.pattern}|NOT_FOUND"
+                                   r"|denied on service account \S+ \(or it may not exist\)")
 RETRY_WAITS = (10, 20, 40, 60, 60, 60)
 POLICY_RETRY_WAITS = (0.5, 1, 2, 4)
 POLICY_CONFLICTS = (409, 412)
@@ -993,6 +998,18 @@ def bucket_grant_exists(bucket: str, app_name: str, sa: str) -> bool:
     return False
 
 
+def ensure_folder(folder: str) -> None:
+    """Create the managed folder unless it exists. The deploy of another app at the same time,
+    as in `pdt deploy --all`, can create it between the read and the create."""
+    if describe_json("storage", "managed-folders", "describe", folder) is not None:
+        return
+    proc = gcloud("storage", "managed-folders", "create", folder)
+    if proc.returncode != 0 and "already exists" not in proc.stderr:
+        console.say(console.escape(proc.stderr.strip()))
+        fail(f"{console.value('pdt gcloud storage managed-folders create')} failed; fix the "
+             "problem above and re-run the deploy")
+
+
 def folder_grant(bucket: str, folder: str, sa: str, role: str) -> tuple[Callable, Callable]:
     """The REST call and the gcloud fallback (for write_all) that give `sa` `role` on the
     managed folder `folder`. The folder must exist to carry a grant, and another app may not
@@ -1013,8 +1030,7 @@ def folder_grant(bucket: str, folder: str, sa: str, role: str) -> tuple[Callable
 
     def fallback() -> None:
         url = store_url(bucket, folder)
-        if describe_json("storage", "managed-folders", "describe", url) is None:
-            run_quiet("storage", "managed-folders", "create", url)
+        ensure_folder(url)
         run_quiet("storage", "managed-folders", "add-iam-policy-binding", url,
                   "--member", member, "--role", role)
     return call, fallback
@@ -2091,7 +2107,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             args += ["--set-secrets", f"PDT_ENV_JSON={sid}:latest"]
         if env_vars:
             args += ["--set-env-vars", ",".join(f"{key}={value}" for key, value in env_vars)]
-        proc = gcloud(*args, slow=f"deploying: Cloud Run job {console.value(job)}")
+        proc = gcloud(*args, slow=f"deploying: Cloud Run job {console.value(job)}",
+                      transient=TRANSIENT if sa_exists else NEW_ACCOUNT_TRANSIENT)
         if proc.returncode != 0:
             console.say(console.escape(proc.stderr.strip()))
             if "PERMISSION_DENIED" in proc.stderr and ACT_AS.search(proc.stderr):

@@ -47,7 +47,7 @@ class FakeCloud:
         self.calls = []
         self.apis = ()
 
-    def run_quiet(self, *args, data=None, slow=""):
+    def run_quiet(self, *args, data=None, slow="", transient=None):
         self.calls.append(args)
         if args[:2] == ("projects", "describe"):
             return f"{NUMBER}\n"
@@ -74,6 +74,8 @@ class FakeCloud:
     def gcloud(self, *args, data=None, slow=""):
         self.calls.append(args)
         found = self.answer(args)
+        if found is None and args[2:3] == ("create",):
+            return subprocess.CompletedProcess(args, 0, "", "")
         if found is None:
             return subprocess.CompletedProcess(args, 1, "", "ERROR: NOT_FOUND")
         return subprocess.CompletedProcess(args, 0, json.dumps(found), "")
