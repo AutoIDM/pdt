@@ -645,8 +645,6 @@ def set_key_vault_secret(vault: str, name: str, payload: str, app_name: str) -> 
         Path(filename).unlink(missing_ok=True)
 
 
-# Role assignments that `read_roles` read, by (scope, principal id, role). `role_assignments`
-# takes each one once, so a check after a write reads Azure again.
 READ_ROLES: dict[tuple[str, str, str], list[dict]] = {}
 ROLES_API_VERSION = "2022-04-01"
 
