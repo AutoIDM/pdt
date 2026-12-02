@@ -37,7 +37,6 @@ def google_reads_through_gcloud(monkeypatch):
 
     monkeypatch.setattr(deploy_google_cloud, "api_json", no_api)
     monkeypatch.setattr(deploy_google_cloud, "ACCESS_TOKEN", ("ya29.test", time.monotonic()))
-    # A test fakes gcloud, so none installs the Google Cloud CLI.
     monkeypatch.setattr(deploy_google_cloud, "GCLOUD_READY", True)
 
 

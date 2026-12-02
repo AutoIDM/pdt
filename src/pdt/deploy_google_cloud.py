@@ -215,12 +215,8 @@ POLICY_CONFLICTS = (409, 412)
 TOKEN_REUSE_SECONDS = 240
 ACCESS_TOKEN = ("", 0.0)
 CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
-# The credentials of the key file in GOOGLE_APPLICATION_CREDENTIALS when pdt signed in with it
-# through google-auth, because no Google Cloud CLI was installed; None otherwise.
 KEY_CREDENTIALS = None
 TOKEN_LOCK = threading.Lock()
-# Whether GCLOUD names an installed Google Cloud CLI. After a sign-in with a key file, pdt
-# installs the CLI only when a step runs gcloud.
 GCLOUD_READY = False
 
 
@@ -1641,8 +1637,6 @@ def cost_estimate(project: str, region: str, cron: str, job: str,
                 if not ids:
                     ids.update((s.get("displayName"), s.get("serviceId"))
                                for s in billing_list("services", "services", project))
-                    # The first price not in the cache reads the SKUs of every service of the
-                    # estimate at the same time; the others are most likely missing too.
                     found = [name for name in services if name in ids]
                     access_token()
                     with ThreadPoolExecutor(READ_THREADS) as pool:
@@ -1902,7 +1896,6 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         runner_kept = ""
         runner_account = next((item for item in accounts if item.get("email") == runner), None)
         if runner != sa and service_account_owned(runner_account):
-            # Each read below starts now, at the same time; the checks use the ones they need.
             deploys_read = submit(pool, remaining_deploys, project, "jobs", job, region)
             runner_roles_read = (submit(pool, secret_roles, project, sid, runner)
                                  if secret is not None else None)
