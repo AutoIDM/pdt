@@ -120,3 +120,63 @@ def test_another_storage_error_is_raised():
 
     with pytest.raises(RuntimeError):
         deploy_azure.store_usage(Deployer())
+
+
+def test_azure_usage_counts_nested_blobs_via_rest_and_handles_403(monkeypatch):
+    from types import SimpleNamespace
+    from pdt.utils import storage
+
+    responses = {
+        "prefix=app/&maxresults=5000&delimiter=%2F": (
+            "<EnumerationResults><Blobs>"
+            "<Blob><Name>app/root.txt</Name><Properties><Content-Length>10</Content-Length></Properties></Blob>"
+            "<BlobPrefix><Name>app/runs/</Name></BlobPrefix>"
+            "</Blobs></EnumerationResults>"
+        ),
+        "prefix=app/runs/&maxresults=5000&delimiter=%2F": (
+            "<EnumerationResults><Blobs>"
+            "<BlobPrefix><Name>app/runs/r1/</Name></BlobPrefix>"
+            "<BlobPrefix><Name>app/runs/r2/</Name></BlobPrefix>"
+            "</Blobs></EnumerationResults>"
+        ),
+        "prefix=app/runs/r1/&maxresults=5000": (
+            "<EnumerationResults><Blobs>"
+            "<Blob><Name>app/runs/r1/a</Name><Properties><Content-Length>100</Content-Length></Properties></Blob>"
+            "</Blobs></EnumerationResults>"
+        ),
+        "prefix=app/runs/r2/&maxresults=5000": (
+            "<EnumerationResults><Blobs>"
+            "<Blob><Name>app/runs/r2/b</Name><Properties><Content-Length>200</Content-Length></Properties></Blob>"
+            "</Blobs></EnumerationResults>"
+        ),
+    }
+
+    class FakeConn:
+        def __init__(self, host, timeout=30):
+            assert host == "acct.blob.core.windows.net"
+            self.last_path = ""
+
+        def request(self, method, path, headers=None):
+            assert headers["Authorization"] == "Bearer tok"
+            self.last_path = path
+
+        def getresponse(self):
+            query = self.last_path.split("?", 1)[1].removeprefix("restype=container&comp=list&")
+            body = responses[query].encode()
+            return SimpleNamespace(status=200, read=lambda: body)
+
+        def close(self):
+            pass
+
+    cred = SimpleNamespace(get_token=lambda scope: SimpleNamespace(token="tok"))
+    monkeypatch.setattr(storage.http.client, "HTTPSConnection", FakeConn)
+    store = storage.Store("abfs://pdt@acct.dfs.core.windows.net/app/", cred)
+    assert store.usage() == (3, 310)
+
+    class DeniedConn(FakeConn):
+        def getresponse(self):
+            return SimpleNamespace(
+                status=403, read=lambda: b"<Error><Code>AuthorizationPermissionMismatch</Code></Error>")
+
+    monkeypatch.setattr(storage.http.client, "HTTPSConnection", DeniedConn)
+    assert deploy_azure.store_usage(store) is None

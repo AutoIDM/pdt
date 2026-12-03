@@ -1171,13 +1171,16 @@ def store_description(store: dict[str, str]) -> console.Markup:
 
 
 def store_reads(token: str, store: dict[str, str]) -> tuple[dict | None, dict | None, dict | None]:
-    group = arm_get(token, arm_url(store["group_id"]), ("group", "show", "--name", store["group"]))
-    account = arm_get(token, arm_url(store["account_id"]),
-                      ("storage", "account", "show", "--name", store["account"]))
-    container = arm_get(token, arm_url(store["container_id"]), (
-        "storage", "container-rm", "show", "--storage-account", store["account"])
-    ) if account else None
-    return group, account, container
+    with ThreadPoolExecutor(3) as pool:
+        group = pool.submit(arm_get, token, arm_url(store["group_id"]),
+                            ("group", "show", "--name", store["group"]))
+        account = pool.submit(arm_get, token, arm_url(store["account_id"]),
+                              ("storage", "account", "show", "--name", store["account"]))
+        container = pool.submit(arm_get, token, arm_url(store["container_id"]), (
+            "storage", "container-rm", "show", "--storage-account", store["account"]))
+        group_val, account_val = group.result(), account.result()
+        container_val = container.result() if account_val else None
+    return group_val, account_val, container_val
 
 
 def store_exists(store: dict[str, str],
