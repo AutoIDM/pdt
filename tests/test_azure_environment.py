@@ -187,7 +187,7 @@ def test_destroy_with_the_project_group_already_gone_still_releases_the_environm
     monkeypatch.setattr(deploy_azure_container_apps, "az_json", lambda *args: None)
     monkeypatch.setattr(deploy_azure_container_apps, "az_tsv", lambda *args: "false")
     fake_azure_reads(monkeypatch, lambda *args: None)
-    monkeypatch.setattr(deploy_azure_container_apps, "managed_secret", lambda *args: False)
+    monkeypatch.setattr(deploy_azure_container_apps, "secret_owned", lambda *args: False)
     monkeypatch.setattr(deploy_azure_container_apps, "environment_release",
                         lambda settings: deploy_azure_container_apps.Release(environment=True, group=True))
     monkeypatch.setattr(deploy_azure_container_apps, "confirm",

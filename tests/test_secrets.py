@@ -34,16 +34,38 @@ def test_the_job_gets_a_secret_uri_without_a_version(monkeypatch):
     assert uri == URI
 
 
-def test_every_azure_version_but_the_latest_is_disabled(monkeypatch):
+def test_disable_secret_version_disables_only_the_named_version(monkeypatch):
     calls = []
-    versions = [version("new", "2026-03-01"), version("old", "2026-01-01"),
-                version("dead", "2026-02-01", enabled=False)]
-    monkeypatch.setattr(deploy_azure, "az_json", lambda *args: versions)
     monkeypatch.setattr(deploy_azure, "run_quiet",
                         lambda *args, **kwargs: calls.append(args) or "")
-    deploy_azure.disable_old_secret_versions(SETTINGS, "pdt-demo-env")
+    deploy_azure.disable_secret_version(None)
+    deploy_azure.disable_secret_version(f"{URI}/old")
     assert calls == [("keyvault", "secret", "set-attributes", "--id", f"{URI}/old",
                       "--enabled", "false")]
+
+
+def test_secret_owned_skips_version_listing_when_latest_has_app_tags(monkeypatch):
+    listed = []
+    settings = {"token": "t", "subscription": "sub", "resource_group": "rg", "vault": "pdt-abc"}
+    responses = [
+        {"name": "pdt-abc"},
+        {"id": f"{URI}/v2", "tags": {"managed-by": "pdt", "pdt-app": "demo"}},
+    ]
+    monkeypatch.setattr(deploy_azure, "arm_get", lambda *args, **kwargs: responses.pop(0))
+    monkeypatch.setattr(deploy_azure, "secret_versions",
+                        lambda *args: listed.append(args) or [])
+    assert deploy_azure.secret_owned(settings, "vt", "pdt-demo-env", "demo") is True
+    assert listed == []
+
+
+def test_secret_owned_falls_back_to_versions_when_latest_has_no_tags(monkeypatch):
+    settings = {"token": "t", "subscription": "sub", "resource_group": "rg", "vault": "pdt-abc"}
+    responses = [{"name": "pdt-abc"}, {"id": f"{URI}/portal"}]
+    monkeypatch.setattr(deploy_azure, "arm_get", lambda *args, **kwargs: responses.pop(0))
+    monkeypatch.setattr(deploy_azure, "secret_versions",
+                        lambda *args: [version("pdt", "2026-01-01",
+                                               tags={"managed-by": "pdt", "pdt-app": "demo"})])
+    assert deploy_azure.secret_owned(settings, "vt", "pdt-demo-env", "demo") is True
 
 
 def test_a_version_added_in_the_portal_keeps_the_secret_owned():
@@ -117,13 +139,13 @@ def test_azure_set_stores_the_value_under_the_env_var_name(project, monkeypatch)
     monkeypatch.setattr(aca, "azure_settings", lambda app: {})
     monkeypatch.setattr(aca, "find_job", lambda settings, name: ("pdt-demo", None))
     monkeypatch.setattr(aca, "access_token", lambda resource="": "token")
-    monkeypatch.setattr(aca, "secret_reads", lambda *args: None)
+    monkeypatch.setattr(aca, "secret_reads", lambda *args: (None, {"id": f"{URI}/old"}, []))
     monkeypatch.setattr(aca, "secret_state", lambda *args: (True, json.dumps({"TOKEN": "old"})))
     monkeypatch.setattr(aca, "ensure_secret",
                         lambda settings, sid, values, *args: written.update(values) or URI)
     monkeypatch.setattr(aca, "az_tsv", lambda *args: "identity-id")
     monkeypatch.setattr(aca, "set_job_secret", lambda *args: None)
-    monkeypatch.setattr(aca, "disable_old_secret_versions", lambda *args: None)
+    monkeypatch.setattr(aca, "disable_secret_version", lambda *args: None)
     monkeypatch.setattr("sys.stdin", io.StringIO("new\n"))
     assert aca.secrets({"name": "demo", "platform": {"provider": "azure"}}, "set", True,
                        "TOKEN") == 0

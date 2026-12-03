@@ -131,7 +131,7 @@ def fake_destroy(monkeypatch, answers, locked_by):
     monkeypatch.setattr(deploy_azure, "run_quiet", write)
     monkeypatch.setattr(deploy_azure, "delete_unless_locked", delete)
     monkeypatch.setattr(module, "delete_unless_locked", delete)
-    monkeypatch.setattr(module, "managed_secret", lambda *args: False)
+    monkeypatch.setattr(module, "secret_owned", lambda *args: False)
     monkeypatch.setattr(module, "confirm", lambda actions, *args: plans.append(plain(actions)) or True)
     return events, plans
 
@@ -201,7 +201,7 @@ def test_any_other_delete_error_still_fails(monkeypatch, capsys):
     assert "boom" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("current, disabled", [('{"TOKEN": "a"}', []), ('{"TOKEN": "old"}', ["pdt-report-env"])])
+@pytest.mark.parametrize("current, disabled", [('{"TOKEN": "a"}', []), ('{"TOKEN": "old"}', [None])])
 def test_deploy_disables_old_secret_versions_only_after_it_writes_the_secret(
         monkeypatch, current, disabled):
     module = deploy_azure_container_apps
@@ -210,6 +210,6 @@ def test_deploy_disables_old_secret_versions_only_after_it_writes_the_secret(
     monkeypatch.setattr(module, "gather_secrets", lambda app: {"TOKEN": "a"})
     monkeypatch.setattr(module, "secret_state", lambda *args: (True, current))
     monkeypatch.setattr(module, "ensure_secret", lambda *args: "https://pdt-vault/secrets/report-env")
-    monkeypatch.setattr(module, "disable_old_secret_versions", lambda settings, sid: seen.append(sid))
+    monkeypatch.setattr(module, "disable_secret_version", lambda version_id: seen.append(version_id))
     assert module.deploy(APP, True) == 0
     assert seen == disabled

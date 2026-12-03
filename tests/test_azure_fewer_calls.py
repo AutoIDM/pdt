@@ -147,7 +147,7 @@ def test_a_change_of_env_values_alone_writes_the_secret_and_the_tags(monkeypatch
     if plan_only:
         assert writes == []
         return
-    assert writes == [("keyvault", "secret", "set"), ("keyvault", "secret", "list-versions"),
+    assert writes == [("keyvault", "secret", "show"), ("keyvault", "secret", "set"),
                       ("rest", "--method", "patch")]
     assert json.loads(calls[-1][6]) == {
         "tags": JOB["tags"] | {DEPLOY_TAG: "target", SECRET_TAG: "new"}}
