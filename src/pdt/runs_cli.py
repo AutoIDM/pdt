@@ -293,6 +293,11 @@ def runs(list_runs: Callable[[], list[Run]], app_name: str, rest: list[str],
                   for run in found]
     console.table(["#", "Started", "Duration", "Status", "Exit Code", "Id"], rows,
                   row_styles=row_styles)
+    if page:
+        console.say()
+        console.next_steps([(f"pdt runs {app_name} --open",
+                             "open the runs in the cloud console" if page.startswith("https://")
+                             else "open the runs in Task Scheduler")])
     return 0
 
 
@@ -469,6 +474,13 @@ def logs(list_runs: Callable[[], list[Run]],
                 args.errors)
     if args.json:
         console.data(json.dumps(output if len(args.id or []) > 1 else output[chosen[0].id]))
+    elif place is not None and new is None:
+        selector = (" ".join(f"--id {wanted}" for wanted in args.id) if args.id
+                    else "--failed" if args.failed else str(args.number))
+        console.say()
+        console.next_steps([(f"pdt logs {app_name} {selector} --open",
+                             "open the log in the cloud console" if place.folder is None
+                             else "open the log file")])
     return 1 if any(run.status == "failed" for run in results) else 0
 
 
