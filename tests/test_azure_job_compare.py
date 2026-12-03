@@ -1,6 +1,7 @@
 import copy
 import io
 import json
+import subprocess
 import urllib.error
 import urllib.parse
 import urllib.response
@@ -205,6 +206,33 @@ def test_a_new_job_is_created_with_the_cli(monkeypatch):
     assert tags == ("managed-by=pdt", "pdt-app=report", f"pdt-build={FINGERPRINT}")
 
 
+def test_a_create_whose_name_another_project_holds_creates_the_job_with_the_hash(monkeypatch,
+                                                                                 capsys):
+    settings = SETTINGS | {"suffix": "abc1234def"}
+    hashed = azure.job_name(settings, "report", hashed=True)
+    held, created = {"pdt-report"}, []
+
+    def az(*args):
+        name = args[args.index("--name") + 1]
+        created.append(name)
+        if name in held:
+            return subprocess.CompletedProcess(args, 1, "", (
+                f"(ContainerAppsJobNameConflictInCluster) Job '{name}' already exists."))
+        return subprocess.CompletedProcess(args, 0, "{}", "")
+
+    monkeypatch.setattr(deploy_azure, "az", az)
+    assert azure.reconcile_job(settings, "pdt-report", IMAGE, "0 0 * * *", IDENTITY, SECRET,
+                               STORAGE, None, "report", FINGERPRINT) == (hashed, None)
+    assert created == ["pdt-report", hashed]
+    assert (f"Container Apps Job pdt-report exists in Container Apps environment "
+            f"pdt-shared/pdt-eastus2 in another resource group, so this job is {hashed}."
+            ) in " ".join(capsys.readouterr().out.split())
+    held.add(hashed)
+    with pytest.raises(SystemExit):
+        azure.reconcile_job(settings, "pdt-report", IMAGE, "0 0 * * *", IDENTITY, SECRET,
+                            STORAGE, None, "report", FINGERPRINT)
+
+
 def registry(monkeypatch, answers: dict) -> None:
     monkeypatch.setattr(azure, "registry_reader",
                         lambda settings, repository: lambda path: answers[path])
@@ -253,16 +281,16 @@ def test_the_registry_reads_with_a_token_made_from_the_arm_token(monkeypatch):
 
 def test_reconcile_returns_the_job_as_azure_holds_it_so_deploy_reads_it_no_more(monkeypatch):
     assert azure.reconcile_job(SETTINGS, JOB, IMAGE, "0 0 * * *", IDENTITY, SECRET, STORAGE,
-                               CURRENT, "report", FINGERPRINT) is CURRENT
+                               CURRENT, "report", FINGERPRINT) == (JOB, CURRENT)
     fake = FakeAzure(resource=body(cron="0 7 * * *"))
     monkeypatch.setattr(azure, "run_quiet", fake.run_quiet)
     monkeypatch.setattr(azure.time, "sleep", lambda seconds: None)
-    updated = azure.reconcile_job(SETTINGS, JOB, IMAGE, "0 7 * * *", IDENTITY, SECRET, STORAGE,
-                                  CURRENT, "report", FINGERPRINT)
+    _job, updated = azure.reconcile_job(SETTINGS, JOB, IMAGE, "0 7 * * *", IDENTITY, SECRET,
+                                        STORAGE, CURRENT, "report", FINGERPRINT)
     assert updated["properties"]["provisioningState"] == "Succeeded"
     assert azure.normalized_job(updated) == azure.normalized_job(fake.resource)
     assert azure.reconcile_job(SETTINGS, JOB, IMAGE, "0 0 * * *", IDENTITY, SECRET, STORAGE,
-                               None, "report", FINGERPRINT) is None
+                               None, "report", FINGERPRINT) == (JOB, None)
 
 
 def test_one_wait_line_shows_from_the_patch_through_the_poll(monkeypatch, capsys, waits):

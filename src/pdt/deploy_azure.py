@@ -193,7 +193,9 @@ def az(*args: str) -> subprocess.CompletedProcess:
 
 
 def run_quiet(*args: str, retry_access: bool = False, retry_internal: bool = False,
-              hints: dict[str, str] | None = None, slow: str = "") -> str:
+              hints: dict[str, str] | None = None, slow: str = "",
+              none_on: str = "") -> str | None:
+    """The command's output. None, with nothing printed, when its error holds `none_on`."""
     waits = (10, 20, 40, 0) if retry_access or retry_internal else (0,)
     command = "pdt az " + " ".join(args[:4])
     with console.wait_on(console.value(command), "done", slow, result=False) as wait:
@@ -201,6 +203,8 @@ def run_quiet(*args: str, retry_access: bool = False, retry_internal: bool = Fal
             proc = az(*args)
             if proc.returncode == 0:
                 return proc.stdout
+            if none_on and none_on in proc.stderr:
+                return None
             output = proc.stderr.lower()
             access_error = retry_access and any(text in output for text in (
                 "unable to fetch secret", "forbidden", "authorizationfailed",

@@ -21,7 +21,6 @@ SETTINGS = {
     "token": "arm-token",
 }
 JOB = azure.job_name(SETTINGS, "report")
-LEGACY = azure.legacy_job_name("report")
 STORE = deploy_azure.store_settings(SETTINGS)
 SID = deploy_azure.secret_name("report")
 MANAGED = {"tags": {"managed-by": "pdt", "pdt-app": "report"}}
@@ -33,9 +32,8 @@ FOUND = {
     "/userAssignedIdentities/pdt-runner": MANAGED,
     "/resourceGroups/pdt-shared": MANAGED,
     "/workspaces/pdt-logs": MANAGED,
-    f"/jobs/{JOB}": MANAGED,
+    "/Microsoft.App/jobs": {"value": [MANAGED | {"name": JOB}]},
     f"/jobs/{JOB}/executions": {"value": []},
-    f"/jobs/{LEGACY}": MANAGED,
     "/locks/pdt-report": {"name": "pdt-report"},
     "/locks/pdt-report-in-pdt": {"name": "pdt-report-in-pdt"},
     "/vaults/pdt-vault": MANAGED,
@@ -76,7 +74,7 @@ def opener(monkeypatch, status: dict[str, int] | None = None):
 
 def read(secret: bool = True) -> dict:
     locks = azure.shared_locks(SETTINGS, azure.lock_owner("report"))
-    return azure.read_state(SETTINGS, JOB, LEGACY, azure.job_resource_or_none(SETTINGS, JOB), "report",
+    return azure.read_state(SETTINGS, *azure.find_job(SETTINGS, "report"), "report",
                             secret, locks, STORE, Deployer(), "USD")
 
 
@@ -86,11 +84,10 @@ def test_every_read_finds_what_exists(monkeypatch):
     for key in ("group", "registry", "environment", "identity", "shared_group", "workspace"):
         assert state[key] == MANAGED
     assert state["resources"] == [{"type": "x", "name": "y"}]
-    assert state["job"] == azure.JobReads(MANAGED, None, [])
+    assert state["job"] == azure.JobReads(MANAGED | {"name": JOB}, [])
     assert state["missing_locks"] == []
     assert state["secret"] == (MANAGED, {"value": "{}"}, [MANAGED])
     assert state["store"] == ((MANAGED, MANAGED, FOUND[f"/containers/{STORE['container']}"]), (2, 2048))
-    assert f"/jobs/{LEGACY}" not in [end for end, _ in requests]
 
 
 @pytest.mark.parametrize("end, missing", [
@@ -101,7 +98,7 @@ def test_every_read_finds_what_exists(monkeypatch):
     ("/userAssignedIdentities/pdt-runner", lambda s: s["identity"] is None),
     ("/resourceGroups/pdt-shared", lambda s: s["shared_group"] is None),
     ("/workspaces/pdt-logs", lambda s: s["workspace"] is None),
-    (f"/jobs/{JOB}", lambda s: s["job"] == azure.JobReads(None, MANAGED, [])),
+    ("/Microsoft.App/jobs", lambda s: s["job"] == azure.JobReads(None, [])),
     ("/locks/pdt-report", lambda s: [lock.name for lock in s["missing_locks"]] == ["pdt-report"]),
     ("/vaults/pdt-vault", lambda s: s["secret"] == (None, None, [])),
     (f"/secrets/{SID}", lambda s: s["secret"] == (MANAGED, None, [])),
@@ -122,7 +119,7 @@ def test_a_missing_resource_reads_as_none(monkeypatch, end, missing):
     ("/userAssignedIdentities/pdt-runner", ("identity", "show", "--name", "pdt-runner")),
     ("/resourceGroups/pdt-shared", ("group", "show", "--name", "pdt-shared")),
     ("/workspaces/pdt-logs", ("monitor", "log-analytics", "workspace", "show")),
-    (f"/jobs/{JOB}", ("containerapp", "job", "show", "--name")),
+    ("/Microsoft.App/jobs", ("containerapp", "job", "list", "--resource-group")),
     (f"/jobs/{JOB}/executions", ("containerapp", "job", "execution", "list")),
     ("/locks/pdt-report-in-pdt", ("lock", "show", "--name", "pdt-report-in-pdt")),
     ("/vaults/pdt-vault", ("keyvault", "show", "--name", "pdt-vault")),

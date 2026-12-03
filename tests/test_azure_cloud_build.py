@@ -162,24 +162,26 @@ def test_an_unchanged_app_skips_the_build_and_the_job_keeps_its_image(project, m
     def deploy(answers):
         events, _plans = fake_deploy(monkeypatch, EXISTING | answers)
         monkeypatch.setattr(module, "ensure_image", deploy_common.ensure_image)
-        monkeypatch.setattr(module, "reconcile_job", lambda *args: reconciled.append(args))
+        monkeypatch.setattr(module, "reconcile_job",
+                            lambda *args: reconciled.append(args) or (args[1], None))
         assert module.deploy(app, True) == 0
         return ("build",) in events
 
     assert deploy({})
     fingerprint = reconciled[-1][-1]
     pinned = "pdtregistry.azurecr.io/report@sha256:old"
-    job = {"tags": {"managed-by": "pdt", "pdt-app": "report", deploy_common.BUILD_TAG: fingerprint},
+    job = {"name": "pdt-report",
+           "tags": {"managed-by": "pdt", "pdt-app": "report", deploy_common.BUILD_TAG: fingerprint},
            "properties": {"template": {"containers": [{"image": pinned}]}}}
     capsys.readouterr()
-    assert not deploy({("containerapp", "job"): job, ("acr", "manifest"): {}})
+    assert not deploy({("containerapp", "job", "list"): [job], ("acr", "manifest"): {}})
     assert reconciled[-1][2] == pinned and reconciled[-1][-1] == fingerprint
     assert ("Image pdtregistry.azurecr.io/report:latest is unchanged; skipped the build and "
             "push.") in said(capsys)
-    assert deploy({("containerapp", "job"): job})
+    assert deploy({("containerapp", "job", "list"): [job]})
     assert reconciled[-1][2] == "report@sha256:1"
     assert "the registry no longer holds the image the job runs" in said(capsys)
     other = job | {"tags": job["tags"] | {deploy_common.BUILD_TAG: "0" * 32}}
-    assert deploy({("containerapp", "job"): other, ("acr", "manifest"): {}})
+    assert deploy({("containerapp", "job", "list"): [other], ("acr", "manifest"): {}})
     monkeypatch.setenv(deploy_common.REBUILD_ENV, "1")
-    assert deploy({("containerapp", "job"): job, ("acr", "manifest"): {}})
+    assert deploy({("containerapp", "job", "list"): [job], ("acr", "manifest"): {}})
