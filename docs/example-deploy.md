@@ -25,10 +25,10 @@ Plan:
   use existing Key Vault pdt-232959dc77 (RBAC)
   ensure scoped Key Vault secret permissions for the deployer and managed identity
   use existing storage account pdtdatacfa3bd4e8d, container pdt-data-cfa3bd4e8d (kept after destroy)
-  grant pdt-hello-world-example-b4b1561 write access to hello-world-example/ in storage account pdtdatacfa3bd4e8d, container pdt-data-cfa3bd4e8d
+  grant pdt-hello-world-example write access to hello-world-example/ in storage account pdtdatacfa3bd4e8d, container pdt-data-cfa3bd4e8d
   grant the signed-in Azure account write access to pdt-data-cfa3bd4e8d (for pdt storage)
   build and push image pdt232959dc77.azurecr.io/hello-world-example:latest with Docker on this computer
-  create Container Apps Job pdt-hello-world-example-b4b1561: "0 0 * * *" (UTC)
+  create Container Apps Job pdt-hello-world-example: "0 0 * * *" (UTC)
 Estimated monthly cost (eastus2 list prices, before free grants):
   Container Apps job: ~30 runs x 5 min assumed x 0.5 vCPU / 1 GiB  $      0.14
   Container Registry (Basic, shared)                               $      5.07
@@ -81,7 +81,7 @@ d0f0708d3bb8: Pushed
 99bc6de3a71e: Pushed
 a9cbac14dfc0: Pushed
 latest: digest: sha256:e7d7d4897901084d6c309368a332d2d1190220ed3fe2d4766beb06878889821f size: 856
-==> reconciling Container Apps Job pdt-hello-world-example-b4b1561
+==> reconciling Container Apps Job pdt-hello-world-example
 ==> removing lock pdt-hello-world-example from ACR pdt232959dc77
 ==> removing lock pdt-hello-world-example-in-pdt from Container Apps environment pdt-shared/pdt-eastus2
 Deployed hello-world-example.
@@ -89,7 +89,7 @@ Deployed hello-world-example.
 
 Start a run now and show its log? [y/N] y
 Starting a run of hello-world-example...
-Started hello-world-example: execution pdt-hello-world-example-b4b1561-mgkps9k.
+Started hello-world-example: execution pdt-hello-world-example-mgkps9k.
 run 1 of hello-world-example: started 2026-10-21 22:18:17
 watching for log output for hello-world-example; press Ctrl+C to stop, the run keeps going
 22:18:33         [alert] Run of hello-world-example started
@@ -115,5 +115,5 @@ App                  Status  Last run             Recent
 hello-world-example  ok      2026-10-21 22:18:17  1 of 1 succeeded
 
 visch@ubuntu:~/pdt-examples$ pdt run hello-world-example --deployed
-Started hello-world-example: execution pdt-hello-world-example-b4b1561-jov860r.
+Started hello-world-example: execution pdt-hello-world-example-jov860r.
 ```

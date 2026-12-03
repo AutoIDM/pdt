@@ -13,7 +13,7 @@ APP = {"name": "report", "schedule": "0 0 * * *", "storage": False, "platform": 
 MANAGED = {"tags": {"managed-by": "pdt"}}
 GROUP = MANAGED | {"location": "eastus2"}
 ARM_AUTH = {"properties": {"policies": {"azureADAuthenticationAsArmPolicy": {"status": "enabled"}}}}
-JOB = {"tags": {"managed-by": "pdt", "pdt-app": "report"},
+JOB = {"name": "pdt-report-1a2b3c4", "tags": {"managed-by": "pdt", "pdt-app": "report"},
        "identity": {"principalId": "job-principal"},
        "properties": {"runningState": "Ready"}}
 ASSIGNED = [{"id": "/assignment", "condition": None}]
@@ -23,7 +23,7 @@ PRESENT = {
     ("containerapp", "env", "show"): MANAGED,
     ("identity", "show"): MANAGED | {"id": "/identity", "properties": {"principalId": "runner"}},
     ("monitor", "log-analytics", "workspace", "show"): MANAGED,
-    ("containerapp", "job", "show"): JOB,
+    ("containerapp", "job", "list"): [JOB],
     ("lock", "show"): {"name": "held"},
     ("keyvault", "show"): MANAGED,
     ("role", "assignment", "list"): ASSIGNED,
@@ -73,7 +73,7 @@ def deploy(monkeypatch, answers, job_after=None, plan_only=False, reconcile=None
     monkeypatch.setattr(azure, "build_image", lambda *args: None)
     monkeypatch.setattr(azure, "ensure_image", built_image)
     monkeypatch.setattr(azure, "pushed_image", lambda settings, name: f"{name}@sha256:1")
-    monkeypatch.setattr(azure, "reconcile_job", reconcile or (lambda *args: job_after))
+    monkeypatch.setattr(azure, "reconcile_job", reconcile or (lambda *args: (args[1], job_after)))
     assert azure.deploy(APP, True, plan_only) == 0
     return calls
 
@@ -89,8 +89,9 @@ def test_a_deploy_with_everything_in_place_makes_no_redundant_call(monkeypatch):
     assert len(ran(calls, "group", "show")) == 2
     assert ran(calls, "monitor", "log-analytics", "workspace", "get-shared-keys") == []
     assert ran(calls, "acr", "config") == []
-    assert [call[4] for call in ran(calls, "containerapp", "job", "show")] == [
-        azure.job_name(settings(), "report")]
+    assert ran(calls, "containerapp", "job") == [
+        ("containerapp", "job", "list", "--resource-group", "pdt"),
+        ("containerapp", "job", "execution", "list", "--name", JOB["name"])]
     assert [json.loads(call[6]) for call in ran(calls, "rest")] == [
         {"tags": azure.job_tags("report", "f" * 32) | {DEPLOY_TAG: "target"}}]
     assert [call for call in calls if call[:2] == ("role", "assignment")
@@ -99,8 +100,8 @@ def test_a_deploy_with_everything_in_place_makes_no_redundant_call(monkeypatch):
 
 def tagged(value: str) -> dict:
     """PRESENT, with a job that holds DEPLOY_TAG `value`, and a job that accepts new tags."""
-    return PRESENT | {("containerapp", "job", "show"): JOB | {"tags": JOB["tags"] | {DEPLOY_TAG: value}},
-                      ("rest", "--method", "patch"): {}}
+    return PRESENT | {("containerapp", "job", "list"): [JOB | {"tags": JOB["tags"] | {
+        DEPLOY_TAG: value}}], ("rest", "--method", "patch"): {}}
 
 
 @pytest.mark.parametrize("plan_only", [False, True])
@@ -109,7 +110,7 @@ def test_an_app_unchanged_since_its_last_deploy_reads_one_job_and_writes_nothing
     monkeypatch.delenv(FORCE_ENV, raising=False)
     monkeypatch.delenv(REBUILD_ENV, raising=False)
     calls = deploy(monkeypatch, tagged("target"), plan_only=plan_only)
-    assert calls == [("containerapp", "job", "show", "--name", azure.job_name(settings(), "report"))]
+    assert calls == [("containerapp", "job", "list", "--resource-group", "pdt")]
     out = " ".join(capsys.readouterr().out.split())
     if plan_only:
         assert "report is unchanged since its last deploy, so a deploy would change nothing." in out
@@ -129,8 +130,7 @@ def test_a_full_deploy_removes_the_tag_after_its_reads_and_writes_it_last(monkey
     assert [json.loads(write[6]) for write in writes] == [
         {"tags": JOB["tags"]},
         {"tags": azure.job_tags("report", "f" * 32) | {DEPLOY_TAG: "target"}}]
-    assert {write[4] for write in writes} == {azure.job_url(settings(), azure.job_name(settings(),
-                                                                                     "report"))}
+    assert {write[4] for write in writes} == {azure.job_url(settings(), JOB["name"])}
     assert all({"show", "list"} & set(call[:4]) for call in calls[:calls.index(writes[0])])
     assert calls[-1] == writes[1]
 
@@ -139,8 +139,8 @@ def test_a_full_deploy_removes_the_tag_after_its_reads_and_writes_it_last(monkey
 def test_a_change_of_env_values_alone_writes_the_secret_and_the_tags(monkeypatch, plan_only):
     monkeypatch.delenv(FORCE_ENV, raising=False)
     monkeypatch.delenv(REBUILD_ENV, raising=False)
-    answers = PRESENT | {("containerapp", "job", "show"): JOB | {"tags": JOB["tags"] | {
-        DEPLOY_TAG: "target", SECRET_TAG: "old"}}, ("rest", "--method", "patch"): {}}
+    answers = PRESENT | {("containerapp", "job", "list"): [JOB | {"tags": JOB["tags"] | {
+        DEPLOY_TAG: "target", SECRET_TAG: "old"}}], ("rest", "--method", "patch"): {}}
     calls = deploy(monkeypatch, answers, plan_only=plan_only,
                    target={DEPLOY_TAG: "target", SECRET_TAG: "new"})
     writes = [call[:3] for call in calls[1:]]
@@ -154,8 +154,8 @@ def test_a_change_of_env_values_alone_writes_the_secret_and_the_tags(monkeypatch
 
 
 def test_a_full_deploy_removes_the_secret_tag_too(monkeypatch):
-    answers = PRESENT | {("containerapp", "job", "show"): JOB | {"tags": JOB["tags"] | {
-        DEPLOY_TAG: "old", SECRET_TAG: "old"}}, ("rest", "--method", "patch"): {}}
+    answers = PRESENT | {("containerapp", "job", "list"): [JOB | {"tags": JOB["tags"] | {
+        DEPLOY_TAG: "old", SECRET_TAG: "old"}}], ("rest", "--method", "patch"): {}}
     calls = deploy(monkeypatch, answers, job_after=JOB, target={DEPLOY_TAG: "new", SECRET_TAG: "s"})
     [removed, written] = [json.loads(call[6]) for call in ran(calls, "rest", "--method", "patch")]
     assert removed == {"tags": JOB["tags"]}
@@ -190,9 +190,8 @@ def test_a_first_deploy_registers_providers_and_creates_and_reads_what_it_needs(
     assert ran(calls, "monitor", "log-analytics", "workspace", "get-shared-keys")
     assert ran(calls, "containerapp", "env", "create")
     assert ran(calls, "acr", "config", "authentication-as-arm", "update")
-    assert [call[4] for call in ran(calls, "containerapp", "job", "show")] == [
-        azure.job_name(settings(), "report"), azure.legacy_job_name("report")]
-    assert ran(calls, "containerapp", "job", "execution") == []
+    assert ran(calls, "containerapp", "job") == [
+        ("containerapp", "job", "list", "--resource-group", "pdt")]
 
 
 @pytest.mark.parametrize("missing, provider", [
@@ -210,7 +209,7 @@ def test_only_a_provider_with_no_resource_found_is_checked(monkeypatch, missing,
 def test_the_app_provider_is_checked_when_neither_the_environment_nor_the_job_exists(
         monkeypatch):
     answers = {key: value for key, value in PRESENT.items()
-               if key not in (("containerapp", "env", "show"), ("containerapp", "job", "show"))}
+               if key not in (("containerapp", "env", "show"), ("containerapp", "job", "list"))}
     calls = deploy(monkeypatch, answers | MISSING, job_after=JOB)
     assert [call[3] for call in ran(calls, "provider", "show")] == ["Microsoft.App"]
 

@@ -28,14 +28,14 @@ def settings() -> dict:
 def fake_deploy(monkeypatch, answers):
     """Drive deploy through the plan and the act phase with a fake az.
 
-    Reads come from answers, keyed by the first two words of the command.
+    Reads come from answers, keyed by the first three words of the command, else two.
     Writes and the image build land in the returned events list, in order.
     """
     events, plans = [], []
     module = deploy_azure_container_apps
 
     def read(*args):
-        return answers.get(args[:2])
+        return answers.get(args[:3], answers.get(args[:2]))
 
     def write(*args, **kwargs):
         events.append(args)
@@ -65,7 +65,8 @@ def fake_deploy(monkeypatch, answers):
     monkeypatch.setattr(module, "ensure_image", built_image)
     monkeypatch.setattr(module, "pushed_image", lambda settings, name: f"{name}@sha256:1")
     monkeypatch.setattr(module, "ensure_secret", lambda *args: None)
-    monkeypatch.setattr(module, "reconcile_job", lambda *args: events.append(("job",)))
+    monkeypatch.setattr(module, "reconcile_job",
+                        lambda *args: events.append(("job",)) or ("pdt-report", None))
     monkeypatch.setattr(module, "job_principal_id", lambda *args: "p")
     return events, plans
 
@@ -141,8 +142,8 @@ def fake_destroy(monkeypatch, answers, locked_by):
 
 
 LAST_APP = {
-    ("containerapp", "job", "show"): {"tags": {"managed-by": "pdt", "pdt-app": "report"}},
-    ("containerapp", "job", "list"): [],
+    ("containerapp", "job", "list"): [
+        {"name": "pdt-report", "tags": {"managed-by": "pdt", "pdt-app": "report"}}],
     ("containerapp", "env"): MANAGED,
     ("group", "show"): MANAGED,
     ("resource", "list"): [],
@@ -161,8 +162,8 @@ def test_destroy_removes_its_lock_then_keeps_a_group_another_app_locked(monkeypa
         ("lock", "delete", "--name", "pdt-report-in-pdt"),
     ]
     assert ("group", "delete", "--name", "pdt", "--yes") in events
-    job = deploy_azure_container_apps.job_name(settings(), "report")
-    assert ("containerapp", "job", "delete", "--name", job, "--resource-group", "pdt", "--yes") in events
+    assert ("containerapp", "job", "delete", "--name", "pdt-report", "--resource-group", "pdt",
+            "--yes") in events
     assert not any(event[:3] == ("containerapp", "env", "delete") for event in events)
     out = capsys.readouterr().out
     assert "kept: resource group pdt" in out

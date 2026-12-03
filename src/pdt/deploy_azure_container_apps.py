@@ -6,8 +6,10 @@ The resource group, ACR, Key Vault, and user-assigned identity are shared
 by the project's apps. The Container Apps environment and its Log
 Analytics workspace are shared by every pdt project in the subscription,
 one environment per region, unless the user names an environment of their
-own. Each app owns one tagged job, named by `job_name`. A job named the
-old way, by `legacy_job_name`, is deleted on the next deploy of its app.
+own. Each app owns one job in the project's resource group, which
+`find_job` finds by its tags, so a job keeps the name it was created with.
+A new job gets `job_name`, `pdt-<app>`, or the name with a hash when
+another job holds that name in the group or in the environment.
 
 The job holds DEPLOY_TAG and SECRET_TAG (`deploy_common.target_labels`),
 which deploy removes before its first write and writes as its last step, in
@@ -92,6 +94,8 @@ MEMORY = "1.0Gi"
 # A job update takes a few seconds; `az containerapp job update` waits a fixed 15.
 JOB_UPDATE_POLLS = 150
 JOB_UPDATE_POLL_SECONDS = 2
+# Azure's error when a job of that name runs in the environment in another resource group.
+NAME_CONFLICT = "ContainerAppsJobNameConflictInCluster"
 QUOTA_HINT = (
     "This subscription's quota of Container Apps environments is used up. pdt "
     "shares one environment between every pdt project in a subscription and "
@@ -427,8 +431,11 @@ def normalized_job(resource: dict) -> dict:
 
 def reconcile_job(settings: dict[str, str], job: str, image: str, cron: str,
                   identity_id: str, secret_uri: str | None, storage_url: str | None,
-                  current: dict | None, app_name: str, fingerprint: str) -> dict | None:
-    """Create or update the job. Return it as Azure now holds it, or None after a create."""
+                  current: dict | None, app_name: str,
+                  fingerprint: str) -> tuple[str, dict | None]:
+    """Create or update the job. Return its name, and the job as Azure now holds it, or None
+    after a create. A create whose name another project holds in the shared environment
+    creates the job under `job_name` with the hash."""
     rg = settings["resource_group"]
     body = job_body(settings["registry"], job, image, cron, identity_id, secret_uri,
                     storage_url, app_name, fingerprint)
@@ -456,14 +463,25 @@ def reconcile_job(settings: dict[str, str], job: str, image: str, cron: str,
             args += ["--env-vars", *(f"{var['name']}=secretref:{var['secretRef']}"
                                      if "secretRef" in var else f"{var['name']}={var['value']}"
                                      for var in env)]
-        run_quiet(*args, retry_access=True, retry_internal=True,
-                  slow=f"creating: Container Apps Job {console.value(job)}")
-        return None
+        if run_quiet(*args, retry_access=True, retry_internal=True, none_on=NAME_CONFLICT,
+                     slow=f"creating: Container Apps Job {console.value(job)}") is None:
+            hashed = job_name(settings, app_name, hashed=True)
+            if job == hashed:
+                fail(f"Container Apps Job {console.value(job)} exists in Container Apps "
+                     f"environment {console.value(settings['environment'])} in another "
+                     "resource group; delete that job, or set platform.environment in "
+                     "pdt.yml to another environment")
+            console.note(f"Container Apps Job {console.value(job)} exists in Container Apps "
+                         f"environment {console.value(settings['environment'])} in another "
+                         f"resource group, so this job is {console.value(hashed)}.")
+            return reconcile_job(settings, hashed, image, cron, identity_id, secret_uri,
+                                 storage_url, None, app_name, fingerprint)
+        return job, None
 
     desired = normalized_job(body)
     if normalized_job(current) == desired:
         console.done(f"Container Apps Job {console.value(job)} is unchanged; skipped the update.")
-        return current
+        return job, current
     with console.waiting(f"updating: Container Apps Job {console.value(job)}"):
         run_quiet("rest", "--method", "patch", "--url", job_url(settings, job),
                   "--body", json.dumps(body), retry_access=True)
@@ -474,7 +492,7 @@ def reconcile_job(settings: dict[str, str], job: str, image: str, cron: str,
                 fail(f"Azure could not update Container Apps Job {console.value(job)} "
                      f"(provisioning state {console.value(state)})")
             if state == "Succeeded" and normalized_job(resource) == desired:
-                return resource
+                return job, resource
             time.sleep(JOB_UPDATE_POLL_SECONDS)
         differ = [key for key, value in normalized_job(resource).items() if value != desired[key]]
         fail(f"Container Apps Job {console.value(job)} did not show the update after "
@@ -988,39 +1006,40 @@ def ensure_environment(settings: dict, exists: bool, logs_exist: bool,
               slow=f"creating: Container Apps environment {console.value(environment)}")
 
 
-def job_name(settings: dict[str, str], app_name: str) -> str:
-    """pdt-<app>-<hash>, within Azure's 32 characters.
+def job_name(settings: dict[str, str], app_name: str, hashed: bool = False) -> str:
+    """pdt-<app>, or pdt-<app>-<hash> when `hashed`, within Azure's 32 characters.
 
     Job names are unique across the shared environment, so the hash covers the
     project suffix as well as the app. A long app name loses its vowels first,
     then whole words from its start, then its end.
     """
     digest = hashlib.sha256(f"{app_name}/{settings['suffix']}".encode()).hexdigest()[:7]
-    room = 32 - len(f"pdt--{digest}")
+    suffix = f"-{digest}" if hashed else ""
+    room = 32 - len(f"pdt-{suffix}")
     words = re.sub(r"[^a-z0-9]+", "-", app_name.lower()).strip("-").split("-")
     if len("-".join(words)) > room:
         words = [word[:1] + re.sub(r"[aeiou]", "", word[1:]) for word in words]
     while len(words) > 1 and len("-".join(words)) > room:
         words.pop(0)
     part = "-".join(words)[:room]
-    return f"pdt-{part}-{digest}" if part else f"pdt-{digest}"
-
-
-def legacy_job_name(app_name: str) -> str:
-    return clean_name(f"pdt-{app_name}")
+    return f"pdt-{part}{suffix}" if part else f"pdt{suffix}"
 
 
 def find_job(settings: dict[str, str], app_name: str) -> tuple[str, dict | None]:
-    """The app's job under its current name, else under the name pdt used before `job_name`."""
-    job = job_name(settings, app_name)
-    current = job_resource_or_none(settings, job)
-    if current is None:
-        legacy = legacy_job_name(app_name)
-        old = arm_get(settings["token"], job_url(settings, legacy),
-                      ("containerapp", "job", "show", "--name", legacy))
-        if owned_by(old, app_name):
-            return legacy, old
-    return job, current
+    """The name and resource of the job in the project's resource group that has the app's
+    tags. With no such job, the name a new job gets and None: `job_name`, with the hash when
+    another job in the group has that name."""
+    rg = settings["resource_group"]
+    group_id = f"/subscriptions/{settings['subscription']}/resourceGroups/{rg}"
+    jobs = arm_list(settings["token"], arm_url(f"{group_id}/providers/Microsoft.App/jobs"),
+                    ("containerapp", "job", "list", "--resource-group", rg)) or []
+    for job in jobs:
+        if owned_by(job, app_name):
+            return job["name"], job
+    name = job_name(settings, app_name)
+    if name in {job.get("name") for job in jobs}:
+        name = job_name(settings, app_name, hashed=True)
+    return name, None
 
 
 def without_target(tags: dict[str, str]) -> dict[str, str]:
@@ -1050,25 +1069,16 @@ def job_tags(app_name: str, fingerprint: str) -> dict[str, str]:
 @dataclasses.dataclass(frozen=True)
 class JobReads:
     current: dict | None
-    legacy: dict | None
     executions: list
 
 
-def job_resource_or_none(settings: dict, job: str) -> dict | None:
-    return arm_get(settings["token"], job_url(settings, job),
-                   ("containerapp", "job", "show", "--name", job))
-
-
-def job_reads(settings: dict, job: str, legacy: str, current: dict | None) -> JobReads:
-    """The reads that follow `current`, the job as `job_resource_or_none` read it."""
-    token = settings["token"]
+def job_reads(settings: dict, job: str, current: dict | None) -> JobReads:
+    """The reads that follow `current`, the job as `find_job` read it."""
     if current is None:
-        old = arm_get(token, job_url(settings, legacy), (
-            "containerapp", "job", "show", "--name", legacy)) if legacy != job else None
-        return JobReads(None, old, [])
-    executions = arm_get(token, job_url(settings, job, "/executions"),
+        return JobReads(None, [])
+    executions = arm_get(settings["token"], job_url(settings, job, "/executions"),
                          ("containerapp", "job", "execution", "list", "--name", job)) or {}
-    return JobReads(current, None, executions.get("value") or [])
+    return JobReads(current, executions.get("value") or [])
 
 
 def store_state(token: str, store: dict, deployer) -> tuple[tuple, tuple[int, int] | None]:
@@ -1084,7 +1094,7 @@ def store_state(token: str, store: dict, deployer) -> tuple[tuple, tuple[int, in
 READ_THREADS = 16
 
 
-def read_state(settings: dict, job: str, legacy: str, current: dict | None, name: str,
+def read_state(settings: dict, job: str, current: dict | None, name: str,
                wanted_secret: bool, locks: list[Lock], store: dict | None, deployer,
                currency: str) -> dict:
     token = settings["token"]
@@ -1108,7 +1118,7 @@ def read_state(settings: dict, job: str, legacy: str, current: dict | None, name
             reads["shared_group"] = pool.submit(arm_get, token, arm_url(shared_group_id(settings)), (
                 "group", "show", "--name", environment.resource_group))
             reads["workspace"] = pool.submit(workspace_resource, settings)
-        reads["job"] = pool.submit(job_reads, settings, job, legacy, current)
+        reads["job"] = pool.submit(job_reads, settings, job, current)
         lock_reads = [(lock, pool.submit(lock.exists, token)) for lock in locks]
         reads["secret"] = pool.submit(
             lambda: secret_reads(settings, access_token(VAULT_RESOURCE) if wanted_secret else "",
@@ -1141,20 +1151,6 @@ def read_held_roles(settings: dict, sid: str, values: dict, store: dict | None,
     if principal and store and store_present:
         held.append((store["container_id"], principal, STORE_ROLE))
     read_roles(settings["token"], held)
-
-
-def retire_job(settings: dict[str, str], job: str, current: dict, store: dict | None,
-               sid: str) -> None:
-    """Delete a job that is about to be recreated under a new name."""
-    principal = (current.get("identity") or {}).get("principalId")
-    if principal:
-        if store:
-            revoke_role(store["container_id"], principal, STORE_ROLE)
-        revoke_role(secret_scope(settings, sid), principal, SECRET_ROLE)
-    console.step(f"deleting Container Apps Job {console.value(job)}")
-    run_quiet("containerapp", "job", "delete", "--name", job,
-              "--resource-group", settings["resource_group"], "--yes",
-              slow=f"deleting: Container Apps Job {console.value(job)}")
 
 
 def secrets(app: dict, action: str, assume_yes: bool, name: str | None = None) -> int:
@@ -1212,11 +1208,11 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     console.status("Checking your Azure sign-in...")
     settings = preflight(app, azure_settings(app))
     name = app["name"]
-    job = job_name(settings, name)
     values = gather_secrets(app)
     target = target_labels(app, "linux/amd64", values, place_values(settings))
-    with console.waiting(f"reading: Container Apps Job {console.value(job)}"):
-        current_job = job_resource_or_none(settings, job)
+    with console.waiting("reading: Container Apps Jobs in resource group "
+                         f"{console.value(settings['resource_group'])}"):
+        job, current_job = find_job(settings, name)
     held_tags = (current_job or {}).get("tags") or {}
     if skip_unchanged(app, held_tags, target, plan_only):
         return 0
@@ -1233,9 +1229,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                    f"{console.value(settings['subscription'])} "
                    f"({console.value(settings['region'])})...")
     locks = shared_locks(settings, lock_owner(name))
-    legacy = legacy_job_name(name)
     store = store_settings(settings) if app["storage"] else None
-    state = read_state(settings, job, legacy, current_job, name, bool(values), locks, store,
+    state = read_state(settings, job, current_job, name, bool(values), locks, store,
                        held_token_store(settings, name, access_token(STORAGE_RESOURCE))
                        if store else None, regions.local_currency())
     check_shared_names(settings, state["resources"])
@@ -1263,13 +1258,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         logs_exist = workspace is not None
     arm_auth_enabled = acr_arm_auth_enabled(registry)
     jobs = state["job"]
-    current_job, legacy_job, executions = jobs.current, jobs.legacy, jobs.executions
-    if current_job and not owned_by(current_job, name):
-        fail(f"Container Apps Job {console.value(job)} already exists but is not owned by "
-             f"PDT app {console.value(name)}; choose another resource group")
+    current_job, executions = jobs.current, jobs.executions
     missing_locks = state["missing_locks"]
-    if not owned_by(legacy_job, name):
-        legacy_job = None
     vault_exists, current_secret = secret_state(settings, sid, name, state["secret"])
     store_present = False
     usage = None
@@ -1309,9 +1299,6 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         app, console.Markup(f"build and push image {console.value(image)}"),
         "ACR Tasks" if cloud else ""))
     actions += secret_actions(sid, values, current_secret, payload)
-    if legacy_job:
-        actions.append(console.Markup(f"delete Container Apps Job {console.value(legacy)} "
-                                      f"(its name is now {console.value(job)})"))
     if values:
         actions.append(console.Markup(f"allow {console.value(job)} to update its own Key Vault "
                                       f"secret {console.value(sid)}"))
@@ -1390,13 +1377,11 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     fingerprint = ensure_image(app, image, "linux/amd64", "ACR Tasks" if cloud else "",
                                deployed, current, build)
     secret_uri = ensure_secret(settings, sid, values, payload, current_secret, name)
-    if legacy_job:
-        retire_job(settings, legacy, legacy_job, store, sid)
     console.step(f"reconciling Container Apps Job {console.value(job)}")
     try:
-        resource = reconcile_job(settings, job, pinned, cron, identity_id, secret_uri,
-                                 store_url(store, name) if store else None, current_job, name,
-                                 fingerprint)
+        job, resource = reconcile_job(settings, job, pinned, cron, identity_id, secret_uri,
+                                      store_url(store, name) if store else None, current_job,
+                                      name, fingerprint)
     except SystemExit:
         report_job_failure(settings, job)
         raise

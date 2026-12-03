@@ -93,7 +93,8 @@ def test_a_missing_user_environment_fails_before_the_plan(monkeypatch, capsys):
 
 def test_a_user_environment_in_another_region_fails_before_the_plan(monkeypatch, capsys):
     plans, _ = plan_for(monkeypatch, deploy_settings(OWN),
-                        lambda args: TAGGED | {"location": "West US"})
+                        lambda args: [] if args[:3] == ("containerapp", "job", "list")
+                        else TAGGED | {"location": "West US"})
     with pytest.raises(SystemExit):
         deploy_azure_container_apps.deploy(
             {"name": "report", "schedule": "0 0 * * *", "storage": False, "platform": {}, "pause": False}, True)
