@@ -29,7 +29,7 @@ ALLOWED = {
     "alerts_cli.py": {"question", "len(options)", "names"},
     "cli.py": {"APP_QUESTIONS[command]", "len(apps) - len(shown)", "len(problems)", "index",
                "len(names)", "len(deployed)", "line", "choices", "gerund", "command", "past"},
-    "deploy.py": {"tool", "line", "state", "action"},
+    "deploy.py": {"tool", "line", "state", "action", "cloud_name"},
     "deploy_common.py": {"what", "where", "key", "message", "description", "count", "provider", "len(values)",
                          "problem", "suffix",
                          "details['tries']", "BACKOFF_MAX_TRIES", "details['wait']"},

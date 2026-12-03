@@ -2,7 +2,7 @@
 
 import pytest
 
-from pdt import cli, config, console, deploy, scaffold
+from pdt import cli, config, console, deploy, deploy_common, scaffold
 
 APP = scaffold.STARTER
 
@@ -100,6 +100,26 @@ def test_run_starts_the_run_with_no_question(project, monkeypatch, assume_yes, t
     assert deploy.deploy(APP, assume_yes=assume_yes, run=True) == 0
     assert cloud.asked == []
     assert cloud.calls == [("deploy",), FOLLOW]
+
+
+def test_the_cloud_name_a_provider_reports_prints_after_the_run_above_the_next_steps(
+        project, monkeypatch, capsys):
+    cloud = Cloud(monkeypatch)
+
+    def dispatch(provider, command, *args, **kwargs):
+        if command == "deploy":
+            deploy_common.report_cloud_name(
+                f"Azure job {console.value(APP)} -> {console.value('pdt-hello-world-1a2b3c4')}")
+        else:
+            console.say("the run's log")
+        return Cloud.dispatch(cloud, provider, command, *args, **kwargs)
+
+    monkeypatch.setattr(deploy, "dispatch", dispatch)
+    assert deploy.deploy(APP) == 0
+    out = capsys.readouterr().out.splitlines()
+    log = out.index("the run's log")
+    assert out[log + 1:log + 4] == [
+        "", "note: Azure job hello-world -> pdt-hello-world-1a2b3c4", "Next steps:"]
 
 
 def test_a_failed_deploy_offers_nothing(project, monkeypatch):

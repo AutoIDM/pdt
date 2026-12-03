@@ -1,11 +1,12 @@
 import json
 
 import pytest
+from rich.text import Text
 
 from conftest import built_image, fake_azure_reads
 from pdt import deploy_azure
 from pdt import deploy_azure_container_apps as azure
-from pdt.deploy_common import DEPLOY_TAG, FORCE_ENV, REBUILD_ENV, SECRET_TAG
+from pdt.deploy_common import CLOUD_NAME_ENV, DEPLOY_TAG, FORCE_ENV, REBUILD_ENV, SECRET_TAG
 
 SUBSCRIPTION = "11111111-1111-1111-1111-111111111111"
 SHARED = deploy_azure.Environment("pdt-shared", "pdt-eastus2", True)
@@ -115,6 +116,21 @@ def test_an_app_unchanged_since_its_last_deploy_reads_one_job_and_writes_nothing
         assert "report is unchanged since its last deploy, so a deploy would change nothing." in out
     else:
         assert "report is unchanged since its last deploy; nothing was changed." in out
+
+
+@pytest.mark.parametrize("name, reason", [
+    ("report", ""),
+    ("quarterly-license-usage-report", " (Azure allows at most 32 characters)"),
+])
+def test_a_deploy_reports_the_job_name_also_when_the_app_is_unchanged(monkeypatch, tmp_path,
+                                                                       name, reason):
+    monkeypatch.delenv(FORCE_ENV, raising=False)
+    monkeypatch.delenv(REBUILD_ENV, raising=False)
+    monkeypatch.setenv(CLOUD_NAME_ENV, str(tmp_path / "cloud-name"))
+    monkeypatch.setitem(APP, "name", name)
+    deploy(monkeypatch, tagged("target"))
+    assert Text.from_markup((tmp_path / "cloud-name").read_text()).plain == (
+        f"Azure job {name} -> {azure.job_name(settings(), name)}{reason}")
 
 
 @pytest.mark.parametrize("env, value", [(None, "0" * 32), (FORCE_ENV, "target"),

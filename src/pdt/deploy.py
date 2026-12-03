@@ -35,7 +35,7 @@ from typing import Iterator
 from pdt import (__version__, alerts_cli, config, console, lifecycle, powershell, pwsh, regions,
                  runs_cli)
 from pdt.config import ConfigError
-from pdt.deploy_common import FORCE_ENV, REBUILD_ENV, CostEstimate
+from pdt.deploy_common import CLOUD_NAME_ENV, FORCE_ENV, REBUILD_ENV, CostEstimate
 from pdt.utils.email_auth import can_prompt
 from pdt.utils.send_email import auth_env_file, email_problems, prepare_email_auth
 
@@ -222,14 +222,21 @@ def _deploy(app_name: str, assume_yes: bool, run: bool | None, rebuild: bool,
     if config.uses_email(app):
         prepare_email_auth(auth_env_file(app["dir"]))
     alerts_cli.offer(app_name, assume_yes)
-    code = provider_step("deploy", provider, app_name, assume_yes, rebuild, force=force)
+    with tempfile.TemporaryDirectory() as folder:
+        name_file = Path(folder) / "cloud-name"
+        os.environ[CLOUD_NAME_ENV] = str(name_file)
+        try:
+            code = provider_step("deploy", provider, app_name, assume_yes, rebuild, force=force)
+        finally:
+            os.environ.pop(CLOUD_NAME_ENV)
+        cloud_name = name_file.read_text(encoding="utf-8") if name_file.is_file() else ""
     if code != 0:
         return code
     if app["app_profile"] == "web":
         web_next_steps(app)
         return 0
     run_code = offer_run(app_name, provider, assume_yes, run)
-    deployed_next_steps(app_name, started=run_code is not None)
+    deployed_next_steps(app_name, started=run_code is not None, cloud_name=cloud_name)
     return run_code or 0
 
 
@@ -518,9 +525,12 @@ def find_deployed(names: list[str]) -> list[str]:
     return [name for name in names if config.is_deployed(name)]
 
 
-def deployed_next_steps(app_name: str, started: bool = False) -> None:
-    """The same commands after every provider's deploy; no `pdt run` when pdt just started one."""
+def deployed_next_steps(app_name: str, started: bool = False, cloud_name: str = "") -> None:
+    """The same commands after every provider's deploy; no `pdt run` when pdt just started one.
+    `cloud_name` is the provider's line naming the job, when its name is not pdt-<app>."""
     console.say()
+    if cloud_name:
+        console.note(cloud_name)
     console.next_steps([
         *([] if started else [(f"pdt run {app_name} --deployed --follow", "start a run now and follow its log")]),
         (f"pdt logs {app_name}", "read the log of the newest run"),

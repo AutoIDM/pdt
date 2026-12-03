@@ -159,6 +159,7 @@ REBUILD_ENV = "PDT_REBUILD"
 DEPLOY_TAG = "pdt-deploy"
 SECRET_TAG = "pdt-secret"
 FORCE_ENV = "PDT_FORCE"
+CLOUD_NAME_ENV = "PDT_CLOUD_NAME_FILE"
 DEPLOY_ONLY_KEYS = ("schedule", "timezone", "pause", "enabled", "job")
 SECRET_HASH_ITERATIONS = 200_000
 STORE_PREFIX = "pdt-data"
@@ -356,6 +357,13 @@ def target_labels(app: dict, image_platform: str, secrets: dict[str, str],
 
 def forced() -> bool:
     return bool(os.environ.get(FORCE_ENV) or os.environ.get(REBUILD_ENV))
+
+
+def report_cloud_name(line: str) -> None:
+    """Have `pdt deploy` print `line`, the job's name in the cloud, with the next steps."""
+    path = os.environ.get(CLOUD_NAME_ENV)
+    if path:
+        Path(path).write_text(line, encoding="utf-8")
 
 
 def skip_unchanged(app: dict, deployed: dict, target: dict[str, str], plan_only: bool) -> bool:
