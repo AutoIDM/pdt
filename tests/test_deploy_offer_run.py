@@ -108,8 +108,8 @@ def test_the_cloud_name_a_provider_reports_prints_after_the_run_above_the_next_s
 
     def dispatch(provider, command, *args, **kwargs):
         if command == "deploy":
-            deploy_common.report_cloud_name(f"Azure Container Apps job name: "
-                                            f"{console.value('pdt-hello-world-1a2b3c4')}")
+            deploy_common.report_cloud_name(
+                f"Azure job {console.value(APP)} -> {console.value('pdt-hello-world-1a2b3c4')}")
         else:
             console.say("the run's log")
         return Cloud.dispatch(cloud, provider, command, *args, **kwargs)
@@ -119,7 +119,7 @@ def test_the_cloud_name_a_provider_reports_prints_after_the_run_above_the_next_s
     out = capsys.readouterr().out.splitlines()
     log = out.index("the run's log")
     assert out[log + 1:log + 4] == [
-        "", "note: Azure Container Apps job name: pdt-hello-world-1a2b3c4", "Next steps:"]
+        "", "note: Azure job hello-world -> pdt-hello-world-1a2b3c4", "Next steps:"]
 
 
 def test_a_failed_deploy_offers_nothing(project, monkeypatch):

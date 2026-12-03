@@ -118,14 +118,19 @@ def test_an_app_unchanged_since_its_last_deploy_reads_one_job_and_writes_nothing
         assert "report is unchanged since its last deploy; nothing was changed." in out
 
 
-def test_a_deploy_reports_the_job_name_also_when_the_app_is_unchanged(monkeypatch, tmp_path):
+@pytest.mark.parametrize("name, reason", [
+    ("report", "the hash keeps it unique"),
+    ("quarterly-license-usage-report", "Azure allows at most 32 characters"),
+])
+def test_a_deploy_reports_the_job_name_also_when_the_app_is_unchanged(monkeypatch, tmp_path,
+                                                                       name, reason):
     monkeypatch.delenv(FORCE_ENV, raising=False)
     monkeypatch.delenv(REBUILD_ENV, raising=False)
     monkeypatch.setenv(CLOUD_NAME_ENV, str(tmp_path / "cloud-name"))
+    monkeypatch.setitem(APP, "name", name)
     deploy(monkeypatch, tagged("target"))
     assert Text.from_markup((tmp_path / "cloud-name").read_text()).plain == (
-        f"Azure Container Apps job name: {azure.job_name(settings(), 'report')} "
-        "(unique in the shared environment; Azure allows at most 32 characters)")
+        f"Azure job {name} -> {azure.job_name(settings(), name)} ({reason})")
 
 
 @pytest.mark.parametrize("env, value", [(None, "0" * 32), (FORCE_ENV, "target"),
