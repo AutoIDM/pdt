@@ -482,6 +482,42 @@ def run_history(provider: str, app_name: str, stderr=None) -> list[runs_cli.Run]
     return runs_cli.parse_runs(output) if code == 0 else None
 
 
+def deployed_at_provider(app_name: str, stderr=None) -> bool | None:
+    """Whether the provider has the app at its configured place, from the provider's
+    `deployed` command, or None when the provider could not tell."""
+    try:
+        _app, provider = _load(app_name)
+    except ConfigError:
+        return None
+    code, output = dispatch_output(provider, "deployed", app_name, ["--", "--json"], stderr)
+    return json.loads(output) if code == 0 and output.strip() in ("true", "false") else None
+
+
+def find_deployed(names: list[str]) -> list[str]:
+    """The apps of `names` that are deployed. `.pdt/state` exists only where `pdt deploy` ran,
+    so an app with no record there is looked up at its configured place, HEALTH_PARALLEL apps
+    at once, and a found app gets the record. A new clone or a CI job then works on the apps
+    that another computer deployed, and an app with a record costs no cloud read."""
+    missing = [name for name in names if not config.is_deployed(name)]
+    if len(missing) > 1:
+        # Apps that run beside others have no terminal; each one whose lookup failed runs
+        # again alone, so its provider can ask for a login and print its error.
+        with ThreadPoolExecutor(HEALTH_PARALLEL) as pool:
+            found = dict(zip(missing, pool.map(
+                lambda name: deployed_at_provider(name, subprocess.DEVNULL), missing)))
+    else:
+        found = {}
+    for name in missing:
+        if found.get(name) is None:
+            found[name] = deployed_at_provider(name)
+        if found[name]:
+            record = record_place(name, None)
+            console.done(f"Found {console.value(name)} deployed to "
+                         f"{console.value(describe_place(config.place(record)))}; "
+                         f"recorded it in {console.value(config.STATE_DIR + '/state')}.")
+    return [name for name in names if config.is_deployed(name)]
+
+
 def deployed_next_steps(app_name: str, started: bool = False) -> None:
     """The same commands after every provider's deploy; no `pdt run` when pdt just started one."""
     console.say()
@@ -574,7 +610,7 @@ def pause(app_name: str, paused: bool) -> int:
     setting = f"pause: {'true' if paused else 'false'}"
     console.done(f"{console.value(app_name)}: {console.value(setting)} saved in "
                  f"{console.value(path)}")
-    deployed = config.is_deployed(app_name)
+    deployed = bool(find_deployed([app_name]))
     if deployed:
         config.load_env(app["dir"])
         code = dispatch(provider, "pause" if paused else "unpause", app_name, False)
@@ -596,7 +632,7 @@ def start(app_name: str, follow: bool = False) -> int:
     except ConfigError as e:
         console.error(console.escape(str(e)))
         return 1
-    if not config.is_deployed(app_name):
+    if not find_deployed([app_name]):
         console.error(f"{console.value(app_name)} is not deployed; "
                       f"run {console.value(f'pdt deploy {app_name}')} first")
         return 1

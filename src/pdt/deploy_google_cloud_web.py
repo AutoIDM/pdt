@@ -1052,6 +1052,15 @@ def logs(app: dict, rest: list[str], assume_yes: bool,
                              f"?project={project}"))
 
 
+def deployed(app: dict, assume_yes: bool) -> int:
+    project, region = gc.project_region(app)
+    project = gc.preflight(app, project, assume_yes)
+    found = gc.read_json_or_none("run", "services", "describe", service_name(app["name"]),
+                                 "--region", region, "--project", project)
+    console.data(json.dumps(found is not None))
+    return 0
+
+
 def pause(app: dict, paused: bool, assume_yes: bool) -> int:
     project, region = gc.project_region(app)
     project = gc.preflight(app, project, assume_yes)
@@ -1090,6 +1099,8 @@ def command(app: dict, name: str, rest: list[str], assume_yes: bool, plan_only: 
         return pause(app, name == "pause", assume_yes)
     if name == "start":
         return start(app, assume_yes, "--follow" in rest)
+    if name == "deployed":
+        return deployed(app, assume_yes)
     if name == "secrets":
         return gc.secrets(app, rest[0], assume_yes, *rest[1:])
     if name == "deploy":
