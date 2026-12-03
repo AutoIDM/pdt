@@ -81,8 +81,8 @@ from pdt.deploy_azure import (
 )
 from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, convert_from_usd,
-    ensure_image, fail, gather_secrets, image_action, only_secrets_changed, run_build,
-    run_secrets, secret_contents, skip_unchanged, ssh_build_args, store_cost_label,
+    ensure_image, fail, gather_secrets, image_action, only_secrets_changed, report_cloud_name,
+    run_build, run_secrets, secret_contents, skip_unchanged, ssh_build_args, store_cost_label,
     store_kept_line, target_labels, warn_if_locked)
 
 PROVIDERS = ("Microsoft.App", "Microsoft.ContainerRegistry",
@@ -1213,6 +1213,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     settings = preflight(app, azure_settings(app))
     name = app["name"]
     job = job_name(settings, name)
+    report_cloud_name(f"Azure Container Apps job name: {console.value(job)} (unique in the "
+                      "shared environment; Azure allows at most 32 characters)")
     values = gather_secrets(app)
     target = target_labels(app, "linux/amd64", values, place_values(settings))
     with console.waiting(f"reading: Container Apps Job {console.value(job)}"):
