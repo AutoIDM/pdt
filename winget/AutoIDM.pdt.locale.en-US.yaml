@@ -3,7 +3,7 @@ PackageIdentifier: AutoIDM.pdt
 PackageVersion: {version}
 PackageLocale: en-US
 Publisher: AutoIDM
-PublisherUrl: https://www.autoidm.com/service
+PublisherUrl: https://www.autoidm.com/service?utm_source=winget&utm_medium=referral&utm_campaign=pdt
 PrivacyUrl: https://www.autoidm.com/privacy
 PackageName: pdt
 PackageUrl: https://github.com/AutoIDM/pdt
