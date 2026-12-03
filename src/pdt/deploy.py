@@ -236,7 +236,7 @@ def _deploy(app_name: str, assume_yes: bool, run: bool | None, rebuild: bool,
         web_next_steps(app)
         return 0
     run_code = offer_run(app_name, provider, assume_yes, run)
-    deployed_next_steps(app_name, started=run_code is not None, cloud_name=cloud_name)
+    deployed_next_steps(app_name, provider, started=run_code is not None, cloud_name=cloud_name)
     return run_code or 0
 
 
@@ -525,7 +525,8 @@ def find_deployed(names: list[str]) -> list[str]:
     return [name for name in names if config.is_deployed(name)]
 
 
-def deployed_next_steps(app_name: str, started: bool = False, cloud_name: str = "") -> None:
+def deployed_next_steps(app_name: str, provider: str, started: bool = False,
+                        cloud_name: str = "") -> None:
     """The same commands after every provider's deploy; no `pdt run` when pdt just started one.
     `cloud_name` is the provider's line naming the job, when its name is not pdt-<app>."""
     console.say()
@@ -535,6 +536,7 @@ def deployed_next_steps(app_name: str, started: bool = False, cloud_name: str = 
         *([] if started else [(f"pdt run {app_name} --deployed --follow", "start a run now and follow its log")]),
         (f"pdt logs {app_name}", "read the log of the newest run"),
         (f"pdt runs {app_name}", "list the recent runs"),
+        (f"pdt runs {app_name} --open", runs_cli.open_runs_text(provider == "windows")),
         (f"pdt health {app_name}", "show whether the last run succeeded"),
     ])
 
@@ -545,6 +547,7 @@ def web_next_steps(app: dict) -> None:
     console.say()
     console.next_steps([
         (f"pdt logs {app['name']} --follow", "read the server's log as it is written"),
+        (f"pdt logs {app['name']} --open", "open the server's log in the cloud console"),
         (f"pdt health {app['name']}", "show whether the app answers"),
     ])
 
@@ -658,6 +661,7 @@ def start(app_name: str, follow: bool = False) -> int:
         console.next_steps([
             (f"pdt logs {app_name} --follow", "print the log lines as they arrive"),
             (f"pdt runs {app_name}", "list the recent runs"),
+            (f"pdt runs {app_name} --open", runs_cli.open_runs_text(provider == "windows")),
             (f"pdt health {app_name}", "show whether the last run succeeded"),
         ])
     return code

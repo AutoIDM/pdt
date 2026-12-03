@@ -162,4 +162,14 @@ def run(store, app: dict, rest: list[str], assume_yes: bool, page: str = "",
     if len(args) < needed:
         console.error(console.escape(USAGE))
         return 1
-    return handler(args)
+    code = handler(args)
+    if code == 0 and not as_json and not show and subcommand in ("ls", "get"):
+        console.say()
+        if subcommand == "ls":
+            console.next_steps([(f"pdt storage {name} --open",
+                                 "open the storage in the cloud console" if page.startswith("https://")
+                                 else "open the storage folder")])
+        else:
+            console.next_steps([(runs_cli.command_text(["pdt", "storage", name, "get", *args, "--open"]),
+                                 "save the file again and open it")])
+    return code

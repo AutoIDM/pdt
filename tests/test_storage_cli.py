@@ -1,4 +1,5 @@
 import json
+import shlex
 import sys
 
 import pytest
@@ -146,6 +147,30 @@ def test_get_open_opens_the_saved_file(store, app, monkeypatch, tmp_path):
     assert storage_cli.run(store, app, ["get", "a.csv", str(tmp_path / "a.csv"), "--open"],
                            False) == 0
     assert opened == [str(tmp_path / "a.csv")]
+
+
+@pytest.mark.parametrize(("page", "step"), [
+    ("https://console.example/bucket",
+     "pdt storage my-report --open  open the storage in the cloud console"),
+    ("C:\\pdt\\storage", "pdt storage my-report --open  open the storage folder")])
+def test_ls_ends_with_the_open_command(store, app, capsys, page, step):
+    assert storage_cli.run(store, app, ["ls"], False, page) == 0
+    assert capsys.readouterr().out.splitlines()[-2:] == ["Next steps:", f"  {step}"]
+
+
+def test_get_suggests_the_command_that_opens_the_same_file(store, app, monkeypatch, capsys,
+                                                           tmp_path):
+    opened = []
+    monkeypatch.setattr(storage_cli.runs_cli, "open_place",
+                        lambda target, note="": opened.append(target) or 0)
+    dest = tmp_path / "saved dir" / "a copy.csv"
+    dest.parent.mkdir()
+    assert storage_cli.run(store, app, ["get", "a.csv", str(dest)], False) == 0
+    step = capsys.readouterr().out.split("Next steps:\n")[1].split("save the file")[0]
+    command = shlex.split(step)
+    assert command[:3] == ["pdt", "storage", "my-report"]
+    assert storage_cli.run(store, app, command[3:], False) == 0
+    assert opened == [str(dest)]
 
 
 def test_open_with_another_subcommand_is_an_error(store, app, capsys):

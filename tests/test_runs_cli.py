@@ -1,6 +1,7 @@
 import dataclasses
 import io
 import json
+import shlex
 import time
 from datetime import UTC, datetime, timedelta
 
@@ -1050,6 +1051,45 @@ def test_logs_list_shows_the_exit_code_of_a_running_run_that_has_one(capsys):
     running = Run("stream-3", T1, None, "running", 0)
     assert runs_cli.logs(lambda: [running], read, "my-report", ["--list"], place=PLACE) == 0
     assert capsys.readouterr().out.splitlines()[-1].split()[-1] == "0"
+
+
+@pytest.mark.parametrize(("page", "step"), [
+    ("https://console.example/runs", "pdt runs my-report --open  open the runs page"),
+    ("taskschd.msc", "pdt runs my-report --open  open Task Scheduler")])
+def test_runs_ends_with_the_open_command(page, step, capsys):
+    assert runs_cli.runs(list_two, "my-report", [], page=page) == 0
+    assert capsys.readouterr().out.splitlines()[-2:] == ["Next steps:", f"  {step}"]
+
+
+ONLY_THE_12TH_FAILED = [*hourly_runs(11),
+                        dataclasses.replace(hourly_runs(12)[11], status="failed", exit_code=1)]
+
+
+@pytest.mark.parametrize(("list_runs", "rest", "opens"), [
+    (list_two, ["2"], ["stream-1"]),
+    (list_two, ["1", "--failed"], ["stream-1"]),
+    (list_two, ["1", "--id", "stream-1", "--id", "stream-2"], ["stream-1", "stream-2"]),
+    (lambda: ONLY_THE_12TH_FAILED, ["1", "--failed", "--count", "12"], ["run-11"])])
+def test_the_open_command_logs_suggests_opens_the_same_run_log(list_runs, rest, opens, opened,
+                                                                capsys):
+    runs_cli.logs(list_runs, lambda run, since: [], "my-report", rest, place=PLACE)
+    step = capsys.readouterr().out.split("Next steps:\n")[1].split("  open the log")[0]
+    command = shlex.split(step)
+    assert command[:3] == ["pdt", "logs", "my-report"]
+    runs_cli.logs(list_runs, lambda run, since: [], "my-report", command[3:], place=PLACE)
+    assert opened == [f"https://console.example/stream/{run_id}" for run_id in opens]
+
+
+def test_logs_of_a_local_run_offers_to_open_the_log_file(tmp_path, capsys):
+    place = dataclasses.replace(PLACE, folder=tmp_path)
+    assert runs_cli.logs(list_two, read, "my-report", ["1"], place=place) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == (
+        "  pdt logs my-report 1 --open  open the log file")
+
+
+def test_logs_json_prints_no_open_command(capsys):
+    assert runs_cli.logs(list_two, read, "my-report", ["1", "--json"], place=PLACE) == 0
+    assert "--open" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("command", [

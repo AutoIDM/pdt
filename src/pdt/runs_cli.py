@@ -12,6 +12,7 @@ import dataclasses
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -202,6 +203,17 @@ def add_window_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--count", type=int)
 
 
+def window_options(args: argparse.Namespace) -> list[str]:
+    return [part for option, value in (("--since", args.since), ("--span", args.span),
+                                       ("--count", args.count)) if value is not None
+            for part in (option, str(value))]
+
+
+def command_text(parts: list[str]) -> str:
+    """`parts` as one command line that the user's shell splits back into `parts`."""
+    return subprocess.list2cmdline(parts) if sys.platform == "win32" else shlex.join(parts)
+
+
 def parse_window(args: argparse.Namespace,
                  now: datetime) -> tuple[datetime | None, timedelta | None, int | None]:
     if args.span is not None and args.since is None:
@@ -228,6 +240,10 @@ def say_not_run(app_name: str, args: argparse.Namespace, since: datetime | None,
     else:
         console.say(f"{console.value(app_name)} has not run between {local_text(since)} "
                     f"and {local_text(since + span)}.")
+
+
+def open_runs_text(local: bool) -> str:
+    return "open Task Scheduler" if local else "open the runs page"
 
 
 def open_place(target: str, note: str = "") -> int:
@@ -293,6 +309,10 @@ def runs(list_runs: Callable[[], list[Run]], app_name: str, rest: list[str],
                   for run in found]
     console.table(["#", "Started", "Duration", "Status", "Exit Code", "Id"], rows,
                   row_styles=row_styles)
+    if page:
+        console.say()
+        console.next_steps([(f"pdt runs {app_name} --open",
+                             open_runs_text(not page.startswith("https://")))])
     return 0
 
 
@@ -469,6 +489,13 @@ def logs(list_runs: Callable[[], list[Run]],
                 args.errors)
     if args.json:
         console.data(json.dumps(output if len(args.id or []) > 1 else output[chosen[0].id]))
+    elif place is not None and new is None:
+        selector = ([part for wanted in args.id for part in ("--id", wanted)] if args.id
+                    else ["--failed", *window_options(args)] if args.failed else [str(args.number)])
+        console.say()
+        console.next_steps([(command_text(["pdt", "logs", app_name, *selector, "--open"]),
+                             "open the log in the cloud console" if place.folder is None
+                             else "open the log file")])
     return 1 if any(run.status == "failed" for run in results) else 0
 
 
