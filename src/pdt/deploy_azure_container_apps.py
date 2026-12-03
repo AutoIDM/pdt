@@ -13,7 +13,7 @@ The job holds DEPLOY_TAG and SECRET_TAG (`deploy_common.target_labels`),
 which deploy removes before its first write and writes as its last step, in
 a PATCH of the tags alone, so Azure starts no update of the job. A deploy
 that finds the tags it would write stops after one read of the job and
-changes nothing; the locks below stay as they are. When only the env values
+changes nothing. When only the env values
 changed, deploy writes the Key Vault secret and the tags and nothing else,
 because the job reads its secret at the start of each run.
 
@@ -21,12 +21,15 @@ The shared identity pulls the image and reads the app's Key Vault
 secret. Each job's own system-assigned identity holds the grants that
 name one app: its secret, and its folder of the data store.
 
-Deploy holds a CanNotDelete lock per app on the environment and on the
-ACR before the image build (`shared_locks`), so a destroy of another app
-that runs meanwhile cannot delete either; Azure refuses the delete while a
-lock exists, and destroy reports the refusal as "kept". Destroy removes its
-own locks first and re-reads `environment_users` right before it deletes
-the environment. The project lock sits on the ACR rather than on the
+A deploy holds a CanNotDelete lock per app on the environment and on the
+ACR from before the image build until the job exists (`shared_locks`), so a
+destroy of another app that runs meanwhile cannot delete either; Azure
+refuses the delete while a lock exists, and destroy reports the refusal as
+"kept". After the deploy the job itself keeps both: destroy re-reads
+`environment_users` and the project group right before it deletes them. A
+lock for the app's whole life would stop a deploy at Azure's limit of 20
+locks on one resource. A deploy that fails leaves its locks and no deploy
+tags, so the next deploy of the app, or its destroy, removes them. The project lock sits on the ACR rather than on the
 resource group, because a group lock is inherited by every resource in it
 and would stop a sibling app from deleting its own job; a locked ACR still
 blocks `az group delete`. The lock on the environment carries the
@@ -952,7 +955,7 @@ def lock_owner(app_name: str) -> str:
 
 
 def shared_locks(settings: dict, owner: str) -> list[Lock]:
-    """The locks one app holds while deployed. A user's own environment gets none."""
+    """The locks one app holds during its deploy. A user's own environment gets none."""
     locks = [registry_lock(settings, owner)]
     if settings["environment"].managed:
         locks.append(environment_lock(settings, owner))
@@ -1285,10 +1288,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         "(required for managed-identity image pulls)"))
     for lock in locks:
         actions.append(console.Markup(
-            f"create lock {console.value(lock.name)} on {lock.label} (keeps it while "
-            f"{console.value(name)} is deployed)"
-            if lock in missing_locks
-            else f"use existing lock {console.value(lock.name)} on {lock.label}"))
+            f"hold lock {console.value(lock.name)} on {lock.label} during the deploy"))
     actions.append(console.Markup(("use existing" if identity else "create")
                                   + f" managed identity {console.value(settings['identity'])}"))
     actions.append(console.Markup(("use existing" if vault_exists else "create")
@@ -1405,6 +1405,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if store:
         assign_role(store["container_id"], principal, STORE_ROLE,
                     condition=store_condition(name, config.storage_read(app)))
+    for lock in locks:
+        lock.remove()
     if not write_tags(settings, job, job_tags(name, fingerprint) | target):
         console.warn(f"Writing tag {console.value(DEPLOY_TAG)} on Container Apps Job "
                      f"{console.value(job)} failed, so the next deploy deploys every resource "

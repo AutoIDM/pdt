@@ -19,8 +19,8 @@ Plan:
   use existing resource group pdt
   use existing ACR pdt232959dc77 (Basic)
   keep ACR authentication-as-arm on pdt232959dc77 (required for managed-identity image pulls)
-  create lock pdt-hello-world-example on ACR pdt232959dc77 (keeps it while hello-world-example is deployed)
-  create lock pdt-hello-world-example-in-pdt on Container Apps environment pdt-shared/pdt-eastus2 (keeps it while hello-world-example is deployed)
+  hold lock pdt-hello-world-example on ACR pdt232959dc77 during the deploy
+  hold lock pdt-hello-world-example-in-pdt on Container Apps environment pdt-shared/pdt-eastus2 during the deploy
   use existing managed identity pdt-runner
   use existing Key Vault pdt-232959dc77 (RBAC)
   ensure scoped Key Vault secret permissions for the deployer and managed identity
@@ -82,6 +82,8 @@ d0f0708d3bb8: Pushed
 a9cbac14dfc0: Pushed
 latest: digest: sha256:e7d7d4897901084d6c309368a332d2d1190220ed3fe2d4766beb06878889821f size: 856
 ==> reconciling Container Apps Job pdt-hello-world-example-b4b1561
+==> removing lock pdt-hello-world-example from ACR pdt232959dc77
+==> removing lock pdt-hello-world-example-in-pdt from Container Apps environment pdt-shared/pdt-eastus2
 Deployed hello-world-example.
 [alert] Deployed hello-world-example to Azure
 
