@@ -170,6 +170,6 @@ def run(store, app: dict, rest: list[str], assume_yes: bool, page: str = "",
                                  "open the storage in the cloud console" if page.startswith("https://")
                                  else "open the storage folder")])
         else:
-            console.next_steps([(" ".join(["pdt storage", name, "get", *args, "--open"]),
+            console.next_steps([(runs_cli.command_text(["pdt", "storage", name, "get", *args, "--open"]),
                                  "save the file again and open it")])
     return code

@@ -1,4 +1,5 @@
 import json
+import shlex
 import sys
 
 import pytest
@@ -157,12 +158,19 @@ def test_ls_ends_with_the_open_command(store, app, capsys, page, step):
     assert capsys.readouterr().out.splitlines()[-2:] == ["Next steps:", f"  {step}"]
 
 
-def test_get_ends_with_the_command_that_opens_the_same_file(store, app, capsys, tmp_path):
-    dest = tmp_path / "a.csv"
+def test_get_suggests_the_command_that_opens_the_same_file(store, app, monkeypatch, capsys,
+                                                           tmp_path):
+    opened = []
+    monkeypatch.setattr(storage_cli.runs_cli, "open_place",
+                        lambda target, note="": opened.append(target) or 0)
+    dest = tmp_path / "saved dir" / "a copy.csv"
+    dest.parent.mkdir()
     assert storage_cli.run(store, app, ["get", "a.csv", str(dest)], False) == 0
-    assert capsys.readouterr().out.split("Next steps:\n")[1].split() == [
-        "pdt", "storage", "my-report", "get", "a.csv", str(dest), "--open",
-        "save", "the", "file", "again", "and", "open", "it"]
+    step = capsys.readouterr().out.split("Next steps:\n")[1].split("save the file")[0]
+    command = shlex.split(step)
+    assert command[:3] == ["pdt", "storage", "my-report"]
+    assert storage_cli.run(store, app, command[3:], False) == 0
+    assert opened == [str(dest)]
 
 
 def test_open_with_another_subcommand_is_an_error(store, app, capsys):

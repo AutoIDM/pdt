@@ -27,7 +27,7 @@ from pdt.config import ConfigError
 
 if not completion.COMPLETING:
     from pdt import (alerts_cli, console, deploy, gui_cli, lifecycle, powershell, pwsh,
-                     scaffold, upgrade)
+                     runs_cli, scaffold, upgrade)
     from pdt.utils.email_auth import can_prompt
     from pdt.utils.send_email import auth_env_file, email_problems, prepare_email_auth
 
@@ -516,12 +516,6 @@ def cmd_storage(args) -> int:
     return deploy.storage(name, args.rest)
 
 
-def window_options(args) -> list[str]:
-    return [part for option, value in (("--since", args.since), ("--span", args.span),
-                                       ("--count", args.count)) if value is not None
-            for part in (option, str(value))]
-
-
 def cmd_runs(args) -> int:
     if args.json and not config.find_apps():
         say_no_apps(as_json=True)
@@ -529,7 +523,7 @@ def cmd_runs(args) -> int:
     name = choose_app(args.app, "runs", quiet=args.json)
     if name is None:
         return 1
-    return deploy.runs(name, [*window_options(args), *(["--json"] if args.json else []),
+    return deploy.runs(name, [*runs_cli.window_options(args), *(["--json"] if args.json else []),
                               *(["--open"] if args.open else [])])
 
 
@@ -548,7 +542,7 @@ def cmd_logs(args) -> int:
     lines = [] if args.lines is None else ["--lines", str(args.lines)]
     number = [] if args.number is None and args.open else [str(1 if args.number is None else args.number)]
     run_id = [part for wanted in args.id or [] for part in ("--id", wanted)]
-    return deploy.logs(name, [*number, *run_id, *window_options(args), *lines, *flags])
+    return deploy.logs(name, [*number, *run_id, *runs_cli.window_options(args), *lines, *flags])
 
 
 def cmd_health(args) -> int:

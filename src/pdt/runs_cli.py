@@ -12,6 +12,7 @@ import dataclasses
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -200,6 +201,17 @@ def add_window_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--since")
     parser.add_argument("--span")
     parser.add_argument("--count", type=int)
+
+
+def window_options(args: argparse.Namespace) -> list[str]:
+    return [part for option, value in (("--since", args.since), ("--span", args.span),
+                                       ("--count", args.count)) if value is not None
+            for part in (option, str(value))]
+
+
+def command_text(parts: list[str]) -> str:
+    """`parts` as one command line that the user's shell splits back into `parts`."""
+    return subprocess.list2cmdline(parts) if sys.platform == "win32" else shlex.join(parts)
 
 
 def parse_window(args: argparse.Namespace,
@@ -478,10 +490,10 @@ def logs(list_runs: Callable[[], list[Run]],
     if args.json:
         console.data(json.dumps(output if len(args.id or []) > 1 else output[chosen[0].id]))
     elif place is not None and new is None:
-        selector = (" ".join(f"--id {wanted}" for wanted in args.id) if args.id
-                    else "--failed" if args.failed else str(args.number))
+        selector = ([part for wanted in args.id for part in ("--id", wanted)] if args.id
+                    else ["--failed", *window_options(args)] if args.failed else [str(args.number)])
         console.say()
-        console.next_steps([(f"pdt logs {app_name} {selector} --open",
+        console.next_steps([(command_text(["pdt", "logs", app_name, *selector, "--open"]),
                              "open the log in the cloud console" if place.folder is None
                              else "open the log file")])
     return 1 if any(run.status == "failed" for run in results) else 0
