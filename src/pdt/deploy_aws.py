@@ -94,6 +94,7 @@ COMMON_ACTIONS = [
     "iam:DeleteRole",
     "iam:DeleteRolePolicy",
     "iam:GetRole",
+    "iam:GetRolePolicy",
     "iam:ListRolePolicies",
     "iam:ListRoleTags",
     "iam:PassRole",
@@ -155,8 +156,8 @@ BUILD_BUCKET_PREFIX = "pdt-build"
 # deployer_policy prints these and preflight simulates them, so both agree.
 POLICY_SCOPES = [
     {"Action": ["iam:CreateRole", "iam:DeleteRole", "iam:DeleteRolePolicy", "iam:GetRole",
-                "iam:ListRolePolicies", "iam:ListRoleTags", "iam:PutRolePolicy",
-                "iam:TagRole", "iam:UpdateAssumeRolePolicy"],
+                "iam:GetRolePolicy", "iam:ListRolePolicies", "iam:ListRoleTags",
+                "iam:PutRolePolicy", "iam:TagRole", "iam:UpdateAssumeRolePolicy"],
      "Resource": [ROLE_ARN]},
     # The job definition hands the execution and job roles to Batch, which runs them
     # as ECS tasks; the schedule hands its role to the scheduler, and the CodeBuild
