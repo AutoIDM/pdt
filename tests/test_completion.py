@@ -170,8 +170,9 @@ def test_path_arguments_still_offer_file_names(project, tmp_path):
     add_app(project, "daily-report")
     (project / "notes.txt").write_text("")
 
-    assert _complete("pdt storage daily-report ", tmp_path) == ["ls", "get", "query", "unlock", "destroy"]
+    assert _complete("pdt storage daily-report ", tmp_path) == ["ls", "get", "put", "query", "unlock", "destroy"]
     assert "notes.txt" in _complete("pdt storage daily-report get report.csv ", tmp_path)
+    assert "notes.txt" in _complete("pdt storage daily-report put token.txt ", tmp_path)
     assert "notes.txt" in _complete("pdt aws s3 cp ", tmp_path)
 
 

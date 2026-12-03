@@ -22,7 +22,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 | `pdt alerts setup` / `pdt alerts test` | Configure or test Slack and Microsoft Teams notifications |
 | `pdt gui [--port N] [--background] [--no-browser] [--stop]` | Open the local browser dashboard and DuckDB SQL workbench |
 | `pdt secrets APP [diff \| save \| get \| set NAME] [--yes]` | Compare, push, fetch, or set a deployed app's secrets |
-| `pdt storage APP ls\|get\|query\|unlock\|destroy` | Browse, download, query with SQL, unlock state, or delete an app's stored files |
+| `pdt storage APP ls\|get\|put\|query\|unlock\|destroy` | Browse, download, upload, query with SQL, unlock state, or delete an app's stored files |
 | `pdt aws ...` / `pdt az ...` / `pdt gcloud ...` | Run the managed AWS, Azure, or Google Cloud CLI (installs if missing) |
 | `pdt upgrade` | Upgrade `pdt-cli` and raise the `pdt-cli` pin in every app's `run.py` |
 | `pdt completion [SHELL] [--script]` | Install or print shell tab-completion scripts |
@@ -74,9 +74,10 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
   - `save` uploads your local `.env` values to the deployed app's cloud secret store.
   - `get` copies deployed values into a `.env.<provider>` file in the app folder (never read automatically by pdt).
   - `set NAME` reads a single value from stdin and updates `NAME` in the deployed app's secrets.
-- **`pdt storage APP ls\|get\|query\|unlock\|destroy`** — Inspect and manage the app's persistent data store (see [Keeping files between runs](storage.md)):
+- **`pdt storage APP ls\|get\|put\|query\|unlock\|destroy`** — Inspect and manage the app's persistent data store (see [Keeping files between runs](storage.md)):
   - `ls [PATH] [--recursive] [--json]` — List folders and files with counts and sizes.
-  - `get PATH [DEST] [--open]` — Download a file or folder (with `--open`, opens the saved file; on Windows, Tab completes paths after `ls` and `get`).
+  - `get PATH [DEST] [--open]` — Download a file or folder (with `--open`, opens the saved file; on Windows, Tab completes paths after `ls`, `get`, and `put`).
+  - `put PATH [SOURCE] [--yes]` — Write one local file to `PATH` in the deployed app's storage. Without `SOURCE`, pdt reads the local file with the name of `PATH`; `-` reads stdin. pdt asks first, and `--yes` skips the question. When the app is not deployed, pdt writes nothing and exits 0.
   - `query SQL` — Run a DuckDB SQL query against stored CSV/Parquet/JSON files referenced in single quotes.
   - `unlock [--yes]` — Release a stale state lock left behind by a crashed run.
   - `destroy [--yes]` — Delete all stored files for `APP` (the only command that deletes storage data).

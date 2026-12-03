@@ -180,3 +180,20 @@ def test_azure_usage_counts_nested_blobs_via_rest_and_handles_403(monkeypatch):
 
     monkeypatch.setattr(storage.http.client, "HTTPSConnection", DeniedConn)
     assert deploy_azure.store_usage(store) is None
+
+
+def test_put_reads_from_arm_whether_the_container_exists(tmp_path, monkeypatch, capsys):
+    from pdt.utils.storage import Store
+
+    folder = tmp_path / "store" / "my-report"
+    folder.mkdir(parents=True)
+    (tmp_path / "b.txt").write_text("b")
+    monkeypatch.setattr(deploy_azure, "cli_credential_store",
+                        lambda settings, name: Store(folder.as_uri() + "/"))
+    monkeypatch.setattr(deploy_azure, "store_reads", lambda token, store: ({}, None, None))
+    app = {"name": "my-report", "storage": True}
+    settings = {**SETTINGS, "token": "t", "tenant": "t"}
+    assert deploy_azure.storage(app, settings, ["put", "b.txt", str(tmp_path / "b.txt"), "--yes"],
+                                False) == 0
+    assert "my-report is not deployed" in capsys.readouterr().out
+    assert not (folder / "b.txt").exists()

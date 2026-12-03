@@ -748,7 +748,8 @@ def build_parser() -> argparse.ArgumentParser:
     app = p.add_argument("app", nargs="?", help=APP_HELP)
     app.completer = completion.apps
     rest = p.add_argument("rest", nargs=argparse.REMAINDER,
-                          help="ls [PATH] [--recursive] [--json], get PATH [DEST], query SQL, "
+                          help="ls [PATH] [--recursive] [--json], get PATH [DEST], "
+                               "put PATH [SOURCE|-] [--yes], query SQL, "
                                "unlock [--yes], destroy [--yes], or --open (after get: open the file)")
     rest.completer = completion.storage_args
     p.set_defaults(func=cmd_storage)
