@@ -54,10 +54,13 @@ so a reader never sees a half-written file.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import socket
 import sys
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -247,6 +250,11 @@ class Backend:
     def delete(self, path: str) -> None:
         raise NotImplementedError
 
+    def usage(self) -> tuple[int, int]:
+        files = [entry for entry in self.dirfs().find("", detail=True).values()
+                 if entry.get("type") == "file"]
+        return len(files), sum(entry.get("size") or 0 for entry in files)
+
 
 class Local(Backend):
     def __init__(self, url: str, credentials):
@@ -420,6 +428,98 @@ class Azure(Backend):
     def delete(self, path: str) -> None:
         self.client.delete_blob(self.key(path))
 
+    def usage(self) -> tuple[int, int]:
+        """Count and sum blobs via the Blob REST API, fanning out across subfolders in parallel."""
+        from urllib.parse import quote
+        host = self.account_host.replace(".dfs.", ".blob.", 1)
+        token = self.credential.get_token("https://storage.azure.com/.default").token
+        headers = {"Authorization": f"Bearer {token}", "x-ms-version": "2020-10-02"}
+
+        def list_page(conn: http.client.HTTPSConnection, prefix: str,
+                      delimiter: str = "", marker: str = "") -> ET.Element:
+            query = f"restype=container&comp=list&prefix={quote(prefix, safe='/')}&maxresults=5000"
+            if delimiter:
+                query += f"&delimiter={quote(delimiter, safe='')}"
+            if marker:
+                query += f"&marker={quote(marker, safe='')}"
+            conn.request("GET", f"/{self.container}?{query}", headers=headers)
+            resp = conn.getresponse()
+            body = resp.read()
+            if resp.status != 200:
+                raise RuntimeError(f"HTTP {resp.status}: {body.decode(errors='replace')}")
+            return ET.fromstring(body)
+
+        def page_totals(root: ET.Element) -> tuple[int, int]:
+            count, size = 0, 0
+            for blob in root.findall(".//Blob"):
+                count += 1
+                length = blob.find("Properties/Content-Length")
+                if length is not None and length.text:
+                    size += int(length.text)
+            return count, size
+
+        def list_flat(prefix: str) -> tuple[int, int]:
+            conn = http.client.HTTPSConnection(host, timeout=30)
+            count, size, marker = 0, 0, ""
+            try:
+                while True:
+                    root = list_page(conn, prefix, marker=marker)
+                    c, s = page_totals(root)
+                    count += c
+                    size += s
+                    next_marker = root.find("NextMarker")
+                    if next_marker is None or not next_marker.text:
+                        return count, size
+                    marker = next_marker.text
+            finally:
+                conn.close()
+
+        def list_subtree(prefix: str) -> tuple[int, int]:
+            conn = http.client.HTTPSConnection(host, timeout=30)
+            try:
+                root = list_page(conn, prefix, delimiter="/")
+                next_marker = root.find("NextMarker")
+                if next_marker is not None and next_marker.text:
+                    return list_flat(prefix)
+                count, size = page_totals(root)
+                dirs = [node.text for node in root.findall(".//BlobPrefix/Name") if node.text]
+            finally:
+                conn.close()
+            if not dirs:
+                return count, size
+            if len(dirs) <= 20:
+                buckets = dirs
+            else:
+                max_len = max(len(d) for d in dirs)
+                buckets = dirs
+                for width in range(1, max_len - len(prefix) + 1):
+                    buckets = sorted({d[:len(prefix) + width] for d in dirs})
+                    if len(buckets) >= 12:
+                        break
+            with ThreadPoolExecutor(min(12, len(buckets))) as pool:
+                for c, s in pool.map(list_flat, buckets):
+                    count += c
+                    size += s
+            return count, size
+
+        conn = http.client.HTTPSConnection(host, timeout=30)
+        try:
+            root = list_page(conn, self.prefix, delimiter="/")
+            next_marker = root.find("NextMarker")
+            if next_marker is not None and next_marker.text:
+                return list_flat(self.prefix)
+            count, size = page_totals(root)
+            prefixes = [node.text for node in root.findall(".//BlobPrefix/Name") if node.text]
+        finally:
+            conn.close()
+        if not prefixes:
+            return count, size
+        with ThreadPoolExecutor(min(12, len(prefixes))) as pool:
+            for c, s in pool.map(list_subtree, prefixes):
+                count += c
+                size += s
+        return count, size
+
 
 BACKENDS: dict[str, type[Backend]] = {
     "file": Local,
@@ -460,9 +560,7 @@ class Store:
 
     def usage(self) -> tuple[int, int]:
         """Object count and total bytes under the app folder."""
-        files = [entry for entry in self.fs().find("", detail=True).values()
-                 if entry.get("type") == "file"]
-        return len(files), sum(entry.get("size") or 0 for entry in files)
+        return self.backend().usage()
 
     def read_lock(self) -> dict | None:
         """The lock body as written, however old, or None when there is none."""

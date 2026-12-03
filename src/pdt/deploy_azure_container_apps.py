@@ -1063,11 +1063,16 @@ def job_reads(settings: dict, job: str, legacy: str, current: dict | None) -> Jo
 
 
 def store_state(token: str, store: dict, deployer) -> tuple[tuple, tuple[int, int] | None]:
-    reads = store_reads(token, store)
-    return reads, store_usage(deployer) if reads[2] else None
+    with ThreadPoolExecutor(2) as pool:
+        reads_fut = pool.submit(store_reads, token, store)
+        usage_fut = pool.submit(store_usage, deployer)
+        reads = reads_fut.result()
+        if not reads[2]:
+            return reads, None
+        return reads, usage_fut.result()
 
 
-READ_THREADS = 12
+READ_THREADS = 16
 
 
 def read_state(settings: dict, job: str, legacy: str, current: dict | None, name: str,
@@ -1077,7 +1082,6 @@ def read_state(settings: dict, job: str, legacy: str, current: dict | None, name
     rg = settings["resource_group"]
     environment = settings["environment"]
     group_id = f"/subscriptions/{settings['subscription']}/resourceGroups/{rg}"
-    vault_token = access_token(VAULT_RESOURCE) if wanted_secret else ""
     with console.waiting("reading: resources and prices"), \
             ThreadPoolExecutor(READ_THREADS) as pool:
         price_read = pool.submit(price_list, settings["region"], currency, wanted_secret, bool(store))
@@ -1096,12 +1100,15 @@ def read_state(settings: dict, job: str, legacy: str, current: dict | None, name
                 "group", "show", "--name", environment.resource_group))
             reads["workspace"] = pool.submit(workspace_resource, settings)
         reads["job"] = pool.submit(job_reads, settings, job, legacy, current)
-        reads["missing_locks"] = pool.submit(
-            lambda: [lock for lock in locks if not lock.exists(token)])
-        reads["secret"] = pool.submit(secret_reads, settings, vault_token, name, wanted_secret)
+        lock_reads = [(lock, pool.submit(lock.exists, token)) for lock in locks]
+        reads["secret"] = pool.submit(
+            lambda: secret_reads(settings, access_token(VAULT_RESOURCE) if wanted_secret else "",
+                                 name, wanted_secret))
         if store:
             reads["store"] = pool.submit(store_state, token, store, deployer)
-    return {**{key: read.result() for key, read in reads.items()}, "price_read": price_read}
+        missing_locks = [lock for lock, fut in lock_reads if not fut.result()]
+    return {**{key: read.result() for key, read in reads.items()},
+            "missing_locks": missing_locks, "price_read": price_read}
 
 
 def read_held_roles(settings: dict, sid: str, values: dict, store: dict | None,
