@@ -66,8 +66,8 @@ def announce_install(script: Path) -> None:
     tool = SLOW_INSTALLS.get(script.name)
     if tool is None:
         return
-    ready = subprocess.run(["uv", "sync", "--script", str(script), "--offline", "--check"],
-                           capture_output=True).returncode == 0
+    ready = subprocess.run(["uv", "sync", "--script", str(script), "--offline", "--check",
+                            "--inexact"], capture_output=True).returncode == 0
     if not ready:
         console.status(f"Installing {tool}. This happens once and can take several minutes...")
 

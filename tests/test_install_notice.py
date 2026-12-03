@@ -24,9 +24,11 @@ def test_the_first_azure_run_says_it_installs_the_azure_cli(monkeypatch, capsys)
 
 
 def test_an_installed_azure_cli_starts_without_a_word(monkeypatch, capsys):
-    probe_answers(monkeypatch, 0)
+    probes = probe_answers(monkeypatch, 0)
     deploy.announce_install(Path("src/pdt/deploy_azure.py"))
     assert capsys.readouterr().out == ""
+    # `uv run` never removes an extra package, so an exact check would fail on every run.
+    assert "--inexact" in probes[0]
 
 
 @pytest.mark.parametrize("script", ["deploy_aws.py", "deploy_google_cloud.py"])
