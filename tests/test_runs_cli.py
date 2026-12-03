@@ -1053,8 +1053,8 @@ def test_logs_list_shows_the_exit_code_of_a_running_run_that_has_one(capsys):
 
 
 @pytest.mark.parametrize(("page", "step"), [
-    ("https://console.example/runs", "pdt runs my-report --open  open the runs in the cloud console"),
-    ("taskschd.msc", "pdt runs my-report --open  open the runs in Task Scheduler")])
+    ("https://console.example/runs", "pdt runs my-report --open  open the runs page"),
+    ("taskschd.msc", "pdt runs my-report --open  open Task Scheduler")])
 def test_runs_ends_with_the_open_command(page, step, capsys):
     assert runs_cli.runs(list_two, "my-report", [], page=page) == 0
     assert capsys.readouterr().out.splitlines()[-2:] == ["Next steps:", f"  {step}"]

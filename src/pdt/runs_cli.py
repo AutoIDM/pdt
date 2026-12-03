@@ -230,6 +230,10 @@ def say_not_run(app_name: str, args: argparse.Namespace, since: datetime | None,
                     f"and {local_text(since + span)}.")
 
 
+def open_runs_text(local: bool) -> str:
+    return "open Task Scheduler" if local else "open the runs page"
+
+
 def open_place(target: str, note: str = "") -> int:
     if Path(target).is_absolute() and not Path(target).exists():
         console.error(f"{console.value(target)} does not exist yet; deploy and run the app first")
@@ -296,8 +300,7 @@ def runs(list_runs: Callable[[], list[Run]], app_name: str, rest: list[str],
     if page:
         console.say()
         console.next_steps([(f"pdt runs {app_name} --open",
-                             "open the runs in the cloud console" if page.startswith("https://")
-                             else "open the runs in Task Scheduler")])
+                             open_runs_text(not page.startswith("https://")))])
     return 0
 
 
