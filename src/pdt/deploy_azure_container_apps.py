@@ -1070,7 +1070,7 @@ def store_state(token: str, store: dict, deployer) -> tuple[tuple, tuple[int, in
 READ_THREADS = 12
 
 
-def read_state(settings: dict, job: str, legacy: str, current: dict | None, sid: str,
+def read_state(settings: dict, job: str, legacy: str, current: dict | None, name: str,
                wanted_secret: bool, locks: list[Lock], store: dict | None, deployer,
                currency: str) -> dict:
     token = settings["token"]
@@ -1098,7 +1098,7 @@ def read_state(settings: dict, job: str, legacy: str, current: dict | None, sid:
         reads["job"] = pool.submit(job_reads, settings, job, legacy, current)
         reads["missing_locks"] = pool.submit(
             lambda: [lock for lock in locks if not lock.exists(token)])
-        reads["secret"] = pool.submit(secret_reads, settings, vault_token, sid, wanted_secret)
+        reads["secret"] = pool.submit(secret_reads, settings, vault_token, name, wanted_secret)
         if store:
             reads["store"] = pool.submit(store_state, token, store, deployer)
     return {**{key: read.result() for key, read in reads.items()}, "price_read": price_read}
@@ -1148,7 +1148,7 @@ def secrets(app: dict, action: str, assume_yes: bool, name: str | None = None) -
     sid = secret_name(app_name)
     with console.waiting("reading: resources"), ThreadPoolExecutor(READ_THREADS) as pool:
         job_read = pool.submit(find_job, settings, app_name)
-        secret_read = pool.submit(secret_reads, settings, access_token(VAULT_RESOURCE), sid, True)
+        secret_read = pool.submit(secret_reads, settings, access_token(VAULT_RESOURCE), app_name, True)
     job, _current = job_read.result()
     _vault_exists, current = secret_state(settings, sid, app_name, secret_read.result())
 
@@ -1214,7 +1214,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     locks = shared_locks(settings, lock_owner(name))
     legacy = legacy_job_name(name)
     store = store_settings(settings) if app["storage"] else None
-    state = read_state(settings, job, legacy, current_job, sid, bool(values), locks, store,
+    state = read_state(settings, job, legacy, current_job, name, bool(values), locks, store,
                        held_token_store(settings, name, access_token(STORAGE_RESOURCE))
                        if store else None, regions.local_currency())
     check_shared_names(settings, state["resources"])
@@ -1534,7 +1534,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
         held_read = pool.submit(lambda: [lock for lock in locks if lock.exists(token)])
         store_read = pool.submit(store_reads, token, store) if store else None
         vault_token = access_token(VAULT_RESOURCE)
-        vault, _secret, _versions = secret_reads(settings, vault_token, sid, False)
+        vault, _secret, _versions = secret_reads(settings, vault_token, name, False)
         versions_read = pool.submit(secret_versions, settings, vault_token, sid) if vault else None
         group_exists = group_read.result() is not None
         others = other_pdt_apps(resources_read.result() or [], name)
