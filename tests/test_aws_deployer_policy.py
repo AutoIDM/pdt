@@ -1,8 +1,11 @@
 import json
+import re
 from fnmatch import fnmatchcase
+from pathlib import Path
 
 import pytest
 
+import pdt
 from pdt.deploy_aws import SECURITY_GROUP_ARN, deployer_policy, preflight
 from pdt.deploy_aws_batch import DEPLOYER_ACTIONS
 
@@ -168,3 +171,12 @@ def test_a_login_missing_a_scoped_grant_is_shown_the_policy(project, capsys):
     out = capsys.readouterr().out
     assert "secretsmanager:CreateSecret" in out
     assert f"arn:aws:secretsmanager:{REGION}:{ACCOUNT}:secret:pdt-*" in out
+
+
+def test_the_policy_holds_every_iam_call_pdt_makes():
+    source = "".join((Path(pdt.__file__).parent / name).read_text()
+                     for name in ("deploy_aws.py", "deploy_aws_batch.py"))
+    calls = set(re.findall(r"\biam\.([a-z_]+)\(", source))
+    assert "get_role_policy" in calls
+    actions = {"iam:" + "".join(word.title() for word in call.split("_")) for call in calls}
+    assert actions - set(DEPLOYER_ACTIONS) == set()
