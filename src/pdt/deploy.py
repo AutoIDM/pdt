@@ -747,6 +747,8 @@ def deploy_each(app_names: list[str], assume_yes: bool, rebuild: bool, force: bo
     the deploys already started finish and print their lines."""
     args = ["--yes"] * assume_yes + ["--rebuild"] * rebuild + ["--force"] * force
     env = dict(env, PDT_PROJECT=str(config.find_project()))
+    if console.color_system():
+        env["PDT_COLOR_SYSTEM"] = console.color_system()
     started: dict[str, float] = {}
 
     def show(app_name: str, future) -> int:
@@ -754,7 +756,7 @@ def deploy_each(app_names: list[str], assume_yes: bool, rebuild: bool, force: bo
         console.heading(f"Deploying {console.value(app_name)} "
                         f"({console.value(round(monotonic() - started[app_name]))}s)")
         for line in lines.splitlines():
-            console.say(console.escape(line))
+            console.replay(line)
         return code
 
     console.status(f"Deploying {console.value(len(app_names))} apps, at most "
