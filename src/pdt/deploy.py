@@ -536,8 +536,8 @@ def deployed_next_steps(app_name: str, provider: str, started: bool = False,
         *([] if started else [(f"pdt run {app_name} --deployed --follow", "start a run now and follow its log")]),
         (f"pdt logs {app_name}", "read the log of the newest run"),
         (f"pdt runs {app_name}", "list the recent runs"),
-        (f"pdt health {app_name}", "show whether the last run succeeded"),
         (f"pdt runs {app_name} --open", runs_cli.open_runs_text(provider == "windows")),
+        (f"pdt health {app_name}", "show whether the last run succeeded"),
     ])
 
 
@@ -547,8 +547,8 @@ def web_next_steps(app: dict) -> None:
     console.say()
     console.next_steps([
         (f"pdt logs {app['name']} --follow", "read the server's log as it is written"),
-        (f"pdt health {app['name']}", "show whether the app answers"),
         (f"pdt logs {app['name']} --open", "open the server's log in the cloud console"),
+        (f"pdt health {app['name']}", "show whether the app answers"),
     ])
 
 
@@ -661,8 +661,8 @@ def start(app_name: str, follow: bool = False) -> int:
         console.next_steps([
             (f"pdt logs {app_name} --follow", "print the log lines as they arrive"),
             (f"pdt runs {app_name}", "list the recent runs"),
-            (f"pdt health {app_name}", "show whether the last run succeeded"),
             (f"pdt runs {app_name} --open", runs_cli.open_runs_text(provider == "windows")),
+            (f"pdt health {app_name}", "show whether the last run succeeded"),
         ])
     return code
 
