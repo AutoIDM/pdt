@@ -41,7 +41,7 @@ PROVIDERS = ("google-cloud", "azure", "aws", "windows")
 # The words after `pdt secrets <app>` and `pdt storage <app>`. They live here, so tab
 # completion offers them without importing the code that runs them.
 SECRET_ACTIONS = ("diff", "save", "get", "set")
-STORAGE_COMMANDS = ("ls", "get", "query", "unlock", "destroy")
+STORAGE_COMMANDS = ("ls", "get", "put", "query", "unlock", "destroy")
 # The local port `pdt gui` serves on unless --port names another.
 GUI_PORT = 8765
 # Every cloud provider runs a job as a container image built from the app

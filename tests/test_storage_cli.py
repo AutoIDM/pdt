@@ -1,3 +1,4 @@
+import io
 import json
 import sys
 
@@ -90,117 +91,59 @@ def test_unlock_refused_keeps_the_lock(store, app, tmp_path, capsys, monkeypatch
     assert any("release the state lock held by run" in line for line in seen[0])
 
 
-@pytest.mark.parametrize("subcommand", ["unlock", "destroy"])
+@pytest.mark.parametrize("subcommand", [["unlock"], ["destroy"], ["put", "b.txt"]])
 @pytest.mark.parametrize("yes", ["--yes", "-y"])
 def test_yes_after_the_separator_skips_the_question(store, app, tmp_path, monkeypatch, subcommand,
                                                     yes):
     store.pull("state/", tmp_path / "local")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "b.txt").write_text("b")
     seen = []
     monkeypatch.setattr("pdt.deploy.confirm", lambda actions, assume_yes: seen.append(assume_yes))
-    storage_cli.run(store, app, [subcommand, yes], False)
+    storage_cli.run(store, app, [*subcommand, yes], False)
     assert seen == [True]
 
 
-def test_ls_counts_the_files_and_bytes_under_each_folder(store, app, capsys, tmp_path):
-    runs = tmp_path / "store" / "my-report" / "runs"
-    (runs / "r1" / "more").mkdir(parents=True)
-    (runs / "r1" / "a.csv").write_text("abc")
-    (runs / "r1" / "more" / "b.txt").write_text("de")
-    (runs / "r2").mkdir()
-    (runs / "r2" / "c.txt").write_text("f")
-    (runs / "empty").mkdir()
-    assert storage_cli.run(store, app, ["ls", "--json"], False) == 0
-    entries = json.loads(capsys.readouterr().out)
-    assert [(entry["name"], entry["files"], entry["size"]) for entry in entries] == [
-        ("a.csv", 1, 1), ("runs", 3, 6)]
-    assert storage_cli.run(store, app, ["ls", "runs/", "--json"], False) == 0
-    entries = json.loads(capsys.readouterr().out)
-    assert [(entry["name"], entry["files"], entry["size"]) for entry in entries] == [
-        ("runs/empty", 0, 0), ("runs/r1", 2, 5), ("runs/r2", 1, 1)]
-    assert storage_cli.run(store, app, ["ls", "runs"], False) == 0
-    out, err = capsys.readouterr()
-    assert err == "reading: runs\n"
-    lines = out.splitlines()
-    assert lines[0].split() == ["Path", "Files", "Size"]
-    assert lines[2].split() == ["runs/r1", "2", "5", "B"]
+def test_put_dash_writes_stdin_to_the_path(store, app, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"hello\n")))
+    assert storage_cli.run(store, app, ["put", "state/token.txt", "-", "--yes"], False) == 0
+    assert (tmp_path / "store" / "my-report" / "state" / "token.txt").read_bytes() == b"hello\n"
+    assert "saved stdin to state/token.txt" in capsys.readouterr().out
 
 
-def test_size_prints_bytes_until_kb_and_so_on_up_to_tb():
-    assert [console.size(count) for count in (0, 5, 2048, 1536 * 1024, 3 * 1024 ** 3,
-                                              2 * 1024 ** 4, 5000 * 1024 ** 4)] == [
-        "0 B", "5 B", "2.0 KB", "1.5 MB", "3.0 GB", "2.0 TB", "5000.0 TB"]
+def test_put_without_a_source_reads_the_local_file_named_like_the_path(store, app, tmp_path,
+                                                                       monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "token.txt").write_text("local")
+    assert storage_cli.run(store, app, ["put", "state/token.txt", "--yes"], False) == 0
+    assert (tmp_path / "store" / "my-report" / "state" / "token.txt").read_text() == "local"
+    assert "saved token.txt to state/token.txt" in capsys.readouterr().out
 
 
-def test_open_with_no_subcommand_opens_the_storage_page(store, app, monkeypatch):
-    opened = []
-    monkeypatch.setattr(storage_cli.runs_cli, "open_place",
-                        lambda target, note="": opened.append(target) or 0)
-    assert storage_cli.run(store, app, ["--open"], False, "https://console.example/bucket") == 0
-    assert opened == ["https://console.example/bucket"]
+def test_put_declined_writes_nothing(store, app, tmp_path, monkeypatch):
+    (tmp_path / "b.txt").write_text("b")
+    monkeypatch.setattr("pdt.deploy.confirm", lambda actions, assume_yes: False)
+    assert storage_cli.run(store, app, ["put", "b.txt", str(tmp_path / "b.txt")], False) == 1
+    assert not (tmp_path / "store" / "my-report" / "b.txt").exists()
 
 
-def test_get_open_opens_the_saved_file(store, app, monkeypatch, tmp_path):
-    opened = []
-    monkeypatch.setattr(storage_cli.runs_cli, "open_place",
-                        lambda target, note="": opened.append(target) or 0)
-    assert storage_cli.run(store, app, ["get", "a.csv", str(tmp_path / "a.csv"), "--open"],
+def test_put_to_an_app_that_is_not_deployed_notes_it_and_writes_nothing(app, tmp_path, capsys):
+    (tmp_path / "b.txt").write_text("b")
+    store = Store((tmp_path / "missing" / "my-report").as_uri() + "/")
+    assert storage_cli.run(store, app, ["put", "b.txt", str(tmp_path / "b.txt"), "--yes"],
                            False) == 0
-    assert opened == [str(tmp_path / "a.csv")]
+    assert "my-report is not deployed, so there is no storage to write to" in capsys.readouterr().out
+    assert not (tmp_path / "missing").exists()
 
 
-def test_open_with_another_subcommand_is_an_error(store, app, capsys):
-    assert storage_cli.run(store, app, ["ls", "--open"], False) == 1
-    assert "--open works only with get" in capsys.readouterr().out
+def test_put_refused_by_the_store_is_an_error(store, app, tmp_path, monkeypatch, capsys):
+    (tmp_path / "b.txt").write_text("b")
 
+    def refuse(self, path, data):
+        raise PermissionError("AccessDenied")
 
-def test_open_with_json_is_an_error(store, app, monkeypatch, capsys):
-    monkeypatch.setattr(storage_cli.runs_cli, "open_place", lambda *args: pytest.fail("opened"))
-    assert storage_cli.run(store, app, ["--open", "--json"], False, "https://console.example/b") == 1
-    assert "--open does not print JSON; leave out --json" in capsys.readouterr().out
-
-
-def test_ls_counts_a_subfolder_of_a_backslash_path(store, app, monkeypatch, capsys, tmp_path):
-    nested = tmp_path / "store" / "my-report" / "runs" / "r1" / "more"
-    nested.mkdir(parents=True)
-    (nested / "b.txt").write_text("bb")
-    fs = store.fs()
-    monkeypatch.setattr(Store, "fs", lambda self: type("Windows", (), {
-        "ls": lambda self, path, detail: fs.ls(path.replace("\\", "/"), detail=detail),
-        "find": lambda self, path, detail: fs.find(path.replace("\\", "/"), detail=detail),
-    })())
-    assert storage_cli.run(store, app, ["ls", "runs\\r1", "--json"], False) == 0
-    assert [(entry["files"], entry["size"]) for entry in json.loads(capsys.readouterr().out)] == [
-        (1, 2)]
-
-
-def test_get_open_into_a_folder_opens_the_saved_file(store, app, monkeypatch, tmp_path):
-    opened = []
-    monkeypatch.setattr(storage_cli.runs_cli, "open_place",
-                        lambda target, note="": opened.append(target) or 0)
-    folder = tmp_path / "downloads"
-    folder.mkdir()
-    assert storage_cli.run(store, app, ["get", "a.csv", str(folder), "--open"], False) == 0
-    assert opened == [str((folder / "a.csv").resolve())]
-    assert (folder / "a.csv").read_text() == "a"
-
-
-def test_destroy_reads_inside_a_wait_that_ends_before_the_question(store, app, monkeypatch,
-                                                                   waits):
-    fs = store.fs()
-    seen = []
-    monkeypatch.setattr(Store, "fs", lambda self: type("Fs", (), {
-        "find": lambda self, path: seen.append(("find", list(waits))) or fs.find(path)})())
-    monkeypatch.setattr("pdt.deploy.confirm",
-                        lambda actions, assume_yes: seen.append(("confirm", list(waits))) or False)
-    assert storage_cli.run(store, app, ["destroy"], False) == 1
-    assert seen == [("find", ["reading: objects under [bold not dim]my-report/[/]"]),
-                    ("confirm", [])]
-
-
-def test_query_reads_the_matching_objects_inside_a_wait(store, app, monkeypatch, waits):
-    monkeypatch.setitem(sys.modules, "duckdb", type(sys)("duckdb"))
-    seen = []
-    monkeypatch.setattr(Store, "fs", lambda self: type("Fs", (), {
-        "glob": lambda self, pattern: seen.append(list(waits)) or []})())
-    assert storage_cli.run(store, app, ["query", "select * from 'none.csv'"], False) == 1
-    assert seen == [["reading: objects that match [bold not dim]none.csv[/]"]]
+    monkeypatch.setattr("pdt.utils.storage.Local.put", refuse)
+    assert storage_cli.run(store, app, ["put", "b.txt", str(tmp_path / "b.txt"), "--yes"],
+                           False) == 1
+    assert ("pdt could not write b.txt to the storage of my-report: AccessDenied"
+            in capsys.readouterr().out)

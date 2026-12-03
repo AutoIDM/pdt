@@ -55,7 +55,7 @@ ALLOWED = {
                     "minutes_text(delay)", "local_text(settled, '%H:%M:%S')", "run.status",
                     "after", "exit_part", "result_text", "kind", "note"},
     "scaffold.py": {"question", "len(labels)", "watch.COMMUNITY"},
-    "storage_cli.py": {"len(objects)"},
+    "storage_cli.py": {"len(objects)", "shown", "console.size(len(data))"},
 }
 
 

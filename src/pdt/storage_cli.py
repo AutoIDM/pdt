@@ -5,15 +5,18 @@ Each function takes a `pdt.utils.storage.Store` already scoped to one app.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
+import sys
 import tempfile
 from pathlib import Path
+from typing import Callable
 
 from pdt import config, console, runs_cli
 
 USAGE = ("usage: pdt storage <app> ls [path] [--recursive] [--json] | get <path> [dest] [--open] "
-         "| query <sql> | unlock [--yes] | destroy [--yes] | --open")
+         "| put <path> [source|-] [--yes] | query <sql> | unlock [--yes] | destroy [--yes] | --open")
 
 
 def ls(store, path, as_json: bool = False, recursive: bool = False) -> int:
@@ -59,6 +62,41 @@ def get(store, path, dest: Path, show: bool = False) -> int:
         store.fs().get(path, str(dest))
     console.done(f"saved {console.value(path)} to {console.value(dest)}")
     return runs_cli.open_place(str(saved.resolve())) if show else 0
+
+
+def store_exists(store) -> bool:
+    """Whether the place that holds the app folder exists: the bucket or container that
+    pdt deploy creates, or the app's folder on Windows."""
+    parent = dataclasses.replace(store, url=store.url.rstrip("/").rsplit("/", 1)[0] + "/")
+    return parent.fs().exists("")
+
+
+def put(store, app, path, source, assume_yes, deployed: Callable[[], bool]) -> int:
+    from pdt import deploy
+
+    if source != "-" and not Path(source).is_file():
+        console.error(f"there is no file {console.value(source)}")
+        return 1
+    with console.waiting(f"reading: the storage of {console.value(app)}"):
+        found = deployed()
+    if not found:
+        console.note(f"{console.value(app)} is not deployed, so there is no storage to write to.")
+        return 0
+    data = sys.stdin.buffer.read() if source == "-" else Path(source).read_bytes()
+    shown = "stdin" if source == "-" else console.value(source)
+    if not deploy.confirm([console.Markup(
+            f"write {shown} ({console.size(len(data))}) to {console.value(path)} "
+            f"in the storage of {console.value(app)}")], assume_yes):
+        return 1
+    with console.waiting(f"uploading: {console.value(path)}"):
+        try:
+            store.backend().put(path, data)
+        except Exception as exc:  # each cloud SDK raises its own error type
+            console.error(f"pdt could not write {console.value(path)} to the storage of "
+                          f"{console.value(app)}: {console.escape(str(exc))}")
+            return 1
+    console.done(f"saved {shown} to {console.value(path)}")
+    return 0
 
 
 def query(store, sql) -> int:
@@ -122,7 +160,7 @@ def destroy(store, app, assume_yes) -> int:
 
 
 def run(store, app: dict, rest: list[str], assume_yes: bool, page: str = "",
-        note: str = "") -> int:
+        note: str = "", deployed: Callable[[], bool] | None = None) -> int:
     name = app["name"]
     if not app["storage"]:
         console.error(f"storage is turned off for {console.value(name)}; "
@@ -144,6 +182,9 @@ def run(store, app: dict, rest: list[str], assume_yes: bool, page: str = "",
         "get": (1, lambda args: get(store, args[0],
                                     Path(args[1] if len(args) > 1 else Path(args[0]).name),
                                     show)),
+        "put": (1, lambda args: put(store, name, args[0],
+                                    args[1] if len(args) > 1 else Path(args[0]).name, assume_yes,
+                                    deployed or (lambda: store_exists(store)))),
         "query": (1, lambda args: query(store, args[0])),
         "unlock": (0, lambda args: unlock(store, name, assume_yes)),
         "destroy": (0, lambda args: destroy(store, name, assume_yes)),

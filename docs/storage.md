@@ -49,6 +49,13 @@ pdt storage my-report get runs/2026-10-21-abc/report.csv
 pdt storage my-report --open
 ```
 
+`pdt storage APP put PATH [SOURCE]` writes one local file into the app's storage, for example a token that a local run of the app must hand to the deployed app. `-` as `SOURCE` reads the content from stdin. pdt asks first; `--yes` skips the question:
+
+```
+pdt storage my-report put state/token.json
+echo "$TOKEN" | pdt storage my-report put state/token.json - --yes
+```
+
 To query CSV, Parquet, or JSON files directly with DuckDB SQL, put storage-relative paths or glob patterns in single quotes inside the query. pdt downloads the matching files into a temporary folder, rewrites the paths, and prints the result as a table:
 
 ```

@@ -143,7 +143,7 @@ def test_mentions_come_from_every_kind_of_source():
             "src/pdt/utils/storage.py", "src/pdt/gui/templates/gui/run.html",
             "src/pdt/examples/hello-world/pdt.yml"} <= sources
     commands = {command for _where, command in MENTIONS}
-    assert "pdt storage APP ls\\|get\\|query\\|unlock\\|destroy" in commands
+    assert "pdt storage APP ls\\|get\\|put\\|query\\|unlock\\|destroy" in commands
     assert "pdt storage {} unlock" in commands
     assert "pdt list" in commands
 
