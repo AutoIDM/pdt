@@ -1,0 +1,41 @@
+name: winget-pr-body-test
+
+on:
+  pull_request:
+    paths: [".github/workflows/winget-pr-body-test.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-body:
+    runs-on: windows-latest
+    steps:
+      - shell: pwsh
+        env:
+          WINGET_CREATE_GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          VERSION: 0.1.17
+        run: |
+          $env:GH_TOKEN = $env:WINGET_CREATE_GITHUB_TOKEN
+          $env:GITHUB_REPOSITORY = 'AutoIDM/pdt'
+          $env:GITHUB_REF_NAME = 'v0.1.17'
+          gh api user --jq .login
+          $url = 'https://github.com/microsoft/winget-pkgs/pull/496283'
+          gh pr view $url --json body --jq .body > $null
+          Write-Host "gh pr view --json body exit code: $LASTEXITCODE"
+          $out = "Pull request can be found here: $url"
+          $pr = "repos/microsoft/winget-pkgs/pulls/$(($out | Select-String 'https://github\.com/microsoft/winget-pkgs/pull/(\d+)').Matches[0].Groups[1].Value)"
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
+          $describe = '<!-- Describe what this PR changes. For manifest submissions, include the package name and version. -->'
+          $before = (gh api $pr --jq .body) -join "`n"
+          $body = $before.Replace("$describe`nUpdate: AutoIDM.pdt to $env:VERSION. Release notes: https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$env:GITHUB_REF_NAME", $describe)
+          $body = $body.Replace($describe, "$describe`nUpdate: AutoIDM.pdt to $env:VERSION. Release notes: https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$env:GITHUB_REF_NAME")
+          foreach ($item in 'Signed the [Contributor License Agreement]', "Checked that there aren't other open", 'This PR only modifies one (1) manifest', 'Validated manifest locally with', 'Tested manifest locally with', 'Manifest conforms to the [1.28 schema]') {
+            $body = $body.Replace("- [ ] $item", "- [x] $item")
+          }
+          if ($body -ne $before) { Compare-Object ($before -split "`n") ($body -split "`n"); Write-Error 'The test body differs from the current body.' }
+          Set-Content pr-body.md $body
+          gh api -X PATCH $pr -F body=@pr-body.md --silent
+          if ($LASTEXITCODE) { Write-Error "gh api PATCH exit code: $LASTEXITCODE" }
+          Write-Host 'gh api GET and PATCH succeeded.'
+          gh api $pr --jq .body
