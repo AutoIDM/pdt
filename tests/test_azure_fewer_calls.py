@@ -119,8 +119,8 @@ def test_an_app_unchanged_since_its_last_deploy_reads_one_job_and_writes_nothing
 
 
 @pytest.mark.parametrize("name, reason", [
-    ("report", "the hash keeps it unique"),
-    ("quarterly-license-usage-report", "Azure allows at most 32 characters"),
+    ("report", ""),
+    ("quarterly-license-usage-report", " (Azure allows at most 32 characters)"),
 ])
 def test_a_deploy_reports_the_job_name_also_when_the_app_is_unchanged(monkeypatch, tmp_path,
                                                                        name, reason):
@@ -130,7 +130,7 @@ def test_a_deploy_reports_the_job_name_also_when_the_app_is_unchanged(monkeypatc
     monkeypatch.setitem(APP, "name", name)
     deploy(monkeypatch, tagged("target"))
     assert Text.from_markup((tmp_path / "cloud-name").read_text()).plain == (
-        f"Azure job {name} -> {azure.job_name(settings(), name)} ({reason})")
+        f"Azure job {name} -> {azure.job_name(settings(), name)}{reason}")
 
 
 @pytest.mark.parametrize("env, value", [(None, "0" * 32), (FORCE_ENV, "target"),
