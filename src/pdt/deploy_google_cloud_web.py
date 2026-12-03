@@ -731,7 +731,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
              f"earlier pdt; run {console.value(f'pdt destroy {name}')}, then deploy again")
     args = deploy_args(app, project, region, sa, pinned, url, fingerprint,
                        sid if values else None, store.url if store else None, bucket)
-    gc.run_quiet(*args, slow=f"deploying: Cloud Run service {console.value(service)}")
+    gc.run_quiet(*args, slow=f"deploying: Cloud Run service {console.value(service)}",
+                 transient=gc.TRANSIENT if sa_exists else gc.NEW_ACCOUNT_TRANSIENT)
     described = gc.read_json_or_none("run", "services", "describe", service,
                                      "--region", region, "--project", project) or {}
     # status.url is the older hash URL; status.urls also lists the deterministic one, which the

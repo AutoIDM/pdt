@@ -1045,6 +1045,37 @@ def test_the_schedule_waits_for_an_account_this_deploy_created(project, monkeypa
         assert sleeps == []
 
 
+@pytest.mark.parametrize("created", [True, False])
+def test_the_job_waits_for_an_account_this_deploy_created(project, monkeypatch, created):
+    fake = moving_fake()
+    if not created:
+        fake.found[("iam", "service-accounts", "list")].append(
+            {"email": OWN, "displayName": "pdt job runner report"})
+    app = moving_app(project, monkeypatch, fake)
+    sleeps = []
+    monkeypatch.setattr(google.time, "sleep", sleeps.append)
+    answers = [subprocess.CompletedProcess([], 1, "", (
+        "ERROR: (gcloud.run.jobs.deploy) PERMISSION_DENIED: Permission 'iam.serviceaccounts.actAs' "
+        f"denied on service account {OWN} (or it may not exist)."))]
+
+    def account_not_ready(command, *args, **kwargs):
+        if command[1:4] == ["run", "jobs", "deploy"] and answers:
+            fake.calls.append(list(command[1:]))
+            return answers.pop()
+        return fake(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", account_not_ready)
+    if created:
+        assert google.deploy(app, True) == 0
+        assert len(fake.ran("run", "jobs", "deploy")) == 2
+        assert sleeps == [google.RETRY_WAITS[0]]
+    else:
+        with pytest.raises(SystemExit):
+            google.deploy(app, True)
+        assert len(fake.ran("run", "jobs", "deploy")) == 1
+        assert sleeps == []
+
+
 def test_an_incomplete_list_of_deploys_keeps_pdt_runner_and_its_access(project, monkeypatch,
                                                                        capsys):
     fake = moving_fake()

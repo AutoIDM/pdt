@@ -35,6 +35,8 @@ pdt deploy --all
 pdt deploy --all --yes --skip-failures --run
 ```
 
+At a terminal without `--yes`, `pdt deploy --all` deploys the apps one after the other, because each app asks `Proceed? [y/N]`. With `--yes`, or with no terminal (a build server), pdt deploys one app alone first, so the resources that every app shares exist, and then deploys the other apps at the same time, at most 4 at once, each in its own process. pdt holds the lines of each of those apps and prints them in one block when its deploy ends, and every minute it names the apps still deploying. The deploy order has no effect on when a job runs. A failed deploy stops the command unless you add `--skip-failures`: no other app starts, and the apps already deploying finish.
+
 `pdt deploy --all` does not offer a run per app; adding `--run` starts and follows a run of each deployed job one at a time after all deploys finish.
 
 ## Run, inspect, and manage secrets

@@ -26,9 +26,11 @@ import signal
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from contextlib import nullcontext
 from pathlib import Path
+from time import monotonic
+from typing import Iterator
 
 from pdt import (__version__, alerts_cli, config, console, lifecycle, powershell, pwsh, regions,
                  runs_cli)
@@ -670,6 +672,79 @@ def health(app_names: list[str], as_json: bool) -> int:
             sys.stderr.write(lines[app_name])
             app_runs[app_name] = found[app_name]
     return runs_cli.health(app_runs, as_json, services)
+
+
+DEPLOY_PARALLEL = 4
+DEPLOY_STATUS_SECONDS = 60
+
+
+def first_alone(app_names: list[str]) -> str:
+    """The app that `pdt deploy --all` deploys before the others start in parallel: the first
+    that uses storage, so that every resource the apps share, the storage too, exists before
+    two deploys could create it at the same time."""
+    for app_name in app_names:
+        try:
+            if config.merged_app(app_name)["storage"]:
+                return app_name
+        except ConfigError:
+            continue
+    return app_names[0]
+
+
+def deploy_process(app_name: str, args: list[str], env: dict[str, str]) -> tuple[int, str]:
+    """Deploy one app with `pdt deploy APP` in its own process; its exit code and its lines."""
+    with tempfile.TemporaryFile("w+") as output:
+        code = subprocess.run([sys.executable, "-m", "pdt.cli", "deploy", app_name, *args],
+                              env=env, stdin=subprocess.DEVNULL, stdout=output,
+                              stderr=subprocess.STDOUT).returncode
+        output.seek(0)
+        return code, output.read()
+
+
+def deploy_each(app_names: list[str], assume_yes: bool, rebuild: bool, force: bool,
+                env: dict[str, str]) -> Iterator[tuple[str, int]]:
+    """Deploy the apps in parallel, DEPLOY_PARALLEL at once, and yield each app's name and exit
+    code when its deploy ends.
+
+    Each deploy writes its lines to a file, which prints in one block when the deploy ends, so
+    the lines of two apps never mix. When the caller stops early, no other deploy starts, and
+    the deploys already started finish and print their lines."""
+    args = ["--yes"] * assume_yes + ["--rebuild"] * rebuild + ["--force"] * force
+    env = dict(env, PDT_PROJECT=str(config.find_project()))
+    started: dict[str, float] = {}
+
+    def show(app_name: str, future) -> int:
+        code, lines = future.result()
+        console.heading(f"Deploying {console.value(app_name)} "
+                        f"({console.value(round(monotonic() - started[app_name]))}s)")
+        for line in lines.splitlines():
+            console.say(console.escape(line))
+        return code
+
+    console.status(f"Deploying {console.value(len(app_names))} apps, at most "
+                   f"{console.value(DEPLOY_PARALLEL)} at once; the lines of each app print when "
+                   "its deploy ends.")
+    waiting = list(app_names)
+    running = {}
+    with ThreadPoolExecutor(DEPLOY_PARALLEL) as pool:
+        try:
+            while waiting or running:
+                while waiting and len(running) < DEPLOY_PARALLEL:
+                    app_name = waiting.pop(0)
+                    started[app_name] = monotonic()
+                    running[pool.submit(deploy_process, app_name, args, env)] = app_name
+                done, _ = wait(running, DEPLOY_STATUS_SECONDS, FIRST_COMPLETED)
+                if not done:
+                    console.status("still deploying: " + ", ".join(
+                        f"{console.value(app_name)} "
+                        f"({console.value(round(monotonic() - started[app_name]))}s)"
+                        for app_name in running.values()))
+                for future in sorted(done, key=lambda future: app_names.index(running[future])):
+                    app_name = running.pop(future)
+                    yield app_name, show(app_name, future)
+        finally:
+            for future, app_name in running.items():
+                show(app_name, future)
 
 
 def destroy(app_name: str, assume_yes: bool = False) -> int:
