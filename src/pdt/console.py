@@ -106,8 +106,6 @@ def drain_at_exit() -> None:
 
 atexit.register(drain_at_exit)
 
-# `pdt deploy --all` sets PDT_COLOR_SYSTEM for each app's deploy, whose lines go to a file
-# that pdt prints at its terminal later, so those lines keep their colours.
 _color_system = os.environ.get("PDT_COLOR_SYSTEM") or "auto"
 # soft_wrap keeps a long path or command on one logical line: the terminal
 # wraps it at the edge, and rich never re-flows it at a word boundary.

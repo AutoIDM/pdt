@@ -1190,15 +1190,15 @@ def test_a_parallel_deploy_at_a_colour_terminal_keeps_the_colour_of_each_app(pro
     add_app(project, "bravo")
     out = io.StringIO()
     monkeypatch.setattr(console, "_console", console.MainThreadConsole(
-        file=out, force_terminal=True, color_system="truecolor", width=120))
+        file=out, force_terminal=True, color_system="truecolor", width=30))
     monkeypatch.setattr(deploy, "deploy", lambda name, **kwargs: 0)
     colours = []
 
     def child(name, args, env):
         colours.append(env.get("PDT_COLOR_SYSTEM"))
-        return 0, "\x1b[1;31merror:\x1b[0m bravo failed\n"
+        return 0, "\x1b[1;31merror:\x1b[0m " + "word " * 12 + "\n"
 
     monkeypatch.setattr(deploy, "deploy_process", child)
     assert run_cli(monkeypatch, "deploy", "--all", "--yes") == 0
     assert colours == ["truecolor"]
-    assert "\x1b[1;31merror:\x1b[0m bravo failed" in out.getvalue()
+    assert "\x1b[1;31merror:\x1b[0m word word word word\n" in out.getvalue()
