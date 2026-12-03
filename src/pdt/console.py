@@ -106,11 +106,14 @@ def drain_at_exit() -> None:
 
 atexit.register(drain_at_exit)
 
+_color_system = os.environ.get("PDT_COLOR_SYSTEM") or "auto"
 # soft_wrap keeps a long path or command on one logical line: the terminal
 # wraps it at the edge, and rich never re-flows it at a word boundary.
-_console = MainThreadConsole(highlight=False, soft_wrap=True, emoji=False)
+_console = MainThreadConsole(highlight=False, soft_wrap=True, emoji=False,
+                             color_system=_color_system)
 # For a line that goes to stderr, such as a warning or a wait line.
-_errors = MainThreadConsole(stderr=True, highlight=False, soft_wrap=True, emoji=False)
+_errors = MainThreadConsole(stderr=True, highlight=False, soft_wrap=True, emoji=False,
+                            color_system=_color_system)
 
 # The real stdout, for `data`, once `json_output` has moved stdout to stderr.
 _data = None
@@ -234,6 +237,16 @@ def progress(text: str) -> None:
 def styled(message: str) -> None:
     """A line the caller has already marked up."""
     _print(message)
+
+
+def color_system() -> str | None:
+    """The colour system of the output, such as truecolor, or None when it shows no colour."""
+    return _console.color_system
+
+
+def replay(line: str) -> None:
+    """A line that another pdt process printed, with its colour codes."""
+    _print(Text.from_ansi(line))
 
 
 def status(message: str) -> None:
