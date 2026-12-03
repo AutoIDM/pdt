@@ -126,6 +126,47 @@ def test_a_deployed_job_reads_the_secret_fresh_at_start(monkeypatch):
     assert os.environ["TOKEN"] == "rotated"
 
 
+def test_update_skips_write_when_value_is_unchanged(monkeypatch):
+    writes = []
+
+    class Tracking(env_secret.Backend):
+        def read(self):
+            return {"TOKEN": "same"}
+
+        def write(self, values):
+            writes.append(values)
+
+    monkeypatch.setattr(env_secret, "backend", lambda resource=None: Tracking(AZURE))
+    env_secret.update("TOKEN", "same")
+    assert writes == []
+    assert os.environ["TOKEN"] == "same"
+
+
+def test_key_vault_write_disables_previous_version_without_listing(monkeypatch):
+    from types import SimpleNamespace
+    disabled = []
+
+    class FakeClient:
+        def get_secret(self, name):
+            return SimpleNamespace(properties=SimpleNamespace(
+                version="v1", enabled=True, tags={"managed-by": "pdt", "pdt-app": "demo"}))
+
+        def set_secret(self, name, value, tags=None):
+            assert tags == {"managed-by": "pdt", "pdt-app": "demo"}
+            return SimpleNamespace(properties=SimpleNamespace(version="v2"))
+
+        def list_properties_of_secret_versions(self, name):
+            raise AssertionError("must not list all secret versions")
+
+        def update_secret_properties(self, name, version, enabled=None):
+            disabled.append((name, version, enabled))
+
+    vault = env_secret.KeyVault(AZURE)
+    monkeypatch.setattr(vault, "client", lambda: FakeClient())
+    vault.write({"TOKEN": "new"})
+    assert disabled == [("pdt-demo-env", "v1", False)]
+
+
 def test_an_unreadable_secret_leaves_the_mounted_copy_in_place(monkeypatch, capsys):
     from pdt import config
 

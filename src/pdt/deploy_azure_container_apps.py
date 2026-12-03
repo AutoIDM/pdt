@@ -67,12 +67,12 @@ from pdt.deploy_azure import (
     assign_role, az, az_json, az_tsv,
     azure_settings, check_condition_size, check_shared_names, clean_name, cli_credential_store, cost_estimate,
     deleted_vault, delete_unless_locked,
-    destroy_group, disable_old_secret_versions, exchange_rate, ensure_group, ensure_group_and_vault,
+    destroy_group, disable_secret_version, exchange_rate, ensure_group, ensure_group_and_vault,
     ensure_secret, ensure_store, ensure_workspace, group_can_be_deleted, held_token_store, list_remaining,
-    managed_by_pdt, managed_secret, note_if_unreadable, other_pdt_apps, owned_by, preflight,
+    managed_by_pdt, note_if_unreadable, other_pdt_apps, owned_by, preflight,
     portal_url, purge_secret, purge_vault, report_shared_kept, require_managed, resource_id, retail_price,
     read_json, read_roles, revoke_role, run_basis, run_quiet, secret_actions, secret_name,
-    secret_reads, secret_scope, secret_state, secret_versions, set_key_vault_secret,
+    secret_owned, secret_reads, secret_scope, secret_state, set_key_vault_secret,
     store_condition, store_description, store_exists, store_plan, store_reads, store_settings,
     store_url, store_usage, workspace_keys, workspace_resource,
 )
@@ -1150,7 +1150,9 @@ def secrets(app: dict, action: str, assume_yes: bool, name: str | None = None) -
         job_read = pool.submit(find_job, settings, app_name)
         secret_read = pool.submit(secret_reads, settings, access_token(VAULT_RESOURCE), app_name, True)
     job, _current = job_read.result()
-    _vault_exists, current = secret_state(settings, sid, app_name, secret_read.result())
+    secret_result = secret_read.result()
+    previous_secret_id = (secret_result[1] or {}).get("id") if secret_result else None
+    _vault_exists, current = secret_state(settings, sid, app_name, secret_result)
 
     def write(values: dict[str, str]) -> None:
         payload = json.dumps(values, sort_keys=True)
@@ -1158,7 +1160,8 @@ def secrets(app: dict, action: str, assume_yes: bool, name: str | None = None) -
         identity_id = az_tsv("identity", "show", "--name", settings["identity"],
                              "--resource-group", settings["resource_group"], "--query", "id")
         set_job_secret(job, settings["resource_group"], secret_uri, identity_id)
-        disable_old_secret_versions(settings, sid)
+        if current != payload:
+            disable_secret_version(previous_secret_id)
 
     return run_secrets(action, app, current, write, assume_yes, name)
 
@@ -1176,9 +1179,11 @@ def deploy_secret(settings: dict, name: str, job: str, values: dict[str, str],
     if not confirm(actions, assume_yes):
         console.warn("Aborted; nothing was changed.")
         return DECLINED
+    previous = az_json("keyvault", "secret", "show", "--vault-name", settings["vault"],
+                       "--name", sid)
     console.step(f"writing Key Vault secret {console.value(sid)}")
     set_key_vault_secret(settings["vault"], sid, json.dumps(values, sort_keys=True), name)
-    disable_old_secret_versions(settings, sid)
+    disable_secret_version((previous or {}).get("id"))
     if not write_tags(settings, job, tags):
         console.warn(f"Writing tag {console.value(DEPLOY_TAG)} on Container Apps Job "
                      f"{console.value(job)} failed, so the next deploy deploys every resource "
@@ -1387,7 +1392,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         job, rg)
     if secret_uri:
         if current_secret != payload:
-            disable_old_secret_versions(settings, sid)
+            previous_secret = state["secret"][1] if state["secret"] else None
+            disable_secret_version((previous_secret or {}).get("id"))
         assign_role(secret_scope(settings, sid), principal, SECRET_ROLE)
     if store:
         assign_role(store["container_id"], principal, STORE_ROLE,
@@ -1533,9 +1539,8 @@ def destroy(app: dict, assume_yes: bool) -> int:
         registry_read = pool.submit(registry_resource, settings)
         held_read = pool.submit(lambda: [lock for lock in locks if lock.exists(token)])
         store_read = pool.submit(store_reads, token, store) if store else None
-        vault_token = access_token(VAULT_RESOURCE)
-        vault, _secret, _versions = secret_reads(settings, vault_token, name, False)
-        versions_read = pool.submit(secret_versions, settings, vault_token, sid) if vault else None
+        secret_owned_read = pool.submit(
+            lambda: secret_owned(settings, access_token(VAULT_RESOURCE), sid, name))
         group_exists = group_read.result() is not None
         others = other_pdt_apps(resources_read.result() or [], name)
         # A run that stopped after the project group went may still owe the
@@ -1551,7 +1556,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
             image_exists = has_image(settings, name, registry_read.result())
         job, current_job = job_read.result()
         managed_job = owned_by(current_job, name)
-        secret_owned = managed_secret(versions_read.result() if versions_read else [], name)
+        owned_secret = secret_owned_read.result()
         if current_job and not managed_job:
             console.note(f"Container Apps Job {console.value(job)} is not owned by this app; "
                          "keeping it")
@@ -1606,7 +1611,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
             # way it would have with a sibling: its own job, image, and secret.
             # The token preflight read can expire while the user reads the question.
             settings["token"] = access_token()
-            remove_app(settings, name, job, sid, managed_job, secret_owned, principal_id,
+            remove_app(settings, name, job, sid, managed_job, owned_secret, principal_id,
                        has_image(settings, name, registry_resource(settings)))
             list_remaining(rg)
         else:
@@ -1622,7 +1627,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
     if image_exists:
         actions.append(console.Markup(f"delete image repository {console.value(name)} from ACR "
                                       f"{console.value(settings['registry'])}"))
-    if secret_owned:
+    if owned_secret:
         actions.append(console.Markup(f"delete and purge Key Vault secret {console.value(sid)}"))
     if not actions:
         console.done(f"Nothing owned by {console.value(name)} to remove in resource group "
@@ -1635,7 +1640,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
         lock.remove()
     if grant:
         revoke_role(store["container_id"], principal_id, STORE_ROLE)
-    remove_app(settings, name, job, sid, managed_job, secret_owned, principal_id, image_exists)
+    remove_app(settings, name, job, sid, managed_job, owned_secret, principal_id, image_exists)
     report_shared_kept(rg, others)
     if deployer:
         console.say(kept_line(store, deployer, name))

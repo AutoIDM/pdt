@@ -824,6 +824,22 @@ def secret_versions(settings: dict[str, str], vault_token: str, sid: str) -> lis
                     missing=SECRET_MISSING_OR_NOT_GRANTED) or []
 
 
+def secret_owned(settings: dict[str, str], vault_token: str, sid: str, app_name: str) -> bool:
+    """Whether the secret belongs to `app_name`, checking the latest version before listing all."""
+    vault = arm_get(settings["token"], arm_url(resource_id(
+        settings, "Microsoft.KeyVault", "vaults", settings["vault"])),
+        ("keyvault", "show", "--name", settings["vault"]))
+    if vault is None:
+        return False
+    url = f"https://{settings['vault']}.vault.azure.net/secrets/{sid}"
+    current = arm_get(vault_token, f"{url}?api-version={VAULT_API_VERSION}",
+                      ("keyvault", "secret", "show", "--vault-name", settings["vault"]),
+                      missing=SECRET_MISSING_OR_NOT_GRANTED)
+    if current is not None and owned_by(current, app_name):
+        return True
+    return managed_secret(secret_versions(settings, vault_token, sid), app_name)
+
+
 def secret_state(settings: dict[str, str], sid: str, app_name: str,
                  reads: tuple[dict | None, dict | None, list]) -> tuple[bool, str | None]:
     vault, current, versions = reads
@@ -981,15 +997,11 @@ def ensure_secret(settings: dict[str, str], sid: str, values: dict,
     return uri.rsplit("/", 1)[0]
 
 
-def disable_old_secret_versions(settings: dict[str, str], sid: str) -> None:
-    """Key Vault cannot delete one version, so every version but the latest is disabled."""
-    versions = az_json("keyvault", "secret", "list-versions", "--vault-name",
-                       settings["vault"], "--name", sid) or []
-    versions.sort(key=lambda version: version["attributes"]["created"])
-    for version in versions[:-1]:
-        if version["attributes"]["enabled"]:
-            run_quiet("keyvault", "secret", "set-attributes", "--id", version["id"],
-                      "--enabled", "false", retry_access=True)
+def disable_secret_version(version_id: str | None) -> None:
+    """Key Vault cannot delete one version, so the previous version is disabled."""
+    if version_id:
+        run_quiet("keyvault", "secret", "set-attributes", "--id", version_id,
+                  "--enabled", "false", retry_access=True)
 
 
 def managed_secret(versions: list, app_name: str) -> bool:
