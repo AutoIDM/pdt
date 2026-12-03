@@ -740,9 +740,15 @@ def runs(image_platform: str) -> bool:
 
 
 def run_build(command: list[str], data: str | None = None, quiet: bool = False) -> None:
-    """Run a docker command and show its output as it runs, or only on failure when `quiet`."""
-    proc = subprocess.run(
-        command, input=data, capture_output=quiet, text=True, check=False)
+    """Run a docker command and show its output as it runs, or only on failure when `quiet`.
+
+    A `docker login` holds a lock that every pdt process on this computer shares, because the
+    macOS keychain refuses a second login to the same registry that runs at the same time,
+    as two apps of `pdt deploy --all` do."""
+    login = command[1:2] == ["login"]
+    with config.locked(Path(tempfile.gettempdir()) / "pdt-docker-login") if login else nullcontext():
+        proc = subprocess.run(
+            command, input=data, capture_output=quiet, text=True, check=False)
     if proc.returncode:
         if (proc.stdout or "").strip():
             console.say(console.escape(proc.stdout.strip()))

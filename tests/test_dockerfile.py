@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 
 import pytest
@@ -223,3 +224,24 @@ def test_a_wheel_link_to_an_excluded_file_stays_a_link(tmp_path):
     (app["dir"] / "x-1-py3-none-any.whl").symlink_to(app["dir"] / "credentials.json")
     write_dockerfile(stage, app)
     assert (stage / ".pdt-script" / "x-1-py3-none-any.whl").is_symlink()
+
+
+def test_two_docker_logins_at_once_run_one_after_the_other(monkeypatch):
+    running = []
+    overlapped = []
+
+    def login(*args, **kwargs):
+        running.append(1)
+        overlapped.append(len(running) > 1)
+        time.sleep(0.2)
+        running.pop()
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(subprocess, "run", login)
+    logins = [threading.Thread(target=run_build, args=(["docker", "login", "registry"],))
+              for _ in range(2)]
+    for thread in logins:
+        thread.start()
+    for thread in logins:
+        thread.join()
+    assert overlapped == [False, False]
