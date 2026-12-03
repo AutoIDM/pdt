@@ -6,7 +6,9 @@ The scenario is fixed. The account may hold other pdt apps, so the run
 checks only what its own apps make. It first destroys every app, so a
 leftover of an earlier run is logged and removed instead of failing the run,
 then asserts that no resource of its apps exists, records everything else
-the account holds, deploys every app in verify/pdt.yml order, reads each app's run history with `pdt health` and
+the account holds, deploys every app with one `pdt deploy --all`, deploys each app of a cloud provider
+again and checks that pdt says the app is unchanged, deploys the first app with `--force` and checks that
+pdt does not say so, reads each app's run history with `pdt health` and
 `pdt runs` (no app has run yet, so this proves the read path), records which resource each app owns and which
 resources the apps share, then destroys the apps one at a time and checks
 after each one that the destroyed app is gone and that nothing else moved.
@@ -19,7 +21,9 @@ from __future__ import annotations
 
 import argparse
 import functools
+import shutil
 import subprocess
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -31,6 +35,7 @@ from inventory import INVENTORIES, SETTINGS, SHARED, UNTAGGED, classify, names
 
 PROJECT = Path(__file__).resolve().parent.parent
 DEADLINE_SECONDS = 180
+UNCHANGED = "is unchanged since its last deploy"
 POLL_SECONDS = 10
 
 
@@ -168,7 +173,7 @@ def record(steps, report, name, problems):
     return step.ok
 
 
-def scenario(steps, apps, run_pdt, inventory, report, wait, baseline):
+def scenario(steps, apps, run_pdt, inventory, report, wait, baseline, pdt_output):
     def checks(*named):
         """Record each check in order until one fails; a check re-reads only when the last listing fails it."""
         resources = None
@@ -185,8 +190,24 @@ def scenario(steps, apps, run_pdt, inventory, report, wait, baseline):
         return record(steps, report, name,
                       [] if code == 0 else [f"pdt {name} exited {code}"])
 
-    for app in apps:
-        if not command("deploy", app, "--yes"):
+    def deploy_again(app, *flags):
+        code, said = pdt_output("deploy", app, "--yes", *flags)
+        name = " ".join(("deploy", app, *flags))
+        if code != 0:
+            return record(steps, report, name, [f"pdt {name} exited {code}"])
+        if flags:
+            return record(steps, report, f"{name} deploys an unchanged app",
+                          [f"pdt said that {app} {UNCHANGED}"] if UNCHANGED in said else [])
+        return record(steps, report, f"{name} again changes nothing",
+                      [] if UNCHANGED in said else [f"pdt did not say that {app} {UNCHANGED}"])
+
+    if not command("deploy", "--all", "--yes"):
+        return
+    if pdt_output:
+        for app in apps:
+            if not deploy_again(app):
+                return
+        if not deploy_again(apps[0], "--force"):
             return
     for app in apps:
         if not command("health", app) or not command("runs", app):
@@ -214,7 +235,7 @@ def scenario(steps, apps, run_pdt, inventory, report, wait, baseline):
             return
 
 
-def verify(apps, run_pdt, inventory, report=print_step, wait=wait_for):
+def verify(apps, run_pdt, inventory, report=print_step, wait=wait_for, pdt_output=None):
     steps: list[Step] = []
     cleanup = False
     try:
@@ -228,7 +249,7 @@ def verify(apps, run_pdt, inventory, report=print_step, wait=wait_for):
                 return steps
             baseline = frozenset(resource.id for resource in resources)
             cleanup = True
-            scenario(steps, apps, run_pdt, inventory, report, wait, baseline)
+            scenario(steps, apps, run_pdt, inventory, report, wait, baseline, pdt_output)
         except Exception as exc:
             record(steps, report, "unexpected error",
                    [f"{type(exc).__name__}: {exc}"])
@@ -264,8 +285,24 @@ def matrix_rows(provider):
             if (entry.get("platform") or {}).get("provider") == provider]
 
 
-def run_pdt(*args: str) -> int:
-    return subprocess.run(["pdt", *args], cwd=PROJECT, check=False).returncode
+def provider_project(folder, rows):
+    """Copy the project to `folder` with the apps of `rows` only, so `pdt deploy --all` there
+    deploys no app of another provider."""
+    shutil.copy(PROJECT / "pdt.yml", folder)
+    for row in rows:
+        shutil.copytree(PROJECT / row["name"], folder / row["name"])
+
+
+def run_pdt(project, *args: str) -> int:
+    return subprocess.run(["pdt", *args], cwd=project, check=False).returncode
+
+
+def pdt_output(project, *args: str) -> tuple[int, str]:
+    """The exit code of pdt and its lines as one line, because pdt wraps a long line."""
+    proc = subprocess.run(["pdt", *args], cwd=project, check=False, text=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    print(proc.stdout, end="", flush=True)
+    return proc.returncode, " ".join(proc.stdout.split())
 
 
 def main(argv=None) -> int:
@@ -281,7 +318,12 @@ def main(argv=None) -> int:
         return 1
     settings = SETTINGS[args.provider](rows[0].get("platform") or {})
     inventory = functools.partial(listing, functools.partial(INVENTORIES[args.provider], settings))
-    steps = verify([row["name"] for row in rows], run_pdt, inventory)
+    with tempfile.TemporaryDirectory(prefix="pdt-verify-") as folder:
+        project = Path(folder)
+        provider_project(project, rows)
+        steps = verify([row["name"] for row in rows], functools.partial(run_pdt, project),
+                       inventory, pdt_output=functools.partial(pdt_output, project)
+                       if args.provider != "windows" else None)
     if args.report:
         write_report(args.report, args.provider, steps)
     return 0 if all(step.ok for step in steps) else 1

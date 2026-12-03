@@ -2,7 +2,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from inventory import Resource, classify
-from verify import junit_tree, verify, wait_for, write_report
+from verify import junit_tree, matrix_rows, provider_project, verify, wait_for, write_report
 
 APPS = ["app-one", "app-two"]
 
@@ -24,19 +24,28 @@ class FakeCloud:
         self.keep_shared = False
         self.deploy_fails = ()
         self.destroy_fails = ()
+        self.skips_never = ()
+        self.skips_always = ()
 
     def run_pdt(self, verb, *args):
         self.calls.append((verb, *args[:1]))
         app = args[0] if args else None
         if verb == "deploy":
-            if app in self.deploy_fails:
-                return 1
-            self.deploy(app)
+            for name in self.apps if app == "--all" else [app]:
+                if name in self.deploy_fails:
+                    return 1
+                self.deploy(name)
         elif verb == "destroy":
             if app in self.destroy_fails:
                 return 1
             self.destroy(app)
         return 0
+
+    def pdt_output(self, verb, app, *flags):
+        self.calls.append((verb, app, *(flag for flag in flags if flag != "--yes")))
+        if app in self.skips_never or "--force" in flags and app not in self.skips_always:
+            return 0, f"Deployed {app}."
+        return 0, f"{app} is unchanged since its last deploy; nothing was changed."
 
     def add(self, resource):
         self.resources[resource.id] = resource
@@ -126,8 +135,7 @@ def test_happy_path_leaves_the_account_empty():
     assert [step.name for step in steps] == [
         "destroy what an earlier run left",
         "no resource of these apps exists before deploy",
-        "deploy app-one",
-        "deploy app-two",
+        "deploy --all",
         "health app-one",
         "runs app-one",
         "health app-two",
@@ -172,9 +180,56 @@ def test_a_failure_destroys_every_app():
     cloud = FakeCloud()
     cloud.deploy_fails = ("app-two",)
     steps = run(cloud)
-    assert [step.name for step in failed(steps)] == ["deploy app-two"]
+    assert [step.name for step in failed(steps)] == ["deploy --all"]
     assert cloud.calls[-2:] == [("destroy", "app-one"), ("destroy", "app-two")]
     assert cloud.resources == {}
+
+
+def run_cloud(cloud):
+    return verify(cloud.apps, cloud.run_pdt, cloud.inventory, report=lambda step: None,
+                  wait=now, pdt_output=cloud.pdt_output)
+
+
+def test_a_cloud_provider_deploys_each_app_again_and_one_with_force():
+    cloud = FakeCloud()
+    steps = run_cloud(cloud)
+    assert failed(steps) == []
+    assert [step.name for step in steps][2:7] == [
+        "deploy --all",
+        "deploy app-one again changes nothing",
+        "deploy app-two again changes nothing",
+        "deploy app-one --force deploys an unchanged app",
+        "health app-one",
+    ]
+    assert cloud.calls[2:6] == [("deploy", "--all"), ("deploy", "app-one"), ("deploy", "app-two"),
+                                ("deploy", "app-one", "--force")]
+
+
+def test_a_second_deploy_that_deploys_again_fails():
+    cloud = FakeCloud()
+    cloud.skips_never = ("app-two",)
+    steps = run_cloud(cloud)
+    assert [(step.name, step.detail) for step in failed(steps)] == [
+        ("deploy app-two again changes nothing",
+         "pdt did not say that app-two is unchanged since its last deploy")]
+    assert cloud.resources == {}
+
+
+def test_a_forced_deploy_that_changes_nothing_fails():
+    cloud = FakeCloud()
+    cloud.skips_always = ("app-one",)
+    steps = run_cloud(cloud)
+    assert [(step.name, step.detail) for step in failed(steps)] == [
+        ("deploy app-one --force deploys an unchanged app",
+         "pdt said that app-one is unchanged since its last deploy")]
+
+
+def test_a_second_deploy_that_exits_non_zero_fails():
+    cloud = FakeCloud()
+    steps = verify(cloud.apps, cloud.run_pdt, cloud.inventory, report=lambda step: None,
+                   wait=now, pdt_output=lambda *args: (3, ""))
+    assert [(step.name, step.detail) for step in failed(steps)] == [
+        ("deploy app-one", "pdt deploy app-one exited 3")]
 
 
 def test_a_failing_health_check_fails_and_destroys_every_app():
@@ -203,7 +258,7 @@ def test_an_exception_after_deploy_destroys_every_app():
     assert "the cloud said no" in failed(steps)[0].detail
     assert cloud.calls == [
         ("destroy", "app-one"), ("destroy", "app-two"),
-        ("deploy", "app-one"), ("deploy", "app-two"),
+        ("deploy", "--all"),
         ("health", "app-one"), ("runs", "app-one"),
         ("health", "app-two"), ("runs", "app-two"),
         ("destroy", "app-one"), ("destroy", "app-two"),
@@ -219,7 +274,7 @@ def test_a_leftover_of_these_apps_is_destroyed_and_logged_first():
     assert steps[0].name == "destroy what an earlier run left"
     assert steps[0].detail == "job pdt-app-one is left over from an earlier run"
     assert cloud.calls[:3] == [("destroy", "app-one"), ("destroy", "app-two"),
-                               ("deploy", "app-one")]
+                               ("deploy", "--all")]
     assert cloud.resources == {}
 
 
@@ -490,3 +545,11 @@ def test_a_retained_data_store_is_left_out_of_every_listing():
     kept = Resource("s3", "arn:aws:s3:::pdt-data-1", tagged() | {"pdt-lifecycle": "retain"})
     job = Resource("job", "pdt-app-one", tagged())
     assert listing(lambda: [kept, job]) == [job]
+
+
+def test_the_project_of_one_provider_holds_only_its_apps(tmp_path):
+    rows = matrix_rows("aws")
+    provider_project(tmp_path, rows)
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "aws-fargate-a", "aws-fargate-b", "pdt.yml"]
+    assert (tmp_path / "aws-fargate-a" / "run.py").is_file()
