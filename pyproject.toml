@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://www.autoidm.com/service"
+Homepage = "https://www.autoidm.com/service?utm_source=pypi&utm_medium=referral&utm_campaign=pdt"
 Source = "https://github.com/AutoIDM/pdt"
 Issues = "https://github.com/AutoIDM/pdt/issues"
 
