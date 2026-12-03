@@ -536,6 +536,7 @@ def deployed_next_steps(app_name: str, started: bool = False, cloud_name: str = 
         (f"pdt logs {app_name}", "read the log of the newest run"),
         (f"pdt runs {app_name}", "list the recent runs"),
         (f"pdt health {app_name}", "show whether the last run succeeded"),
+        (f"pdt runs {app_name} --open", "open the runs page or Task Scheduler"),
     ])
 
 
@@ -546,6 +547,7 @@ def web_next_steps(app: dict) -> None:
     console.next_steps([
         (f"pdt logs {app['name']} --follow", "read the server's log as it is written"),
         (f"pdt health {app['name']}", "show whether the app answers"),
+        (f"pdt logs {app['name']} --open", "open the server's log in the cloud console"),
     ])
 
 
@@ -659,6 +661,7 @@ def start(app_name: str, follow: bool = False) -> int:
             (f"pdt logs {app_name} --follow", "print the log lines as they arrive"),
             (f"pdt runs {app_name}", "list the recent runs"),
             (f"pdt health {app_name}", "show whether the last run succeeded"),
+            (f"pdt runs {app_name} --open", "open the runs page or Task Scheduler"),
         ])
     return code
 

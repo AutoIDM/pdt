@@ -65,13 +65,14 @@ def test_a_deploy_suggests_pdt_run_deployed_first(width, capsys):
         "  pdt logs my-report                     read the log of the newest run",
         "  pdt runs my-report                     list the recent runs",
         "  pdt health my-report                   show whether the last run succeeded",
+        "  pdt runs my-report --open              open the runs page or Task Scheduler",
     ]
 
 
 def test_a_deploy_that_started_the_run_does_not_suggest_starting_one(width, capsys):
     deployed_next_steps("my-report", started=True)
     assert [line.split()[1] for line in capsys.readouterr().out.splitlines()[2:]] == [
-        "logs", "runs", "health"]
+        "logs", "runs", "health", "runs"]
 
 
 def test_every_provider_gets_the_next_steps_from_the_neutral_deploy():

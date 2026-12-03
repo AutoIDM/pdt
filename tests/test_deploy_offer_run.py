@@ -149,8 +149,9 @@ def test_pdt_run_deployed_ends_with_the_commands_to_follow_the_run(project, monk
         f"  pdt logs {APP} --follow  print the log lines as they arrive",
         f"  pdt runs {APP}           list the recent runs",
         f"  pdt health {APP}         show whether the last run succeeded",
+        f"  pdt runs {APP} --open    open the runs page or Task Scheduler",
     ]
-    assert (out[-4:] == steps) == hint
+    assert (out[-5:] == steps) == hint
 
 
 def run_cli(monkeypatch, *argv):
