@@ -195,7 +195,7 @@ def destroy(monkeypatch, confirmed: bool) -> list:
     monkeypatch.setattr(azure, "az_json", lambda *args: None)
     monkeypatch.setattr(azure, "confirm",
                         lambda actions, *args: plans.append(plain(actions)) or confirmed)
-    assert azure.destroy({"name": "report", "storage": False}, True) == (0 if confirmed else azure.DECLINED)
+    assert azure.destroy({"name": "report", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "storage": False}, True) == (0 if confirmed else azure.DECLINED)
     return plans
 
 

@@ -119,6 +119,7 @@ def plan(monkeypatch):
         "target_labels": lambda *args: {DEPLOY_TAG: "0" * 32},
         "cost_estimate_for": lambda *args: None,
         "resource_exists": lambda *args, **kwargs: False,
+        "project_owners": lambda *args: {},
         "confirm": confirm,
     }.items():
         monkeypatch.setattr(batch_deploy, name, value)
@@ -128,7 +129,7 @@ def plan(monkeypatch):
         clients = {"ec2": ec2, "batch": batch, "logs": None, "scheduler": None,
                    "secretsmanager": None, "sts": None, "iam": None}
         monkeypatch.setattr(batch_deploy, "batch_clients", lambda session: clients)
-        app = {"name": "my-app", "storage": False, "schedule": "0 6 * * *",
+        app = {"name": "my-app", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "storage": False, "schedule": "0 6 * * *",
                "timezone": "UTC", "dir": ".", "pause": False}
         assert batch_deploy.deploy(app, assume_yes=False) == DECLINED
         return [line for line in shown if "security group" in line]

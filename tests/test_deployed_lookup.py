@@ -134,6 +134,6 @@ def test_azure_says_whether_the_job_exists(monkeypatch, capsys, current, printed
                                             ("unmanaged", "false")])
 def test_windows_says_whether_its_task_exists(monkeypatch, capsys, state, printed):
     monkeypatch.setattr(deploy_windows, "_preflight", lambda require_uv=True: ("pwsh", None))
-    monkeypatch.setattr(deploy_windows, "_task_state", lambda powershell, name: state)
+    monkeypatch.setattr(deploy_windows, "_task_state", lambda powershell, name, app: (state, ""))
     assert deploy_windows.deployed({"name": "my-app"}) == 0
     assert capsys.readouterr().out.strip() == printed

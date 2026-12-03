@@ -10,7 +10,9 @@ an execution role and a job role; its newest revision carries the tags
 DEPLOY_TAG and SECRET_TAG, see deploy_common), one log group `/pdt/<app>`,
 and one schedule `pdt-<app>` whose target is the universal target
 `arn:aws:scheduler:::aws-sdk:batch:submitJob`. Every resource is tagged
-`managed-by=pdt` and named `pdt-<app>` or `pdt`.
+`managed-by=pdt` and named `pdt-<app>` or `pdt`. Each per-app resource also carries
+the tag `pdt-project` with the `id` of the project's pdt.yml; the schedule, which takes
+no tags, names it in its description.
 
 When CodeBuild builds the image (deploy_common.build_in_cloud), the
 account and region also hold the CodeBuild project `pdt` (ARM_CONTAINER,
@@ -54,6 +56,7 @@ from pdt.deploy_aws import (
     delete_secret, list_price, recent_stream_seconds, run_basis,
     ensure_log_group, ensure_role, ensure_schedule, ensure_secret,
     deployer_store, ensure_session, ensure_store, find_log_group, has_managed_tag, iam_tags,
+    project_tag,
     console_note, console_url, log_group_url,
     already_exists, create_if_absent, delete_if_present, error_code, not_found,
     delete_schedule_group, other_schedules, preflight, resource_exists, retry, secret_statements,
@@ -61,10 +64,11 @@ from pdt.deploy_aws import (
     with_role_propagation_retry,
 )
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, ensure_image, fail,
-    gather_secrets, image_action, only_secrets_changed, run_build, run_secrets, secret_contents,
-    skip_unchanged, ssh_build_args, store_kept_line, store_name, store_plan_lines, store_suffix,
-    target_labels, warn_if_locked,
+    BUILD_TAG, DEPLOY_TAG, PROJECT_TAG, SECRET_TAG, CostEstimate, build_in_cloud,
+    described_project, ensure_image, fail, gather_secrets, image_action, keep_taken,
+    only_secrets_changed, refuse_taken, run_build, run_secrets, secret_contents, skip_unchanged,
+    ssh_build_args, store_kept_line, store_name, store_plan_lines, store_suffix, target_labels,
+    warn_if_locked,
 )
 
 REPOSITORY = "pdt"
@@ -210,6 +214,44 @@ def resource_names(app_name: str) -> dict[str, str]:
 
 def managed(item: dict) -> bool:
     return (item.get("tags") or {}).get("managed-by") == "pdt"
+
+
+def place(account: str, region: str) -> str:
+    return f"AWS account {console.value(account)} ({console.value(region)})"
+
+
+def project_owners(clients: dict, names: dict[str, str],
+                   revisions: list[dict]) -> dict[str, str | None]:
+    """The PROJECT_TAG of each per-app resource, by its label."""
+    def read(call, **kwargs) -> dict | None:
+        try:
+            return call(**kwargs)
+        except Exception as exc:
+            if not not_found(exc):
+                raise
+            return None
+
+    schedule = read(clients["scheduler"].get_schedule, Name=names["schedule"],
+                    GroupName=SCHEDULE_GROUP)
+    secret = read(clients["secretsmanager"].describe_secret, SecretId=names["secret"])
+    group = find_log_group(clients["logs"], names["log_group"])
+    group_tags = clients["logs"].list_tags_for_resource(
+        resourceArn=group.get("logGroupArn") or group["arn"].removesuffix(":*"))["tags"] \
+        if group else {}
+    owners = {
+        f"Batch job definition {console.value(names['job_definition'])}":
+            (revisions[0].get("tags") or {}).get(PROJECT_TAG) if revisions else None,
+        f"EventBridge schedule {console.value(names['schedule'])}":
+            described_project((schedule or {}).get("Description")),
+        f"Secrets Manager secret {console.value(names['secret'])}":
+            project_tag((secret or {}).get("Tags", [])),
+        f"log group {console.value(names['log_group'])}": group_tags.get(PROJECT_TAG),
+    }
+    for role in (names["execution_role"], names["job_role"], names["scheduler_role"]):
+        found = read(clients["iam"].get_role, RoleName=role)
+        owners[f"IAM role {console.value(role)}"] = project_tag(
+            (found or {}).get("Role", {}).get("Tags", []))
+    return owners
 
 
 def shared_tags() -> dict[str, str]:
@@ -420,7 +462,8 @@ def ensure_job_queue(batch, environment_arn: str) -> str:
 
 
 def ensure_roles(iam, names: dict[str, str], account: str, region: str,
-                 secret_arn: str, store_statements: list[dict]) -> tuple[str, str, str]:
+                 secret_arn: str, store_statements: list[dict],
+                 project: str) -> tuple[str, str, str]:
     with ThreadPoolExecutor(3) as pool:
         execution = pool.submit(
             ensure_role, iam, names["execution_role"], "ecs-tasks.amazonaws.com",
@@ -436,15 +479,15 @@ def ensure_roles(iam, names: dict[str, str], account: str, region: str,
                  "Resource": f"arn:aws:logs:{region}:{account}:log-group:{names['log_group']}:*"},
                 {"Effect": "Allow", "Action": ["secretsmanager:GetSecretValue"],
                  "Resource": secret_arn},
-            ])
+            ], project)
         job = pool.submit(ensure_role, iam, names["job_role"], "ecs-tasks.amazonaws.com",
-                          "pdt-job", secret_statements(secret_arn) + store_statements)
+                          "pdt-job", secret_statements(secret_arn) + store_statements, project)
         scheduler = pool.submit(
             ensure_role, iam, names["scheduler_role"], "scheduler.amazonaws.com",
             "pdt-scheduler", [
                 {"Effect": "Allow", "Action": ["batch:SubmitJob"],
                  "Resource": submit_job_resources(names, account, region)},
-            ])
+            ], project)
         return execution.result(), job.result(), scheduler.result()
 
 
@@ -522,17 +565,22 @@ def active_job_definitions(batch, name: str | None = None) -> list[dict]:
     return sorted(found, key=lambda item: item["revision"], reverse=True)
 
 
-def ensure_job_definition(batch, desired: dict, image_digest: str, fingerprint: str) -> str:
+def ensure_job_definition(batch, desired: dict, image_digest: str, fingerprint: str,
+                          project: str) -> str:
     revisions = active_job_definitions(batch, desired["jobDefinitionName"])
     if revisions:
         if not managed(revisions[0]):
             fail(f"Batch job definition {console.value(desired['jobDefinitionName'])} exists "
                  "but is not managed by PDT")
         if same_job_definition(revisions[0], desired, image_digest, fingerprint):
+            if PROJECT_TAG not in revisions[0].get("tags", {}):
+                batch.tag_resource(resourceArn=revisions[0]["jobDefinitionArn"],
+                                   tags={PROJECT_TAG: project})
             deregister_job_definitions(batch, revisions[1:])
             return revisions[0]["jobDefinitionArn"]
     registered = with_role_propagation_retry(lambda: batch.register_job_definition(
-        **desired, tags={**MANAGED_TAGS, "image-digest": image_digest, BUILD_TAG: fingerprint}))
+        **desired, tags={**MANAGED_TAGS, PROJECT_TAG: project, "image-digest": image_digest,
+                         BUILD_TAG: fingerprint}))
     deregister_job_definitions(batch, revisions)
     return registered["jobDefinitionArn"]
 
@@ -815,7 +863,7 @@ def secrets(app: dict, action: str, assume_yes: bool, name: str | None = None) -
     session = ensure_session(app)
     expected_account, region = aws_settings(app, session)
     clients = batch_clients(session)
-    _account, wait_for_permissions = preflight(
+    account, wait_for_permissions = preflight(
         clients["sts"], clients["iam"], expected_account, region, DEPLOYER_ACTIONS)
     wait_for_permissions()
     client = clients["secretsmanager"]
@@ -823,11 +871,14 @@ def secrets(app: dict, action: str, assume_yes: bool, name: str | None = None) -
     current = None
     with console.waiting("reading: resources"):
         if resource_exists(client, "describe_secret", SecretId=name):
+            refuse_taken(app, place(account, region), {
+                f"Secrets Manager secret {console.value(name)}":
+                    project_tag(client.describe_secret(SecretId=name).get("Tags", []))})
             current = client.get_secret_value(SecretId=name).get("SecretString", "")
 
     def write(values: dict[str, str]) -> None:
         console.step(f"updating secret {console.value(name)}")
-        ensure_secret(client, name, json.dumps(values, sort_keys=True))
+        ensure_secret(client, name, json.dumps(values, sort_keys=True), app["project_id"])
 
     return run_secrets(action, app, current, write, assume_yes, name)
 
@@ -910,6 +961,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                                     Name=names["schedule"], GroupName=SCHEDULE_GROUP),
             "secret": pool.submit(resource_exists, clients["secretsmanager"], "describe_secret",
                                   SecretId=names["secret"]),
+            "owners": pool.submit(project_owners, clients, names, revisions),
         }
         if store:
             reads["store"] = pool.submit(store_state)
@@ -920,6 +972,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             reads["uploads"] = pool.submit(store_exists, clients["s3"], uploads)
             reads["build_log"] = pool.submit(find_log_group, clients["logs"], BUILD_LOG_GROUP)
         found = {key: future.result() for key, future in reads.items()}
+    refuse_taken(app, place(account, region), found["owners"])
     vpc_id, subnets, group = found["network"]
     group_id = group["GroupId"] if group else None
     environment_groups = environment_security_groups(found["environment"])
@@ -999,8 +1052,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     environment_arn = ensure_compute_environment(
         clients["batch"], subnets, security_group, move_environment)
     ensure_job_queue(clients["batch"], environment_arn)
-    ensure_log_group(clients["logs"], names["log_group"])
-    secret_arn = ensure_secret(clients["secretsmanager"], names["secret"], payload)
+    ensure_log_group(clients["logs"], names["log_group"], app["project_id"])
+    secret_arn = ensure_secret(clients["secretsmanager"], names["secret"], payload,
+                               app["project_id"])
     environment = {"PDT_ENV_SECRET_RESOURCE": secret_arn}
     grants = []
     if store:
@@ -1008,7 +1062,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         environment["PDT_STORAGE_URL"] = store_url(bucket, app["name"])
         grants = store_statements(bucket, app["name"])
     execution, job_role, scheduler_role = ensure_roles(
-        clients["iam"], names, account, region, secret_arn, grants)
+        clients["iam"], names, account, region, secret_arn, grants, app["project_id"])
     image = f"{repository_uri}:{names['image_tag']}"
     image_digest = recorded.get("image-digest")
 
@@ -1029,9 +1083,11 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     console.step("reconciling job definition and schedule")
     desired = desired_job_definition(
         names, image, region, execution, job_role, secret_arn, environment)
-    definition = ensure_job_definition(clients["batch"], desired, image_digest, fingerprint)
+    definition = ensure_job_definition(clients["batch"], desired, image_digest, fingerprint,
+                                       app["project_id"])
     ensure_schedule(clients["scheduler"], names["schedule"], expression,
-                    app["timezone"], scheduler_role, submit_job_target(names), app["pause"])
+                    app["timezone"], scheduler_role, submit_job_target(names), app["project_id"],
+                    app["pause"])
     write_deploy_tags(clients["batch"], definition, names["job_definition"], target)
     console.done(f"Deployed {console.value(app['name'])}.")
     return 0
@@ -1118,14 +1174,16 @@ def destroy(app: dict, assume_yes: bool) -> int:
     console.status(f"Checking current state in account {console.value(account)} "
                    f"({console.value(region)})...")
     with console.waiting("reading: resources"):
+        revisions = [revision for revision in active_job_definitions(batch, names["job_definition"])
+                     if managed(revision)]
+        if keep_taken(app, place(account, region), project_owners(clients, names, revisions)):
+            return 0
         if resource_exists(scheduler, "get_schedule",
                            Name=names["schedule"], GroupName=SCHEDULE_GROUP):
             plan.append((console.Markup(f"delete EventBridge schedule "
                                         f"{console.value(names['schedule'])}"),
                          lambda: scheduler.delete_schedule(
                              Name=names["schedule"], GroupName=SCHEDULE_GROUP)))
-        revisions = [revision for revision in active_job_definitions(batch, names["job_definition"])
-                     if managed(revision)]
         if revisions:
             plan.append((console.Markup(f"deregister {len(revisions)} tagged revision(s) of Batch "
                                         f"job definition {console.value(names['job_definition'])}"),

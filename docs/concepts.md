@@ -17,7 +17,7 @@ As new profiles are added, every profile uses the same project layout, config me
 
 ## No pdt server — you own everything
 
-There is no pdt server, control plane, or vendor-hosted database. Your code stays in your own git repository, your `.env` secrets stay on your computer and in your own cloud secret store, and every deployed resource lives in your own cloud account (or on your own Windows PC) tagged `managed-by=pdt`. `pdt destroy` removes everything pdt created for an app, leaving only the app's stored data until you run `pdt storage APP destroy`.
+There is no pdt server, control plane, or vendor-hosted database. Your code stays in your own git repository, your `.env` secrets stay on your computer and in your own cloud secret store, and every deployed resource lives in your own cloud account (or on your own Windows PC) tagged `managed-by=pdt` and `pdt-project=<id>`, where `<id>` is the `id` in the project's `pdt.yml`. A deploy or destroy does not change a resource that has the id of another project. `pdt destroy` removes everything pdt created for an app, leaving only the app's stored data until you run `pdt storage APP destroy`.
 
 ## From local run to deployed app
 

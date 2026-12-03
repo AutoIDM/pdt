@@ -9,8 +9,8 @@ import pytest
 from conftest import add_app, plain
 from pdt import deploy_google_cloud as google
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, FORCE_ENV, LIFECYCLE_MODULES, REBUILD_ENV, SECRET_TAG, CostEstimate,
-    store_suffix, target_labels)
+    BUILD_TAG, DEPLOY_TAG, FORCE_ENV, LIFECYCLE_MODULES, PROJECT_TAG, REBUILD_ENV, SECRET_TAG,
+    CostEstimate, store_suffix, target_labels)
 
 IMAGE = "us-central1-docker.pkg.dev/my-project/pdt/report:latest"
 BUILDER = "pdt-builder@my-project.iam.gserviceaccount.com"
@@ -123,7 +123,7 @@ def deploy_app(project, monkeypatch, fake, cloud):
     monkeypatch.setattr(google, "run_build", lambda command, data=None: pytest.fail(command))
     monkeypatch.delenv("PDT_ARTIFACT_REGISTRY_REPO", raising=False)
     monkeypatch.delenv("PDT_CLOUD_RUN_SERVICE_ACCOUNT", raising=False)
-    return {"name": "report", "dir": folder, "schedule": "daily", "timezone": "Etc/UTC",
+    return {"name": "report", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "dir": folder, "schedule": "daily", "timezone": "Etc/UTC",
             "pause": False, "storage": False,
             "platform": {"project": "my-project", "region": "us-central1"}}
 
@@ -289,7 +289,8 @@ def test_the_job_runs_the_pushed_digest_and_records_the_fingerprint(project, mon
     [deploy] = fake.ran("run", "jobs", "deploy")
     assert deploy[deploy.index("--image") + 1] == pinned("sha256:new")
     labels = deploy[deploy.index("--labels") + 1]
-    assert re.fullmatch(f"managed-by=pdt,{BUILD_TAG}=[0-9a-f]{{32}}", labels)
+    assert re.fullmatch(f"managed-by=pdt,pdt-project=[0-9a-f-]{{36}},{BUILD_TAG}=[0-9a-f]{{32}}",
+                        labels)
 
 
 @pytest.mark.parametrize("cloud", [True, False])
@@ -310,7 +311,8 @@ def test_an_unchanged_app_skips_the_build_and_the_builder_setup(project, monkeyp
     assert fake.ran("artifacts", "repositories", "add-iam-policy-binding") == []
     [deploy] = fake.ran("run", "jobs", "deploy")
     assert deploy[deploy.index("--image") + 1] == pinned("sha256:new")
-    assert deploy[deploy.index("--labels") + 1] == f"managed-by=pdt,{BUILD_TAG}={fingerprint}"
+    assert deploy[deploy.index("--labels") + 1] == (
+        f"managed-by=pdt,pdt-project={app['project_id']},{BUILD_TAG}={fingerprint}")
     out = " ".join(capsys.readouterr().out.split())
     assert f"Image {IMAGE} is unchanged; skipped the build and push." in out
 
@@ -491,6 +493,45 @@ def test_destroy_keeps_the_builder_while_another_app_runs(project, monkeypatch, 
     assert fake.ran("storage", "rm") == []
     out = capsys.readouterr().out
     assert BUILDER in out and BUILDS in out
+
+
+OTHER_PROJECT = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa"
+
+
+def job_of(project_id):
+    job = deployed_job("0" * 32, pinned("sha256:old"))
+    job["metadata"]["labels"] = {"managed-by": "pdt", **({PROJECT_TAG: project_id} if project_id else {})}
+    return job
+
+
+def test_a_job_of_another_project_stops_the_deploy_before_any_write(project, monkeypatch, capsys):
+    fake = FakeGcloud(found={("run", "jobs", "describe"): job_of(OTHER_PROJECT)})
+    with pytest.raises(SystemExit):
+        google.deploy(deploy_app(project, monkeypatch, fake, cloud=False), True)
+    assert all(re.search("describe|list", " ".join(call)) for call in fake.calls)
+    assert (f"Cloud Run job pdt-report in Google Cloud project my-project (us-central1) belongs "
+            f"to another pdt project (id {OTHER_PROJECT})") in plain([capsys.readouterr().out])[0]
+
+
+def test_destroy_keeps_every_resource_when_the_job_is_of_another_project(project, monkeypatch,
+                                                                          capsys):
+    fake = destroy_fake()
+    fake.found[("run", "jobs", "describe")] = job_of(OTHER_PROJECT)
+    assert google.destroy(destroy_app(project, monkeypatch, fake), True) == 0
+    assert not any("delete" in call or "rm" in call for call in fake.calls)
+    assert "Kept:" in capsys.readouterr().out
+
+
+def test_a_deploy_adds_its_project_id_to_a_job_and_a_secret_without_one(project, monkeypatch):
+    fake = FakeGcloud(found={("run", "jobs", "describe"): job_of(None),
+                             ("secrets", "describe"): {"labels": {"managed-by": "pdt"}}})
+    app = deploy_app(project, monkeypatch, fake, cloud=False)
+    monkeypatch.setattr(google, "build_image", lambda *args: None)
+    assert google.deploy(app, True) == 0
+    [deploy] = fake.ran("run", "jobs", "deploy")
+    assert f"{PROJECT_TAG}={app['project_id']}" in deploy[deploy.index("--labels") + 1]
+    assert fake.ran("secrets", "update", "pdt-report-env", "--project", "my-project",
+                    "--update-labels", f"{PROJECT_TAG}={app['project_id']}")
 
 
 RUNNER = "pdt-runner@my-project.iam.gserviceaccount.com"

@@ -120,3 +120,28 @@ def test_write_text_atomically_leaves_only_the_target(tmp_path):
     config.write_text_atomically(target, "new\n")
     assert target.read_text() == "new\n"
     assert [p.name for p in tmp_path.iterdir()] == ["pdt.yml"]
+
+
+def test_a_project_without_an_id_gets_one_written_once_with_its_comments_kept(project):
+    (project / "pdt.yml").write_text(COMMENTED)
+    first = config.project_id()
+    assert config.project_id() == first
+    assert load_yaml(project / "pdt.yml")["id"] == first
+    assert (project / "pdt.yml").read_text().startswith(COMMENTED)
+
+
+def test_a_plan_uses_an_id_and_writes_no_file(project):
+    (project / "pdt.yml").write_text(COMMENTED)
+    with config.plan_only():
+        planned = config.project_id()
+        assert config.project_id() == planned
+    assert (project / "pdt.yml").read_text() == COMMENTED
+
+
+def test_an_id_that_is_not_a_lowercase_guid_is_a_problem(project):
+    (project / "pdt.yml").write_text(COMMENTED + "id: 1B4E28BA-2FA1-41D2-883F-0016D3CCA427\n")
+    add_app(project, "my-report")
+    assert "pdt.yml: id must be a GUID in lowercase, as pdt writes it" in config.validate_app(
+        "my-report")
+    (project / "pdt.yml").write_text(COMMENTED + "id: 1b4e28ba-2fa1-41d2-883f-0016d3cca427\n")
+    assert not any("id must" in problem for problem in config.validate_app("my-report"))

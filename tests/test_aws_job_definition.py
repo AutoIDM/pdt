@@ -1,7 +1,7 @@
 import copy
 import json
 
-from pdt.deploy_common import BUILD_TAG
+from pdt.deploy_common import BUILD_TAG, PROJECT_TAG
 from pdt.deploy_aws_batch import (
     desired_job_definition, ensure_job_definition, resource_names,
     same_job_definition, submit_job_resources, submit_job_target,
@@ -10,6 +10,7 @@ from pdt.deploy_aws_batch import (
 NAMES = resource_names("my-app")
 DIGEST = "sha256:abc"
 FINGERPRINT = "f" * 32
+PROJECT = "1b4e28ba-2fa1-41d2-883f-0016d3cca427"
 
 
 def desired(environment=None):
@@ -30,7 +31,8 @@ def described(definition, revision=1, digest=DIGEST, tags=None, fingerprint=FING
     current.update({
         "jobDefinitionArn": f"arn:aws:batch:us-east-1:1:job-definition/pdt-my-app:{revision}",
         "revision": revision, "status": "ACTIVE",
-        "tags": ({"managed-by": "pdt", "image-digest": digest, BUILD_TAG: fingerprint}
+        "tags": ({"managed-by": "pdt", PROJECT_TAG: PROJECT, "image-digest": digest,
+                  BUILD_TAG: fingerprint}
                  if tags is None else tags),
     })
     return current
@@ -96,7 +98,7 @@ def test_a_changed_environment_needs_a_new_revision():
 
 def test_ensure_keeps_the_current_revision_when_nothing_changed():
     batch = FakeBatch([described(desired())])
-    arn = ensure_job_definition(batch, desired(), DIGEST, FINGERPRINT)
+    arn = ensure_job_definition(batch, desired(), DIGEST, FINGERPRINT, PROJECT)
     assert arn.endswith(":1")
     assert batch.registered == []
     assert batch.deregistered == []
@@ -104,7 +106,7 @@ def test_ensure_keeps_the_current_revision_when_nothing_changed():
 
 def test_ensure_deregisters_older_revisions_left_by_an_interrupted_deploy():
     batch = FakeBatch([described(desired(), revision=2), described(desired(), revision=1)])
-    ensure_job_definition(batch, desired(), DIGEST, FINGERPRINT)
+    ensure_job_definition(batch, desired(), DIGEST, FINGERPRINT, PROJECT)
     assert batch.registered == []
     assert batch.deregistered == ["arn:aws:batch:us-east-1:1:job-definition/pdt-my-app:1"]
 
@@ -113,16 +115,16 @@ def test_ensure_registers_a_revision_and_deregisters_the_tagged_older_ones():
     batch = FakeBatch([described(desired(), revision=2, digest="sha256:old"),
                        described(desired(), revision=1, digest="sha256:older",
                                  tags={"other": "owner"})])
-    arn = ensure_job_definition(batch, desired(), DIGEST, FINGERPRINT)
+    arn = ensure_job_definition(batch, desired(), DIGEST, FINGERPRINT, PROJECT)
     assert arn.endswith(":9")
     [registered] = batch.registered
-    assert registered["tags"] == {"managed-by": "pdt", "image-digest": DIGEST,
-                                  BUILD_TAG: FINGERPRINT}
+    assert registered["tags"] == {"managed-by": "pdt", PROJECT_TAG: PROJECT,
+                                  "image-digest": DIGEST, BUILD_TAG: FINGERPRINT}
     assert registered["jobDefinitionName"] == "pdt-my-app"
     assert batch.deregistered == ["arn:aws:batch:us-east-1:1:job-definition/pdt-my-app:2"]
 
 
 def test_ensure_registers_the_first_revision_when_none_exists():
     batch = FakeBatch()
-    ensure_job_definition(batch, desired(), DIGEST, FINGERPRINT)
+    ensure_job_definition(batch, desired(), DIGEST, FINGERPRINT, PROJECT)
     assert len(batch.registered) == 1

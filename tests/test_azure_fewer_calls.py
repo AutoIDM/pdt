@@ -10,7 +10,8 @@ from pdt.deploy_common import CLOUD_NAME_ENV, DEPLOY_TAG, FORCE_ENV, REBUILD_ENV
 
 SUBSCRIPTION = "11111111-1111-1111-1111-111111111111"
 SHARED = deploy_azure.Environment("pdt-shared", "pdt-eastus2", True)
-APP = {"name": "report", "schedule": "0 0 * * *", "storage": False, "platform": {}, "pause": False}
+APP = {"name": "report", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427",
+       "schedule": "0 0 * * *", "storage": False, "platform": {}, "pause": False}
 MANAGED = {"tags": {"managed-by": "pdt"}}
 GROUP = MANAGED | {"location": "eastus2"}
 ARM_AUTH = {"properties": {"policies": {"azureADAuthenticationAsArmPolicy": {"status": "enabled"}}}}
@@ -93,7 +94,7 @@ def test_a_deploy_with_everything_in_place_makes_no_redundant_call(monkeypatch):
     assert [call[4] for call in ran(calls, "containerapp", "job", "show")] == [
         azure.job_name(settings(), "report")]
     assert [json.loads(call[6]) for call in ran(calls, "rest")] == [
-        {"tags": azure.job_tags("report", "f" * 32) | {DEPLOY_TAG: "target"}}]
+        {"tags": azure.job_tags("report", "f" * 32, APP["project_id"]) | {DEPLOY_TAG: "target"}}]
     assert [call for call in calls if call[:2] == ("role", "assignment")
             and call[2] != "list"] == []
 
@@ -144,7 +145,7 @@ def test_a_full_deploy_removes_the_tag_after_its_reads_and_writes_it_last(monkey
     writes = ran(calls, "rest", "--method", "patch")
     assert [json.loads(write[6]) for write in writes] == [
         {"tags": JOB["tags"]},
-        {"tags": azure.job_tags("report", "f" * 32) | {DEPLOY_TAG: "target"}}]
+        {"tags": azure.job_tags("report", "f" * 32, APP["project_id"]) | {DEPLOY_TAG: "target"}}]
     assert {write[4] for write in writes} == {azure.job_url(settings(), azure.job_name(settings(),
                                                                                      "report"))}
     assert all({"show", "list"} & set(call[:4]) for call in calls[:calls.index(writes[0])])
@@ -175,7 +176,7 @@ def test_a_full_deploy_removes_the_secret_tag_too(monkeypatch):
     calls = deploy(monkeypatch, answers, job_after=JOB, target={DEPLOY_TAG: "new", SECRET_TAG: "s"})
     [removed, written] = [json.loads(call[6]) for call in ran(calls, "rest", "--method", "patch")]
     assert removed == {"tags": JOB["tags"]}
-    assert written == {"tags": azure.job_tags("report", "f" * 32) | {DEPLOY_TAG: "new",
+    assert written == {"tags": azure.job_tags("report", "f" * 32, APP["project_id"]) | {DEPLOY_TAG: "new",
                                                                     SECRET_TAG: "s"}}
 
 

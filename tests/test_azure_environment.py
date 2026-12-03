@@ -74,7 +74,7 @@ def test_a_user_environment_creates_no_workspace_and_no_shared_group(monkeypatch
     plans, calls = plan_for(monkeypatch, deploy_settings(OWN),
                             lambda args: TAGGED if args[:3] == ("containerapp", "env", "show") else None)
     assert deploy_azure_container_apps.deploy(
-        {"name": "report", "schedule": "0 0 * * *", "storage": False, "platform": {}, "pause": False}, True) == DECLINED
+        {"name": "report", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "schedule": "0 0 * * *", "storage": False, "platform": {}, "pause": False}, True) == DECLINED
     plan = "\n".join(plans[0])
     assert "use your own Container Apps environment my-group/my-env" in plan
     assert "workspace" not in plan
@@ -86,7 +86,7 @@ def test_a_missing_user_environment_fails_before_the_plan(monkeypatch, capsys):
     plans, _ = plan_for(monkeypatch, deploy_settings(OWN), lambda args: None)
     with pytest.raises(SystemExit):
         deploy_azure_container_apps.deploy(
-            {"name": "report", "schedule": "0 0 * * *", "storage": False, "platform": {}, "pause": False}, True)
+            {"name": "report", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "schedule": "0 0 * * *", "storage": False, "platform": {}, "pause": False}, True)
     assert plans == []
     assert "my-group/my-env" in capsys.readouterr().out
 
@@ -96,7 +96,7 @@ def test_a_user_environment_in_another_region_fails_before_the_plan(monkeypatch,
                         lambda args: TAGGED | {"location": "West US"})
     with pytest.raises(SystemExit):
         deploy_azure_container_apps.deploy(
-            {"name": "report", "schedule": "0 0 * * *", "storage": False, "platform": {}, "pause": False}, True)
+            {"name": "report", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "schedule": "0 0 * * *", "storage": False, "platform": {}, "pause": False}, True)
     assert plans == []
     assert "westus" in capsys.readouterr().out
 
@@ -104,7 +104,7 @@ def test_a_user_environment_in_another_region_fails_before_the_plan(monkeypatch,
 def test_the_default_plan_creates_the_shared_group_workspace_and_environment(monkeypatch):
     plans, _ = plan_for(monkeypatch, deploy_settings(SHARED), lambda args: None)
     deploy_azure_container_apps.deploy(
-        {"name": "report", "schedule": "0 0 * * *", "storage": False, "platform": {}, "pause": False}, True)
+        {"name": "report", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "schedule": "0 0 * * *", "storage": False, "platform": {}, "pause": False}, True)
     plan = plans[0]
     assert "create resource group pdt-shared (shared by every pdt project in this subscription)" in plan
     assert "create Log Analytics workspace pdt-logs in pdt-shared" in plan
@@ -187,7 +187,7 @@ def test_destroy_with_the_project_group_already_gone_still_releases_the_environm
     monkeypatch.setattr(deploy_azure_container_apps, "az_json", lambda *args: None)
     monkeypatch.setattr(deploy_azure_container_apps, "az_tsv", lambda *args: "false")
     fake_azure_reads(monkeypatch, lambda *args: None)
-    monkeypatch.setattr(deploy_azure_container_apps, "secret_owned", lambda *args: False)
+    monkeypatch.setattr(deploy_azure_container_apps, "secret_owner", lambda *args: None)
     monkeypatch.setattr(deploy_azure_container_apps, "environment_release",
                         lambda settings: deploy_azure_container_apps.Release(environment=True, group=True))
     monkeypatch.setattr(deploy_azure_container_apps, "confirm",
@@ -196,7 +196,7 @@ def test_destroy_with_the_project_group_already_gone_still_releases_the_environm
                         lambda settings, name: pytest.fail("deleted a group that does not exist"))
     monkeypatch.setattr(deploy_azure_container_apps, "delete_unless_locked",
                         lambda *args, **kwargs: deleted.append(args[:2]) or "")
-    assert deploy_azure_container_apps.destroy({"name": "report", "storage": False}, True) == 0
+    assert deploy_azure_container_apps.destroy({"name": "report", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "storage": False}, True) == 0
     assert plans[0][0].startswith("delete Container Apps environment")
     assert deleted == [("containerapp", "env"), ("group", "delete")]
 
@@ -215,7 +215,7 @@ def test_destroy_with_the_project_group_already_gone_purges_its_soft_deleted_vau
                         lambda actions, *args: plans.append(plain(actions)) or True)
     monkeypatch.setattr(deploy_azure_container_apps, "purge_vault",
                         lambda settings: purged.append(settings["vault"]))
-    assert deploy_azure_container_apps.destroy({"name": "report", "storage": False}, True) == 0
+    assert deploy_azure_container_apps.destroy({"name": "report", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "storage": False}, True) == 0
     assert plans == [["purge the soft-deleted Key Vault pdt-vault"]]
     assert purged == ["pdt-vault"]
 
@@ -229,7 +229,7 @@ def test_destroy_leaves_a_soft_deleted_vault_pdt_did_not_make(monkeypatch):
                      if args[:2] == ("keyvault", "show-deleted") else None)
     monkeypatch.setattr(deploy_azure_container_apps, "run_quiet",
                         lambda *args, **kwargs: pytest.fail(f"ran {args}"))
-    assert deploy_azure_container_apps.destroy({"name": "report", "storage": False}, True) == 0
+    assert deploy_azure_container_apps.destroy({"name": "report", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "storage": False}, True) == 0
 
 
 def test_the_quota_error_gets_a_hint(monkeypatch, capsys):

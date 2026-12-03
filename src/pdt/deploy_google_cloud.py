@@ -17,11 +17,15 @@
 """Deploy an app to Google Cloud as a scheduled Cloud Run job.
 
 Resources per app, created in the configured project/region:
-  Cloud Run job          pdt-<app>      (labeled managed-by=pdt, pdt-build=<fingerprint>,
+  Cloud Run job          pdt-<app>      (labeled managed-by=pdt, pdt-project=<id in pdt.yml>,
+                                         pdt-build=<fingerprint>,
                                          pdt-deploy and pdt-secret=<target hashes>)
-  Cloud Scheduler job    pdt-<app>      (triggers the Run job)
-  Secret Manager secret  pdt-<app>-env  (all env vars as one json blob)
-  Service account        pdt-job-<app>  (the job runs as it; the
+  Cloud Scheduler job    pdt-<app>      (triggers the Run job; its description
+                                         names the pdt-project)
+  Secret Manager secret  pdt-<app>-env  (all env vars as one json blob; labeled
+                                         managed-by=pdt, pdt-project=<id>)
+  Service account        pdt-job-<app>  (the job runs as it; its description
+                         names the pdt-project; the
                          PDT_CLOUD_RUN_SERVICE_ACCOUNT env var names another)
 Shared across apps:
   Artifact Registry repo PDT_ARTIFACT_REGISTRY_REPO env var, default "pdt"
@@ -99,11 +103,11 @@ from pdt import lifecycle
 from pdt import regions
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, SECRET_TAG, STORE_TAGS, CostEstimate, build_in_cloud, cached_price,
-    convert_from_usd, ensure_image, fail, fetch_json, gather_secrets, image_action,
-    only_secrets_changed, run_build, run_main, run_secrets, secret_contents, skip_unchanged,
-    ssh_build_args, store_cost_label, store_kept_line, store_name, store_plan_lines,
-    store_suffix, target_labels, warn_if_locked)
+    BUILD_TAG, DEPLOY_TAG, PROJECT_TAG, SECRET_TAG, STORE_TAGS, CostEstimate, build_in_cloud,
+    cached_price, convert_from_usd, described_project, ensure_image, fail, fetch_json,
+    gather_secrets, image_action, keep_taken, only_secrets_changed, refuse_taken, run_build,
+    run_main, run_secrets, secret_contents, skip_unchanged, ssh_build_args, store_cost_label,
+    store_kept_line, store_name, store_plan_lines, store_suffix, target_labels, warn_if_locked)
 from pdt import runs_cli
 from pdt import storage_cli
 from pdt.utils import email_auth
@@ -664,6 +668,38 @@ def require_managed(resource: dict | None, label: str) -> None:
         fail(f"{label} exists but is not managed by PDT")
 
 
+def place(project: str, region: str) -> str:
+    return f"Google Cloud project {console.value(project)} ({console.value(region)})"
+
+
+def account_description(app: dict) -> str:
+    return f"Managed by PDT; {PROJECT_TAG} {app['project_id']}"
+
+
+def claim_account(project: str, account: dict | None, app: dict) -> None:
+    """Write the project id into the description of a service account that an older pdt made."""
+    if account is None or described_project(account.get("description")):
+        return
+    email = account["email"]
+    rest_write(f"{IAM_API}/projects/{project}/serviceAccounts/{email}",
+               {"serviceAccount": {"description": account_description(app)},
+                "updateMask": "description"},
+               lambda: run_quiet("iam", "service-accounts", "update", email, "--project",
+                                 project, "--description", account_description(app)), "PATCH")
+
+
+def claim_secret(project: str, sid: str, secret: dict | None, app: dict) -> None:
+    """Add the PROJECT_TAG label to a secret that an older pdt made without it."""
+    labels = (secret or {}).get("labels") or {}
+    if secret is None or PROJECT_TAG in labels:
+        return
+    rest_write(f"{SECRET_API}/projects/{project}/secrets/{sid}?updateMask=labels",
+               {"labels": {**labels, PROJECT_TAG: app["project_id"]}},
+               lambda: run_quiet("secrets", "update", sid, "--project", project,
+                                 "--update-labels", f"{PROJECT_TAG}={app['project_id']}"),
+               "PATCH")
+
+
 def can_ask() -> bool:
     return email_auth.can_prompt(None)
 
@@ -1146,7 +1182,7 @@ def scheduler_owned(resource: dict | None, app_name: str, project: str, region: 
     has no description and starts this app's Cloud Run job, whatever account it signs as."""
     if resource is None:
         return False
-    if resource.get("description") == scheduler_description(app_name):
+    if str(resource.get("description")).split(";")[0] == scheduler_description(app_name):
         return True
     target = resource.get("httpTarget") or {}
     expected_uri = (f"https://{region}-run.googleapis.com/apis/run.googleapis.com"
@@ -1772,6 +1808,8 @@ def secrets(app: dict, action: str, assume_yes: bool, name: str | None = None) -
     with console.waiting("reading: resources"):
         secret = read_json_or_none("secrets", "describe", sid, "--project", project)
         require_managed(secret, f"Secret Manager secret {console.value(sid)}")
+        refuse_taken(app, f"Google Cloud project {console.value(project)}", {
+            f"secret {console.value(sid)}": ((secret or {}).get("labels") or {}).get(PROJECT_TAG)})
         current = secret_value(project, sid) if secret else None
 
     def write(values: dict[str, str]) -> None:
@@ -1891,6 +1929,13 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         sched_exists = scheduler is not None
         secret = secret_read()
         require_managed(secret, f"Secret Manager secret {console.value(sid)}")
+        refuse_taken(app, place(project, region), {
+            f"Cloud Run job {console.value(job)}": run_labels(run_job).get(PROJECT_TAG),
+            f"Cloud Scheduler job {console.value(job)}":
+                described_project((scheduler or {}).get("description")),
+            f"secret {console.value(sid)}": ((secret or {}).get("labels") or {}).get(PROJECT_TAG),
+            f"service account {console.value(sa)}":
+                None if override else described_project((service_account or {}).get("description"))})
         payload = json.dumps(values, sort_keys=True)
         secret_state = None
         if values:
@@ -2058,11 +2103,13 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         rest_write(f"{IAM_API}/projects/{project}/serviceAccounts",
                    {"accountId": job_service_account_id(name),
                     "serviceAccount": {"displayName": f"{JOB_SA_DISPLAY_NAME} {name}",
-                                       "description": "Managed by PDT"}},
+                                       "description": account_description(app)}},
                    lambda: run_quiet("iam", "service-accounts", "create",
                                      job_service_account_id(name), "--project", project,
                                      "--display-name", f"{JOB_SA_DISPLAY_NAME} {name}",
-                                     "--description", "Managed by PDT"))
+                                     "--description", account_description(app)))
+    elif not override:
+        claim_account(project, service_account, app)
     if store:
         if not bucket_exists:
             console.step(f"creating bucket {console.value(bucket)}")
@@ -2079,15 +2126,17 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         if secret_state == "create":
             console.step(f"creating secret {console.value(sid)}")
             rest_write(f"{SECRET_API}/projects/{project}/secrets?secretId={sid}",
-                       {"replication": {"automatic": {}}, "labels": {"managed-by": "pdt"}},
+                       {"replication": {"automatic": {}},
+                        "labels": {"managed-by": "pdt", PROJECT_TAG: app["project_id"]}},
                        lambda: run_quiet("secrets", "create", sid, "--project", project,
-                                         "--replication-policy", "automatic",
-                                         "--labels", "managed-by=pdt"))
+                                         "--replication-policy", "automatic", "--labels",
+                                         f"managed-by=pdt,{PROJECT_TAG}={app['project_id']}"))
             add_secret_version(project, sid, payload)
         elif secret_state == "update":
             console.step(f"updating secret {console.value(sid)}")
             add_secret_version(project, sid, payload)
             destroy_old_secret_versions(project, sid)
+    claim_secret(project, sid, secret, app)
     if values:
         write_all([secret_grant(project, sid, sa, SECRET_ROLES, True)])
     env_vars = []
@@ -2095,7 +2144,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         env_vars.append(("PDT_ENV_SECRET_RESOURCE", f"projects/{project}/secrets/{sid}"))
     if store:
         env_vars.append(("PDT_STORAGE_URL", store_url(bucket, name)))
-    labels = {"managed-by": "pdt", BUILD_TAG: fingerprint}
+    labels = {"managed-by": "pdt", PROJECT_TAG: app["project_id"], BUILD_TAG: fingerprint}
     body = run_job_body(run_job, job, project, pinned, sa, labels, env_vars,
                         sid if values else "")
 
@@ -2131,7 +2180,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                 wait_for_job(job, region, project, written)
     uri = (f"https://{region}-run.googleapis.com/apis/run.googleapis.com"
            f"/v1/namespaces/{project}/jobs/{job}:run")
-    schedule = {"description": scheduler_description(name), "schedule": cron,
+    description = f"{scheduler_description(name)}; {PROJECT_TAG} {app['project_id']}"
+    schedule = {"description": description, "schedule": cron,
                 "timeZone": timezone, "httpTarget": {"uri": uri, "httpMethod": "POST",
                                                      "oauthToken": {"serviceAccountEmail": sa}}}
     changes = [(lambda: change_policy(run_job_iam(project, region, job), f"serviceAccount:{sa}",
@@ -2155,7 +2205,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                  **schedule}).encode())),
             lambda: run_quiet("scheduler", "jobs", "update" if sched_exists else "create",
                               "http", job, "--location", region, "--project", project,
-                              "--description", scheduler_description(name),
+                              "--description", description,
                               "--schedule", cron, "--time-zone", timezone,
                               "--uri", uri, "--http-method", "POST",
                               "--oauth-service-account-email", sa,
@@ -2230,6 +2280,16 @@ def destroy(app: dict, assume_yes: bool) -> int:
             console.note(f"Cloud Run job {console.value(job)} is not managed by PDT; keeping it")
         sid = secret_id(name)
         secret = read_json_or_none("secrets", "describe", sid, "--project", project)
+        if keep_taken(app, place(project, region), {
+                f"Cloud Run job {console.value(job)}": run_labels(run_job).get(PROJECT_TAG),
+                f"Cloud Scheduler job {console.value(job)}":
+                    described_project((scheduler or {}).get("description")),
+                f"secret {console.value(sid)}":
+                    ((secret or {}).get("labels") or {}).get(PROJECT_TAG),
+                f"service account {console.value(own)}":
+                    described_project((service_account_or_none(project, own) or {})
+                                      .get("description"))}):
+            return 0
         secret_owned = managed_by_pdt(secret)
         if secret is not None and not secret_owned:
             console.note(f"Secret Manager secret {console.value(sid)} is not managed by PDT; "

@@ -24,6 +24,7 @@ import os
 import re
 import sys
 import tempfile
+import uuid
 from contextlib import contextmanager
 from datetime import date, timedelta
 from pathlib import Path
@@ -55,7 +56,7 @@ SCHEDULE_SHORTHAND = {
     "monthly": "0 0 1 * *",
     "yearly": "0 0 1 1 *",
 }
-ROOT_KEYS = {"platform", "apps", "docker-build", "alerts", "error-watch"}
+ROOT_KEYS = {"id", "platform", "apps", "docker-build", "alerts", "error-watch"}
 APP_KEYS = {"name", "app_profile", "schedule", "timezone", "platform", "config", "env", "storage",
             "enabled", "run_scripts", "continue_on_error", "pause", "docker-build", "alerts",
             "web", "job"}
@@ -87,6 +88,7 @@ DEPLOYED_PLATFORM_ENV = "PDT_DEPLOYED_PLATFORM"
 APP_LEVEL = (f"the top level of the app's {APP_FILE}, "
              f"or its apps: entry in the project's {PROJECT_FILE}")
 KEY_HOME = {
+    "id": f"the top level of the project's {PROJECT_FILE}",
     "apps": f"the top level of the project's {PROJECT_FILE}",
     "platform": f"the top level of the project's {PROJECT_FILE} or of the app's {APP_FILE}",
     "name": f"the app's apps: entry in the project's {PROJECT_FILE}",
@@ -378,6 +380,7 @@ def merged_app(name: str) -> dict:
         storage = storage.get("enabled", True)
     return {
         "name": name,
+        "project_id": plan.get("id", root_cfg.get("id")),
         "dir": app_dir,
         "app_profile": own.get("app_profile", entry.get("app_profile", "job")),
         "schedule": plan.get("schedule", job_key("schedule")),
@@ -463,6 +466,29 @@ def save_app_key(app: dict, key: str, value) -> Path:
             lines.append(f"{key}: {text}")
         write_text_atomically(path, "\n".join(lines) + "\n")
     return path
+
+
+def project_id() -> str:
+    """The `id` in pdt.yml. A project without one gets a new GUID, which this writes as the
+    top-level `id:` of pdt.yml; a plan (`plan_only`) keeps it in PLAN_ENV instead."""
+    from pdt import console
+    path = find_project() / PROJECT_FILE
+    found = load_yaml(path).get("id") or (unsaved() or {}).get("id")
+    if found:
+        return found
+    new = str(uuid.uuid4())
+    if keep_unsaved("id", new):
+        console.note(f"Using project id {console.value(new)}. A deploy saves it to "
+                     f"{console.value(PROJECT_FILE)}; this plan changes no file.")
+        return new
+    with locked(path):
+        found = load_yaml(path).get("id")
+        if found:
+            return found
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+        write_text_atomically(path, "\n".join([*lines, f"id: {new}"]) + "\n")
+    console.done(f"Saved project id {console.value(new)} to {console.value(PROJECT_FILE)}.")
+    return new
 
 
 def save_platform_key(app: dict, key: str, value: str, path: Path | None = None) -> Path:
@@ -1225,6 +1251,13 @@ def validate_by_app() -> list[tuple[str | None, str]]:
     return [(name, problem) for problem, name in owners.items()]
 
 
+def _is_guid(value) -> bool:
+    try:
+        return str(uuid.UUID(str(value))) == value
+    except ValueError:
+        return False
+
+
 def builds_image(platform: dict) -> bool:
     """True when deploying with this platform builds a container image."""
     return platform.get("provider") in CONTAINER_PROVIDERS
@@ -1256,6 +1289,8 @@ def validate_app(name: str) -> list[str]:
         problems.append(str(e))
         platform = {}
     problems.extend(key_problems(f"{PROJECT_FILE}: platform", platform, PLATFORM_KEYS))
+    if "id" in root_cfg and not _is_guid(root_cfg["id"]):
+        problems.append(f"{PROJECT_FILE}: id must be a GUID in lowercase, as pdt writes it")
     entry = root_app_entry(root_cfg, name)
     problems.extend(app_section_problems(f"{PROJECT_FILE}: apps entry {name!r}", entry))
     problems.extend(app_section_problems(where, own))

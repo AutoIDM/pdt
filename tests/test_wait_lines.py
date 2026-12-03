@@ -47,7 +47,7 @@ def destroy_with(monkeypatch, answers: dict) -> dict:
     monkeypatch.setattr(module, "az_json", az_json)
     monkeypatch.setattr(module, "confirm",
                         lambda actions, *args: seen["plans"].append(plain(actions)) and False)
-    module.destroy({"name": "report", "storage": False}, True)
+    module.destroy({"name": "report", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "storage": False}, True)
     return seen
 
 
@@ -110,13 +110,14 @@ def test_azure_secrets_reads_the_job_and_the_secret_under_a_wait_line(monkeypatc
     monkeypatch.setattr(module, "azure_settings", lambda app: {})
     fake_azure_reads(monkeypatch, lambda *args: None)
     monkeypatch.setattr(module, "run_secrets", lambda action, app, current, *args: current)
-    assert module.secrets({"name": "report"}, "diff", True) is None
+    assert module.secrets({"name": "report", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427"}, "diff", True) is None
     assert "reading: resources" in capsys.readouterr().err
 
 
 def test_aws_secrets_reads_the_secret_under_a_wait_line(monkeypatch, capsys):
     module = deploy_aws_batch
-    client = SimpleNamespace(get_secret_value=lambda SecretId: {"SecretString": "{}"})
+    client = SimpleNamespace(get_secret_value=lambda SecretId: {"SecretString": "{}"},
+                             describe_secret=lambda SecretId: {"Tags": []})
     monkeypatch.setattr(module, "ensure_session", lambda app: None)
     monkeypatch.setattr(module, "aws_settings", lambda app, session: ("1", "us-east-1"))
     monkeypatch.setattr(module, "batch_clients", lambda session: {
@@ -124,7 +125,7 @@ def test_aws_secrets_reads_the_secret_under_a_wait_line(monkeypatch, capsys):
     monkeypatch.setattr(module, "preflight", lambda *args: ("1", lambda: None))
     monkeypatch.setattr(module, "resource_exists", lambda *args, **kwargs: True)
     monkeypatch.setattr(module, "run_secrets", lambda action, app, current, *args: current)
-    assert module.secrets({"name": "report"}, "diff", True) == "{}"
+    assert module.secrets({"name": "report", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427"}, "diff", True) == "{}"
     assert "reading: resources" in capsys.readouterr().err
 
 
@@ -135,5 +136,5 @@ def test_google_cloud_secrets_reads_the_secret_under_a_wait_line(monkeypatch, ca
     monkeypatch.setattr(module, "read_json_or_none", lambda *args: {"labels": {"managed-by": "pdt"}})
     monkeypatch.setattr(module, "secret_value", lambda project, sid: "{}")
     monkeypatch.setattr(module, "run_secrets", lambda action, app, current, *args: current)
-    assert module.secrets({"name": "report"}, "diff", True) == "{}"
+    assert module.secrets({"name": "report", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427"}, "diff", True) == "{}"
     assert "reading: resources" in capsys.readouterr().err

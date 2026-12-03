@@ -55,8 +55,10 @@ def test_the_plan_asks_nothing_saves_nothing_and_starts_the_provider_with_plan(
 
     assert deploy.deploy("report", plan_only=True) == 0
 
-    assert seen == [(("aws", "deploy", "report", True, ["--plan"]),
-                     {"schedule": "daily", "platform": {"region": "us-east-1"}})]
+    [(args, values)] = seen
+    assert args == ("aws", "deploy", "report", True, ["--plan"])
+    assert values == {"schedule": "daily", "platform": {"region": "us-east-1"},
+                      "id": values["id"]}
     assert sorted(str(path) for path in Path(aws_project).rglob("*")) == before
     assert (aws_project / "pdt.yml").read_text() == "platform:\n  provider: aws\n"
     assert not config.is_deployed("report")
@@ -64,7 +66,7 @@ def test_the_plan_asks_nothing_saves_nothing_and_starts_the_provider_with_plan(
     out = capsys.readouterr().out
     assert "nothing was deployed" in out and "pdt deploy report --yes" in out
     assert "because" not in out and "has no schedule" not in out
-    assert out.count("this plan changes no file") == 2
+    assert out.count("this plan changes no file") == 3
 
 
 def test_the_plan_values_reach_the_provider_script(aws_project, monkeypatch):
@@ -104,7 +106,7 @@ def test_a_google_cloud_plan_shows_the_plan_and_changes_nothing(project, monkeyp
     monkeypatch.setattr(module, "cost_estimate", lambda *args, **kwargs: None)
     monkeypatch.setattr(module, "run_quiet", lambda *args, **kwargs: pytest.fail("changed"))
     monkeypatch.setattr(module, "confirm", lambda *args: pytest.fail("asked to proceed"))
-    app = {"name": "report", "dir": project, "schedule": "0 6 * * *", "timezone": "UTC",
+    app = {"name": "report", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "dir": project, "schedule": "0 6 * * *", "timezone": "UTC",
            "storage": False, "pause": False,
            "platform": {"project": "demo-project", "region": "us-central1"}}
 
@@ -168,7 +170,7 @@ def test_a_google_cloud_plan_creates_no_project_and_runs_no_login(project, plan_
 def test_a_plan_runs_no_container_to_choose_the_build(project, plan_env, monkeypatch):
     monkeypatch.setattr(deploy_common, "docker_problem", lambda: "")
     monkeypatch.setattr(deploy_common, "emulate", lambda image_platform: pytest.fail("ran"))
-    app = {"name": "report", "dir": add_app(project, "report"), "docker_build": "auto",
+    app = {"name": "report", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "dir": add_app(project, "report"), "docker_build": "auto",
            "docker_build_from": ""}
     with config.plan_only():
         assert deploy_common.build_in_cloud(app, "Cloud Build", "linux/amd64") is False
@@ -182,7 +184,7 @@ def test_a_plan_says_the_build_place_depends_on_what_docker_can_build(
         project, plan_env, monkeypatch, capsys, setting, otherwise):
     monkeypatch.setattr(deploy_common, "docker_problem", lambda: "")
     monkeypatch.setattr(deploy_common, "emulate", lambda image_platform: pytest.fail("ran"))
-    app = {"name": "report", "dir": add_app(project, "report"), "docker_build": setting,
+    app = {"name": "report", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "dir": add_app(project, "report"), "docker_build": setting,
            "docker_build_from": "pdt.yml"}
     with config.plan_only():
         assert deploy_common.build_in_cloud(app, "CodeBuild", "linux/arm64") is False

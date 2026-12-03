@@ -4,11 +4,12 @@ import pytest
 
 from conftest import built_image, fake_azure_reads, plain
 from pdt import deploy_azure, deploy_azure_container_apps
+from pdt.deploy_common import PROJECT_TAG
 
 SUBSCRIPTION = "11111111-1111-1111-1111-111111111111"
 SHARED = deploy_azure.Environment("pdt-shared", "pdt-eastus2", True)
 MANAGED = {"tags": {"managed-by": "pdt"}, "location": "East US 2"}
-APP = {"name": "report", "schedule": "0 0 * * *", "storage": False, "platform": {}, "pause": False}
+APP = {"name": "report", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "schedule": "0 0 * * *", "storage": False, "platform": {}, "pause": False}
 LOCKED = (
     "ERROR: (ScopeLocked) The scope '/subscriptions/x/resourceGroups/pdt' cannot perform "
     "delete operation because following scope(s) are locked: '/subscriptions/x/resourceGroups"
@@ -78,6 +79,33 @@ EXISTING = {
 }
 
 
+OTHER_PROJECT = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa"
+
+
+def job_of(project_id):
+    return {"tags": {"managed-by": "pdt", "pdt-app": "report",
+                     **({PROJECT_TAG: project_id} if project_id else {})}}
+
+
+def test_a_job_of_another_project_stops_the_deploy_before_any_write(monkeypatch, capsys):
+    events, plans = fake_deploy(monkeypatch, EXISTING | {("containerapp", "job"): job_of(OTHER_PROJECT)})
+    with pytest.raises(SystemExit):
+        deploy_azure_container_apps.deploy(APP, True)
+    assert events == [] and plans == []
+    assert (f"Container Apps Job pdt-report-3cc3425 in Azure subscription {SUBSCRIPTION} (resource "
+            f"group pdt) belongs to another pdt project (id {OTHER_PROJECT})") in plain(
+                [capsys.readouterr().out])[0]
+
+
+def test_a_deploy_tags_a_job_without_a_project_id_with_its_own(monkeypatch):
+    events, plans = fake_deploy(monkeypatch, EXISTING | {("containerapp", "job"): job_of(None)})
+    written = []
+    monkeypatch.setattr(deploy_azure_container_apps, "write_tags",
+                        lambda settings, job, tags: written.append(tags) or True)
+    assert deploy_azure_container_apps.deploy(APP, True) == 0
+    assert written[-1][PROJECT_TAG] == APP["project_id"]
+
+
 def test_a_plan_shows_the_plan_and_changes_nothing(monkeypatch, capsys):
     events, plans = fake_deploy(monkeypatch, EXISTING)
     assert deploy_azure_container_apps.deploy(APP, False, plan_only=True) == 0
@@ -135,7 +163,7 @@ def fake_destroy(monkeypatch, answers, locked_by):
     monkeypatch.setattr(deploy_azure, "run_quiet", write)
     monkeypatch.setattr(deploy_azure, "delete_unless_locked", delete)
     monkeypatch.setattr(module, "delete_unless_locked", delete)
-    monkeypatch.setattr(module, "secret_owned", lambda *args: False)
+    monkeypatch.setattr(module, "secret_owner", lambda *args: None)
     monkeypatch.setattr(module, "confirm", lambda actions, *args: plans.append(plain(actions)) or True)
     return events, plans
 
@@ -148,6 +176,14 @@ LAST_APP = {
     ("resource", "list"): [],
     ("lock", "show"): {"name": "held"},
 }
+
+
+def test_destroy_keeps_every_resource_when_the_job_is_of_another_project(monkeypatch, capsys):
+    events, plans = fake_destroy(monkeypatch, LAST_APP | {
+        ("containerapp", "job", "show"): job_of(OTHER_PROJECT)}, {})
+    assert deploy_azure_container_apps.destroy(APP, True) == 0
+    assert events == [] and plans == []
+    assert "Kept:" in capsys.readouterr().out
 
 
 def test_destroy_removes_its_lock_then_keeps_a_group_another_app_locked(monkeypatch, capsys):

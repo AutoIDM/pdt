@@ -61,8 +61,8 @@ if "pdt" not in sys.modules:
     _spec.loader.exec_module(sys.modules["pdt"])
 from pdt import config, console, storage_cli
 from pdt.deploy_common import (
-    STORE_PREFIX, STORE_TAGS, CostEstimate, cached_price, convert_from_usd, fail, fetch_json,
-    run_main, store_cost_label, store_name)
+    PROJECT_TAG, STORE_PREFIX, STORE_TAGS, CostEstimate, cached_price, convert_from_usd, fail,
+    fetch_json, run_main, store_cost_label, store_name)
 from pdt.utils import email_auth
 from pdt.utils.env_secret import private_file
 from pdt.utils.storage import Store
@@ -391,6 +391,14 @@ def iam_tags(extra: dict[str, str] | None = None) -> list[dict[str, str]]:
 def has_managed_tag(tags: list[dict], key_name: str, value_name: str) -> bool:
     return any(tag.get(key_name) == "managed-by" and tag.get(value_name) == "pdt"
                for tag in tags)
+
+
+def project_tag(tags: list[dict]) -> str | None:
+    return next((tag["Value"] for tag in tags if tag["Key"] == PROJECT_TAG), None)
+
+
+def schedule_description(project: str) -> str:
+    return f"Managed by PDT; {PROJECT_TAG} {project}"
 
 
 def deployer_policy(actions: list[str], account: str, region: str) -> dict:
@@ -974,7 +982,7 @@ def trust_policy(service: str) -> str:
 
 
 def ensure_role(iam, name: str, service: str, policy_name: str,
-                statements: list[dict]) -> str:
+                statements: list[dict], project: str | None = None) -> str:
     """Create or update the role, and write no trust policy or inline policy that the role
     already holds. boto3 returns both policies as mappings.
 
@@ -991,7 +999,7 @@ def ensure_role(iam, name: str, service: str, policy_name: str,
                 RoleName=name,
                 AssumeRolePolicyDocument=trust_policy(service),
                 Description="Managed by PDT",
-                Tags=iam_tags(),
+                Tags=iam_tags({PROJECT_TAG: project} if project else None),
             )["Role"]
             created = True
         except Exception as create_exc:
@@ -1004,6 +1012,8 @@ def ensure_role(iam, name: str, service: str, policy_name: str,
     if not created:
         if not has_managed_tag(role.get("Tags", []), "Key", "Value"):
             fail(f"IAM role {console.value(name)} exists but is not managed by PDT")
+        if project and not project_tag(role.get("Tags", [])):
+            iam.tag_role(RoleName=name, Tags=iam_tags({PROJECT_TAG: project}))
         if role.get("AssumeRolePolicyDocument") != json.loads(trust_policy(service)):
             with_conflict_retry(lambda: iam.update_assume_role_policy(
                 RoleName=name, PolicyDocument=trust_policy(service)), label)
@@ -1143,26 +1153,31 @@ def find_log_group(logs, name: str) -> dict | None:
     return next((group for group in groups if group["logGroupName"] == name), None)
 
 
-def ensure_log_group(logs, name: str) -> None:
+def ensure_log_group(logs, name: str, project: str | None = None) -> None:
+    wanted = {**MANAGED_TAGS, **({PROJECT_TAG: project} if project else {})}
     group = find_log_group(logs, name)
     if group is not None:
         arn = group.get("logGroupArn") or group["arn"].removesuffix(":*")
         tags = logs.list_tags_for_resource(resourceArn=arn).get("tags", {})
         if tags.get("managed-by") != "pdt":
             fail(f"CloudWatch log group {console.value(name)} exists but is not managed by PDT")
+        if project and PROJECT_TAG not in tags:
+            logs.tag_resource(resourceArn=arn, tags=wanted)
         if group.get("retentionInDays") == LOG_RETENTION_DAYS:
             return
     else:
-        create_if_absent(logs.create_log_group, logGroupName=name, tags=MANAGED_TAGS)
+        create_if_absent(logs.create_log_group, logGroupName=name, tags=wanted)
     logs.put_retention_policy(logGroupName=name, retentionInDays=LOG_RETENTION_DAYS)
 
 
-def ensure_secret(secrets, name: str, payload: str) -> str:
+def ensure_secret(secrets, name: str, payload: str, project: str) -> str:
     try:
         current = secrets.describe_secret(SecretId=name)
         arn = current["ARN"]
         if not has_managed_tag(current.get("Tags", []), "Key", "Value"):
             fail(f"Secrets Manager secret {console.value(name)} exists but is not managed by PDT")
+        if not project_tag(current.get("Tags", [])):
+            secrets.tag_resource(SecretId=name, Tags=iam_tags({PROJECT_TAG: project}))
         if current.get("DeletedDate"):
             secrets.restore_secret(SecretId=name)
         try:
@@ -1178,7 +1193,7 @@ def ensure_secret(secrets, name: str, payload: str) -> str:
     return secrets.create_secret(
         Name=name,
         SecretString=payload,
-        Tags=iam_tags(),
+        Tags=iam_tags({PROJECT_TAG: project}),
         Description="PDT_ENV_JSON for a pdt job",
     )["ARN"]
 
@@ -1288,13 +1303,14 @@ def holds(current, wanted) -> bool:
 
 
 def ensure_schedule(scheduler, name: str, expression: str, timezone: str,
-                    role_arn: str, target: dict, paused: bool = False) -> None:
+                    role_arn: str, target: dict, project: str, paused: bool = False) -> None:
     # Scheduler tags live on groups, not schedules: membership in the
-    # tagged pdt group is the ownership marker.
+    # tagged pdt group is the ownership marker, and the description names the pdt project.
     ensure_schedule_group(scheduler)
     request = {
         "Name": name,
         "GroupName": SCHEDULE_GROUP,
+        "Description": schedule_description(project),
         "ScheduleExpression": expression,
         "ScheduleExpressionTimezone": timezone,
         "FlexibleTimeWindow": {"Mode": "OFF"},
@@ -1313,7 +1329,7 @@ def ensure_schedule(scheduler, name: str, expression: str, timezone: str,
         if not not_found(exc):
             raise
         with_role_propagation_retry(lambda: scheduler.create_schedule(
-            **request, Description="Managed by PDT", ActionAfterCompletion="NONE"))
+            **request, ActionAfterCompletion="NONE"))
 
 
 def resource_exists(client, operation: str, **kwargs) -> bool:
