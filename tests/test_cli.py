@@ -539,7 +539,7 @@ def test_skip_failures_without_all_is_refused(project, monkeypatch, capsys):
 
 def test_deploy_all_with_yes_never_disables_an_app(project, monkeypatch, capsys):
     four_apps(project)
-    calls = fake_deploys(monkeypatch, {"bravo": 3})
+    calls = fake_deploys(monkeypatch, {"bravo": 3}, seconds=0.2)
     questions = answer(monkeypatch, True)
     assert run_cli(monkeypatch, "deploy", "--all", "--yes") == 1
     assert sorted(name for name, _ in calls) == ["alpha", "bravo", "charlie", "delta"]
