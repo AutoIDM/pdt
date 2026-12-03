@@ -65,7 +65,7 @@ def fake_deploy(monkeypatch, answers):
     monkeypatch.setattr(module, "ensure_image", built_image)
     monkeypatch.setattr(module, "pushed_image", lambda settings, name: f"{name}@sha256:1")
     monkeypatch.setattr(module, "ensure_secret", lambda *args: None)
-    monkeypatch.setattr(module, "reconcile_job", lambda *args: None)
+    monkeypatch.setattr(module, "reconcile_job", lambda *args: events.append(("job",)))
     monkeypatch.setattr(module, "job_principal_id", lambda *args: "p")
     return events, plans
 
@@ -82,27 +82,31 @@ def test_a_plan_shows_the_plan_and_changes_nothing(monkeypatch, capsys):
     events, plans = fake_deploy(monkeypatch, EXISTING)
     assert deploy_azure_container_apps.deploy(APP, False, plan_only=True) == 0
     assert plans == [] and events == []
-    assert "create lock pdt-report on ACR pdtregistry" in capsys.readouterr().out
+    assert "hold lock pdt-report on ACR pdtregistry" in capsys.readouterr().out
 
 
-def test_deploy_locks_the_registry_and_the_environment_before_the_build(monkeypatch):
+def test_deploy_locks_the_registry_and_the_environment_from_the_build_to_the_job(monkeypatch):
     events, plans = fake_deploy(monkeypatch, EXISTING)
     assert deploy_azure_container_apps.deploy(APP, True) == 0
     plan = plans[0]
-    assert "create lock pdt-report on ACR pdtregistry (keeps it while report is deployed)" in plan
-    assert ("create lock pdt-report-in-pdt on Container Apps environment pdt-shared/pdt-eastus2 "
-            "(keeps it while report is deployed)") in plan
+    assert "hold lock pdt-report on ACR pdtregistry during the deploy" in plan
+    assert ("hold lock pdt-report-in-pdt on Container Apps environment pdt-shared/pdt-eastus2 "
+            "during the deploy") in plan
     locks = [event for event in events if event[:2] == ("lock", "create")]
     assert [event[3] for event in locks] == ["pdt-report", "pdt-report-in-pdt"]
     assert all("CanNotDelete" in event for event in locks)
     assert all(events.index(event) < events.index(("build",)) for event in locks)
+    removed = [event for event in events if event[:2] == ("lock", "delete")]
+    assert [event[3] for event in removed] == ["pdt-report", "pdt-report-in-pdt"]
+    assert all(events.index(event) > events.index(("job",)) for event in removed)
 
 
-def test_deploy_leaves_its_own_lock_in_place(monkeypatch):
+def test_deploy_removes_a_lock_that_an_earlier_deploy_left(monkeypatch):
     events, plans = fake_deploy(monkeypatch, EXISTING | {("lock", "show"): {"name": "pdt-report"}})
     assert deploy_azure_container_apps.deploy(APP, True) == 0
-    assert "use existing lock pdt-report on ACR pdtregistry" in plans[0]
     assert not any(event[:2] == ("lock", "create") for event in events)
+    assert [event[3] for event in events if event[:2] == ("lock", "delete")] == [
+        "pdt-report", "pdt-report-in-pdt"]
 
 
 def fake_destroy(monkeypatch, answers, locked_by):
