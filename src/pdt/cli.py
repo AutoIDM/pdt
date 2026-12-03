@@ -346,7 +346,7 @@ def destroy_all(assume_yes: bool, skip_failures: bool) -> int:
     if not names:
         say_no_apps()
         return 1
-    deployed = [name for name in names if config.is_deployed(name)]
+    deployed = deploy.find_deployed(names)
     if len(deployed) < len(names):
         console.say("Not deployed, so nothing to destroy: " + ", ".join(
             console.value(name) for name in names if name not in deployed))

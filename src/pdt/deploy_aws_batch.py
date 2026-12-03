@@ -1339,6 +1339,19 @@ def runs(app: dict, session, rest: list[str]) -> int:
                              f"the runs of {console.value(names['job_definition'])}."))))
 
 
+def deployed(app: dict, session) -> int:
+    scheduler = session.client("scheduler", config=RETRIES)
+    try:
+        scheduler.get_schedule(Name=resource_names(app["name"])["schedule"], GroupName=SCHEDULE_GROUP)
+    except Exception as exc:
+        if not not_found(exc):
+            raise
+        console.data("false")
+        return 0
+    console.data("true")
+    return 0
+
+
 def current_schedule(scheduler, name: str, app_name: str) -> dict:
     try:
         return scheduler.get_schedule(Name=name, GroupName=SCHEDULE_GROUP)

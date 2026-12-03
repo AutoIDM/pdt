@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from rich.text import Text
 
-from pdt import console, deploy_common, deploy_google_cloud, watch
+from pdt import console, deploy, deploy_common, deploy_google_cloud, watch
 
 # verify/scripts holds the live verification framework. It ships with the
 # user's project, not with the wheel, so it is not importable as a package.
@@ -20,6 +20,13 @@ def console_on_stdout(monkeypatch):
     monkeypatch.setattr(console._console, "stderr", False)
     monkeypatch.setattr(console, "_warned", set())
     monkeypatch.setenv("PDT_CONFIG_YML_WARNED", "")
+
+
+@pytest.fixture(autouse=True)
+def no_provider_lookup(monkeypatch):
+    # An app with no .pdt/state record is looked up through its provider script, so no test
+    # reads a cloud: the lookup finds nothing unless a test says otherwise.
+    monkeypatch.setattr(deploy, "deployed_at_provider", lambda app_name, stderr=None: False)
 
 
 @pytest.fixture(autouse=True)

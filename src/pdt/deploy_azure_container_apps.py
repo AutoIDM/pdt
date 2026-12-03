@@ -746,6 +746,12 @@ def pause(app: dict, settings: dict, paused: bool) -> int:
     return 0
 
 
+def deployed(app: dict, settings: dict) -> int:
+    _job, current = find_job(settings, app["name"])
+    console.data(json.dumps(current is not None))
+    return 0
+
+
 def start(app: dict, settings: dict, follow: bool = False) -> int:
     job, current = find_job(settings, app["name"])
     if current is None:

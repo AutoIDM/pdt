@@ -1394,7 +1394,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=(
         "deploy", "destroy", "login", "storage", "secrets", "runs", "logs",
-        "pause", "unpause", "start"))
+        "pause", "unpause", "start", "deployed"))
     parser.add_argument("app")
     parser.add_argument("rest", nargs="*")
     parser.add_argument("--yes", action="store_true")
@@ -1421,6 +1421,8 @@ def main() -> int:
             return batch.pause(app, ensure_session(app), args.command == "pause")
         if args.command == "start":
             return batch.start(app, ensure_session(app), "--follow" in args.rest)
+        if args.command == "deployed":
+            return batch.deployed(app, ensure_session(app))
         return batch.destroy(app, args.yes)
     except ClientError as exc:
         if error_code(exc) in {"AccessDenied", "AccessDeniedException",

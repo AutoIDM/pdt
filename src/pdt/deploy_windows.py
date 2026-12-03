@@ -577,6 +577,17 @@ def _managed_task(app: dict) -> tuple[str, str]:
     return powershell, name
 
 
+def deployed(app: dict) -> int:
+    try:
+        powershell, _uv = _preflight(require_uv=False)
+        state = _task_state(powershell, _task_name(app["name"]))
+    except WindowsDeployError as exc:
+        console.error(console.escape(str(exc)))
+        return 1
+    console.data("true" if state == "managed" else "false")
+    return 0
+
+
 def pause(app: dict, paused: bool) -> int:
     verb = "Disable-ScheduledTask" if paused else "Enable-ScheduledTask"
     try:
@@ -726,7 +737,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command",
                         choices=("deploy", "destroy", "login", "storage", "secrets",
-                                 "runs", "logs", "pause", "unpause", "start"))
+                                 "runs", "logs", "pause", "unpause", "start", "deployed"))
     parser.add_argument("app")
     parser.add_argument("rest", nargs="*")
     parser.add_argument("--yes", action="store_true")
@@ -763,6 +774,8 @@ def main() -> int:
         return pause(app, args.command == "pause")
     if args.command == "start":
         return start(app, "--follow" in args.rest)
+    if args.command == "deployed":
+        return deployed(app)
     if args.command == "deploy":
         return deploy(app, args.yes, args.plan)
     return destroy(app, args.yes)

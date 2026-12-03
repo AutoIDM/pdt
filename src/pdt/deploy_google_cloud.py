@@ -2658,6 +2658,15 @@ def pause(app: dict, paused: bool, assume_yes: bool) -> int:
     return 0
 
 
+def deployed(app: dict, assume_yes: bool) -> int:
+    project, region = project_region(app)
+    project = preflight(app, project, assume_yes)
+    found = read_json_or_none("run", "jobs", "describe", f"pdt-{app['name']}", "--region", region,
+                              "--project", project)
+    console.data(json.dumps(found is not None))
+    return 0
+
+
 def start(app: dict, assume_yes: bool, follow: bool = False) -> int:
     project, region = project_region(app)
     project = preflight(app, project, assume_yes)
@@ -2689,7 +2698,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command",
                         choices=("deploy", "destroy", "login", "storage", "secrets", "runs", "logs",
-                                 "pause", "unpause", "start"))
+                                 "pause", "unpause", "start", "deployed"))
     parser.add_argument("app")
     parser.add_argument("rest", nargs="*")
     parser.add_argument("--yes", action="store_true")
@@ -2715,6 +2724,8 @@ def main() -> int:
         return pause(app, args.command == "pause", args.yes)
     if args.command == "start":
         return start(app, args.yes, "--follow" in args.rest)
+    if args.command == "deployed":
+        return deployed(app, args.yes)
     if args.command == "secrets":
         return secrets(app, args.rest[0], args.yes, *args.rest[1:])
     if args.command == "deploy":
