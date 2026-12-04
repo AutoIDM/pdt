@@ -53,7 +53,7 @@ def test_a_crash_prints_its_traceback_then_the_help_line(said, capsys):
     assert plain(said) == [HELP]
 
 
-def test_json_output_and_a_coding_agent_get_no_help_line(project, monkeypatch):
+def test_json_output_a_coding_agent_and_no_terminal_get_no_help_line(project, monkeypatch):
     monkeypatch.setattr("pdt.utils.email_auth.can_prompt", lambda interactive: True)
     monkeypatch.setattr("sys.stderr.isatty", lambda: True)
     monkeypatch.setattr("sys.argv", ["pdt", "validate"])
@@ -64,30 +64,21 @@ def test_json_output_and_a_coding_agent_get_no_help_line(project, monkeypatch):
     monkeypatch.setattr("sys.argv", ["pdt", "validate"])
     monkeypatch.setenv("CLAUDECODE", "1")
     assert watch.can_offer() is False
-
-
-def test_no_terminal_gets_no_help_line(monkeypatch):
-    monkeypatch.setattr("pdt.utils.email_auth.can_prompt", lambda interactive: True)
+    monkeypatch.delenv("CLAUDECODE")
     monkeypatch.setattr("sys.stderr.isatty", lambda: False)
     assert watch.can_offer() is False
 
 
-def test_ci_prints_nothing(monkeypatch, said):
+def test_ci_the_off_switches_and_completion_print_nothing(project, monkeypatch, said):
     monkeypatch.setenv("CI", "true")
     assert watch.watched(lambda: 1, {"run"}) == 1
-    assert said == []
-
-
-def test_the_off_switches_print_nothing(project, monkeypatch, said):
+    monkeypatch.delenv("CI")
     monkeypatch.setenv(watch.OFF_ENV, "0")
     assert watch.watched(lambda: 1, {"run"}) == 1
     monkeypatch.delenv(watch.OFF_ENV)
     (project / "pdt.yml").write_text("platform:\n  provider: azure\nerror-watch: false\n")
     assert watch.watched(lambda: 1, {"run"}) == 1
-    assert said == []
-
-
-def test_completion_prints_nothing(monkeypatch, said):
+    (project / "pdt.yml").write_text("platform:\n  provider: azure\n")
     monkeypatch.setattr(completion, "COMPLETING", True)
     assert watch.watched(lambda: 1, {"run"}) == 1
     assert said == []

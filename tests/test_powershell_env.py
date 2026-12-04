@@ -1,5 +1,3 @@
-"""Each env var a PowerShell app's scripts read is a required env var, on every command path."""
-
 import json
 import os
 import subprocess

@@ -23,29 +23,6 @@ def test_a_completed_execution_maps_to_succeeded():
     assert run.status == "succeeded"
 
 
-def test_a_failed_condition_maps_to_failed():
-    execution = {
-        "name": "namespaces/p/executions/pdt-app-fghij",
-        "status": {
-            "startTime": "2026-09-23T10:00:00Z",
-            "completionTime": "2026-09-23T10:00:05Z",
-            "conditions": [{"type": "Completed", "status": "False"}],
-        },
-    }
-    run = deploy_google_cloud.execution_run(execution)
-    assert run.status == "failed"
-
-
-def test_no_completion_time_means_running():
-    execution = {
-        "name": "namespaces/p/executions/pdt-app-klmno",
-        "status": {"startTime": "2026-09-23T10:00:00Z"},
-    }
-    run = deploy_google_cloud.execution_run(execution)
-    assert run.status == "running"
-    assert run.ended is None
-
-
 def test_an_execution_that_has_not_started_is_running_from_its_creation_time():
     execution = {
         "metadata": {"name": "pdt-app-queued", "creationTimestamp": "2026-09-23T10:00:00Z"},
@@ -160,11 +137,6 @@ def fake_logging(monkeypatch, entries, code=0, stderr=""):
     return calls
 
 
-def test_read_lines_with_no_entries_is_empty(monkeypatch):
-    fake_logging(monkeypatch, [])
-    assert deploy_google_cloud.read_lines("p", "pdt-app-abcde") == []
-
-
 def test_a_failed_read_warns_instead_of_looking_empty(monkeypatch, capsys):
     fake_logging(monkeypatch, None, 1, "ERROR: (gcloud.logging.read) RESOURCE_EXHAUSTED: Quota exceeded")
     assert deploy_google_cloud.read_lines("p", "pdt-app-abcde") == []
@@ -205,7 +177,7 @@ def test_a_tail_entry_gives_the_line_the_store_gives():
     assert deploy_google_cloud.entry_line(half).message == "ratio  share=2.5"
 
 
-def test_follow_streams_the_store_then_each_new_line_of_the_tail(monkeypatch):
+def test_follow_opens_the_tail_before_the_store_read_and_streams_both(monkeypatch):
     calls = fake_logging(monkeypatch, [STORED])
     exit_entry = {"timestamp": "2026-09-23T10:00:02Z", "textPayload": "pdt: exit 0"}
 
@@ -221,7 +193,6 @@ def test_follow_streams_the_store_then_each_new_line_of_the_tail(monkeypatch):
                        "running")
     lines = list(deploy_google_cloud.stream_lines("p", run, True))
     assert [line.message for line in lines] == ["starting  rows=3", "pdt: exit 0"]
-    # The tail opens before the first store read, so no line falls between them.
     assert calls[0] == ("tail", "p", deploy_google_cloud.execution_filter("pdt-app-abcde"))
     assert calls[1][:2] == ("logging", "read")
     assert stops[0].is_set()

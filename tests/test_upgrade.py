@@ -18,7 +18,6 @@ HEADER = '''#!/usr/bin/env -S uv run --script
 
 @pytest.fixture
 def pypi(monkeypatch):
-    """PyPI names 0.2.0 as the newest release, and this pdt is 0.1.9."""
     body = json.dumps({"info": {"version": "0.2.0"}}).encode()
     monkeypatch.setattr(upgrade.urllib.request, "urlopen", lambda url, timeout: io.BytesIO(body))
     monkeypatch.setattr("pdt.__version__", "0.1.9", raising=False)

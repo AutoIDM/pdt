@@ -226,22 +226,17 @@ def test_pdt_help_fits_the_terminal(monkeypatch, capsys, columns):
     assert_fits(capsys.readouterr().out, columns)
 
 
-def test_a_mistyped_command_wraps_its_error_at_a_space(monkeypatch, capsys):
+@pytest.mark.parametrize("argv,suggested", [(["lgos"], "`pdt logs`"),
+                                             (["alerts", "setpu"], "`pdt alerts setup`")])
+def test_a_mistyped_command_wraps_its_error_at_a_space_and_keeps_the_suggestion_whole(
+        monkeypatch, capsys, argv, suggested):
     monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
     monkeypatch.setattr(console, "width", lambda: 60)
     with pytest.raises(SystemExit):
-        cli.build_parser().parse_args(["lgos"])
+        cli.build_parser().parse_args(argv)
     error = capsys.readouterr().err
     assert_fits(error, 60)
-    assert "`pdt logs`" in error
-
-
-def test_a_mistyped_command_keeps_the_suggested_command_on_one_line(monkeypatch, capsys):
-    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
-    monkeypatch.setattr(console, "width", lambda: 60)
-    with pytest.raises(SystemExit):
-        cli.build_parser().parse_args(["alerts", "setpu"])
-    assert "`pdt alerts setup`" in capsys.readouterr().err
+    assert suggested in error
 
 
 def test_pdt_list_fits_the_terminal(project, monkeypatch):

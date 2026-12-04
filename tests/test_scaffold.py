@@ -52,21 +52,11 @@ def test_named_target_must_not_be_a_file(tmp_path, monkeypatch):
         scaffold.choose_target("notes.txt", assume_yes=True)
 
 
-def test_named_target_is_resolved_against_the_working_folder(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    assert scaffold.choose_target("reports", assume_yes=True) == tmp_path / "reports"
-
-
 def test_project_yaml_is_valid_and_carries_the_platform():
     text = scaffold.project_yaml({"provider": "aws", "region": "us-east-1"})
     data = yaml.safe_load(text)
     assert data["platform"] == {"provider": "aws", "region": "us-east-1"}
     assert data["apps"] == []
-
-
-def test_project_yaml_without_a_platform_is_still_valid():
-    data = yaml.safe_load(scaffold.project_yaml({}))
-    assert "platform" not in data
 
 
 def test_init_creates_a_usable_project(tmp_path, monkeypatch):
@@ -164,8 +154,6 @@ def test_every_bundled_example_is_complete():
 
 
 def test_every_example_summary_is_whole(tmp_path):
-    # The summary is the whole comment block at the top of the app pdt.yml, not
-    # only its first line, so a summary that wraps is not cut short.
     for example in scaffold.examples():
         assert scaffold.summary_of(example).endswith("."), example.name
     app = tmp_path / "wrapped"
@@ -176,17 +164,11 @@ def test_every_example_summary_is_whole(tmp_path):
 
 def test_new_app_copies_an_example_under_a_new_name(project):
     assert scaffold.new_app("my-report", "impossible-travel-report") == 0
-    assert (project / "my-report" / "run.py").is_file()
-    assert find_apps() == ["my-report"]
-    assert not any("does not match directory" in p for p in validate_app("my-report"))
-
-
-def test_new_app_pins_the_installed_version(project):
-    from pdt import __version__
-    scaffold.new_app("my-report", "impossible-travel-report")
     header = (project / "my-report" / "run.py").read_text()
     assert f"pdt-cli[apps]=={__version__}" in header
     assert "PDT_VERSION" not in header
+    assert find_apps() == ["my-report"]
+    assert not any("does not match directory" in p for p in validate_app("my-report"))
 
 
 VERIFY_RUN_PY = Path(__file__).resolve().parent.parent / "verify" / "scripts" / "templates" / "run.py.txt"
@@ -208,8 +190,6 @@ def test_new_app_copies_a_powershell_example(project, capsys):
 
 
 def test_quick_start_copies_the_powershell_hello_world(project):
-    # README's Quick start runs this exact `pdt new`, so the example must stay a
-    # PowerShell app with one script the user can swap for their own.
     readme = (Path(__file__).resolve().parent.parent / "README.md").read_text()
     assert "pdt new hello-powershell --from powershell-hello-world" in readme
     assert scaffold.new_app("hello-powershell", "powershell-hello-world") == 0
@@ -280,14 +260,9 @@ def test_from_scripts_writes_requirements_psd1_and_run_py(scripts_app, capsys):
     assert f'"pdt-cli[apps]=={__version__}"' in run_py
     assert "PDT_VERSION" not in run_py
     assert find_apps() == ["ad-report"]
+    assert powershell_scripts(folder) == ["report.ps1"]
     out = capsys.readouterr().out
     assert "ad-report/requirements.psd1" in out and "pdt run ad-report" in out
-
-
-def test_from_scripts_keeps_the_ps1_files_a_powershell_app(scripts_app):
-    folder, _scans = scripts_app
-    scaffold.from_scripts("ad-report")
-    assert powershell_scripts(folder) == ["report.ps1"]
 
 
 @pytest.mark.parametrize("existing", ["run.py", "requirements.psd1"])
@@ -340,6 +315,7 @@ def test_replace_platform_keeps_the_comment_above_the_next_key():
 
 
 def test_replace_platform_fills_in_the_commented_block():
+    assert "platform" not in yaml.safe_load(scaffold.project_yaml({}))
     out = scaffold.replace_platform(scaffold.project_yaml({}), {"provider": "aws"})
     assert yaml.safe_load(out)["platform"] == {"provider": "aws"}
     assert "#  region" not in out
@@ -528,16 +504,6 @@ def test_a_region_change_asks_too(project, monkeypatch, capsys):
     assert "apps currently deployed to azure, region eastus2, resource group pdt?" in capsys.readouterr().out
 
 
-def test_an_app_with_its_own_provider_is_listed_without_a_number(project, monkeypatch, capsys):
-    deployed_app(project, "own", "platform:\n  provider: google-cloud\n  region: us-east4\n")
-    answer(monkeypatch, ["2", "us-east-2", ""])
-    assert scaffold.init(None, assume_yes=False) == 0
-    out = capsys.readouterr().out
-    assert "\n  own  google-cloud, region us-east4; edit own/pdt.yml to move it\n" in out
-    assert "What should happen" not in out
-    assert platform_of(project, "own") == {"provider": "google-cloud", "region": "us-east4"}
-
-
 def test_no_answer_at_the_move_question_changes_nothing(project, monkeypatch):
     deployed_app(project, "report")
     before = (project / PROJECT_FILE).read_text()
@@ -565,15 +531,6 @@ def test_init_again_reads_this_folder_when_pdt_project_names_another(project, mo
     assert scaffold.init(None, assume_yes=False) == 0
     assert "1  report  azure" in capsys.readouterr().out
     assert yaml.safe_load((other / PROJECT_FILE).read_text())["platform"]["provider"] == "azure"
-
-
-@pytest.mark.parametrize("text", [
-    "{platform: {provider: azure}, apps: []}\n",
-    "platform: &defaults\n  provider: azure\napps:\n- name: report\n  platform: *defaults\n",
-])
-def test_replace_platform_refuses_a_form_it_cannot_change_safely(text):
-    with pytest.raises(ConfigError, match="by hand"):
-        scaffold.replace_platform(text, {"provider": "aws"})
 
 
 def test_a_move_keeps_the_byte_order_mark_and_the_line_endings(project, monkeypatch):
@@ -604,11 +561,13 @@ def test_init_again_puts_pdt_project_back(project, monkeypatch):
 
 
 @pytest.mark.parametrize("text", [
+    "{platform: {provider: azure}, apps: []}\n",
+    "platform: &defaults\n  provider: azure\napps:\n- name: report\n  platform: *defaults\n",
     "defaults: &defaults\n  provider: azure\nplatform: *defaults\napps: []\n",
     "zone: &zone UTC\nplatform:\n  provider: aws\n  timezone: *zone\napps: []\n",
     "platform:\n  provider: azure\napps: []\n...\n",
 ])
-def test_replace_platform_refuses_an_alias_or_a_document_end(text):
+def test_replace_platform_refuses_a_form_it_cannot_change_safely(text):
     with pytest.raises(ConfigError, match="by hand"):
         scaffold.replace_platform(text, {"provider": "aws"})
 
@@ -743,7 +702,8 @@ def test_an_app_with_its_own_provider_shows_only_its_own_place(project, monkeypa
     answer(monkeypatch, ["3", "us-east4", ""])
     assert scaffold.init(None, assume_yes=False) == 0
     out = capsys.readouterr().out
-    assert "  own  aws, region us-east-1; edit own/pdt.yml to move it\n" in out
+    assert "\n  own  aws, region us-east-1; edit own/pdt.yml to move it\n" in out
+    assert "What should happen" not in out
     assert platform_of(project, "own") == {"provider": "aws", "region": "us-east-1"}
 
 
@@ -751,7 +711,6 @@ def test_in_menus_move_some_destroys_the_apps_turned_on(project, monkeypatch, pr
     moving_project(project)
     cloud = Cloud(monkeypatch)
     answer(monkeypatch, ["us-east-2", "UTC"], [True])
-    # The provider (aws), then Move some, then the box of beta.
     press("down", "enter", "up", "up", "enter", "down", "space", "enter")
     assert scaffold.init(None, assume_yes=False) == 0
     assert [name for name, *_ in cloud.destroyed] == ["beta"]

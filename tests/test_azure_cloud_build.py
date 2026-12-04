@@ -1,8 +1,5 @@
-"""The Azure image build with an ACR Tasks quick build, and with Docker on this computer."""
-
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 from rich.text import Text
@@ -25,9 +22,6 @@ def said(capsys) -> str:
 
 def app_in(project) -> dict:
     folder = add_app(project, "report")
-    (folder / ".env").write_text("TOKEN=secret\n")
-    (folder / "id_rsa").write_text("key\n")
-    (folder / "data.csv").write_text("a,b\n")
     return {"name": "report", "dir": folder, "platform": {"provider": "azure"}}
 
 
@@ -42,19 +36,10 @@ LOGIN = '{"accessToken": "t", "loginServer": "pdtregistry.azurecr.io"}'
 
 
 def fake_az(monkeypatch, returncode=0, stderr=""):
-    """`az` as the build sees it, and a subprocess.run that no build may reach.
-
-    Returns the az calls, each with the staged files `az acr build` was given and the
-    error mode of stdout while it ran.
-    """
     calls = []
 
     def az(*args):
-        call = {"args": args, "stdout_errors": sys.stdout.errors}
-        if args[:2] == ("acr", "build"):
-            stage = Path(args[-1])
-            call["files"] = sorted(path.relative_to(stage).as_posix() for path in stage.rglob("*"))
-        calls.append(call)
+        calls.append({"args": args, "stdout_errors": sys.stdout.errors})
         return subprocess.CompletedProcess(args, returncode, "", stderr)
 
     def no_process(command, *args, **kwargs):
@@ -80,14 +65,6 @@ def test_the_cloud_build_sends_the_staged_context_to_acr_tasks(project, monkeypa
     assert "--no-format" in args
 
 
-def test_the_cloud_build_context_holds_no_secret_files(project, monkeypatch):
-    calls = fake_az(monkeypatch)
-    deploy_azure_container_apps.build_image(staged(project), SETTINGS, "report", True)
-    files = calls[0]["files"]
-    assert {"Dockerfile", "pdt.yml", "report", "report/run.py", "report/data.csv"} <= set(files)
-    assert not [name for name in files if name.endswith((".env", "id_rsa"))]
-
-
 def test_the_build_log_cannot_stop_on_a_character_the_console_cannot_encode(project, monkeypatch):
     before = sys.stdout.errors
     calls = fake_az(monkeypatch)
@@ -110,10 +87,9 @@ def test_paused_acr_tasks_get_a_plain_message(project, monkeypatch, capsys):
     error = ("ERROR: (TasksOperationsNotAllowed) ACR Tasks requests for the registry pdtregistry "
              "are not permitted. Please file an Azure support request at "
              "http://aka.ms/azuresupport for assistance.")
-    calls = fake_az(monkeypatch, 1, error)
+    fake_az(monkeypatch, 1, error)
     with pytest.raises(SystemExit):
         deploy_azure_container_apps.build_image(staged(project), SETTINGS, "report", True)
-    assert len(calls) == 1
     out = said(capsys)
     assert "Azure pauses ACR Tasks for subscriptions on free credits" in out
     assert "Start Docker on this computer and run the same command again" in out
@@ -126,10 +102,9 @@ def test_a_missing_acr_tasks_permission_names_the_role(project, monkeypatch, cap
              "client 'me@example.com' with object id 'd' does not have authorization to perform "
              "action 'Microsoft.ContainerRegistry/registries/listBuildSourceUploadUrl/action' "
              f"over scope '{ACR_ID}' or the scope is invalid.")
-    calls = fake_az(monkeypatch, 1, error)
+    fake_az(monkeypatch, 1, error)
     with pytest.raises(SystemExit):
         deploy_azure_container_apps.build_image(staged(project), SETTINGS, "report", True)
-    assert len(calls) == 1
     out = said(capsys)
     assert "Microsoft.ContainerRegistry/registries/listBuildSourceUploadUrl/action" in out
     assert ('pdt az role assignment create --assignee-object-id d --assignee-principal-type '

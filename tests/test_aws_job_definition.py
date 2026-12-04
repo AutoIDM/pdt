@@ -1,6 +1,8 @@
 import copy
 import json
 
+import pytest
+
 from pdt.deploy_common import BUILD_TAG
 from pdt.deploy_aws_batch import (
     desired_job_definition, ensure_job_definition, resource_names,
@@ -20,7 +22,6 @@ def desired(environment=None):
 
 
 def described(definition, revision=1, digest=DIGEST, tags=None, fingerprint=FINGERPRINT):
-    """The shape describe_job_definitions returns for a registered definition."""
     current = copy.deepcopy(definition)
     current["containerProperties"]["command"] = []
     current["containerProperties"]["volumes"] = []
@@ -79,32 +80,20 @@ def test_the_job_definition_runs_the_image_on_fargate_arm64_with_the_env_secret(
         "VCPU": "0.25", "MEMORY": "512"}
 
 
-def test_a_new_image_digest_needs_a_new_revision():
-    assert not same_job_definition(described(desired(), digest="sha256:old"), desired(), DIGEST, FINGERPRINT)
-
-
-def test_a_new_build_fingerprint_needs_a_new_revision():
-    current = described(desired(), fingerprint="0" * 32)
+@pytest.mark.parametrize("current", [
+    described(desired(), digest="sha256:old"),
+    described(desired(), fingerprint="0" * 32),
+    described(desired({"PDT_ENV_SECRET_RESOURCE": "arn:secret",
+                       "PDT_STORAGE_URL": "s3://b/my-app/"})),
+])
+def test_a_new_image_digest_build_fingerprint_or_environment_needs_a_new_revision(current):
     assert not same_job_definition(current, desired(), DIGEST, FINGERPRINT)
-
-
-def test_a_changed_environment_needs_a_new_revision():
-    current = described(desired({"PDT_ENV_SECRET_RESOURCE": "arn:secret",
-                                 "PDT_STORAGE_URL": "s3://b/my-app/"}))
-    assert not same_job_definition(current, desired(), DIGEST, FINGERPRINT)
-
-
-def test_ensure_keeps_the_current_revision_when_nothing_changed():
-    batch = FakeBatch([described(desired())])
-    arn = ensure_job_definition(batch, desired(), DIGEST, FINGERPRINT)
-    assert arn.endswith(":1")
-    assert batch.registered == []
-    assert batch.deregistered == []
 
 
 def test_ensure_deregisters_older_revisions_left_by_an_interrupted_deploy():
     batch = FakeBatch([described(desired(), revision=2), described(desired(), revision=1)])
-    ensure_job_definition(batch, desired(), DIGEST, FINGERPRINT)
+    arn = ensure_job_definition(batch, desired(), DIGEST, FINGERPRINT)
+    assert arn.endswith(":2")
     assert batch.registered == []
     assert batch.deregistered == ["arn:aws:batch:us-east-1:1:job-definition/pdt-my-app:1"]
 

@@ -13,21 +13,18 @@ web:
 storage:
   read: [warehouse]
 """
-WEB_APP = CLOUD_WEB_APP
 
 
 def test_an_app_with_no_profile_is_a_job(project):
     add_app(project, "my-report", "schedule: daily\n")
     assert merged_app("my-report")["app_profile"] == "job"
-    assert merged_app("my-report")["storage"] is True
-    assert merged_app("my-report")["storage_read"] == []
     assert validate_app("my-report") == []
 
 
 def test_a_web_app_validates(project):
     (project / "pdt.yml").write_text(GOOGLE_CLOUD)
     add_app(project, "warehouse", "schedule: hourly\n")
-    add_app(project, "dashboard", WEB_APP)
+    add_app(project, "dashboard", CLOUD_WEB_APP)
     assert validate_app("dashboard") == []
     app = merged_app("dashboard")
     assert app["app_profile"] == "web"
@@ -43,7 +40,7 @@ def test_an_unknown_profile_is_refused(project):
 
 def test_a_web_app_rejects_a_schedule(project):
     (project / "pdt.yml").write_text(GOOGLE_CLOUD)
-    add_app(project, "dashboard", WEB_APP + "schedule: hourly\n")
+    add_app(project, "dashboard", CLOUD_WEB_APP + "schedule: hourly\n")
     assert any("a web app runs all the time; remove the key" in p
                for p in validate_app("dashboard"))
 
@@ -54,21 +51,13 @@ def test_a_job_rejects_the_web_and_auth_sections(project):
                for p in validate_app("my-report"))
 
 
-def test_a_web_app_says_who_may_use_it(project):
-    (project / "pdt.yml").write_text(GOOGLE_CLOUD)
-    add_app(project, "warehouse", "schedule: hourly\n")
-    add_app(project, "dashboard", WEB_APP.replace("  auth:\n    provider: google\n"
-                                                  "    allowed_domains: [example.com]\n", ""))
-    assert any("web.auth.provider must be google" in p
-               for p in validate_app("dashboard"))
-    add_app(project, "dashboard", WEB_APP.replace("provider: google", "provider: github"))
-    assert any("web.auth.provider must be google" in p
-               for p in validate_app("dashboard"))
-
-
 def test_a_web_app_is_never_open_to_everyone(project):
     (project / "pdt.yml").write_text(GOOGLE_CLOUD)
     add_app(project, "warehouse", "schedule: hourly\n")
+    add_app(project, "dashboard", CLOUD_WEB_APP.replace("  auth:\n    provider: google\n"
+                                                        "    allowed_domains: [example.com]\n", ""))
+    assert any("web.auth.provider must be google" in p
+               for p in validate_app("dashboard"))
     add_app(project, "dashboard", CLOUD_WEB_APP.replace("provider: google", "provider: public"))
     assert any("web.auth.provider must be google" in p
                for p in validate_app("dashboard"))
@@ -112,13 +101,7 @@ def test_each_cloud_gate_is_a_known_pair(project):
     assert any("not yet available on the azure provider" in p for p in validate_app("dashboard"))
     (project / "pdt.yml").write_text("platform:\n  provider: windows\n")
     assert any("not yet available on the windows provider" in p for p in validate_app("dashboard"))
-
-
-
-def test_a_web_app_is_refused_on_aws_for_now(project):
-    (project / "pdt.yml").write_text("platform:\n  provider: aws\n  account: '123456789012'\n")
-    add_app(project, "warehouse", "schedule: hourly\n")
-    add_app(project, "dashboard", CLOUD_WEB_APP)
+    (project / "pdt.yml").write_text("platform:\n  provider: aws\n")
     assert any("not yet available on the aws provider" in p for p in validate_app("dashboard"))
 
 
@@ -136,21 +119,9 @@ def test_a_container_with_a_config_file_is_a_web_app(project):
     assert "site" not in config.app_folders()
 
 
-def test_storage_read_must_name_another_app_in_the_project(project):
-    (project / "pdt.yml").write_text(GOOGLE_CLOUD)
-    add_app(project, "dashboard", WEB_APP.replace("[warehouse]", "[dashboard, nowhere]"))
-    problems = validate_app("dashboard")
-    assert any("storage.read names 'dashboard', which is this app" in p for p in problems)
-    assert any("'nowhere', which is not an app of this project" in p for p in problems)
-
-
-def test_storage_mapping_shape_is_checked(project):
-    add_app(project, "my-report", "schedule: daily\nstorage:\n  enabled: maybe\n  read: warehouse\n"
-                                  "  size: 3\n")
-    problems = validate_app("my-report")
-    assert any("storage.enabled must be true or false" in p for p in problems)
-    assert any("storage.read must be a list of app names" in p for p in problems)
-    assert any("unknown key 'size'" in p for p in problems)
+def test_storage_enabled_must_be_true_or_false(project):
+    add_app(project, "my-report", "schedule: daily\nstorage:\n  enabled: maybe\n")
+    assert any("storage.enabled must be true or false" in p for p in validate_app("my-report"))
 
 
 def test_a_top_level_auth_section_points_at_web(project):

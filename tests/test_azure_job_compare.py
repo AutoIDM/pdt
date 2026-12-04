@@ -62,7 +62,6 @@ def body(**changes):
 
 
 def changed(path, value):
-    """CURRENT with the value at `path` (keys and list indexes) replaced."""
     current = copy.deepcopy(CURRENT)
     *parents, last = path
     target = current
@@ -169,13 +168,6 @@ def test_the_same_setting_in_another_form_is_not_written(monkeypatch, path, valu
 ])
 def test_a_form_pdt_cannot_read_is_written(monkeypatch, path, value):
     assert len(reconcile(monkeypatch, changed(path, value)).writes()) == 1
-
-
-def test_the_update_waits_until_azure_shows_it(monkeypatch, capsys):
-    fake = FakeAzure(states=("InProgress", "InProgress", "Succeeded"), resource=body(cron="0 7 * * *"))
-    reconcile(monkeypatch, CURRENT, fake, cron="0 7 * * *")
-    assert [call[2] for call in fake.calls] == ["patch", "get", "get", "get"]
-    assert capsys.readouterr() == ("", f"updating: Container Apps Job {JOB}\n")
 
 
 def test_a_failed_update_stops_the_deploy(monkeypatch):

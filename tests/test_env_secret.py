@@ -88,7 +88,7 @@ def test_a_failed_deployed_update_fails_the_local_update(tmp_path, monkeypatch):
     assert dotenv_values(tmp_path / ".env") == {"TOKEN": "new"}
 
 
-def test_set_puts_the_stdin_value_into_the_deployed_secret(project, tmp_path, monkeypatch, capsys):
+def test_set_puts_the_stdin_value_into_the_deployed_secret(project, tmp_path, monkeypatch):
     monkeypatch.setattr("sys.stdin", io.StringIO("rotated\n"))
     written = []
     app = {"name": "demo", "dir": tmp_path, "platform": {"provider": "aws"}}
@@ -118,7 +118,7 @@ def test_the_task_role_may_only_touch_its_own_secret():
 def test_a_deployed_job_reads_the_secret_fresh_at_start(monkeypatch):
     from pdt import config
     monkeypatch.setattr(env_secret, "backend", lambda resource=None: Memory(""))
-    Memory.values = {"TOKEN": "rotated"}
+    monkeypatch.setattr(Memory, "values", {"TOKEN": "rotated"})
     monkeypatch.setenv(env_secret.RESOURCE_ENV, AZURE)
     monkeypatch.setenv("PDT_ENV_JSON", json.dumps({"TOKEN": "cached-at-deploy"}))
     monkeypatch.delenv("TOKEN", raising=False)

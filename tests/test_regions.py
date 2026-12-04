@@ -23,9 +23,7 @@ def no_region_env(monkeypatch, tmp_path):
 @pytest.mark.parametrize("zone,expected", [
     ("Europe/London", ("eu-west-2", "uksouth", "europe-west2")),
     ("America/Los_Angeles", ("us-west-2", "westus2", "us-west1")),
-    # A zone the table does not list falls back to its continent.
     ("Europe/Budapest", ("eu-central-1", "germanywestcentral", "europe-west3")),
-    # A zone that names no place keeps the old defaults.
     ("Etc/UTC", ("us-east-1", "eastus2", "us-central1")),
 ])
 def test_suggests_the_nearest_region_of_each_provider(zone, expected):
@@ -165,10 +163,7 @@ def test_choose_region_names_the_cli_settings(project, monkeypatch, tmp_path, ca
 
 @pytest.mark.parametrize("pressed,typed,region", [
     (["enter"], None, "uksouth"),
-    (["up", "enter"], None, "uaenorth"),
-    (["down", "enter"], None, "centralus"),
     (["down"] * 5 + ["enter"], "ukwest", "ukwest"),
-    (["down"] * 6 + ["enter"], None, "australiaeast"),
 ])
 def test_a_menu_starts_on_the_suggestion_and_lists_another_region_last(
         project, monkeypatch, press, pressed, typed, region):

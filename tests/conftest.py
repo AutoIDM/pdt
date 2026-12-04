@@ -16,7 +16,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "verify" / "scri
 
 @pytest.fixture(autouse=True)
 def console_on_stdout(monkeypatch):
-    # A --json command moves pdt.console to stderr for the rest of the process.
     monkeypatch.setattr(console._console, "stderr", False)
     monkeypatch.setattr(console, "_warned", set())
     monkeypatch.setenv("PDT_CONFIG_YML_WARNED", "")
@@ -24,8 +23,6 @@ def console_on_stdout(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def no_provider_lookup(monkeypatch):
-    # An app with no .pdt/state record is looked up through its provider script, so no test
-    # reads a cloud: the lookup finds nothing unless a test says otherwise.
     monkeypatch.setattr(deploy, "deployed_at_provider", lambda app_name, stderr=None: False)
 
 
@@ -37,8 +34,6 @@ def price_cache(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def google_reads_through_gcloud(monkeypatch):
-    # Each Google API read fails and takes its gcloud fallback, which a test fakes, so no test
-    # reads the network.
     def no_api(url, data=None, method=None):
         raise deploy_google_cloud.ApiReadError(url)
 
@@ -55,7 +50,6 @@ def error_watch_env(monkeypatch):
 
 @pytest.fixture
 def waits(monkeypatch):
-    """The first argument of each `console.waiting` and `console.wait_on` still open."""
     open_waits = []
 
     def watch(real):
@@ -76,7 +70,6 @@ def waits(monkeypatch):
 
 @pytest.fixture
 def press(monkeypatch):
-    """`press("down", "space", "enter")` gives those keys, in order, to the menus of a test."""
     def give(*pressed):
         queue = list(pressed)
 
@@ -100,13 +93,10 @@ def project(tmp_path, monkeypatch):
 
 
 def plain(lines):
-    """Each marked-up line as a terminal shows it, with no styling."""
     return [Text.from_markup(line).plain for line in lines]
 
 
 def fake_azure_reads(monkeypatch, read):
-    """Azure reads that `read` answers by az command, role checks that read one at a time, and
-    a deploy target that no job's tag holds, so a deploy never skips."""
     from pdt import deploy_azure, deploy_azure_container_apps
 
     def get(token, url, az_command, missing=(404,)):
@@ -138,12 +128,10 @@ def add_app(root, name, config_text="", run_body="def main():\n    return 0\n"):
 
 
 def built_image(app, image, image_platform, cloud_builder, deployed, current, build):
-    """deploy_common.ensure_image for a deploy test with no app folder: it always builds."""
     build(Path("stage"))
     return "f" * 32
 
 
 def started(run):
-    """A subprocess.Popen for lifecycle.run_job that calls `run` as if it were subprocess.run."""
     return lambda command, **kwargs: SimpleNamespace(
         wait=lambda: run(command, **kwargs).returncode)

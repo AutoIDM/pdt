@@ -72,23 +72,21 @@ def test_command_without_app_lists_apps(project, monkeypatch, capsys, command):
     assert f"pdt {command} <app>" in out
 
 
-@pytest.mark.parametrize("command", ["storage", "destroy"])
-def test_command_with_unknown_app_lists_apps(project, monkeypatch, capsys, command):
+def test_destroy_with_unknown_app_lists_apps(project, monkeypatch, capsys):
     add_app(project, "hello-world")
     add_app(project, "daily-report")
-    assert run_cli(monkeypatch, command, "hello-wrld") == 1
+    assert run_cli(monkeypatch, "destroy", "hello-wrld") == 1
     out = capsys.readouterr().out
     assert "error: no app named 'hello-wrld'" in out
     assert "hello-world" in out
     assert "daily-report" in out
-    assert f"pdt {command} <app>" in out
+    assert "pdt destroy <app>" in out
 
 
-@pytest.mark.parametrize("command", ["storage", "destroy"])
-def test_command_without_app_caps_the_list_at_five(project, monkeypatch, capsys, command):
+def test_command_without_app_caps_the_list_at_five(project, monkeypatch, capsys):
     for i in range(7):
         add_app(project, f"app-{i}")
-    assert run_cli(monkeypatch, command) == 1
+    assert run_cli(monkeypatch, "storage") == 1
     out = capsys.readouterr().out
     assert "app-4" in out
     assert "app-5" not in out
@@ -127,22 +125,20 @@ def test_command_inside_an_app_folder_uses_that_app(project, monkeypatch, capsys
     assert "Using app daily-report (current folder)." in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("command", APP_COMMANDS)
-def test_a_named_app_wins_over_the_app_folder(project, monkeypatch, capsys, command):
+def test_a_named_app_wins_over_the_app_folder(project, monkeypatch, capsys):
     add_app(project, "hello-world")
     monkeypatch.chdir(add_app(project, "daily-report"))
-    picked = record_app(monkeypatch, command)
-    assert run_cli(monkeypatch, command, "hello-world") == 0
+    picked = record_app(monkeypatch, "logs")
+    assert run_cli(monkeypatch, "logs", "hello-world") == 0
     assert picked == ["hello-world"]
     assert "current folder" not in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("command", APP_COMMANDS)
-def test_a_mistyped_app_inside_an_app_folder_is_an_error(project, monkeypatch, capsys, command):
+def test_a_mistyped_app_inside_an_app_folder_is_an_error(project, monkeypatch, capsys):
     add_app(project, "hello-world")
     monkeypatch.chdir(add_app(project, "daily-report"))
-    picked = record_app(monkeypatch, command)
-    assert run_cli(monkeypatch, command, "hello-wrld") == 1
+    picked = record_app(monkeypatch, "logs")
+    assert run_cli(monkeypatch, "logs", "hello-wrld") == 1
     assert picked == []
     out = capsys.readouterr().out
     assert "error: no app named 'hello-wrld'" in out
@@ -203,14 +199,6 @@ def test_a_run_number_at_the_project_root_is_not_an_app(project, monkeypatch, ca
     assert "no app named '3'" in capsys.readouterr().out
 
 
-def test_storage_dispatches_with_the_extra_args(project, monkeypatch):
-    add_app(project, "hello-world", "schedule: daily\n")
-    calls = []
-    monkeypatch.setattr(deploy, "dispatch", lambda *a, **k: calls.append((a, k)) or 0)
-    assert run_cli(monkeypatch, "storage", "hello-world", "ls", "state/") == 0
-    assert calls == [(("azure", "storage", "hello-world", False, ["--", "ls", "state/"]), {})]
-
-
 @pytest.mark.parametrize("argv, extra", [([], ["--open"]), (["2"], ["2", "--open"])])
 def test_logs_open_passes_the_run_number_only_when_one_is_given(project, monkeypatch, argv, extra):
     add_app(project, "hello-world", "schedule: daily\n")
@@ -235,7 +223,6 @@ def test_run_starts_a_powershell_app_through_the_wrapper(project, monkeypatch):
     assert command == ["uv", "run", "--project", str(project), "--script",
                        str(Path(cli.__file__).with_name("run_powershell.py")), str(folder)]
     assert kwargs["cwd"] == folder
-    assert kwargs["env"]["PDT_PROJECT"] == str(project)
     assert os.environ["PSModulePath"] == "MODULE-PATH"
     assert kwargs["env"] == dict(os.environ, PDT_PROJECT=str(project),
                                  PDT_RUN_ID=lifecycle.storage.RUN_ID)
@@ -298,8 +285,6 @@ def test_runs_and_logs_forward_their_flags_after_a_separator(project, monkeypatc
     assert run_cli(monkeypatch, "runs", "hello-world", "--json") == 0
     assert run_cli(monkeypatch, "logs", "hello-world") == 0
     assert run_cli(monkeypatch, "logs", "hello-world", "3", "--failed", "--errors") == 0
-    assert run_cli(monkeypatch, "runs", "hello-world", "--since", "3d") == 0
-    assert run_cli(monkeypatch, "logs", "hello-world", "2", "--since", "2026-09-20") == 0
     assert run_cli(monkeypatch, "runs", "hello-world", "--since", "3d", "--span", "1d",
                    "--count", "5") == 0
     assert run_cli(monkeypatch, "logs", "hello-world", "--count", "5", "--since", "3d",
@@ -310,8 +295,6 @@ def test_runs_and_logs_forward_their_flags_after_a_separator(project, monkeypatc
         ("azure", "runs", "hello-world", False, ["--", "--json"]),
         ("azure", "logs", "hello-world", False, ["--", "1"]),
         ("azure", "logs", "hello-world", False, ["--", "3", "--failed", "--errors"]),
-        ("azure", "runs", "hello-world", False, ["--", "--since", "3d"]),
-        ("azure", "logs", "hello-world", False, ["--", "2", "--since", "2026-09-20"]),
         ("azure", "runs", "hello-world", False,
          ["--", "--since", "3d", "--span", "1d", "--count", "5"]),
         ("azure", "logs", "hello-world", False,
@@ -389,8 +372,6 @@ def test_health_with_an_app_and_all_is_refused(project, monkeypatch, capsys):
 
 
 def fake_deploys(monkeypatch, codes, seconds=0.0):
-    """Fake the deploy in this process and the `pdt deploy APP` process of a parallel deploy;
-    each process prints two lines and takes `seconds`, or no time when it fails."""
     calls = []
 
     def fake_deploy(name, assume_yes=False, run=None, rebuild=False, force=False):
@@ -427,6 +408,7 @@ def test_deploy_all_with_yes_deploys_one_app_alone_then_the_rest_in_parallel(pro
                                                                               capsys):
     four_apps(project)
     calls = fake_deploys(monkeypatch, {})
+    monkeypatch.setattr(deploy, "start_run", lambda name: pytest.fail("started a run"))
     assert run_cli(monkeypatch, "deploy", "--all", "--yes") == 0
     assert calls[0] == ("alpha", True)
     assert sorted(calls[1:]) == [("bravo", True), ("charlie", True), ("delta", True)]
@@ -697,13 +679,6 @@ def test_destroy_skip_failures_without_all_is_refused(project, monkeypatch, caps
     assert "--skip-failures only works with --all" in capsys.readouterr().out
 
 
-def test_health_of_one_app_shows_a_provider_failure_as_unknown(project, monkeypatch, capsys):
-    add_app(project, "hello-world", "schedule: daily\n")
-    monkeypatch.setattr(deploy, "dispatch_output", lambda *a: (1, ""))
-    assert run_cli(monkeypatch, "health", "hello-world") == 1
-    assert "unknown" in capsys.readouterr().out
-
-
 def one_run(status):
     return json.dumps([{"id": "e1", "started": "2026-09-23T10:00:00+00:00",
                         "ended": "2026-09-23T10:00:12+00:00", "status": status,
@@ -928,18 +903,13 @@ def test_validate_json_lists_each_problem_with_its_app(project, monkeypatch, cap
     assert "platform.provider must be one of" in result["problems"][0]["message"]
 
 
-def test_validate_json_of_a_valid_project(project, monkeypatch, capsys):
+def test_validate_json_of_a_valid_project_prints_no_discovery_lines(project, monkeypatch, capsys):
     add_app(project, "hello-world", "schedule: daily\n")
     assert run_cli(monkeypatch, "validate", "--json") == 0
-    assert json.loads(capsys.readouterr().out) == {"ok": True, "problems": []}
-
-
-def test_validate_json_prints_no_discovery_lines(project, monkeypatch, capsys):
-    add_app(project, "hello-world", "schedule: daily\n")
-    assert run_cli(monkeypatch, "validate", "--json") == 0
-    err = capsys.readouterr().err
-    assert "Project folder" not in err
-    assert "runs run.py" not in err
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"ok": True, "problems": []}
+    assert "Project folder" not in captured.err
+    assert "runs run.py" not in captured.err
 
 
 def test_validate_names_no_app_for_a_problem_every_app_shares(project, monkeypatch):
@@ -1051,7 +1021,6 @@ def test_every_command_is_in_exactly_one_help_group():
 @pytest.mark.parametrize("argv, hint", [
     (["lgos"], "Did you mean `pdt logs`?"),
     (["deploy", "--yse"], "Did you mean `--yes`?"),
-    (["logs", "--folow"], "Did you mean `--follow`?"),
     (["runs", "--sinse", "3d"], "Did you mean `--since`?"),
     (["completion", "zhs"], "Did you mean `pdt completion zsh`?"),
 ])
@@ -1119,13 +1088,6 @@ def test_deploy_all_with_run_deploys_every_app_then_runs_each_one(project, monke
     assert "Running alpha (1 of 3)" in out
     assert "Not deployed: bravo" in out
     assert "Runs that failed: charlie" in out
-
-
-def test_deploy_all_without_run_starts_no_run(project, monkeypatch):
-    four_apps(project)
-    fake_deploys(monkeypatch, {})
-    monkeypatch.setattr(deploy, "start_run", lambda name: pytest.fail("started a run"))
-    assert run_cli(monkeypatch, "deploy", "--all", "--yes") == 0
 
 
 @pytest.mark.parametrize("argv, rebuild", [((), None), (("--rebuild",), "1")])

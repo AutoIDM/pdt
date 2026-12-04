@@ -78,41 +78,23 @@ class FakeLogs:
         return {"events": events, "nextForwardToken": token}
 
 
-def test_a_succeeded_job_maps_with_its_times_and_exit_code():
-    run = job_run(job(started=1_700_000_000_000, stopped=1_700_000_010_000))
-    assert run.id == "job-1"
-    assert run.status == "succeeded"
-    assert run.exit_code == 0
-    assert run.started == datetime.fromtimestamp(1_700_000_000, tz=timezone.utc)
-    assert run.ended == datetime.fromtimestamp(1_700_000_010, tz=timezone.utc)
-
-
-def test_a_failed_job_keeps_its_nonzero_exit_code():
-    run = job_run(job(status="FAILED", exit_code=1))
-    assert run.status == "failed"
-    assert run.exit_code == 1
-
-
-def test_a_running_job_has_no_end_and_no_exit_code():
-    run = job_run(job(status="RUNNING", stopped=None, exit_code=None))
-    assert run.status == "running"
-    assert run.ended is None
-    assert run.exit_code is None
-
-
-def test_a_queued_job_is_running_from_its_submission_time():
-    run = job_run(job(status="RUNNABLE", created=5_000, started=None, stopped=None,
-                      exit_code=None))
-    assert run.status == "running"
-    assert run.started == datetime.fromtimestamp(5, tz=timezone.utc)
-
-
-def test_a_job_that_failed_before_starting_is_failed_from_its_submission_time():
-    run = job_run(job(status="FAILED", created=5_000, started=None, stopped=6_000,
-                      exit_code=None))
-    assert run.status == "failed"
-    assert run.started == datetime.fromtimestamp(5, tz=timezone.utc)
-    assert run.ended == datetime.fromtimestamp(6, tz=timezone.utc)
+@pytest.mark.parametrize("summary, status, started, ended, exit_code", [
+    (job(started=1_700_000_000_000, stopped=1_700_000_010_000), "succeeded",
+     1_700_000_000, 1_700_000_010, 0),
+    (job(status="FAILED", exit_code=1), "failed", 1, 2, 1),
+    (job(status="RUNNING", stopped=None, exit_code=None), "running", 1, None, None),
+    (job(status="RUNNABLE", created=5_000, started=None, stopped=None, exit_code=None),
+     "running", 5, None, None),
+    (job(status="FAILED", created=5_000, started=None, stopped=6_000, exit_code=None),
+     "failed", 5, 6, None),
+])
+def test_a_job_maps_to_a_run_with_its_status_times_and_exit_code(summary, status, started, ended,
+                                                                exit_code):
+    run = job_run(summary)
+    assert run.status == status
+    assert run.exit_code == exit_code
+    assert run.started == datetime.fromtimestamp(started, tz=timezone.utc)
+    assert run.ended == (None if ended is None else datetime.fromtimestamp(ended, tz=timezone.utc))
 
 
 def test_a_missing_queue_is_no_runs():
@@ -154,8 +136,6 @@ def test_a_job_without_a_log_stream_has_no_lines():
 
 
 class FakeEventStream:
-    """A StartLiveTail response stream; an exception in `events` raises when it is reached."""
-
     def __init__(self, events, calls):
         self.events = events
         self.calls = calls
@@ -186,20 +166,18 @@ RUNNING = Run("job-1", datetime.fromtimestamp(0, tz=timezone.utc), None, "runnin
 
 
 def live(events):
-    """A FakeLogs whose store holds STARTED, and whose live tail sends `events`."""
     calls = []
     stream = FakeEventStream(events, calls)
     pages = {0: ([{"message": STARTED[1], "timestamp": STARTED[0]}], 1), 1: ([], 1)}
     return FakeLogs(pages, stream, calls), stream
 
 
-def test_follow_tails_the_stream_before_it_exists_then_streams_each_new_line():
+def test_follow_starts_the_tail_before_the_store_read_then_streams_each_new_line():
     logs, stream = live([{"sessionStart": {}}, update(),
                          update(STARTED, (1_700_000_001_000, "row")),
                          update((1_700_000_002_000, "pdt: exit 0")), update((0, "never"))])
     lines = list(stream_lines(FakeBatch(), logs, NAMES["log_group"], RUNNING, True))
     assert [line.message for line in lines] == ["starting", "row", "pdt: exit 0"]
-    # The session has started before the store read, so no line falls between them.
     assert logs.calls[:3] == [("start_live_tail", [GROUP_ARN], [STREAM]), "sessionStart",
                               "get_log_events"]
     assert stream.closed

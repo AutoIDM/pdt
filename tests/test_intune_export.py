@@ -1,11 +1,3 @@
-"""The intune-export example: `IntuneExport.ps1` runs through tests/intune_export/harness.ps1
-against IntuneManagement's own offline mock tenant, and tests/intune_export/import.ps1 imports
-the zip it writes with IntuneManagement's own bulk import.
-
-IntuneManagement is the copy the script downloads to pdt's data folder, so these tests need
-no network. They run only with PDT_TEST_INTUNE=1, which the intune CI job sets after it
-downloads IntuneManagement, and then a missing copy fails them."""
-
 import base64
 import datetime
 import json

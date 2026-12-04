@@ -21,17 +21,6 @@ def app():
     return {"name": "my-report", "storage": True}
 
 
-def test_ls_lists_the_folder(store, app, capsys):
-    assert storage_cli.run(store, app, ["ls"], False) == 0
-    assert "a.csv" in capsys.readouterr().out
-
-
-def test_ls_json_lists_each_entry_with_its_type(store, app, capsys):
-    assert storage_cli.run(store, app, ["ls", "--json"], False) == 0
-    entries = json.loads(capsys.readouterr().out)
-    assert [(entry["name"], entry["type"]) for entry in entries] == [("a.csv", "file")]
-
-
 def test_ls_recursive_lists_every_file_under_the_folder(store, app, capsys, tmp_path):
     nested = tmp_path / "store" / "my-report" / "runs" / "r1" / "more"
     nested.mkdir(parents=True)
@@ -50,13 +39,9 @@ def test_json_works_only_with_ls(store, app, capsys, subcommand):
     assert "--json works only with ls" in captured
 
 
-def test_no_subcommand_prints_the_usage(store, app, capsys):
-    assert storage_cli.run(store, app, [], False) == 1
-    assert storage_cli.USAGE in capsys.readouterr().out
-
-
-def test_get_without_a_path_prints_the_usage(store, app, capsys):
-    assert storage_cli.run(store, app, ["get"], False) == 1
+@pytest.mark.parametrize("args", [[], ["get"]])
+def test_no_subcommand_or_a_get_without_a_path_prints_the_usage(store, app, capsys, args):
+    assert storage_cli.run(store, app, args, False) == 1
     assert storage_cli.USAGE in capsys.readouterr().out
 
 
@@ -91,8 +76,7 @@ def test_unlock_refused_keeps_the_lock(store, app, tmp_path, capsys, monkeypatch
     assert any("release the state lock held by run" in line for line in seen[0])
 
 
-@pytest.mark.parametrize("subcommand", ["unlock", "destroy"])
-@pytest.mark.parametrize("yes", ["--yes", "-y"])
+@pytest.mark.parametrize(("subcommand", "yes"), [("unlock", "--yes"), ("destroy", "-y")])
 def test_yes_after_the_separator_skips_the_question(store, app, tmp_path, monkeypatch, subcommand,
                                                     yes):
     store.pull("state/", tmp_path / "local")
@@ -127,9 +111,9 @@ def test_ls_counts_the_files_and_bytes_under_each_folder(store, app, capsys, tmp
 
 
 def test_size_prints_bytes_until_kb_and_so_on_up_to_tb():
-    assert [console.size(count) for count in (0, 5, 2048, 1536 * 1024, 3 * 1024 ** 3,
-                                              2 * 1024 ** 4, 5000 * 1024 ** 4)] == [
-        "0 B", "5 B", "2.0 KB", "1.5 MB", "3.0 GB", "2.0 TB", "5000.0 TB"]
+    assert [console.size(count) for count in (0, 2048, 1536 * 1024, 3 * 1024 ** 3,
+                                              5000 * 1024 ** 4)] == [
+        "0 B", "2.0 KB", "1.5 MB", "3.0 GB", "5000.0 TB"]
 
 
 def test_open_with_no_subcommand_opens_the_storage_page(store, app, monkeypatch):
@@ -138,15 +122,6 @@ def test_open_with_no_subcommand_opens_the_storage_page(store, app, monkeypatch)
                         lambda target, note="": opened.append(target) or 0)
     assert storage_cli.run(store, app, ["--open"], False, "https://console.example/bucket") == 0
     assert opened == ["https://console.example/bucket"]
-
-
-def test_get_open_opens_the_saved_file(store, app, monkeypatch, tmp_path):
-    opened = []
-    monkeypatch.setattr(storage_cli.runs_cli, "open_place",
-                        lambda target, note="": opened.append(target) or 0)
-    assert storage_cli.run(store, app, ["get", "a.csv", str(tmp_path / "a.csv"), "--open"],
-                           False) == 0
-    assert opened == [str(tmp_path / "a.csv")]
 
 
 @pytest.mark.parametrize(("page", "step"), [

@@ -89,7 +89,6 @@ def answers(monkeypatch, *replies):
 
 
 def clients(monkeypatch, oidc, sso=None, accepts="us-east-1"):
-    """Fake AWS clients; IAM Identity Center accepts the start URL only in `accepts`."""
     made = []
 
     def client(service, region_name, **kwargs):

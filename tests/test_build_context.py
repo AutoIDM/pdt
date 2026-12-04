@@ -24,7 +24,7 @@ def app_in(project):
     return {"name": "my-report", "dir": folder}
 
 
-def test_credential_files_stay_out_of_the_build_context(project):
+def test_credential_files_stay_out_of_the_build_context(project, capsys):
     app = app_in(project)
     for name in ("credentials.json", "id_rsa", "server.pem"):
         (app["dir"] / name).write_text("secret")
@@ -32,6 +32,8 @@ def test_credential_files_stay_out_of_the_build_context(project):
     (app["dir"] / ".ssh" / "config").write_text("secret")
     staged = stage_build_context(app) / "my-report"
     assert sorted(p.name for p in staged.iterdir()) == ["run.py"]
+    assert ("left out of the image: .ssh, credentials.json, id_rsa, server.pem"
+            in capsys.readouterr().out)
 
 
 def test_a_link_outside_the_app_folder_stops_the_build(project, tmp_path_factory, capsys):
@@ -50,14 +52,6 @@ def test_a_link_inside_the_app_folder_stays_a_link(project):
     staged = stage_build_context(app) / "my-report"
     assert (staged / "entry.py").is_symlink()
     assert (staged / "entry.py").read_text() == (app["dir"] / "run.py").read_text()
-
-
-def test_the_note_names_what_was_left_out(project, capsys):
-    app = app_in(project)
-    (app["dir"] / "credentials.json").write_text("secret")
-    (app["dir"] / ".ssh").mkdir()
-    stage_build_context(app)
-    assert "left out of the image: .ssh, credentials.json" in capsys.readouterr().out
 
 
 def test_a_meltano_link_into_the_uv_cache_is_left_out(project, tmp_path_factory):
@@ -81,16 +75,10 @@ def fingerprint_of(app, image_platform="linux/amd64"):
     return context_fingerprint(stage_build_context(app), image_platform)
 
 
-def test_the_fingerprint_is_stable_and_fits_a_cloud_run_label(project):
-    app = app_in(project)
-    first = fingerprint_of(app)
-    assert fingerprint_of(app) == first
-    assert len(first) == 32 and set(first) <= set("0123456789abcdef")
-
-
 def test_the_fingerprint_ignores_mtimes_and_left_out_files(project):
     app = app_in(project)
     first = fingerprint_of(app)
+    assert len(first) == 32 and set(first) <= set("0123456789abcdef")
     os.utime(app["dir"] / "run.py", (0, 0))
     (app["dir"] / ".env").write_text("TOKEN=secret\n")
     assert fingerprint_of(app) == first
@@ -98,7 +86,7 @@ def test_the_fingerprint_ignores_mtimes_and_left_out_files(project):
 
 @pytest.mark.parametrize("change", ["content", "new file", "pdt.yml", "own entry", "platform",
                                     "link"])
-def test_the_fingerprint_changes_with_what_the_image_gets(project, monkeypatch, change):
+def test_the_fingerprint_changes_with_what_the_image_gets(project, change):
     app = app_in(project)
     (app["dir"] / "entry.py").symlink_to("run.py")
     (app["dir"] / "other.py").write_text("X = 1\n")
@@ -167,7 +155,6 @@ def test_the_image_gets_the_config_its_code_reads(project):
 
 @pytest.fixture
 def ensure(project, monkeypatch):
-    """Run ensure_image on a real stage; return what it did."""
     monkeypatch.delenv(REBUILD_ENV, raising=False)
     app = app_in(project)
     stages = []

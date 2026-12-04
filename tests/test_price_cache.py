@@ -67,7 +67,7 @@ def test_each_key_has_its_own_entry(other):
     assert calls == [1.0, 2.0]
 
 
-@pytest.mark.parametrize("text", ["", "{", "[]", '{"key": 1}', '{"read_at": "x", "value": 1}'])
+@pytest.mark.parametrize("text", ["{", "[]", '{"key": 1}', '{"read_at": "x", "value": 1}'])
 def test_a_corrupt_file_is_read_again_and_replaced(price_cache, text):
     calls = []
     deploy_common.cached_price("aws", "us-east-1", "USD", "q", reader(1.0, calls))

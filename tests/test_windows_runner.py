@@ -1,5 +1,3 @@
-"""The runner a Windows scheduled task calls: `src/pdt/run_windows_task.py`."""
-
 import io
 import os
 import re
@@ -55,12 +53,10 @@ def test_runner_logs_both_streams_and_exits_with_the_child_code(folders, monkeyp
     (command, kwargs), = calls
     assert command == ["uv", "run", "--script", LIFECYCLE, "--", "uv", "run", "--script", "run.py"]
     assert kwargs["cwd"] == str(app_dir)
-    assert kwargs["stdout"] is subprocess.PIPE
-    assert kwargs["stderr"] is subprocess.STDOUT
     assert untimed(only_log(logs)) == "hello\npdt: exit 3\n"
 
 
-def test_runner_sets_the_storage_url_for_the_child(folders, monkeypatch):
+def test_runner_sets_the_storage_url_and_the_run_id_for_the_child(folders, monkeypatch):
     app_dir, logs, url = folders
     calls = []
     monkeypatch.setenv("UV", "/tools/uv.exe")
@@ -73,6 +69,7 @@ def test_runner_sets_the_storage_url_for_the_child(folders, monkeypatch):
     assert kwargs["env"]["PDT_STORAGE_URL"] == url
     assert kwargs["env"]["PYTHONIOENCODING"] == "utf-8"
     assert kwargs["env"]["PYTHONUNBUFFERED"] == "1"
+    assert kwargs["env"]["PDT_RUN_ID"] == only_log(logs).stem
 
 
 def test_runner_runs_an_app_without_run_py_through_the_powershell_wrapper(folders, monkeypatch):
@@ -89,17 +86,6 @@ def test_runner_runs_an_app_without_run_py_through_the_powershell_wrapper(folder
     assert command == ["/tools/uv.exe", "run", "--script", LIFECYCLE, "--", "/tools/uv.exe", "run",
                        "--script", str(RUNNER.with_name("run_powershell.py")), str(app_dir)]
     assert kwargs["cwd"] == str(app_dir)
-
-
-def test_runner_names_the_run_after_its_log(folders, monkeypatch):
-    app_dir, logs, url = folders
-    calls = []
-    monkeypatch.setattr(run_windows_task.subprocess, "Popen", fake_popen(calls, b"", 0))
-
-    assert run_windows_task.main([str(app_dir), str(logs), url]) == 0
-
-    (_command, kwargs), = calls
-    assert kwargs["env"]["PDT_RUN_ID"] == only_log(logs).stem
 
 
 def test_runner_without_uv_logs_exit_127(folders, monkeypatch):

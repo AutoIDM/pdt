@@ -1,6 +1,3 @@
-"""`pdt run` of a web app waits for the first answer, warns about a loopback-only server, and
-opens the browser."""
-
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 

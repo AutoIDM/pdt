@@ -25,11 +25,12 @@ class FakeProc:
 
 @pytest.fixture
 def launcher(project, monkeypatch):
-    calls = SimpleNamespace(popen=[], opened=[], killed=[], up=True)
+    calls = SimpleNamespace(popen=[], procs=[], opened=[], killed=[], up=True)
 
     def fake_popen(command, **kwargs):
         calls.popen.append((command, kwargs))
-        return FakeProc()
+        calls.procs.append(FakeProc())
+        return calls.procs[-1]
 
     monkeypatch.setattr(gui_cli.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(gui_cli, "is_up", lambda port: calls.up)
@@ -52,7 +53,7 @@ def test_wait_up_gives_up_when_the_server_exits(monkeypatch):
     assert gui_cli.wait_up(FakeProc(exits=True), 8765, timeout=5) is False
 
 
-def test_foreground_start_opens_the_browser_and_cleans_up(project, launcher, capsys):
+def test_foreground_start_opens_the_browser_and_cleans_up(project, launcher):
     assert gui_cli.main(8765, False, False, False) == 0
     command, kwargs = launcher.popen[0]
     assert command == gui_cli.server_command(8765)
@@ -88,10 +89,11 @@ def test_a_start_that_never_answers_fails_and_ends_the_process(project, launcher
     monkeypatch.setattr(gui_cli, "START_TIMEOUT", 0.01)
     assert gui_cli.main(8765, False, False, False) == 1
     assert "did not start" in capsys.readouterr().out
+    assert launcher.procs[0].terminated
     assert not (project / ".pdt" / "gui.pid").exists()
 
 
-def test_stop_ends_the_recorded_process(project, launcher, capsys):
+def test_stop_ends_the_recorded_process(project, launcher):
     (project / ".pdt").mkdir()
     (project / ".pdt" / "gui.pid").write_text(json.dumps({"pid": 77, "port": 8765}))
     assert gui_cli.main(8765, False, False, True) == 0

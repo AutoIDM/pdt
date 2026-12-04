@@ -30,6 +30,7 @@ def test_an_app_without_a_dockerfile_gets_the_generated_one(tmp_path):
     app, stage = staged(tmp_path, "my-report")
     write_dockerfile(stage, app)
     assert (stage / "Dockerfile").read_text() == DOCKERFILE.format(app="my-report")
+    assert not (stage / ".dockerignore").exists()
     assert image_action(app, "build image x") == "build image x with Docker on this computer"
     assert plain([image_action(app, "build image x", "Cloud Build")]) == [
         "build image x in the cloud with Cloud Build"]
@@ -83,12 +84,6 @@ def test_an_app_dockerignore_is_moved_to_the_context_root(tmp_path):
     write_dockerfile(stage, app)
     expected = "# local state\nmy-report/.meltano\nmy-report/output\n!my-report/output/keep\n\n"
     assert (stage / ".dockerignore").read_text() == expected
-
-
-def test_no_dockerignore_means_no_ignore_files(tmp_path):
-    app, stage = staged(tmp_path, "my-report")
-    write_dockerfile(stage, app)
-    assert not (stage / ".dockerignore").exists()
 
 
 @pytest.mark.skipif(shutil.which("sh") is None, reason="needs a POSIX shell")
@@ -205,7 +200,6 @@ def test_the_powershell_entrypoint_runs_the_app_in_lifecycle_with_its_exit_code(
 
 
 def test_python_writes_each_line_as_it_prints_it_in_every_image():
-    # A held stdout would put a print() line after a later stderr line in the log.
     for dockerfile in (DOCKERFILE, POWERSHELL_DOCKERFILE):
         env = next(line for line in dockerfile.splitlines() if line.startswith("ENV "))
         assert "PYTHONUNBUFFERED=1" in env.split()

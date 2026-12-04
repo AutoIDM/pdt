@@ -40,38 +40,28 @@ def clear(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
-def test_an_app_with_no_values_set_reports_both_problems(project, monkeypatch):
-    folder = add_app(project, "my-report", APP_YAML)
-    clear(monkeypatch)
-    config.load_env(folder)
-    assert config.check_env(config.merged_app("my-report")["env"]) == [
-        "missing required env var PDT_TOKEN",
-        "set one of: PDT_SECRET or PDT_KEY_B64",
-    ]
-
-
 def test_a_dot_env_file_the_environment_and_env_json_agree(project, monkeypatch):
     folder = add_app(project, "my-report", APP_YAML)
-    spec = config.merged_app("my-report")["env"]
+    app = config.merged_app("my-report")
 
     clear(monkeypatch)
     (folder / ".env").write_text("".join(f"{k}={v}\n" for k, v in VALUES.items()))
     config.load_env(folder)
-    from_file = config.check_env(spec)
+    from_file = config.check_env(app["env"]), deploy_common.gather_secrets(app)
 
     clear(monkeypatch)
     (folder / ".env").unlink()
     for name, value in VALUES.items():
         monkeypatch.setenv(name, value)
     config.load_env(folder)
-    from_environment = config.check_env(spec)
+    from_environment = config.check_env(app["env"]), deploy_common.gather_secrets(app)
 
     clear(monkeypatch)
     monkeypatch.setenv("PDT_ENV_JSON", json.dumps(VALUES))
     config.load_env(folder)
-    from_json = config.check_env(spec)
+    from_json = config.check_env(app["env"]), deploy_common.gather_secrets(app)
 
-    assert from_file == from_environment == from_json == []
+    assert from_file == from_environment == from_json == ([], VALUES)
 
 
 def test_the_environment_beats_a_dot_env_file_that_sets_the_same_name(project, monkeypatch):
@@ -202,25 +192,6 @@ def test_a_run_py_started_from_the_project_root_uses_its_own_app_folder(project,
     }
 
 
-def test_gather_secrets_is_the_same_from_a_file_and_from_the_environment(project, monkeypatch):
-    folder = add_app(project, "my-report", APP_YAML)
-    app = config.merged_app("my-report")
-
-    clear(monkeypatch)
-    (folder / ".env").write_text("".join(f"{k}={v}\n" for k, v in VALUES.items()))
-    config.load_env(folder)
-    from_file = deploy_common.gather_secrets(app)
-
-    clear(monkeypatch)
-    (folder / ".env").unlink()
-    for name, value in VALUES.items():
-        monkeypatch.setenv(name, value)
-    config.load_env(folder)
-    from_environment = deploy_common.gather_secrets(app)
-
-    assert from_file == from_environment == VALUES
-
-
 def test_auth_env_file_uses_an_existing_dot_env_even_without_a_terminal(project):
     folder = add_app(project, "my-report")
     (folder / ".env").write_text("PDT_TOKEN=t-1\n")
@@ -274,7 +245,6 @@ def test_confirm_treats_a_person_pressing_ctrl_d_as_no_without_advice(monkeypatc
         raise EOFError
 
     monkeypatch.delenv("CI", raising=False)
-    # Windows reads the line with input(); macOS and Linux read it key by key.
     monkeypatch.setattr("builtins.input", raise_eof)
     press("eof")
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)

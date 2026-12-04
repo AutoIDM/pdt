@@ -9,7 +9,7 @@ import pytest
 from conftest import add_app, plain
 from pdt import deploy_google_cloud as google
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, FORCE_ENV, LIFECYCLE_MODULES, REBUILD_ENV, SECRET_TAG, CostEstimate,
+    BUILD_TAG, DEPLOY_TAG, FORCE_ENV, LIFECYCLE_MODULES, REBUILD_ENV, CostEstimate,
     store_suffix, target_labels)
 
 IMAGE = "us-central1-docker.pkg.dev/my-project/pdt/report:latest"
@@ -58,8 +58,6 @@ def test_a_failed_docker_build_does_not_push(tmp_path, monkeypatch):
 
 
 class FakeGcloud:
-    """gcloud as deploy and destroy see it: `found` maps a command prefix to its json."""
-
     def __init__(self, found=None, enabled=(*google.APIS, google.CLOUD_BUILD_API),
                  submit_code=0, submit_stderr="", digest="sha256:new", stderr=None):
         self.found = found or {}
@@ -130,12 +128,14 @@ def deploy_app(project, monkeypatch, fake, cloud):
 
 def test_the_cloud_path_submits_the_staged_context_to_cloud_build_and_runs_no_docker(
         project, monkeypatch):
-    fake = FakeGcloud()
+    fake = FakeGcloud(enabled=google.APIS)
     app = deploy_app(project, monkeypatch, fake, cloud=True)
     built = []
     monkeypatch.setattr(google, "build_image", lambda *args: built.append(args))
     assert google.deploy(app, True) == 0
     assert built == []
+    [enable] = fake.ran("services", "enable")
+    assert enable[2:-2] == [google.CLOUD_BUILD_API]
     [submit] = fake.ran("builds", "submit")
     assert submit[submit.index("--region") + 1] == "us-central1"
     assert submit[submit.index("--service-account") + 1] == (
@@ -156,11 +156,26 @@ def test_the_cloud_path_submits_the_staged_context_to_cloud_build_and_runs_no_do
     assert not Path(submit[2]).exists()
 
 
-
-def test_the_cloud_path_creates_the_builder_and_its_bucket_before_the_build(project, monkeypatch):
+def test_the_cloud_path_plans_and_creates_the_builder_and_its_bucket_before_the_build(project,
+                                                                                    monkeypatch):
+    lifecycles = []
     fake = FakeGcloud()
+
+    def run(command, *args, **kwargs):
+        if command[1:4] == ["storage", "buckets", "create"]:
+            lifecycles.append(json.loads(Path(command[command.index("--lifecycle-file") + 1])
+                                         .read_text()))
+        return fake(command, *args, **kwargs)
+
     app = deploy_app(project, monkeypatch, fake, cloud=True)
+    monkeypatch.setattr(subprocess, "run", run)
+    plans = []
+    monkeypatch.setattr(google, "confirm", lambda actions, assume_yes, cost=None:
+                        plans.append([str(action) for action in actions]) or True)
     google.deploy(app, True)
+    plan = " | ".join(plans[-1])
+    assert BUILDER in plan and BUILDS in plan
+    assert "in the cloud with" in plan and "Cloud Build" in plan
     order = [call[:3] for call in fake.calls]
     [create] = fake.ran("iam", "service-accounts", "create", "pdt-builder")
     assert create[create.index("--display-name") + 1] == google.BUILDER_DISPLAY_NAME
@@ -180,29 +195,7 @@ def test_the_cloud_path_creates_the_builder_and_its_bucket_before_the_build(proj
     submit_at = order.index(["builds", "submit", fake.ran("builds", "submit")[0][2]])
     assert order.index(["storage", "buckets", "create"]) < submit_at
     assert order.index(["artifacts", "repositories", "add-iam-policy-binding"]) < submit_at
-
-
-def test_the_build_bucket_deletes_objects_after_one_day(project, monkeypatch):
-    lifecycles = []
-    fake = FakeGcloud()
-
-    def run(command, *args, **kwargs):
-        if command[1:4] == ["storage", "buckets", "create"]:
-            lifecycles.append(json.loads(Path(command[command.index("--lifecycle-file") + 1])
-                                         .read_text()))
-        return fake(command, *args, **kwargs)
-
-    app = deploy_app(project, monkeypatch, fake, cloud=True)
-    monkeypatch.setattr(subprocess, "run", run)
-    google.deploy(app, True)
     assert lifecycles == [{"rule": [{"action": {"type": "Delete"}, "condition": {"age": 1}}]}]
-
-
-def test_only_the_cloud_path_enables_cloud_build(project, monkeypatch):
-    fake = FakeGcloud(enabled=google.APIS)
-    google.deploy(deploy_app(project, monkeypatch, fake, cloud=True), True)
-    [enable] = fake.ran("services", "enable")
-    assert enable[2:-2] == [google.CLOUD_BUILD_API]
 
 
 def test_the_local_path_creates_no_cloud_build_resource(project, monkeypatch):
@@ -216,19 +209,6 @@ def test_the_local_path_creates_no_cloud_build_resource(project, monkeypatch):
     assert fake.ran("builds") == []
     text = json.dumps(fake.calls)
     assert BUILDS not in text and "pdt-builder" not in text
-
-
-def test_the_plan_names_the_cloud_build_resources(project, monkeypatch):
-    plans = []
-    fake = FakeGcloud()
-    app = deploy_app(project, monkeypatch, fake, cloud=True)
-    monkeypatch.setattr(google, "confirm", lambda actions, assume_yes, cost=None:
-                        plans.append([str(action) for action in actions]) or True)
-    google.deploy(app, True)
-    plan = " | ".join(plans[-1])
-    assert BUILDER in plan
-    assert BUILDS in plan
-    assert "in the cloud with" in plan and "Cloud Build" in plan
 
 
 def test_an_unchanged_secret_lists_and_destroys_no_versions(project, monkeypatch):
@@ -257,7 +237,7 @@ def test_a_failed_cloud_build_fails_once(project, monkeypatch, capsys):
     assert len(fake.ran("builds", "submit")) == 1
     assert fake.ran("run", "jobs", "deploy") == []
     out = capsys.readouterr().out
-    assert "build step 0 failed" in out and "failed" in out
+    assert "build step 0 failed" in out
 
 
 @pytest.mark.parametrize("stderr, role, where", [
@@ -428,8 +408,6 @@ def test_a_deploy_that_fails_after_the_job_update_leaves_no_label(project, monke
 
 
 def recorded(calls):
-    """A stand-in for a function that prints a step and returns its change: each call lands in
-    `calls`, and the change does nothing."""
     return lambda *args: calls.append(args[1:]) or (lambda: True, lambda: None)
 
 
@@ -447,9 +425,6 @@ def destroy_fake(builder=True, bucket=True, other_jobs=()):
 
 
 def destroy_app(project, monkeypatch, fake, unreachable=()):
-    """The app to destroy. `("run", kind, "list")` in `fake.found` holds the jobs or services
-    of every region: the all-regions list shows them all, and the list of a region shows those
-    in it. A `("run", kind, "list", "--region")` entry sets what the list of a region shows."""
     app = deploy_app(project, monkeypatch, fake, cloud=False)
     monkeypatch.setattr(google, "confirm", lambda actions, assume_yes, cost=None: True)
     monkeypatch.setattr(google, "cloud_run_list", lambda project, kind: (
@@ -863,7 +838,6 @@ def moving_fake(*jobs):
 
 
 def moving_app(project, monkeypatch, fake, executions_error=""):
-    """The REST lists answer from `fake` and land in its calls as ["rest", kind]."""
     app = deploy_app(project, monkeypatch, fake, cloud=True)
 
     def cloud_run_list(project, kind):
@@ -897,8 +871,6 @@ def test_pdt_runner_stays_while_another_job_runs_as_it(project, monkeypatch):
 
 
 def runner_grants(fake, monkeypatch):
-    """pdt-runner holds the folder grant and the secret roles of report; the calls that remove
-    the folder grant land in the returned list."""
     fake.found[("storage", "buckets", "describe")] = {"labels": {"managed-by": "pdt"}}
     fake.found[("secrets", "describe")] = {"labels": {"managed-by": "pdt"}}
     fake.found[("secrets", "get-iam-policy")] = {"bindings": [
@@ -1046,7 +1018,7 @@ def test_the_schedule_waits_for_an_account_this_deploy_created(project, monkeypa
 
 
 @pytest.mark.parametrize("created", [True, False])
-def test_the_job_waits_for_an_account_this_deploy_created(project, monkeypatch, created):
+def test_the_job_waits_for_an_account_this_deploy_created(project, monkeypatch, capsys, created):
     fake = moving_fake()
     if not created:
         fake.found[("iam", "service-accounts", "list")].append(
@@ -1074,6 +1046,10 @@ def test_the_job_waits_for_an_account_this_deploy_created(project, monkeypatch, 
             google.deploy(app, True)
         assert len(fake.ran("run", "jobs", "deploy")) == 1
         assert sleeps == []
+        out = " ".join(capsys.readouterr().out.split())
+        assert (f"Cloud Run refused to run pdt-report as {OWN} for your Google account; add the "
+                f"role roles/iam.serviceAccountUser for your account on service account {OWN}"
+                ) in out
 
 
 def test_an_incomplete_list_of_deploys_keeps_pdt_runner_and_its_access(project, monkeypatch,
@@ -1088,25 +1064,6 @@ def test_an_incomplete_list_of_deploys_keeps_pdt_runner_and_its_access(project, 
     assert fake.ran("iam", "service-accounts", "delete") == []
     out = " ".join(capsys.readouterr().out.split())
     assert f"incomplete (no answer from europe-west1); keeping {RUNNER} and its access" in out
-
-
-def test_a_refused_act_as_names_the_role_and_the_account(project, monkeypatch, capsys):
-    fake = moving_fake()
-    app = moving_app(project, monkeypatch, fake)
-
-    def refuse(command, *args, **kwargs):
-        if command[1:4] == ["run", "jobs", "deploy"]:
-            return subprocess.CompletedProcess(command, 1, "", (
-                "ERROR: (gcloud.run.jobs.deploy) PERMISSION_DENIED: Permission "
-                f"'iam.serviceaccounts.actAs' denied on service account {OWN}"))
-        return fake(command, *args, **kwargs)
-
-    monkeypatch.setattr(subprocess, "run", refuse)
-    with pytest.raises(SystemExit):
-        google.deploy(app, True)
-    out = " ".join(capsys.readouterr().out.split())
-    assert (f"Cloud Run refused to run pdt-report as {OWN} for your Google account; add the "
-            f"role roles/iam.serviceAccountUser for your account on service account {OWN}") in out
 
 
 def test_destroy_without_a_cloud_build_ever_tolerates_their_absence(project, monkeypatch):

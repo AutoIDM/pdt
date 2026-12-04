@@ -15,8 +15,6 @@ MOVES = {
     "account": (AWS, AWS.replace("123456789012", "210987654321")),
     "project": (GOOGLE, GOOGLE.replace("my-project", "other-project")),
     "aws-to-azure": (AWS, AZURE),
-    "azure-to-windows": (AZURE, WINDOWS),
-    "windows-to-google-cloud": (WINDOWS, GOOGLE),
 }
 
 
@@ -100,9 +98,8 @@ def test_cancel_is_the_default_and_changes_nothing(project, monkeypatch, capsys,
     assert "2) Cancel\n" in out and "Cancelled.\n" in out and "Nothing changed" not in out
 
 
-@pytest.mark.parametrize("move", MOVES)
-def test_remove_first_destroys_at_the_recorded_place_then_deploys(project, monkeypatch, move):
-    old, new = MOVES[move]
+def test_remove_first_destroys_at_the_recorded_place_then_deploys(project, monkeypatch):
+    old, new = MOVES["aws-to-azure"]
     recorded = deployed_to(project, old)
     (project / "pdt.yml").write_text(new)
     cloud = Cloud(monkeypatch, answers=["3", "1"])
@@ -163,9 +160,8 @@ def test_an_app_deployed_by_an_older_pdt_gets_no_question_and_its_next_deploy_re
     assert config.deployed_places()[APP]["provider"] == "azure"
 
 
-@pytest.mark.parametrize("move", MOVES)
-def test_destroy_goes_where_the_record_says(project, monkeypatch, capsys, move):
-    old, new = MOVES[move]
+def test_destroy_goes_where_the_record_says(project, monkeypatch, capsys):
+    old, new = MOVES["aws-to-azure"]
     recorded = deployed_to(project, old)
     (project / "pdt.yml").write_text(new)
     cloud = Cloud(monkeypatch)

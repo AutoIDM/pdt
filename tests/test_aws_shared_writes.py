@@ -1,5 +1,3 @@
-"""A deploy writes nothing that AWS already holds, and two deploys at once can share a resource."""
-
 import json
 
 import pytest

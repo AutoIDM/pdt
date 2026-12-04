@@ -26,11 +26,6 @@ def settings() -> dict:
 
 
 def fake_deploy(monkeypatch, answers):
-    """Drive deploy through the plan and the act phase with a fake az.
-
-    Reads come from answers, keyed by the first two words of the command.
-    Writes and the image build land in the returned events list, in order.
-    """
     events, plans = [], []
     module = deploy_azure_container_apps
 

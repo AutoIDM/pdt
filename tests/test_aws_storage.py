@@ -1,25 +1,11 @@
-import sys
-import types
-
-# deploy_aws imports boto3 at module level; the store shapes need no AWS SDK.
-if "botocore.exceptions" not in sys.modules:
-    sys.modules.setdefault("boto3", types.ModuleType("boto3"))
-    exceptions = types.ModuleType("botocore.exceptions")
-    exceptions.ClientError = type("ClientError", (Exception,), {})
-    botocore = types.ModuleType("botocore")
-    botocore.exceptions = exceptions
-    sys.modules.setdefault("botocore", botocore)
-    sys.modules["botocore.exceptions"] = exceptions
-
 from pdt.deploy_aws import store_statements, store_url
-from pdt.deploy_common import store_name, store_suffix
+from pdt.deploy_common import store_name
 
 ACCOUNT = "123456789012"
 
 
 def test_the_bucket_name_derives_from_the_account_alone():
-    assert store_name(ACCOUNT) == f"pdt-data-{store_suffix(ACCOUNT)}"
-    assert len(store_suffix(ACCOUNT)) == 10
+    assert store_name(ACCOUNT) == "pdt-data-2a33349e7e"
     assert store_name(ACCOUNT) != store_name("210987654321")
 
 

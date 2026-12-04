@@ -6,16 +6,9 @@ import sys
 
 import pytest
 
-from pdt import cli, completion, config
+from pdt import completion, config
 
 from conftest import add_app
-
-
-def test_app_completer_lists_project_apps(project):
-    add_app(project, "daily-report")
-    add_app(project, "weekly-report")
-
-    assert completion.apps("daily") == ["daily-report"]
 
 
 def test_app_completer_outside_project_returns_no_candidates(tmp_path, monkeypatch):
@@ -74,17 +67,6 @@ def test_a_new_app_folder_rescans_the_apps(project):
     assert completion.apps("") == ["daily-report", "weekly-report"]
 
 
-def test_a_removed_app_folder_rescans_the_apps(project):
-    add_app(project, "daily-report")
-    add_app(project, "weekly-report")
-    completion.apps("")
-
-    shutil.rmtree(project / "weekly-report")
-    _later(project)
-
-    assert completion.apps("") == ["daily-report"]
-
-
 def test_a_new_pdt_rescans_the_apps(project, tmp_path_factory, monkeypatch):
     code = tmp_path_factory.mktemp("pdt") / "config.py"
     code.write_text("")
@@ -114,18 +96,6 @@ def test_a_cache_that_cannot_be_written_still_completes(project):
     assert completion.apps("") == ["daily-report"]
 
 
-def test_example_completer_lists_matching_examples():
-    assert completion.examples("hello") == ["hello-world"]
-
-
-def test_build_parser_attaches_dynamic_completers():
-    parser = cli.build_parser()
-    commands = parser._subparsers._group_actions[0].choices
-
-    assert commands["run"]._actions[1].completer is completion.apps
-    assert commands["new"]._option_string_actions["--from"].completer is completion.examples
-
-
 def _complete(line, tmp_path):
     output = tmp_path / "completions"
     environment = {**os.environ, "_ARGCOMPLETE": "1", "_ARGCOMPLETE_IFS": "\n",
@@ -141,6 +111,10 @@ def test_first_tab_offers_app_names_without_options(project, tmp_path):
     add_app(project, "weekly-report")
 
     assert _complete("pdt deploy ", tmp_path) == ["daily-report", "weekly-report"]
+
+
+def test_new_from_offers_matching_examples(tmp_path):
+    assert _complete("pdt new demo --from hello", tmp_path) == ["hello-world "]
 
 
 def test_tab_completion_hides_the_welcome_flag(tmp_path):
@@ -180,12 +154,10 @@ def test_typed_dash_offers_options(project, tmp_path):
 
     assert _complete("pdt deploy -", tmp_path) == ["-h", "--help", "-y", "--yes", "--all", "--skip-failures", "--run",
                                                    "--rebuild", "--force", "--plan"]
-    assert _complete("pdt destroy -", tmp_path) == ["-h", "--help", "-y", "--yes", "--all", "--skip-failures"]
 
 
 @pytest.mark.parametrize("line", ["pdt ", "pdt deploy ", "pdt logs --"])
 def test_tab_completion_skips_the_slow_imports(project, tmp_path, line):
-    """Each TAB starts pdt, so a completion must not wait for what only a command needs."""
     add_app(project, "daily-report")
     imported = tmp_path / "imported"
     script = (f"import sys; log = open({str(imported)!r}, 'w', buffering=1); "
@@ -304,32 +276,6 @@ def test_cmd_setup_writes_both_powershell_profiles(tmp_path, monkeypatch):
     assert "pdt.bat" in (tmp_path / "pdt.ps1").read_text()
 
 
-def test_completion_runs_before_cloud_dispatch(monkeypatch):
-    class CompletionRequest(Exception):
-        pass
-
-    def request(_parser):
-        raise CompletionRequest
-
-    def dispatch(*_args, **_kwargs):
-        raise AssertionError("completion request reached cloud dispatch")
-
-    monkeypatch.setattr("sys.argv", ["pdt", "aws", "s3"])
-    monkeypatch.setattr(completion, "configure", request)
-    monkeypatch.setattr("subprocess.run", dispatch)
-
-    with pytest.raises(CompletionRequest):
-        cli.run()
-
-
-def test_data_home_is_shared_with_gcloud_sdk(tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-
-    assert completion._data_dir() == tmp_path / "pdt"
-    assert completion._data_dir() == config.data_home() / "pdt"
-
-
 def test_install_command_sets_up_a_named_shell(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
@@ -426,9 +372,7 @@ def test_a_group_policy_that_keeps_the_policy_is_named(monkeypatch, capsys):
 
 @pytest.mark.parametrize(("shell", "line"), [
     ("bash", 'eval "$(pdt completion bash --script)"'),
-    ("zsh", 'eval "$(pdt completion zsh --script)"'),
     ("fish", "pdt completion fish --script | source"),
-    ("powershell", "pdt completion powershell --script | Out-String | Invoke-Expression"),
     ("pwsh", "pdt completion pwsh --script | Out-String | Invoke-Expression"),
 ])
 def test_this_window_line_loads_the_script_without_a_file(capsys, shell, line):

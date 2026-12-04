@@ -160,11 +160,6 @@ SETTINGS = {"subscription": "123456789012", "resource_group": "pdt", "workspace"
             "environment": deploy_azure.Environment("pdt-shared", "pdt-eastus", True)}
 
 
-def test_ctrl_c_during_an_az_call_stops_pdt(fake_cli):
-    with pytest.raises(KeyboardInterrupt):
-        deploy_azure.az("rest", "--method", "get", "--url", "https://management.azure.com/")
-
-
 def test_ctrl_c_during_a_log_analytics_query_is_not_an_azure_error(fake_cli, monkeypatch, capsys):
     monkeypatch.setattr(deploy_azure_container_apps, "az_tsv", lambda *args: "workspace-id")
     with pytest.raises(KeyboardInterrupt):

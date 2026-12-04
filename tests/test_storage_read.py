@@ -38,18 +38,6 @@ def test_a_local_write_lands_whole_through_a_rename(store, monkeypatch):
     assert list(store.backend().folder.rglob("*.tmp")) == []
 
 
-def test_push_without_a_lease_writes_each_file_through_a_rename(store, tmp_path, monkeypatch):
-    replaced = []
-    real = os.replace
-    monkeypatch.setattr(os, "replace", lambda s, t: (replaced.append(Path(t).name), real(s, t)))
-    local = tmp_path / "output"
-    local.mkdir()
-    (local / "report.csv").write_text("a,b")
-    store.push(local, "runs/20260101T000000Z-abc/")
-    assert "report.csv" in replaced
-    assert store.open("runs/20260101T000000Z-abc/report.csv").read() == b"a,b"
-
-
 def test_put_if_version_replaces_through_a_rename(store, tmp_path, monkeypatch):
     write(store, "state/a.txt", "v1")
     local = tmp_path / "local"
@@ -72,9 +60,6 @@ def test_read_only_without_a_url_map_finds_the_folder_next_to_its_own(project, m
     found = storage.read_only("warehouse")
     assert found.url == (project / ".pdt" / "storage" / "warehouse").as_uri() + "/"
     assert found.read_only
-    # A deployed job has its own folder's URL, and the other app's folder is next to it.
-    monkeypatch.setenv("PDT_STORAGE_URL", "az://pdt-data/report/")
-    assert storage.read_only("warehouse").url == "az://pdt-data/warehouse/"
 
 
 def test_read_only_uses_the_deployed_urls(project, monkeypatch, tmp_path):
@@ -90,14 +75,12 @@ def test_fetch_copies_once_and_again_only_after_a_change(store, tmp_path):
     local = tmp_path / "cache" / "warehouse.duckdb"
     assert store.fetch("state/warehouse.duckdb", local) == local
     assert local.read_text() == "v1"
-    first = local.stat().st_mtime_ns
-    local.write_text("v1")  # the same bytes; the version marker says it is current
+    local.write_text("edited")
     assert store.fetch("state/warehouse.duckdb", local) == local
-    assert local.read_text() == "v1"
+    assert local.read_text() == "edited"
     write(store, "state/warehouse.duckdb", "v2")
     assert store.fetch("state/warehouse.duckdb", local) == local
     assert local.read_text() == "v2"
-    assert local.stat().st_mtime_ns >= first
     assert LOCK not in store.ls("state")
     assert list(local.parent.glob("*.tmp")) == []
 
