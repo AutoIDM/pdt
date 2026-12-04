@@ -53,6 +53,12 @@ Or install pdt with winget, then open a new terminal:
 winget install AutoIDM.pdt
 ```
 
+Or paste this line into PowerShell or Command Prompt. It installs [uv](https://docs.astral.sh/uv/) if you do not have it, then installs pdt:
+
+```
+powershell -ExecutionPolicy ByPass -c "irm https://github.com/AutoIDM/pdt/releases/latest/download/install.ps1 | iex"
+```
+
 ### macOS / Linux
 
 Paste this line into a terminal. It installs [uv](https://docs.astral.sh/uv/) if you do not have it, then installs pdt. To update pdt later, run `pdt upgrade`, or paste this line again.
@@ -63,11 +69,11 @@ curl -LsSf https://github.com/AutoIDM/pdt/releases/latest/download/install.sh | 
 
 Without `curl`, use `wget -qO- https://github.com/AutoIDM/pdt/releases/latest/download/install.sh | sh`. To check the script before it runs, see [Check a download](docs/install.md#check-a-download).
 
-To install uv yourself, run these lines instead:
+### With uv
+
+If you already have [uv](https://docs.astral.sh/uv/), on any system:
 
 ```
-curl -LsSf https://astral.sh/uv/install.sh | sh
-source $HOME/.local/bin/env
 uv tool install pdt-cli
 uv tool update-shell
 ```
