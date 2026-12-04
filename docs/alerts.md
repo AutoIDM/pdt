@@ -1,6 +1,6 @@
 # Alerts
 
-pdt can send lifecycle notifications for deploys, destroys, secret updates, pauses, and job runs to Slack or Microsoft Teams—either for the whole project or overridden per app.
+pdt can send lifecycle notifications for deploys, destroys, secret updates, pauses, and job runs to Slack, Microsoft Teams, or email—either for the whole project or overridden per app.
 
 ## Set up alerts interactively
 
@@ -10,7 +10,7 @@ Run the setup wizard from your project folder:
 pdt alerts setup
 ```
 
-`pdt alerts setup` asks which alert destinations you want (Slack or Microsoft Teams) and which events each destination should receive, writes the `alerts:` list into `pdt.yml`, stores the secret webhook URLs in `.env` (never in YAML), and offers to send a test message.
+`pdt alerts setup` asks which alert destinations you want (Slack, Microsoft Teams, or email) and which events each destination should receive, writes the `alerts:` list into `pdt.yml`, stores the secret webhook URLs and email credentials in `.env` (never in YAML), and offers to send a test message.
 
 To verify your configured alerts at any time:
 
@@ -47,4 +47,4 @@ SLACK_WEBHOOK_B0123ABC=https://hooks.slack.com/services/T0123ABC/B0123ABC/replac
 TEAMS_WEBHOOK_0123456789ABCDEF=https://example.api.powerplatform.com/workflows/0123456789abcdef/replace-this-secret
 ```
 
-For the full list of alert keys, wildcard rules (`all`, `job:*`, `app:*`, `unhandled`), and every event name, see [Settings: `alerts:` entries](settings.md#alerts-entries).
+For the email entry and its methods, see [Sending email](email.md). For the full list of alert keys, wildcard rules (`all`, `job:*`, `app:*`, `unhandled`), and every event name, see [Settings: `alerts:` entries](settings.md#alerts-entries).
