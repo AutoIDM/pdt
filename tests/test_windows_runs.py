@@ -54,7 +54,6 @@ def test_storage_url_is_the_file_uri_with_a_trailing_slash(project):
     windows_app(project)
     folder = project / "ProgramData" / "pdt" / "my-report" / "storage"
     assert deploy_windows.storage_url("my-report") == folder.as_uri() + "/"
-    assert deploy_windows.storage_url("my-report").startswith("file://")
 
 
 def deploy_plan(project, monkeypatch, on_machine_path: bool) -> list[str]:

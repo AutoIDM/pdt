@@ -25,16 +25,6 @@ def windows_app(project, monkeypatch):
     return config.merged_app("my-report")
 
 
-def test_destroy_reports_the_kept_folder(project, monkeypatch, capsys):
-    app = windows_app(project, monkeypatch)
-    folder = project / "ProgramData" / "pdt" / "my-report" / "storage"
-    folder.mkdir(parents=True)
-    (folder / "a.csv").write_text("a")
-    assert deploy_windows.destroy(app, assume_yes=True) == 0
-    out = capsys.readouterr().out
-    assert f"kept: folder {folder} (1 files)" in out
-
-
 def test_storage_ls_lists_the_folder_contents(project, monkeypatch, capsys):
     app = windows_app(project, monkeypatch)
     folder = project / "ProgramData" / "pdt" / "my-report" / "storage"

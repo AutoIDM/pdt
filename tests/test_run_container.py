@@ -4,8 +4,6 @@ from pdt import console, run_container
 
 
 class Server:
-    """A server process whose first waits raise the given exceptions."""
-
     def __init__(self, *raises):
         self.raises = list(raises)
 

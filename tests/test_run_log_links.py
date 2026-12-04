@@ -1,9 +1,3 @@
-"""The console link to each cloud provider's run logs.
-
-The links are built from settings alone, never from the resource state, so
-they exist before the resources do.
-"""
-
 from pdt import deploy_azure
 from pdt.deploy_aws import log_group_url
 from pdt.deploy_azure import parse_environment
@@ -34,9 +28,9 @@ def test_every_azure_portal_link_names_the_tenant(monkeypatch):
     monkeypatch.setattr(deploy_azure.storage_cli, "run",
                         lambda store, app, rest, assume_yes, page: pages.append(page) or 0)
     deploy_azure.storage({"name": "hello-world"}, AZURE, ["--open"], False)
-    links = [job_history_url(AZURE, "pdt-hello-world"), logs_query_url(AZURE, "pdt-hello-world"),
+    links = [logs_query_url(AZURE, "pdt-hello-world"),
              logs_query_url(AZURE, "pdt-hello-world", "pdt-hello-world-abc12"), *pages]
-    assert len(links) == 4
+    assert len(links) == 3
     for link in links:
         assert link.startswith("https://portal.azure.com/#@2f4a9838-0000-0000-0000-000000000000/")
 

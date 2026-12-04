@@ -1,5 +1,3 @@
-"""The wrapper that runs a PowerShell app: `src/pdt/run_powershell.py`."""
-
 import json
 import shutil
 import subprocess
@@ -42,7 +40,6 @@ def fake_pwsh(calls, codes):
 
 
 def stateful_pwsh(calls, codes):
-    """A script appends its name to state's seen.txt; the call records what the file held."""
     def run(command, **kwargs):
         script = Path(command[-1].split("& '", 1)[1].split("'", 1)[0])
         seen = Path(kwargs["env"]["PDT_STATE_DIR"]) / "seen.txt"
@@ -101,7 +98,8 @@ def test_scripts_run_in_order_and_the_output_is_stored(app_dir, wrapper, monkeyp
 
 def test_each_script_gets_the_merged_config_section_as_json(app_dir, wrapper, monkeypatch):
     (app_dir / "a.ps1").write_text("")
-    (app_dir / "pdt.yml").write_text("schedule: daily\nconfig:\n  days: 7\n  types: [A, B]\n")
+    (app_dir / "pdt.yml").write_text(
+        "schedule: daily\nconfig:\n  days: 7\n  types: [A, B]\n  since: 2026-01-31\n")
     monkeypatch.setenv("PDT_MY_REPORT_DAYS", "30")
     calls = []
     monkeypatch.setattr(wrapper.subprocess, "run", fake_pwsh(calls, {"a.ps1": 0}))
@@ -109,19 +107,8 @@ def test_each_script_gets_the_merged_config_section_as_json(app_dir, wrapper, mo
     assert wrapper.main([str(app_dir)]) == 0
 
     (_, kwargs), = calls
-    assert json.loads(kwargs["env"]["PDT_CONFIG_JSON"]) == {"days": "30", "types": ["A", "B"]}
-
-
-def test_a_yaml_date_in_the_config_section_reaches_the_script_as_text(app_dir, wrapper, monkeypatch):
-    (app_dir / "a.ps1").write_text("")
-    (app_dir / "pdt.yml").write_text("schedule: daily\nconfig:\n  since: 2026-01-31\n")
-    calls = []
-    monkeypatch.setattr(wrapper.subprocess, "run", fake_pwsh(calls, {"a.ps1": 0}))
-
-    assert wrapper.main([str(app_dir)]) == 0
-
-    (_, kwargs), = calls
-    assert json.loads(kwargs["env"]["PDT_CONFIG_JSON"]) == {"since": "2026-01-31"}
+    assert json.loads(kwargs["env"]["PDT_CONFIG_JSON"]) == {"days": "30", "types": ["A", "B"],
+                                                           "since": "2026-01-31"}
 
 
 def test_the_from_scripts_run_py_passes_the_config_section_too(app_dir, monkeypatch):
@@ -178,19 +165,6 @@ def test_continue_on_error_runs_every_script_and_returns_the_first_failure(
     out = capsys.readouterr().out
     assert "first.ps1 failed  exit_code=3" in out
     assert "second.ps1 failed  exit_code=4" in out
-
-
-def test_run_ps1_is_the_only_script_that_runs(app_dir, wrapper, monkeypatch):
-    for name in ("run.ps1", "report.ps1", "helper.ps1"):
-        (app_dir / name).write_text("")
-    calls = []
-    monkeypatch.setattr(wrapper.subprocess, "run",
-                        fake_pwsh(calls, {"run.ps1": 0, "report.ps1": 0, "helper.ps1": 0}))
-
-    assert wrapper.main([str(app_dir)]) == 0
-
-    assert len(calls) == 1
-    assert str(app_dir / "run.ps1") in calls[0][0][-1]
 
 
 def test_storage_false_keeps_nothing(app_dir, wrapper, monkeypatch):

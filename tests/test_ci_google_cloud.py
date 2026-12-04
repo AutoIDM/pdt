@@ -93,34 +93,6 @@ def test_an_unattended_run_with_no_project_names_the_key_to_set(project, monkeyp
     assert "PDT_GOOGLE_CLOUD_PROJECT" in message
 
 
-def choose_project_answering(project, monkeypatch, answer):
-    add_app(project, "my-report", "schedule: daily\n")
-    monkeypatch.setattr(email_auth, "can_prompt", lambda interactive: True)
-    monkeypatch.setattr("builtins.input", lambda prompt="": answer)
-    saved = []
-
-    def record_save(app, key, value):
-        saved.append((key, value))
-        return project / "pdt.yml"
-
-    monkeypatch.setattr(config, "save_platform_key", record_save)
-    record_gcloud(monkeypatch, [(["projects", "list"],
-                                 Result(0, "first-project\tFirst\nsecond-project\tSecond\n"))])
-    return saved
-
-
-def test_a_typed_project_id_from_the_list_is_saved(project, monkeypatch):
-    saved = choose_project_answering(project, monkeypatch, "second-project")
-    assert deploy_google_cloud.choose_project({"name": "my-report"}, "") == "second-project"
-    assert saved == [("project", "second-project")]
-
-
-def test_a_number_still_picks_a_project_by_position(project, monkeypatch):
-    saved = choose_project_answering(project, monkeypatch, "1")
-    assert deploy_google_cloud.choose_project({"name": "my-report"}, "") == "first-project"
-    assert saved == [("project", "first-project")]
-
-
 LISTED = Result(0, "first-project\tFirst\nsecond-project\tSecond\n")
 ONE_ACCOUNT = '[{"name": "billingAccounts/AAAA-1111", "displayName": "Main"}]'
 TWO_ACCOUNTS = ('[{"name": "billingAccounts/AAAA-1111", "displayName": "Main"},'
@@ -151,6 +123,15 @@ def create_answering(project, monkeypatch, answers, accounts, create=True):
 
 def gcloud_calls(calls, *prefix):
     return [call[1:] for call in calls if call[1:1 + len(prefix)] == list(prefix)]
+
+
+@pytest.mark.parametrize("answer, chosen", [("second-project", "second-project"),
+                                            ("1", "first-project")])
+def test_a_typed_project_id_or_a_number_from_the_list_is_saved(project, monkeypatch, answer,
+                                                               chosen):
+    _, saved = create_answering(project, monkeypatch, [answer], ONE_ACCOUNT)
+    assert deploy_google_cloud.choose_project({"name": "my-report"}, "") == chosen
+    assert saved == [("project", chosen)]
 
 
 def test_a_typed_new_id_creates_the_project_and_links_the_only_billing_account(project, monkeypatch):

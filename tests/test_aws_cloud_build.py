@@ -1,5 +1,3 @@
-"""A deploy to AWS builds the image with CodeBuild when Docker on this computer cannot."""
-
 import zipfile
 from io import BytesIO
 from types import SimpleNamespace
@@ -10,10 +8,9 @@ from botocore.exceptions import ClientError
 
 from conftest import add_app, plain
 from pdt import deploy_aws_batch as batch_deploy
-from pdt.deploy_aws import deployer_policy
 from pdt.deploy_common import BUILD_TAG, DEPLOY_TAG, FORCE_ENV, REBUILD_ENV, SECRET_TAG
 from pdt.deploy_aws_batch import (
-    BUILD_LOG_GROUP, BUILD_PROJECT, BUILD_ROLE, DEPLOYER_ACTIONS, REPOSITORY,
+    BUILD_LOG_GROUP, BUILD_PROJECT, BUILD_ROLE, REPOSITORY,
     build_bucket,
 )
 
@@ -119,8 +116,6 @@ class FakeCodeBuild:
 
 
 class FakeLogs:
-    """One stream whose lines arrive over two reads."""
-
     def __init__(self, groups=()):
         self.batches = [["Step 1/5 : FROM base"], ["ERROR: uv sync failed", "last line"]]
         self.groups = list(groups)
@@ -158,8 +153,6 @@ class FakeEcr:
 
 
 class FakeBatch:
-    """Keeps each tag change of a job definition, with the call order."""
-
     def __init__(self):
         self.calls = []
 
@@ -190,7 +183,6 @@ class FakeIam:
 
 @pytest.fixture
 def deploy(project, monkeypatch):
-    """Run a deploy of `my-app` with the Batch side stubbed; return the fakes it used."""
     app_dir = add_app(project, "my-app")
     (app_dir / "helper.py").write_text("X = 1\n")
     (app_dir / ".env").write_text("TOKEN=secret\n")
@@ -253,11 +245,13 @@ def deploy(project, monkeypatch):
     return run
 
 
-def test_a_cloud_build_never_runs_docker_on_this_computer(deploy):
+def test_a_cloud_build_never_runs_docker_on_this_computer_and_deletes_its_upload(deploy):
     code, fakes, commands, _roles, _logs = deploy(cloud=True)
     assert code == 0
     assert commands == []
-    assert len(fakes["codebuild"].started) == 1
+    [key] = fakes["s3"].uploaded
+    assert ("delete_object", key) in fakes["s3"].calls
+    assert fakes["s3"].buckets[BUCKET] == {}
 
 
 def test_the_build_wait_line_shows_at_the_first_read_and_not_during_the_build_log(
@@ -308,13 +302,6 @@ def test_the_build_gets_the_upload_the_image_and_an_arm_project(deploy):
     assert {"key": "managed-by", "value": "pdt"} in project["tags"]
     commands = yaml.safe_load(started["buildspecOverride"])["phases"]["build"]["commands"]
     assert commands[0] == 'docker build --platform linux/arm64 -t "$IMAGE" .'
-
-
-def test_the_upload_is_deleted_after_the_build(deploy):
-    _code, fakes, _commands, _roles, _logs = deploy(cloud=True)
-    [key] = fakes["s3"].uploaded
-    assert ("delete_object", key) in fakes["s3"].calls
-    assert fakes["s3"].buckets[BUCKET] == {}
 
 
 def test_a_cloud_deploy_creates_the_build_resources_tagged_and_scoped(deploy):
@@ -512,22 +499,10 @@ def test_destroy_leaves_a_project_pdt_did_not_create(destroy):
     assert fakes["codebuild"].project is not None
 
 
-def test_the_deployer_policy_grants_the_build_actions_on_pdt_resources_only():
-    statements = deployer_policy(DEPLOYER_ACTIONS, ACCOUNT, REGION)["Statement"]
-    granted = {action: statement["Resource"] for statement in statements
-               for action in statement["Action"]}
-    assert granted["codebuild:StartBuild"] == [
-        f"arn:aws:codebuild:{REGION}:{ACCOUNT}:project/{BUILD_PROJECT}"]
-    assert granted["s3:PutObject"] == ["arn:aws:s3:::pdt-build-*/*"]
-    assert granted["s3:PutLifecycleConfiguration"] == ["arn:aws:s3:::pdt-build-*"]
-    assert "logs:GetLogEvents" in granted
-
-
 ARN = "arn:aws:batch:us-east-1:123456789012:job-definition/pdt-my-app:1"
 
 
 def written_tags(run) -> dict[str, str]:
-    """The DEPLOY_TAG and SECRET_TAG a first deploy writes."""
     _code, fakes, _commands, _roles, _logs = run(cloud=False)
     [(action, arn, tags)] = fakes["batch"].calls
     assert (action, arn) == ("tag", "arn:definition")

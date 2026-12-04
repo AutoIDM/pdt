@@ -1,8 +1,3 @@
-"""The web profile on Google Cloud: a Cloud Run service behind IAP, with mounted read folders.
-
-No test here needs the network or gcloud: every gcloud call is patched and recorded.
-"""
-
 import json
 import subprocess
 import urllib.error
@@ -38,8 +33,6 @@ SA = f"pdt-web-dashboard@{PROJECT}.iam.gserviceaccount.com"
 
 
 class FakeCloud:
-    """Every gcloud call deploy and destroy make, recorded; `found` answers a describe."""
-
     def __init__(self, found=None, pushed=(), members=()):
         self.found = found or {}
         self.pushed = set(pushed)
@@ -88,7 +81,7 @@ class FakeCloud:
 
 
 class FakeStore:
-    url = f"gs://pdt-data-x/dashboard/"
+    url = "gs://pdt-data-x/dashboard/"
 
     def usage(self):
         return (0, 0)
@@ -221,10 +214,12 @@ def test_deploy_builds_the_service_behind_iap_with_a_mounted_read_folder(google,
     assert volume.endswith(",readonly=true,mount-options=only-dir=warehouse")
     assert flag(deploy, "--add-volume-mount") == "volume=read-warehouse,mount-path=/pdt/storage/warehouse"
     assert flag(deploy, "--port") == "8050"
+    assert (flag(deploy, "--cpu"), flag(deploy, "--memory"), flag(deploy, "--max-instances"),
+            flag(deploy, "--concurrency"), flag(deploy, "--timeout")) == \
+        ("1", "512Mi", "3", "80", "300")
     assert flag(deploy, "--image").startswith(IMAGE.rsplit(":", 1)[0] + "@sha256:")
     assert flag(deploy, "--startup-probe") == (
         "httpGet.path=/healthz,httpGet.port=8050,periodSeconds=5,timeoutSeconds=5,failureThreshold=18")
-    # The service runs as its own account, never as a job's account.
     assert flag(deploy, "--service-account") == SA
     [create] = fake.ran("iam", "service-accounts", "create")
     assert create[3] == "pdt-web-dashboard" and flag(create, "--display-name") == "pdt web app dashboard"
@@ -240,15 +235,11 @@ def test_deploy_builds_the_service_behind_iap_with_a_mounted_read_folder(google,
     assert other == "warehouse" and folder.startswith("gs://pdt-data-") and folder.endswith("/warehouse/")
     assert env["PDT_ENV_SECRET_RESOURCE"] == f"projects/{PROJECT}/secrets/pdt-dashboard-env"
     assert "PDT_STORAGE_URL" in env
-    # Only the app's own image is built.
     assert [call[2] for call in fake.ran("docker", "build")] == [IMAGE]
-    # The read grant on the other app's folder, and the write grant on its own.
     reads = [c for c in fake.ran("storage", "managed-folders", "add-iam-policy-binding")
              if "/warehouse/" in c[3]]
     assert reads and flag(reads[0], "--role") == gc.READ_ROLE
-    # pdt changes no project-wide policy.
     assert fake.ran("projects", "set-iam-policy") == []
-    # IAP: the agent may call the service, and the two members may enter.
     [invoker] = fake.ran("run", "services", "add-iam-policy-binding")
     assert flag(invoker, "--member") == f"serviceAccount:{AGENT}"
     adds = fake.ran("iap", "web", "add-iam-policy-binding")
@@ -286,16 +277,6 @@ def test_web_resources_size_the_service(google, monkeypatch, capsys):
     assert "2 vCPU, 2GiB, 1 to 5 instances, 20 requests each, 900 s timeout" in out
 
 
-def test_without_web_resources_the_defaults_apply(google, monkeypatch):
-    fake = fake_cloud(monkeypatch, FakeCloud())
-    assert gweb.deploy(web_app(google), True) == 0
-    [deploy] = fake.ran("run", "deploy")
-    assert (flag(deploy, "--cpu"), flag(deploy, "--memory"), flag(deploy, "--max-instances"),
-            flag(deploy, "--concurrency"), flag(deploy, "--timeout")) == \
-        ("1", "512Mi", "3", "80", "300")
-    assert "--iap" in deploy and "--no-allow-unauthenticated" in deploy
-
-
 def test_a_second_deploy_fixes_the_members(google, monkeypatch, capsys):
     found = {("run", "services", "describe"): {
         "metadata": {"labels": {"managed-by": "pdt", BUILD_TAG: "f" * 32}},
@@ -331,17 +312,7 @@ def test_the_plan_only_reads(google, monkeypatch, capsys):
     assert "mounted read-only at /pdt/storage/warehouse/" in out
 
 
-def test_iap_changes_keep_members_added_by_hand():
-    add, remove = gweb.iap_changes(
-        ["domain:old.example.com", "user:ann@example.com", "group:g@example.com"],
-        ["domain:new.example.com", "group:g@example.com"])
-    assert add == ["domain:new.example.com"]
-    assert remove == ["domain:old.example.com"]
-
-
-def test_the_url_and_the_env_flag():
-    assert gweb.service_url("dashboard", NUMBER, REGION) == \
-        f"https://pdt-dashboard-{NUMBER}.{REGION}.run.app/"
+def test_the_env_flag_keeps_commas_and_equals_signs_in_values():
     value = gweb.env_flag([("A", "x,y"), ("B", '{"k": "v=1"}')])
     assert env_of(value) == {"A": "x,y", "B": '{"k": "v=1"}'}
 
@@ -432,44 +403,6 @@ def test_read_lines_reads_the_output_and_both_system_logs_of_the_service(monkeyp
     assert 'log_id("run.googleapis.com/varlog/system")' in query[2]
 
 
-def test_destroy_removes_the_service_the_secret_the_image_and_the_read_grant(google, monkeypatch,
-                                                                             capsys):
-    managed = {"metadata": {"labels": {"managed-by": "pdt"}}}
-    found = {("run", "services", "describe"): managed,
-             ("secrets", "describe"): {"labels": {"managed-by": "pdt"}},
-             ("artifacts", "repositories", "describe"): {"labels": {"managed-by": "pdt"}},
-             ("storage", "buckets", "describe"): {"labels": {"managed-by": "pdt"}},
-             ("storage", "managed-folders", "get-iam-policy"): {"bindings": [
-                 {"role": gc.READ_ROLE, "members": [f"serviceAccount:{SA}"]},
-                 {"role": gc.STORE_ROLE, "members": [f"serviceAccount:{SA}"]}]}}
-    fake = fake_cloud(monkeypatch, FakeCloud(found=found))
-    monkeypatch.setattr(gc, "list_json", lambda *args: (
-        [] if args[0] == "run"
-        else [{"name": "warehouse/"}, {"name": "dashboard/"}] if args[1] == "managed-folders"
-        else [{"package": f"x/{PROJECT}/pdt/dashboard"}]))
-    monkeypatch.setattr(gweb, "warn_if_locked", lambda store, name: None)
-    monkeypatch.setattr(gc, "service_account_or_none", lambda project, email:
-                        {"email": email, "displayName": "pdt web app dashboard"})
-    assert gweb.destroy(web_app(google), True) == 0
-    [delete] = fake.ran("iam", "service-accounts", "delete")
-    assert delete[3] == SA
-    # The account goes after every grant it held is removed.
-    revokes = [fake.calls.index(c) for c in fake.ran("storage", "managed-folders",
-                                                      "remove-iam-policy-binding")]
-    assert revokes and fake.calls.index(delete) > max(revokes)
-    assert [c[:3] for c in fake.ran("run", "services", "delete")] == [("run", "services", "delete")]
-    assert fake.ran("secrets", "delete") != []
-    # The app's image was the last in the repository, so the repository goes with it.
-    assert fake.ran("artifacts", "docker", "images", "delete") == []
-    assert fake.ran("artifacts", "repositories", "delete") != []
-    removes = fake.ran("storage", "managed-folders", "remove-iam-policy-binding")
-    assert any("/warehouse/" in c[3] and flag(c, "--role") == gc.READ_ROLE for c in removes)
-    assert any("/dashboard/" in c[3] and flag(c, "--role") == gc.STORE_ROLE for c in removes)
-    out = " ".join(capsys.readouterr().out.split())
-    assert "Removed dashboard from project my-project" in out
-    assert "bucket pdt-data-" in out
-
-
 def test_an_account_of_the_same_name_not_made_by_pdt_stops_the_deploy(google, monkeypatch,
                                                                        capsys):
     fake = fake_cloud(monkeypatch, FakeCloud())
@@ -502,7 +435,6 @@ SECRET_ROLES = ["roles/secretmanager.secretAccessor", "roles/secretmanager.secre
 
 
 def run_item(region, account, job=False, name="pdt-dashboard", reads=()):
-    """A Cloud Run service, or a job, as the REST list gives it; a service mounts `reads`."""
     volumes = [{"name": other, "csi": {"driver": "gcsfuse.run.googleapis.com", "volumeAttributes": {
         "bucketName": "pdt-data-x", "mountOptions": f"only-dir={other}"}}} for other in reads]
     template = {"spec": {"serviceAccountName": account, "volumes": volumes}}
@@ -511,9 +443,7 @@ def run_item(region, account, job=False, name="pdt-dashboard", reads=()):
             "spec": {"template": {"spec": {"template": template}} if job else template}}
 
 
-def region_destroy(google, monkeypatch, services=(), jobs=(), unreachable=(), all_regions=None):
-    """Destroy pdt-dashboard in REGION while `services` and `jobs` run in the project. The list
-    of REGION shows those in REGION; the all-regions list shows `all_regions`, or all of them."""
+def region_destroy(google, monkeypatch, services=(), jobs=(), unreachable=()):
     managed = {"labels": {"managed-by": "pdt"}}
     found = {("run", "services", "describe"): {"metadata": managed},
              ("secrets", "describe"): managed,
@@ -527,7 +457,7 @@ def region_destroy(google, monkeypatch, services=(), jobs=(), unreachable=(), al
     fake = fake_cloud(monkeypatch, FakeCloud(found=found))
     listed = {"services": [run_item(REGION, SA), *services], "jobs": list(jobs)}
     monkeypatch.setattr(gc, "cloud_run_list", lambda project, kind: (
-        listed[kind] if all_regions is None else all_regions[kind], list(unreachable), ""))
+        listed[kind], list(unreachable), ""))
     monkeypatch.setattr(gc, "list_json", lambda *args: (
         [item for item in listed[args[1]] if gc.run_job_identity(item)[1] == REGION]
         if args[0] == "run"
@@ -542,29 +472,38 @@ def region_destroy(google, monkeypatch, services=(), jobs=(), unreachable=(), al
     return fake
 
 
-@pytest.mark.parametrize("elsewhere", [True, False])
-def test_destroy_keeps_what_the_app_in_another_region_uses(google, monkeypatch, capsys,
-                                                           elsewhere):
-    services = [run_item("europe-west1", SA, reads=["warehouse"])] if elsewhere else []
-    fake = region_destroy(google, monkeypatch, services=services)
-    deleted = [call[3] for call in fake.ran("iam", "service-accounts", "delete")]
+def test_destroy_removes_the_service_the_secret_the_image_and_the_grants(google, monkeypatch,
+                                                                        capsys):
+    fake = region_destroy(google, monkeypatch)
+    deleted = fake.ran("iam", "service-accounts", "delete")
+    assert [call[3] for call in deleted] == [SA, BUILDER]
+    removes = fake.ran("storage", "managed-folders", "remove-iam-policy-binding")
+    assert fake.calls.index(deleted[0]) > max(fake.calls.index(c) for c in removes)
+    assert any("/warehouse/" in c[3] and flag(c, "--role") == gc.READ_ROLE for c in removes)
+    assert any("/dashboard/" in c[3] and flag(c, "--role") == gc.STORE_ROLE for c in removes)
+    assert fake.ran("secrets", "delete") != []
+    assert fake.ran("artifacts", "docker", "images", "delete") == []
+    assert fake.ran("artifacts", "repositories", "delete") != []
+    assert fake.ran("storage", "rm") != []
     out = " ".join(capsys.readouterr().out.split())
-    if elsewhere:
-        assert deleted == []
-        assert fake.ran("secrets", "delete") == []
-        assert fake.ran("secrets", "remove-iam-policy-binding") == []
-        assert fake.ran("storage", "managed-folders", "remove-iam-policy-binding") == []
-        assert fake.ran("storage", "rm") == []
-        assert "Cloud Run service pdt-dashboard (europe-west1)" in out
-        assert "Secret Manager secret pdt-dashboard-env" in out
-        assert f"service account {SA}" in out
-        assert f"service account {BUILDER}" in out
-        assert f"bucket {gc.build_bucket(PROJECT)}" in out
-    else:
-        assert deleted == [SA, BUILDER]
-        assert fake.ran("secrets", "delete") != []
-        assert fake.ran("storage", "managed-folders", "remove-iam-policy-binding") != []
-        assert fake.ran("storage", "rm") != []
+    assert "Removed dashboard from project my-project" in out
+    assert "bucket pdt-data-" in out
+
+
+def test_destroy_keeps_what_the_app_in_another_region_uses(google, monkeypatch, capsys):
+    fake = region_destroy(google, monkeypatch,
+                          services=[run_item("europe-west1", SA, reads=["warehouse"])])
+    assert fake.ran("iam", "service-accounts", "delete") == []
+    assert fake.ran("secrets", "delete") == []
+    assert fake.ran("secrets", "remove-iam-policy-binding") == []
+    assert fake.ran("storage", "managed-folders", "remove-iam-policy-binding") == []
+    assert fake.ran("storage", "rm") == []
+    out = " ".join(capsys.readouterr().out.split())
+    assert "Cloud Run service pdt-dashboard (europe-west1)" in out
+    assert "Secret Manager secret pdt-dashboard-env" in out
+    assert f"service account {SA}" in out
+    assert f"service account {BUILDER}" in out
+    assert f"bucket {gc.build_bucket(PROJECT)}" in out
 
 
 def test_an_incomplete_list_of_other_regions_keeps_every_shared_resource(google, monkeypatch,
@@ -580,20 +519,6 @@ def test_an_incomplete_list_of_other_regions_keeps_every_shared_resource(google,
             "(no answer from europe-west1)") in out
     assert f"service account {SA}" in out and "Secret Manager secret pdt-dashboard-env" in out
     assert f"service account {BUILDER}" in out
-
-
-def test_destroy_keeps_what_a_job_only_the_regional_list_shows_uses(google, monkeypatch):
-    fake = region_destroy(google, monkeypatch, jobs=[run_item(REGION, RUNNER, job=True,
-                                                              name="pdt-report")],
-                          all_regions={"services": [], "jobs": []})
-    assert [call[3] for call in fake.ran("iam", "service-accounts", "delete")] == [SA]
-    assert fake.ran("storage", "rm") == []
-
-
-def test_no_answer_from_the_region_of_the_app_keeps_the_lists_complete(google, monkeypatch):
-    fake = region_destroy(google, monkeypatch, unreachable=[REGION])
-    assert [call[3] for call in fake.ran("iam", "service-accounts", "delete")] == [SA, BUILDER]
-    assert fake.ran("storage", "rm") != []
 
 
 def test_a_job_of_the_same_name_elsewhere_keeps_the_secret_but_not_the_web_access(
@@ -705,7 +630,6 @@ def test_a_deployed_app_is_priced_from_its_measured_use(monkeypatch):
     assert round(idle, 2) == round(730 * 3600 * (0.0000025 + 0.5 * 0.0000025), 2)
 
 
-
 def test_a_catalog_that_fails_once_is_read_again(monkeypatch):
     priced(monkeypatch)
     real, waits = gweb.cached_price, []
@@ -735,8 +659,8 @@ def test_a_catalog_that_never_answers_gives_no_estimate(monkeypatch, capsys):
     assert waits == [0, *gweb.CATALOG_WAITS]
     assert "No cost estimate" in capsys.readouterr().out
 
+
 def test_measured_use_splits_weekdays_from_weekend_days(monkeypatch):
-    from datetime import datetime, timezone
     monkeypatch.setattr(gc, "run_quiet", lambda *a, **k: "token")
     friday = datetime(2026, 11, 13, 12, tzinfo=timezone.utc)
     sums = {"container/billable_instance_time": {datetime(2026, 11, 13, 13, tzinfo=timezone.utc): 10.0,

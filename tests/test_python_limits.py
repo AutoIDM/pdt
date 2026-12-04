@@ -10,7 +10,6 @@ PACKAGE = ROOT / "src" / "pdt"
 HEADER_LIMIT = re.compile(r'^# requires-python = "([^"]+)"$', re.M)
 HEADER_PACKAGE = re.compile(r'^#     "([A-Za-z0-9_.-]+)', re.M)
 PACKAGE_LOAD = re.compile(r'^if "pdt" not in sys\.modules:\n(?:    .*\n)+', re.M)
-# The distribution that holds an import name, where the two names differ.
 DISTRIBUTIONS = {
     "yaml": "pyyaml",
     "dotenv": "python-dotenv",
@@ -23,8 +22,6 @@ def internal_scripts() -> list[Path]:
 
 
 def module_level_imports(path: Path) -> set[str]:
-    """The dotted names a file imports when it loads. An import inside a function or under
-    TYPE_CHECKING does not count."""
     names, nodes = set(), [ast.parse(path.read_text(encoding="utf-8"))]
     while nodes:
         node = nodes.pop()
@@ -40,8 +37,6 @@ def module_level_imports(path: Path) -> set[str]:
 
 
 def packages_missing_from_header(script: Path) -> set[str]:
-    """The third-party packages that a script and the pdt modules it loads import, and that the
-    script header does not list."""
     listed = {name.lower() for name in HEADER_PACKAGE.findall(script.read_text(encoding="utf-8").split("# ///")[1])}
     needed, read, files = set(), set(), [script]
     while files:

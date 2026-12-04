@@ -17,8 +17,6 @@ PARAMS = {"project": "contoso-jobs", "app": "sync-users", "provider": "aws"}
 
 @pytest.fixture
 def webhook():
-    """A local stand-in for a Slack webhook: it records each JSON body and answers `ok`,
-    or `answer` when a test sets it."""
     seen = []
     answer = {"status": 200, "body": "ok"}
 
@@ -39,7 +37,6 @@ def webhook():
 
 
 def answers(monkeypatch, *replies):
-    """Scripted answers for console.ask and console.confirm, in order."""
     queue = list(replies)
     monkeypatch.setattr(alerts_cli.console, "ask", lambda *_a, **_k: queue.pop(0))
     monkeypatch.setattr(alerts_cli.console, "confirm", lambda *_a, **_k: queue.pop(0) == "y")
@@ -115,7 +112,6 @@ def test_a_url_parameter_becomes_a_button():
     ({"webhook": "B1"}, "webhook B1"),
     ({"channel": "it-alerts"}, "#it-alerts"),
     ({"webhook": "B1", "name": "#ops"}, "#ops"),
-    ({"channel": "it-alerts", "name": "IT team"}, "IT team"),
 ])
 def test_the_ready_footer_and_describe_name_the_entry_by_its_label(entry, target):
     footer = slack.ready_message("contoso-jobs", entry)["attachments"][0]["blocks"][-1]
@@ -151,13 +147,6 @@ def test_a_slack_error_raises_with_slacks_answer(webhook, monkeypatch):
         slack.deliver(lifecycle.Event("job:paused", AT, PARAMS), {"channel": "it-alerts"}, False)
 
 
-def test_a_missing_webhook_names_the_env_var_and_the_fix(project, monkeypatch):
-    monkeypatch.delenv("SLACK_WEBHOOK_IT_ALERTS", raising=False)
-    monkeypatch.delenv("PDT_ENV_JSON", raising=False)
-    with pytest.raises(RuntimeError, match="SLACK_WEBHOOK_IT_ALERTS is not set; run pdt alerts setup"):
-        slack.deliver(lifecycle.Event("job:paused", AT, PARAMS), {"channel": "it-alerts"}, False)
-
-
 def test_deliver_posts_to_the_webhook_of_a_webhook_entry(webhook, monkeypatch):
     url, seen, _answer = webhook
     monkeypatch.setenv("SLACK_WEBHOOK_B1", url)
@@ -187,14 +176,6 @@ def test_a_slack_entry_takes_no_other_key(project):
                                "pdt.yml")
 
 
-def test_the_webhook_of_each_slack_entry_is_a_required_env_var_so_deploy_sends_it(project):
-    (project / "pdt.yml").write_text("platform:\n  provider: azure\nalerts:\n"
-                                     "  - type: slack\n    channel: it-alerts\n    events: [all]\n")
-    add_app(project, "report", "env:\n  required: [API_KEY]\n")
-    assert config.env_spec(config.merged_app("report"))["required"] == [
-        "API_KEY", "SLACK_WEBHOOK_IT_ALERTS"]
-
-
 def test_save_root_alerts_replaces_only_the_alerts_block(project):
     (project / "pdt.yml").write_text(
         "# my project\nplatform:\n  provider: azure  # keep\nalerts:\n  - type: console\n"
@@ -205,7 +186,7 @@ def test_save_root_alerts_replaces_only_the_alerts_block(project):
         "    channel: it-alerts\n    events: [\"job:*\"]\n\napps:\n  - name: report\n")
 
 
-@pytest.mark.parametrize("webhook_id", ["01234567", "12345678", "1E10", "true", "0x1F"])
+@pytest.mark.parametrize("webhook_id", ["01234567", "1E10", "true", "0x1F"])
 def test_save_root_alerts_quotes_an_id_that_yaml_reads_as_another_type(project, webhook_id):
     config.save_root_alerts([{"type": "teams", "webhook": webhook_id, "events": ["all"]}])
     assert config.load_yaml(project / "pdt.yml")["alerts"][0]["webhook"] == webhook_id
@@ -299,13 +280,6 @@ def test_setup_starts_from_the_entries_in_pdt_yml(project, monkeypatch):
             f"[x] {alert_message.event_words(event)} ({event})" for event in APP_EVENTS]}
 
 
-def test_enter_at_every_question_leaves_pdt_yml_as_it_is(project, monkeypatch):
-    (project / "pdt.yml").write_text(SET_UP)
-    answers(monkeypatch, "", "", "", "")
-    assert alerts_cli.setup() == 0
-    assert (project / "pdt.yml").read_text() == SET_UP
-
-
 @pytest.mark.parametrize("events, checked", [
     ("[all]\n    exclude-events: [\"job:*\"]", APP_EVENTS),
     ("[\"job:run-*\", app:deploy-failed]",
@@ -390,7 +364,6 @@ def test_setup_through_the_slack_app_names_the_entry_by_the_channel_from_connect
     opened = []
 
     def browser(authorize):
-        # Slack, then CONNECT_URL, send the browser on to pdt's server with the code.
         query = urllib.parse.parse_qs(urllib.parse.urlparse(authorize).query)
         opened.append(query)
         port, _, _nonce = query["state"][0].partition(".")

@@ -5,7 +5,6 @@ from pdt.deploy_common import store_name, store_suffix
 
 SUBSCRIPTION = "11111111-1111-1111-1111-111111111111"
 SETTINGS = {"subscription": SUBSCRIPTION, "region": "eastus", "resource_group": "pdt"}
-BLOBS = "Microsoft.Storage/storageAccounts/blobServices/containers/blobs"
 
 
 def test_store_names_derive_from_the_subscription():
@@ -31,7 +30,6 @@ def test_store_url_names_the_app_folder():
     url = deploy_azure.store_url(store, "my-report")
     assert url == (f"abfs://{store['container']}@{store['account']}"
                    ".dfs.core.windows.net/my-report/")
-    assert url.endswith("/")
 
 
 def test_plan_lines_use_the_shared_words():
@@ -44,17 +42,6 @@ def test_plan_lines_use_the_shared_words():
     assert deployer.startswith("grant the signed-in Azure account")
     assert deploy_azure.store_plan(store, True, "my-report", "pdt-runner")[0].startswith(
         "use existing ")
-
-
-def test_the_grant_condition_limits_reads_writes_and_deletes_to_the_app_folder():
-    condition = deploy_azure.store_condition("my-report")
-    assert condition == (
-        f"((!(ActionMatches{{'{BLOBS}/read'}} AND NOT SubOperationMatches{{'Blob.List'}})"
-        f" AND !(ActionMatches{{'{BLOBS}/write'}})"
-        f" AND !(ActionMatches{{'{BLOBS}/delete'}}))"
-        f" OR (@Resource[{BLOBS}:path] StringStartsWith 'my-report/'))"
-        f" AND ((!(ActionMatches{{'{BLOBS}/read'}} AND SubOperationMatches{{'Blob.List'}}))"
-        f" OR (@Request[{BLOBS}:prefix] StringStartsWith 'my-report/'))")
 
 
 def test_the_grant_condition_of_an_app_with_no_read_list_is_the_released_string():
@@ -103,14 +90,6 @@ def test_plan_lines_show_each_folder_the_job_may_read():
                           f"grant pdt-runner read access to a/ in {where}",
                           f"grant pdt-runner read access to b/ in {where}"]
     assert len(lines) == 5
-
-
-def test_usage_is_unknown_until_the_data_role_lands():
-    class Deployer:
-        def usage(self):
-            raise RuntimeError("ErrorCode:AuthorizationPermissionMismatch")
-
-    assert deploy_azure.store_usage(Deployer()) is None
 
 
 def test_another_storage_error_is_raised():

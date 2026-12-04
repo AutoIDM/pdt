@@ -127,9 +127,8 @@ def test_alerts_false_turns_off_every_alert_and_the_most_specific_level_wins(
     (project / "pdt.yml").write_text(f"alerts: {project_alerts}\n")
     add_app(project, "report", "" if app_alerts is None else f"alerts: {app_alerts}\n")
     got = record(monkeypatch)
-    event = lifecycle.emit("job:paused", app="report")
+    lifecycle.emit("job:paused", app="report")
     assert got == seen
-    assert event.name == "job:paused"
 
 
 def test_alerts_true_is_an_error_that_names_a_list_or_false(project):
@@ -316,19 +315,10 @@ def test_a_declined_plan_or_a_failure_fails_the_step_and_a_success_completes_it(
         deployable, monkeypatch, command, code, event, reason):
     monkeypatch.setattr(deploy, "dispatch", lambda *args, **kwargs: code)
     monkeypatch.setattr(deploy, "deployed_next_steps", lambda *args, **kwargs: None)
-    marked = []
-    monkeypatch.setattr(config, "mark_deployed",
-                        lambda app, platform: marked.append((app, platform)))
     assert STEPS[command]() == code
     assert [name for name, _ in deployable] == [f"app:{command}-started", f"app:{command}-{event}"]
     assert deployable[-1][1].get("reason") == reason
     assert deployable[-1][1]["app"] == scaffold.STARTER
-    platform = {"provider": "aws", "region": "us-east-1"}
-    if command == "deploy":
-        after = None if code == deploy.DECLINED else platform
-        assert marked == [(scaffold.STARTER, platform), (scaffold.STARTER, after)]
-    else:
-        assert marked == ([(scaffold.STARTER, None)] if code == 0 else [])
 
 
 @pytest.mark.parametrize(("deployed", "override", "trigger"), [

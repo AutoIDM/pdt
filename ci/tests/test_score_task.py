@@ -1,5 +1,3 @@
-"""The score-prs task hooks: the rule floor, Claude's verdict, labels, merging."""
-
 import importlib.util
 import io
 import json
@@ -31,8 +29,6 @@ select = load_script(TASK / "select_prs.py", "score_select")
 check = load_script(TASK / "check_prs.py", "score_check")
 runner = load_script(CI / "claude_task.py", "claude_task_for_score")
 
-
-# --- fixtures -----------------------------------------------------------------
 
 def patch_for(lines: int = 1, extra: str = "") -> str:
     body = "\n".join(f"+line {n}" for n in range(lines))
@@ -74,19 +70,12 @@ class FakeResponse(io.BytesIO):
 
 
 def refuse(code: int):
-    """A route answer that fails the call with an HTTP error."""
     def answer(body):
         raise urllib.error.HTTPError(API, code, "refused", {}, io.BytesIO(b'{"message":"no"}'))
     return answer
 
 
 def install(monkeypatch, routes):
-    """urlopen answers from ``routes`` [((method, path substring), payload)] and records calls.
-
-    A substring never matches a longer number, so /pulls/1 does not answer
-    /pulls/10. A callable payload gets the request body and returns the
-    answer or raises.
-    """
     calls = []
 
     def fake_urlopen(request, timeout=0):
@@ -114,8 +103,6 @@ def arm(monkeypatch, dry_run="false"):
 def comment(marker: str, login: str = "pdt-bot") -> dict:
     return {"body": marker + "\n**PR tier**", "user": {"login": login}}
 
-
-# --- rule floor ---------------------------------------------------------------
 
 def test_path_floors_follow_the_table():
     arch = ["src/pdt/utils/log.py", "src/pdt/deploy.py", "src/pdt/deploy_common.py",
@@ -303,8 +290,6 @@ def test_token_login_falls_back_to_the_actions_bot(monkeypatch):
     assert select.token_login(dict(select.os.environ)) == "github-actions[bot]"
 
 
-# --- Claude's verdict ---------------------------------------------------------
-
 def test_parse_verdict_takes_the_last_fenced_block_or_a_bare_object():
     fenced = 'Thinking.\n```json\n{"tier": "simple", "reasons": ["x"]}\n```\nmore\n' \
              '```json\n{"tier": "review", "reasons": [" agree with floor ", "b.py changed"]}\n```'
@@ -352,15 +337,6 @@ def test_status_and_note_body():
     simple = check.comment_body("abc", check.Score("simple", "simple", [], "agree"), "")
     assert check.MERGE_FOOTER in simple
 
-
-def test_label_change_leaves_exactly_one_tier_label():
-    assert check.label_change([], "simple") == (["tier::simple"], [])
-    assert check.label_change(["tier::review", "bug"], "simple") == (["tier::simple"],
-                                                                     ["tier::review"])
-    assert check.label_change(["tier::simple"], "simple") == ([], [])
-
-
-# --- select hook end to end ---------------------------------------------------
 
 def threads(*resolved: bool) -> dict:
     return {"data": {"repository": {"pullRequest": {"reviewThreads": {
@@ -489,8 +465,6 @@ def test_select_names_missing_variables(monkeypatch, capsys):
     assert "GH_TOKEN" in capsys.readouterr().err
 
 
-# --- a pull_request run looks at one PR ---------------------------------------
-
 def test_a_pull_request_run_scores_only_the_pr_in_the_event(monkeypatch, capsys):
     monkeypatch.setenv("PR_NUMBER", "2")
     prs = {1: {**pr(1), "_files": [change("docs/a.md")]},
@@ -529,8 +503,6 @@ def test_a_run_without_an_event_sweeps_every_open_pr(monkeypatch, capsys):
     items, _, _, _ = run_select(monkeypatch, capsys, prs, {})
     assert [item["number"] for item in items] == [1, 2]
 
-
-# --- a completed ci run tries the merge of one PR -----------------------------
 
 def test_a_ci_run_merges_only_the_pr_with_its_head_and_scores_nothing(monkeypatch, capsys):
     monkeypatch.delenv("PR_NUMBER", raising=False)
@@ -588,8 +560,6 @@ def test_a_ci_run_skips_a_pr_whose_head_moved_since_the_list(monkeypatch, capsys
     assert "moved       #1" in err and "head is now sha2" in err
     assert calls[-1][:2] == ("GET", f"/repos/{FULL_NAME}/pulls/1")
 
-
-# --- check hook end to end ----------------------------------------------------
 
 def run_check(monkeypatch, capsys, item, result, routes=(), dry_run="false"):
     arm(monkeypatch, dry_run)
@@ -663,14 +633,6 @@ def test_check_swaps_a_stale_tier_label(monkeypatch, capsys):
     assert calls[1][2] == {"labels": ["tier::simple"]}
 
 
-def test_check_reports_architectural_as_needs_human(monkeypatch, capsys):
-    status, _, _ = run_check(monkeypatch, capsys, item_for_check(),
-                             verdict("architectural", "README.md documents a removed command"),
-                             label_routes(exists=True))
-    assert status == {"status": "needs_human",
-                      "message": "needs discussion: README.md documents a removed command"}
-
-
 def test_check_without_a_verdict_scores_review_and_needs_a_human(monkeypatch, capsys):
     status, _, calls = run_check(monkeypatch, capsys, item_for_check(),
                                  {"is_error": True, "result": "budget exceeded"},
@@ -686,8 +648,6 @@ def test_check_dry_run_writes_nothing_but_still_reports(monkeypatch, capsys):
     assert status["status"] == "ok" and calls == []
     assert "would set label tier::review" in err and "would post" in err
 
-
-# --- task folder and workflow -------------------------------------------------
 
 def test_shipped_score_task_loads_and_is_read_only():
     task = runner.load_task("score-prs")

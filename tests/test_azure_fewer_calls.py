@@ -44,7 +44,6 @@ MISSING = {("identity", "create"): {"id": "/identity", "principalId": "runner"}}
 
 
 def deploy(monkeypatch, answers, job_after=None, plan_only=False, reconcile=None, target=None):
-    """Run deploy against a fake az and return every az command it ran, reads and writes."""
     calls = []
 
     def answer(args):
@@ -99,7 +98,6 @@ def test_a_deploy_with_everything_in_place_makes_no_redundant_call(monkeypatch):
 
 
 def tagged(value: str) -> dict:
-    """PRESENT, with a job that holds DEPLOY_TAG `value`, and a job that accepts new tags."""
     return PRESENT | {("containerapp", "job", "show"): JOB | {"tags": JOB["tags"] | {DEPLOY_TAG: value}},
                       ("rest", "--method", "patch"): {}}
 

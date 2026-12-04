@@ -21,17 +21,12 @@ def settings_enabled(xml: str) -> str:
     return re.search(r"<Enabled>(\w+)</Enabled>", settings).group(1)
 
 
-def test_a_paused_app_registers_a_disabled_task(project):
-    add_app(project, "my-report", "schedule: hourly\ntimezone: local\npause: true\n")
+@pytest.mark.parametrize(("pause", "enabled"), [("pause: true\n", "false"), ("", "true")])
+def test_pause_sets_whether_the_task_is_enabled(project, pause, enabled):
+    add_app(project, "my-report", "schedule: hourly\ntimezone: local\n" + pause)
     _description, xml = deploy_windows.task_xml(config.merged_app("my-report"), "uv.exe", False)
-    assert settings_enabled(xml) == "false"
+    assert settings_enabled(xml) == enabled
     assert "<StartBoundary>2000-01-01T00:00:00</StartBoundary><Enabled>true</Enabled>" in xml
-
-
-def test_an_app_that_is_not_paused_registers_an_enabled_task(project):
-    add_app(project, "my-report", "schedule: hourly\ntimezone: local\n")
-    _description, xml = deploy_windows.task_xml(config.merged_app("my-report"), "uv.exe", False)
-    assert settings_enabled(xml) == "true"
 
 
 def fake_task(monkeypatch, state: str):

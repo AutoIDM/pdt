@@ -1,10 +1,3 @@
-"""Every value in a console message goes through console.value() or console.escape().
-
-A console message is rich markup. A value interpolated as is prints unstyled,
-and a `[` in it can swallow text or break the line. This test reads src/pdt
-with ast and fails on each such value, so a new message keeps the rule.
-"""
-
 import ast
 from pathlib import Path
 
@@ -13,18 +6,12 @@ from rich.text import Text
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "pdt"
 
-# The console functions that read markup, and deploy_common.fail, which prints its
-# message with console.error.
 MARKUP = {"say", "status", "error", "note", "warn", "step", "done", "failed", "heading",
           "detail", "bullet", "styled", "Markup"}
 WRAPPERS = {"value", "escape"}
-# Functions that return markup built with console.value().
 BUILDERS = {"project_line", "secret_contents", "store_description", "store_kept_line",
             "kept_line", "_kept_storage_line", "users_note"}
 
-# Text that pdt wrote and that is not a value, so it prints unstyled: a count, a
-# time, a state word, a fixed phrase, or a variable that holds markup built with
-# console.value(). Each set holds the interpolated expressions of one file.
 ALLOWED = {
     "alerts_cli.py": {"question", "len(options)", "names"},
     "cli.py": {"APP_QUESTIONS[command]", "len(apps) - len(shown)", "len(problems)", "index",
@@ -60,7 +47,6 @@ ALLOWED = {
 
 
 def called(node: ast.AST) -> str:
-    """The name of the function `node` calls: `step` for console.step(...)."""
     if isinstance(node, ast.Call):
         if isinstance(node.func, ast.Attribute):
             return node.func.attr

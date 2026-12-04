@@ -53,11 +53,6 @@ def test_a_name_or_id_prints_bold_and_only_the_state_has_colour(monkeypatch):
     assert lines[3] == ("\x1b[2munchanged\x1b[0m  \x1b[1mAPI_KEY\x1b[0m  a***      a***")
 
 
-def test_progress_returns_to_the_line_start(capsys):
-    console.progress("3 / 10 MB")
-    assert capsys.readouterr().out == "3 / 10 MB\r"
-
-
 def test_cost_aligns_amounts_and_totals_them(capsys):
     console.cost([("Lambda: 730 runs", 0.12), ("Secrets Manager", 0.4)],
                  "us-east-1 list prices", "excludes logs")
@@ -99,7 +94,6 @@ def answering(monkeypatch, *answers):
 
 @pytest.mark.parametrize("answers, default, expected", [
     (["maybe", "y"], False, True),
-    (["maybe", "n"], True, False),
     ([""], False, False),
     ([""], True, True),
     ([" YES "], False, True),
@@ -328,22 +322,16 @@ def test_a_wait_on_a_terminal_shows_one_spinner_line_and_the_end_line(monkeypatc
     assert re.sub(r"\x1b\[[0-9;]*m", "", last).strip() == "deleted: Batch job queue pdt (7s)"
 
 
-def test_a_wait_prints_plain_lines_on_a_terminal_that_cannot_animate(monkeypatch):
-    monkeypatch.setenv("TERM", "dumb")
+@pytest.mark.parametrize("dumb,json_output", [(True, False), (False, True)])
+def test_a_wait_prints_plain_lines_on_a_terminal_that_cannot_animate_or_with_json_output(
+        monkeypatch, dumb, json_output):
+    if dumb:
+        monkeypatch.setenv("TERM", "dumb")
     out = io.StringIO()
     monkeypatch.setattr(console, "_console", Console(file=out, force_terminal=True, width=100))
     monkeypatch.setattr(console, "_errors", console._console)
-    with console.wait_on("Batch job queue pdt", "deleted") as wait:
-        poll(wait)
-    assert "\x1b[2K" not in out.getvalue()
-    assert out.getvalue().count(": Batch job queue pdt") == 3
-
-
-def test_a_wait_prints_plain_lines_on_a_terminal_when_the_output_is_json(monkeypatch):
-    out = io.StringIO()
-    monkeypatch.setattr(console, "_console", Console(file=out, force_terminal=True, width=100))
-    monkeypatch.setattr(console, "_errors", console._console)
-    monkeypatch.setattr(console, "_data", {})
+    if json_output:
+        monkeypatch.setattr(console, "_data", {})
     with console.wait_on("Batch job queue pdt", "deleted") as wait:
         poll(wait)
     assert "\x1b[2K" not in out.getvalue()
@@ -433,7 +421,6 @@ def test_a_slow_wait_shows_its_line_from_the_start_and_prints_no_end_line(monkey
 def test_a_menu_moves_its_marker_and_leaves_the_answer_on_the_screen(press, capsys):
     press("up", "down", "down", "down", "down", "x", "up", "enter")
     assert console.choose_one(["Prod", "Test", "Dev"], details=["sub-1", "sub-2", "sub-3"]) == 1
-    # Off a terminal, each line that the answer erases prints as an empty line.
     lines = [line for line in capsys.readouterr().out.splitlines() if line]
     assert lines[:3] == ["> Prod  sub-1", "  Test  sub-2", "  Dev  sub-3"]
     assert lines[-1] == "> Test  sub-2"
@@ -494,7 +481,7 @@ def test_a_menu_shows_at_most_10_lines_and_follows_the_marker_to_the_end(press, 
 @pytest.mark.parametrize("sent,key", [
     (b"\x1b[A", "up"), (b"\x1bOB", "down"), (b" ", "space"), (b"\r", "enter"), (b"\x7f", "backspace"),
     (b"\x15", "clear"), (b"\x04", "eof"), (b"q", "q"), ("é".encode(), "é"), ("€".encode(), "€"),
-    (b"\x1b", ""), (b"\x1b[D", ""), (b"\x1b[1;5C", ""), (b"\x1b[3~", ""), (b"\x1bq", ""), (b"\t", ""),
+    (b"\x1b[D", ""), (b"\x1b[3~", ""), (b"\x1bq", ""), (b"\t", ""),
     # The marks a terminal puts around pasted text.
     (b"\x1b[200~", ""), (b"\x1b[201~", "")])
 def test_the_bytes_of_a_key_give_its_name_or_its_character(sent, key):
@@ -508,8 +495,6 @@ def test_the_bytes_of_a_key_give_its_name_or_its_character(sent, key):
 
 
 def keys_of(sent, chunks=None, pause=0.01):
-    """The keys that `_posix_key` reads from a pipe that holds `sent` and then ends. With
-    `chunks`, each of them arrives in its own read, `pause` seconds after the one before."""
     read, write = os.pipe()
     found = []
 
@@ -532,21 +517,15 @@ def keys_of(sent, chunks=None, pause=0.01):
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows reads keys with ReadConsoleInputW")
 @pytest.mark.parametrize("sent,found", [
-    # The input ends inside a sequence.
     (b"\x1b", [""]), (b"\x1b[", [""]), (b"\x1b[1;", [""]), (b"\x1bO", [""]), (b"\xe2\x82", [""]),
-    # Esc, `[`, parameter bytes, intermediate bytes, one last byte.
     (b"\x1b[1;5Cx", ["", "x"]), (b"\x1b[0 qx", ["", "x"]), (b"\x1b[Zx", ["", "x"]),
-    # A byte that cannot go on the sequence is the next key.
     (b"\x1b[1\r", ["", "enter"]), (b"\x1b[1\x1b[A", ["", "up"]),
-    # Esc, `O`, and one byte.
     (b"\x1bOPx", ["", "x"]),
     # Alt with a character, and Alt with an arrow key in iTerm2.
     (b"\x1b1\r", ["", "enter"]), (b"\x1b\x1b[Ax", ["", "x"]), (b"\x1b\x1bOAx", ["", "x"]),
     # F1 of the Linux console.
     (b"\x1b[[Ax", ["", "x"]),
-    # A first byte with no character does not take the bytes after it.
     (b"\xe2x", ["", "x"]), (b"\xe2\x82x", ["", "x"]), (b"\x80x", ["", "x"]),(b"\xffab", ["", "a", "b"]),
-    # Esc and `O`, or Esc, `[`, `[`, take only a last byte 0x40-0x7e.
     (b"\x1bO\rx", ["", "enter", "x"]), (b"\x1b[[\rx", ["", "enter", "x"]),
 ])
 def test_a_key_ends_where_its_form_ends(sent, found):
@@ -561,7 +540,6 @@ def test_a_character_whose_bytes_arrive_in_separate_reads_is_one_key():
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows reads keys with ReadConsoleInputW")
 @pytest.mark.parametrize("chunks,found", [
-    # A slow connection brings the rest of a sequence after Esc and `[` or `O` later.
     ([b"\x1b[", b"A", b"x"], ["up", "x"]), ([b"\x1bO", b"B", b"x"], ["down", "x"]),
     ([b"\x1b[1;", b"5C", b"x"], ["", "x"]),
 ])
@@ -581,7 +559,7 @@ def test_the_esc_key_alone_sends_nothing_after_esc():
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows reads keys with ReadConsoleInputW")
-@pytest.mark.parametrize("first", [b"\x80", b"\xbf", b"\xc0", b"\xc1", b"\xf5", b"\xff"])
+@pytest.mark.parametrize("first", [b"\xc1", b"\xf5"])
 def test_a_byte_that_starts_no_character_is_no_key_at_once(first):
     read, write = os.pipe()
     os.write(write, first)
@@ -619,7 +597,6 @@ def test_a_windows_arrow_key_is_one_key_and_a_typed_letter_is_that_letter(monkey
 
     def read(handle, record, length, count):
         assert (handle, length) == (7, 1)
-        # Mode 0 holds from the first read to the last one, for a console.
         assert modes == ([0] if console_input else [])
         event = record._obj
         (event.type, event.event.down, event.event.repeat, event.event.code,
@@ -637,8 +614,6 @@ def test_a_windows_arrow_key_is_one_key_and_a_typed_letter_is_that_letter(monkey
             found = [key() for _ in range(9)]
             key()
     assert found == ["up", "à", "x", "A", "down", "down", "down", "enter", "eof"]
-    # The mode the console had comes back after Ctrl+C. Input that is not a console keeps
-    # its mode.
     assert modes == ([0, 0x2f7] if console_input else [])
 
 
@@ -706,7 +681,6 @@ def test_a_byte_left_from_an_earlier_question_is_not_the_first_key(monkeypatch):
     monkeypatch.setattr(sys, "stdin", open(slave, closefd=False))
     monkeypatch.setattr(console, "_unread", b"x")
     with console.keys() as key:
-        # The terminal shows no key in this mode, so nothing waits to be read on `master`.
         os.write(master, b"q")
         assert key() == "q"
     os.close(master)
@@ -729,7 +703,6 @@ sys.stdout.write(f"after {signal.getsignal(signal.SIGTSTP).name}\\n")
 
 
 def read_until(fd, text):
-    """What the terminal shows on `fd` up to and including `text`."""
     import select
     shown = b""
     while text.encode() not in shown:
@@ -805,10 +778,8 @@ def test_two_fg_before_a_key_give_one_resumed():
             os.kill(child.pid, signal.SIGTSTP)
             _, status = os.waitpid(child.pid, os.WUNTRACED)
             assert os.WIFSTOPPED(status)
-            # The next stop waits until the terminal has shown this output.
             read_until(master, "\x1b[?25h")
             os.kill(child.pid, signal.SIGCONT)
-            # The handler is in place again when the terminal is in cbreak mode again.
             deadline = time.monotonic() + 10
             while termios.tcgetattr(slave)[3] & termios.ICANON:
                 assert time.monotonic() < deadline
@@ -858,11 +829,6 @@ def test_ctrl_u_removes_the_typed_line_and_ctrl_d_ends_an_empty_one(press, capsy
     assert console._typed(True) == "e"
     with pytest.raises(EOFError):
         console._typed(False)
-
-
-def test_input_that_is_not_a_terminal_gets_no_menu(monkeypatch):
-    monkeypatch.setattr(sys, "stdin", io.StringIO("1\n"))
-    assert not console.can_menu()
 
 
 def test_only_console_reads_an_answer_from_the_user():

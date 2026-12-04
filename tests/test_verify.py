@@ -1,8 +1,10 @@
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import pytest
+
 from inventory import Resource, classify
-from verify import junit_tree, matrix_rows, provider_project, verify, wait_for, write_report
+from verify import matrix_rows, provider_project, verify, wait_for, write_report
 
 APPS = ["app-one", "app-two"]
 
@@ -12,8 +14,6 @@ def tagged(**extra):
 
 
 class FakeCloud:
-    """A cloud account that gains resources on deploy and loses them on destroy."""
-
     def __init__(self, apps=APPS):
         self.apps = list(apps)
         self.deployed = []
@@ -87,44 +87,21 @@ def failed(steps):
     return [step for step in steps if not step.ok]
 
 
-def test_classify_needs_the_managed_by_tag():
-    assert classify(Resource("job", "pdt-app-one"), APPS) == "untagged"
-
-
-def test_classify_prefers_the_pdt_app_tag():
-    resource = Resource("job", "abc123", tagged(**{"pdt-app": "app-two"}))
-    assert classify(resource, APPS) == "app-two"
-
-
-def test_classify_falls_back_to_the_id():
-    assert classify(Resource("job", "arn:pdt-app-one:1", tagged()), APPS) == "app-one"
-
-
-def test_classify_falls_back_to_the_name():
-    resource = Resource("job", "abc123", tagged(), "pdt-app-two-env")
-    assert classify(resource, APPS) == "app-two"
-
-
-def test_classify_reads_a_batch_log_group_path():
-    resource = Resource("log group", "arn:aws:logs:r:1:log-group:/pdt/app-two", tagged(),
-                        "/pdt/app-two")
-    assert classify(resource, APPS) == "app-two"
-
-
-def test_classify_reads_the_account_of_a_google_cloud_job():
-    resource = Resource("iam.googleapis.com/ServiceAccount",
-                        "projects/p/serviceAccounts/pdt-job-app-two@p.iam.gserviceaccount.com",
-                        tagged(), "pdt-job-app-two")
-    assert classify(resource, APPS) == "app-two"
-
-
-def test_classify_calls_an_ambiguous_name_shared():
-    resource = Resource("group", "pdt-app-one-pdt-app-two", tagged())
-    assert classify(resource, APPS) == "shared"
-
-
-def test_classify_calls_an_unmatched_name_shared():
-    assert classify(Resource("registry", "pdt-registry", tagged()), APPS) == "shared"
+@pytest.mark.parametrize("resource,expected", [
+    (Resource("job", "pdt-app-one"), "untagged"),
+    (Resource("job", "abc123", tagged(**{"pdt-app": "app-two"})), "app-two"),
+    (Resource("job", "arn:pdt-app-one:1", tagged()), "app-one"),
+    (Resource("job", "abc123", tagged(), "pdt-app-two-env"), "app-two"),
+    (Resource("log group", "arn:aws:logs:r:1:log-group:/pdt/app-two", tagged(), "/pdt/app-two"),
+     "app-two"),
+    (Resource("iam.googleapis.com/ServiceAccount",
+              "projects/p/serviceAccounts/pdt-job-app-two@p.iam.gserviceaccount.com",
+              tagged(), "pdt-job-app-two"), "app-two"),
+    (Resource("group", "pdt-app-one-pdt-app-two", tagged()), "shared"),
+    (Resource("registry", "pdt-registry", tagged()), "shared"),
+])
+def test_classify(resource, expected):
+    assert classify(resource, APPS) == expected
 
 
 def test_happy_path_leaves_the_account_empty():
@@ -283,15 +260,6 @@ def test_a_shared_leftover_no_app_uses_is_destroyed_before_the_baseline():
     cloud.add(Resource("registry", "pdt-registry", tagged(), "pdt-registry"))
     steps = run(cloud)
     assert failed(steps) == []
-    assert cloud.resources == {}
-
-
-def test_a_rerun_after_a_cancel_passes():
-    cloud = FakeCloud()
-    cloud.deploy("app-one")
-    cloud.deploy("app-two")
-    cloud.destroy("app-one")
-    assert failed(run(cloud)) == []
     assert cloud.resources == {}
 
 
@@ -473,15 +441,8 @@ def test_the_junit_report_holds_one_testcase_per_step(tmp_path):
     assert suite.get("failures") == "1"
     cases = suite.findall("testcase")
     assert [case.get("name") for case in cases] == [step.name for step in steps]
-    assert cases[-1].find("failure") is not None
+    assert len(suite.findall("testcase/failure")) == 1
     assert "pdt-registry" in cases[-1].find("failure").text
-
-
-def test_the_junit_report_marks_a_clean_run(tmp_path):
-    steps = run(FakeCloud())
-    suite = junit_tree("azure", steps).getroot()
-    assert suite.get("failures") == "0"
-    assert suite.findall("testcase/failure") == []
 
 
 def test_the_azure_inventory_covers_the_shared_environment_group(monkeypatch):

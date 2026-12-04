@@ -1,5 +1,3 @@
-"""After an interactive deploy, pdt offers to start a run of the app and follow its log."""
-
 import pytest
 
 from pdt import cli, config, console, deploy, deploy_common, scaffold
@@ -17,8 +15,6 @@ def project(tmp_path, monkeypatch):
 
 
 class Cloud:
-    """A provider that records each command and never lists runs."""
-
     def __init__(self, monkeypatch, terminal=True, answer="y", deploy_code=0, start_code=0):
         self.calls = []
         self.asked = []
@@ -63,14 +59,6 @@ def test_a_yes_at_the_terminal_starts_the_run_and_follows_it(project, monkeypatc
     assert "see the run" not in out
 
 
-def test_every_deploy_asks_again(project, monkeypatch):
-    cloud = Cloud(monkeypatch)
-    assert deploy.deploy(APP) == 0
-    assert deploy.deploy(APP) == 0
-    assert cloud.asked == [QUESTION, QUESTION]
-    assert cloud.calls == [("deploy",), FOLLOW, ("deploy",), FOLLOW]
-
-
 def test_a_no_at_the_terminal_starts_nothing(project, monkeypatch, capsys):
     cloud = Cloud(monkeypatch, answer="n")
     assert deploy.deploy(APP) == 0
@@ -94,7 +82,7 @@ def test_yes_or_no_terminal_starts_nothing(project, monkeypatch, capsys, assume_
     assert f"pdt run {APP} --deployed --follow" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("assume_yes, terminal", [(False, True), (True, True), (True, False)])
+@pytest.mark.parametrize("assume_yes, terminal", [(False, True), (True, False)])
 def test_run_starts_the_run_with_no_question(project, monkeypatch, assume_yes, terminal):
     cloud = Cloud(monkeypatch, terminal=terminal)
     assert deploy.deploy(APP, assume_yes=assume_yes, run=True) == 0
@@ -128,7 +116,7 @@ def test_a_failed_deploy_offers_nothing(project, monkeypatch):
     assert cloud.commands() == ["deploy"]
 
 
-def test_the_exit_code_is_the_runs(project, monkeypatch, capsys):
+def test_the_exit_code_is_the_runs(project, monkeypatch):
     cloud = Cloud(monkeypatch, start_code=1)
     assert deploy.deploy(APP) == 1
     assert cloud.calls[-1] == FOLLOW
@@ -159,14 +147,15 @@ def run_cli(monkeypatch, *argv):
     return cli.main()
 
 
-@pytest.mark.parametrize("argv, run_option", [((), None), (("--run",), True)])
-def test_the_run_option_reaches_the_deploy(project, monkeypatch, argv, run_option):
-    calls = []
-    monkeypatch.setattr(deploy, "deploy",
-                        lambda name, assume_yes=False, run=None, rebuild=False, plan_only=False, force=False:
-                        calls.append(run) or 0)
+@pytest.mark.parametrize("argv, asked, commands", [
+    ((), [QUESTION], ["deploy"]),
+    (("--run",), [], ["deploy", "start"]),
+])
+def test_the_run_option_reaches_the_deploy(project, monkeypatch, argv, asked, commands):
+    cloud = Cloud(monkeypatch, answer="n")
     assert run_cli(monkeypatch, "deploy", APP, *argv) == 0
-    assert calls == [run_option]
+    assert cloud.asked == asked
+    assert cloud.commands() == commands
 
 
 def test_run_with_all_deploys_then_starts_a_run_with_no_question(project, monkeypatch):

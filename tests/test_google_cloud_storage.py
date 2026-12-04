@@ -111,8 +111,7 @@ def test_a_folder_that_another_deploy_created_first_counts_as_created(monkeypatc
                          [*GRANT[:-1], deploy_google_cloud.READ_ROLE]]
 
 
-# What gcloud printed when parallel deploys wrote one policy, or created service accounts, at once.
-CONFLICTS = [
+PARALLEL_DEPLOY_REFUSALS = [
     "ERROR: (gcloud.storage.managed-folders.add-iam-policy-binding) HTTPError 412: At least one "
     "of the pre-conditions you specified did not hold.",
     "ERROR: (gcloud.artifacts.repositories.add-iam-policy-binding) ABORTED: There were concurrent "
@@ -122,7 +121,7 @@ CONFLICTS = [
 ]
 
 
-@pytest.mark.parametrize("stderr", CONFLICTS)
+@pytest.mark.parametrize("stderr", PARALLEL_DEPLOY_REFUSALS)
 def test_a_write_that_a_parallel_deploy_refused_is_tried_again(monkeypatch, stderr):
     refused = Result(1)
     refused.stderr = stderr

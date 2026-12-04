@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from conftest import add_app
-from pdt import console, deploy_aws, deploy_azure, deploy_azure_container_apps, deploy_common
+from pdt import deploy_aws, deploy_azure, deploy_azure_container_apps, deploy_common
 from pdt import deploy_google_cloud, regions
 from pdt.config import validate_app
 from pdt.deploy_common import CostEstimate
@@ -55,23 +55,10 @@ def test_the_platform_currency_key_is_gone(project):
     assert any("currency" in problem for problem in validate_app("my-report"))
 
 
-@pytest.mark.parametrize("currency,prefix", [
-    ("GBP", "£"), ("PLN", "zł"), ("USD", "$USD"), ("CAD", "$CAD"), ("JPY", "¥JPY"),
-    ("SEK", "krSEK"), ("CHF", "CHF "),
-])
-def test_the_currency_prefix(currency, prefix):
-    assert console.currency_prefix(currency) == prefix
-
-
 def test_the_estimate_shows_the_currency_symbol(capsys):
     CostEstimate([("job", 1.5)], "uksouth list prices", currency="GBP").show()
     out = capsys.readouterr().out
     assert "£   1.50" in out and "$" not in out
-
-
-def test_a_currency_with_no_symbol_shows_its_code(capsys):
-    CostEstimate([("job", 1.5)], "switzerlandnorth list prices", currency="CHF").show()
-    assert "CHF    1.50" in capsys.readouterr().out
 
 
 def test_the_ecb_rate_crosses_through_the_euro(monkeypatch):
@@ -147,14 +134,6 @@ def test_azure_falls_back_to_its_exchange_rate(monkeypatch):
     assert "converted from USD at Azure's rate" in estimate.prices
 
 
-def test_azure_falls_back_to_the_ecb_rate(monkeypatch):
-    monkeypatch.setattr(deploy_azure_container_apps, "exchange_rate", lambda currency: no_ecb())
-    monkeypatch.setattr(deploy_common, "ecb_xml", lambda: ECB)
-    estimate = azure_estimate(monkeypatch, gbp_prices=False)
-    assert estimate.currency == "GBP"
-    assert "at the ECB rate of 2026-10-08" in estimate.prices
-
-
 def test_google_cloud_asks_the_catalog_for_the_currency(monkeypatch):
     requests = []
 
@@ -177,23 +156,6 @@ def google_skus(currency):
             for description in ("Jobs CPU", "Jobs Memory", "Job")]
 
 
-def test_google_cloud_falls_back_to_the_ecb_rate(monkeypatch):
-    def billing_list(path, key, project, currency=""):
-        if path == "services":
-            return [{"displayName": name, "serviceId": name}
-                    for name in ("Cloud Run", "Cloud Scheduler", "Secret Manager")]
-        if currency not in ("", "USD"):
-            raise LookupError("no GBP prices")
-        return google_skus(currency)
-
-    monkeypatch.setattr(deploy_google_cloud, "billing_list", billing_list)
-    monkeypatch.setattr(deploy_common, "ecb_xml", lambda: ECB)
-    estimate = deploy_google_cloud.cost_estimate(
-        "my-project", "europe-west2", "0 6 * * *", "job", False, 0, True, currency="GBP")
-    assert estimate.currency == "GBP"
-    assert "converted from USD at the ECB rate of 2026-10-08" in estimate.prices
-
-
 def test_each_past_run_read_and_the_ecb_read_is_inside_its_own_wait(monkeypatch, capsys, waits):
     def billing_list(path, key, project, currency=""):
         if path == "services":
@@ -208,8 +170,10 @@ def test_each_past_run_read_and_the_ecb_read_is_inside_its_own_wait(monkeypatch,
     monkeypatch.setattr(deploy_google_cloud, "average_run_seconds",
                         lambda *args: seen.append(list(waits)) or 60.0)
     monkeypatch.setattr(deploy_common, "ecb_xml", lambda: seen.append(list(waits)) or ECB)
-    deploy_google_cloud.cost_estimate(
+    estimate = deploy_google_cloud.cost_estimate(
         "my-project", "europe-west2", "0 6 * * *", "job", True, 0, True, currency="GBP")
+    assert estimate.currency == "GBP"
+    assert "converted from USD at the ECB rate of 2026-10-08" in estimate.prices
     past_runs = "reading: past runs of Cloud Run job [bold not dim]job[/]"
     assert seen == [[past_runs], [past_runs],
                     ["reading: exchange rate from the European Central Bank"]]

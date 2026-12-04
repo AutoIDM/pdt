@@ -1,9 +1,3 @@
-"""The pdt gui pages, with every pdt command answered by a fake.
-
-Django is set up once for this module with an in-memory database, which
-is what `pdt.gui.settings` picks when PDT_PROJECT is unset.
-"""
-
 import json
 import os
 from datetime import UTC, datetime, timedelta
@@ -54,7 +48,6 @@ def gui(project, monkeypatch):
         ids = [args[i + 1] for i, arg in enumerate(args) if arg == "--id"]
         for key, answer in state.answers.items():
             if args[:len(key)] == key:
-                # A canned one-run log answer serves every run of a batch.
                 try:
                     lines = json.loads(answer[1].strip().splitlines()[-1])
                 except (ValueError, IndexError):
@@ -127,8 +120,6 @@ def test_refresh_fetches_again_from_the_newest_known_run(gui):
 
 
 def open_run(gui, run_id="ecs/my-report/task2"):
-    """A run page the way a person sees it: the first view asks the worker, the
-    worker fills the run, the second view shows it."""
     gui.client.get("/apps/my-report/")
     run = Run.objects.get(run_id=run_id)
     first = gui.client.get(f"/apps/my-report/runs/{run.pk}/").content.decode()

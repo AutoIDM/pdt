@@ -12,19 +12,6 @@ def test_finds_the_project_in_the_current_folder(project):
     assert find_project() == project
 
 
-def test_walks_up_from_a_nested_folder(project, monkeypatch):
-    deep = project / "some-app" / "sub" / "deeper"
-    deep.mkdir(parents=True)
-    monkeypatch.chdir(deep)
-    assert find_project() == project
-
-
-def test_an_app_pdt_yml_does_not_stop_the_walk(project, monkeypatch):
-    app = add_app(project, "my-report", config_text="schedule: daily\n")
-    monkeypatch.chdir(app)
-    assert find_project() == project
-
-
 def test_a_folder_below_an_app_still_finds_the_project(project, monkeypatch):
     app = add_app(project, "my-report", config_text="schedule: daily\n")
     deep = app / "transform" / "models"

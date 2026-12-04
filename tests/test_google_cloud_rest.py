@@ -12,7 +12,6 @@ ENV = [("PDT_STORAGE_URL", "gs://pdt-data-abc/report/")]
 
 
 def fake_api(monkeypatch, answer):
-    """Each Google API call lands in the list returned; `answer(url, body, method)` answers it."""
     calls = []
 
     def api_json(url, data=None, method=None):

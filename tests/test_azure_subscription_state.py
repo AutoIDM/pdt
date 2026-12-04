@@ -1,18 +1,13 @@
+import pytest
+
 from pdt import deploy_azure
 
 SUB = {"id": "79ee0bd6-0000-0000-0000-000000000000", "name": "Pay-As-You-Go"}
 
 
-def test_an_enabled_subscription_has_no_problem():
-    assert deploy_azure.subscription_problem({**SUB, "state": "Enabled"}) == ""
-
-
-def test_a_past_due_subscription_still_accepts_writes():
-    assert deploy_azure.subscription_problem({**SUB, "state": "PastDue"}) == ""
-
-
-def test_a_missing_state_is_not_treated_as_a_problem():
-    assert deploy_azure.subscription_problem(SUB) == ""
+@pytest.mark.parametrize("state", [{"state": "Enabled"}, {"state": "PastDue"}, {}])
+def test_an_enabled_past_due_or_unknown_subscription_has_no_problem(state):
+    assert deploy_azure.subscription_problem(SUB | state) == ""
 
 
 def test_a_disabled_subscription_names_the_state_and_the_fix():

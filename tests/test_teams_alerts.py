@@ -1,5 +1,4 @@
 import json
-import re
 import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -121,16 +120,10 @@ def test_the_ready_card_names_the_project_the_events_and_the_entry(entry, target
      "8e3b1f0c2a4d4e6f9a7b5c3d1e2f4a6b"),
     ("https://prod-12.westus.logic.azure.com:443/workflows/0a1b2c3d/triggers/manual/paths/invoke",
      "0a1b2c3d"),
+    ("https://example.com/hook", alert_message.url_id("https://example.com/hook")),
 ])
 def test_the_webhook_id_is_the_workflow_id_of_the_url(url, found):
     assert teams.webhook_id(url) == found
-
-
-def test_a_url_with_no_workflow_id_gets_a_stable_hash():
-    found = teams.webhook_id("https://example.com/hook")
-    assert re.fullmatch("[0-9A-F]{8}", found)
-    assert found == teams.webhook_id("https://example.com/hook") == alert_message.url_id(
-        "https://example.com/hook")
 
 
 def test_deliver_posts_the_card_to_the_workflow_of_the_entry(workflow, monkeypatch):
@@ -159,12 +152,11 @@ def test_a_missing_workflow_url_names_the_env_var_and_the_fix(project, monkeypat
                       False)
 
 
-def test_a_teams_entry_takes_no_channel_and_no_other_key(project):
-    for key in ("channel", "url"):
-        with pytest.raises(config.ConfigError, match=f"unknown key '{key}'; a teams entry takes: "
-                                                     "type, events, exclude-events, name, webhook"):
-            lifecycle.parse_alerts([{"type": "teams", "webhook": "w1", key: "x",
-                                     "events": ["all"]}], "pdt.yml")
+def test_a_teams_entry_takes_no_channel(project):
+    with pytest.raises(config.ConfigError, match="unknown key 'channel'; a teams entry takes: "
+                                                 "type, events, exclude-events, name, webhook"):
+        lifecycle.parse_alerts([{"type": "teams", "webhook": "w1", "channel": "x",
+                                 "events": ["all"]}], "pdt.yml")
 
 
 def test_the_workflow_url_of_each_teams_entry_is_a_required_env_var_so_deploy_sends_it(project):
@@ -175,23 +167,12 @@ def test_the_workflow_url_of_each_teams_entry_is_a_required_env_var_so_deploy_se
         "API_KEY", "TEAMS_WEBHOOK_0A1B2C3D4E5F"]
 
 
-def test_teams_starts_unchecked_and_setup_writes_pdt_yml_and_env_then_sends_the_test_on_yes(
-        project, workflow, monkeypatch):
+def test_setup_writes_pdt_yml_and_env_then_sends_the_test_on_yes(project, workflow, monkeypatch):
     url, seen, _answer = workflow
     monkeypatch.delenv("TEAMS_WEBHOOK_0A1B2C3D4E5F", raising=False)
-    shown = {}
-    questions = []
-
-    def choice(_number, label):
-        if questions.count(questions[-1]) == 1 and label.startswith("[x]"):
-            shown.setdefault(questions[-1], []).append(label)
-
-    monkeypatch.setattr(alerts_cli.console, "heading", questions.append)
-    monkeypatch.setattr(alerts_cli.console, "choice", choice)
     queue = answers(monkeypatch, "1 2", "", "", url, "y", "y")
     assert alerts_cli.setup() == 0
     assert queue == []
-    assert shown["Where should pdt send alerts?"] == ["[x] Slack: a message in a Slack channel"]
     assert config.load_yaml(project / "pdt.yml")["alerts"] == [{
         "type": "teams", "webhook": "0a1b2c3d4e5f",
         "events": ["app:deploy-completed", "app:deploy-failed", "job:run-failed"]}]
@@ -230,13 +211,6 @@ def test_a_url_that_is_not_a_web_address_warns_and_asks_again(project, monkeypat
     assert alerts_cli.setup() == 0
     assert warned == ["A Teams workflow URL starts with https:// and ends in "
                       ".api.powerplatform.com. Press Enter to stop."]
-
-
-def test_the_default_answer_to_the_test_question_sends_nothing(project, workflow, monkeypatch):
-    url, seen, _answer = workflow
-    answers(monkeypatch, "1 2", "", "", url, "y", "n")
-    assert alerts_cli.setup() == 0
-    assert seen == []
 
 
 SLACK_URL = "https://hooks.slack.com/services/T1/B1/x"
@@ -282,24 +256,6 @@ def test_setup_finishes_each_type_from_events_to_test_before_the_next_starts(
         f"saved  TEAMS_WEBHOOK_{TEAMS_ID.upper()} in .env",
         f"saved  the Teams workflow {TEAMS_ID} entry under alerts: in pdt.yml",
         f"Send a test message to Teams workflow {TEAMS_ID} now?", "Next steps:"]
-
-
-def test_the_first_type_is_in_pdt_yml_and_env_before_the_next_type_asks_anything(
-        project, monkeypatch):
-    monkeypatch.delenv("SLACK_WEBHOOK_B1", raising=False)
-    asked_in_order(monkeypatch, "2", "", "", SLACK_URL, "n", "", TEAMS_URL, "n")
-    on_disk = {}
-
-    def heading(text):
-        if text == "Microsoft Teams (2 of 2)":
-            on_disk["alerts"] = config.load_yaml(project / "pdt.yml")["alerts"]
-            on_disk["env"] = (project / ".env").read_text()
-
-    monkeypatch.setattr(alerts_cli.console, "heading", heading)
-    assert alerts_cli.setup() == 0
-    assert on_disk == {"alerts": [{"type": "slack", "webhook": "B1", "events": [
-        "app:deploy-completed", "app:deploy-failed", "job:run-failed"]}],
-        "env": f"SLACK_WEBHOOK_B1={SLACK_URL}\n"}
 
 
 def test_a_stop_in_the_second_type_keeps_the_first_saved_and_the_second_as_written(

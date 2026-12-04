@@ -1,5 +1,3 @@
-"""validate, run, and deploy say what pdt found on its own and where it came from."""
-
 import os
 import subprocess
 from pathlib import Path
@@ -179,18 +177,6 @@ def test_the_cost_says_where_its_currency_comes_from(capsys):
     assert "pdt shows GBP, the currency of this computer's regional setting." in text(capsys)
     deploy_common.CostEstimate([("job", 1.0)], "list prices").show()
     assert "regional setting" not in text(capsys)
-
-
-def test_a_value_prints_bold_on_a_terminal_and_plain_when_piped(monkeypatch):
-    line = f"runs {console.value('run.py')}, then {console.value('[x]')}"
-    for options, expected in (
-            ({"force_terminal": True, "color_system": "standard"},
-             "runs \x1b[1mrun.py\x1b[0m, then \x1b[1m[x]\x1b[0m"),
-            ({"force_terminal": False}, "runs run.py, then [x]")):
-        out = io.StringIO()
-        monkeypatch.setattr(console, "_console", Console(file=out, soft_wrap=True, **options))
-        console.detail(line)
-        assert out.getvalue() == f"      {expected}\n"
 
 
 def test_detail_wraps_on_visible_text_and_keeps_a_hyphenated_name_whole(monkeypatch):

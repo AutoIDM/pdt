@@ -87,15 +87,9 @@ def test_shared_present_lists_the_queue_and_environment_that_exist(queue, enviro
     assert shared_present(FakeBatch(queue=queue, environment=environment)) == expected
 
 
-@pytest.mark.parametrize("resource", [JOB_QUEUE])
-def test_remove_disables_deletes_and_treats_the_deleted_listing_as_gone(resource):
-    batch = FakeBatch()
-    remove(batch, resource)
-    assert batch.calls == [(resource.update, "DISABLED"), (resource.delete,)]
-
-
-def test_remove_still_deletes_an_invalid_queue():
-    batch = FakeBatch(status="INVALID")
+@pytest.mark.parametrize("status", ["VALID", "INVALID"])
+def test_remove_disables_deletes_and_treats_the_deleted_listing_as_gone(status):
+    batch = FakeBatch(status=status)
     remove(batch, JOB_QUEUE)
     assert batch.calls == [("update_job_queue", "DISABLED"), ("delete_job_queue",)]
 
@@ -142,12 +136,9 @@ def test_remove_of_an_absent_queue_does_nothing():
     assert batch.calls == []
 
 
-def test_a_queue_still_listed_as_deleted_is_not_a_shared_resource_to_remove():
-    assert shared_present(FakeBatch(environment=False, status="DELETED")) == []
-
-
-def test_an_untagged_queue_is_left_alone_by_destroy():
-    assert shared_present(FakeBatch(environment=False, tags={})) == []
+@pytest.mark.parametrize("status, tags", [("DELETED", MANAGED), ("VALID", {})])
+def test_a_deleted_or_untagged_queue_is_not_a_shared_resource_to_remove(status, tags):
+    assert shared_present(FakeBatch(environment=False, status=status, tags=tags)) == []
 
 
 def test_ensure_shared_reads_an_enabled_queue_without_touching_it():
@@ -252,8 +243,13 @@ def lines(plan):
     return plain([line for line, _action in plan])
 
 
-def test_no_fargate_leftovers_means_no_legacy_plan_lines():
-    assert legacy_fargate_cleanup(FakeEcs(cluster=False), FakeLogs(), FakeIam(), NAMES) == []
+@pytest.mark.parametrize("ecs", [
+    FakeEcs(cluster=False),
+    FakeEcs(families=["pdt-my-app-two"]),
+    FakeEcs(running=True),
+])
+def test_no_fargate_leftover_of_the_app_means_no_legacy_plan_lines(ecs):
+    assert legacy_fargate_cleanup(ecs, FakeLogs(), FakeIam(), NAMES) == []
 
 
 def test_every_fargate_leftover_of_the_app_gets_its_own_plan_line():
@@ -273,20 +269,9 @@ def test_every_fargate_leftover_of_the_app_gets_its_own_plan_line():
     assert ecs.deleted_clusters == ["pdt"]
 
 
-def test_a_task_definition_of_another_app_with_the_same_prefix_is_not_this_apps():
-    ecs = FakeEcs(families=["pdt-my-app-two"])
-    plan = legacy_fargate_cleanup(ecs, FakeLogs(), FakeIam(), NAMES)
-    assert lines(plan) == []
-
-
 def test_the_ecs_cluster_stays_while_another_app_still_runs_on_fargate():
     ecs = FakeEcs(families=["pdt-my-app", "pdt-other"])
     plan = legacy_fargate_cleanup(ecs, FakeLogs(), FakeIam(), NAMES)
     assert lines(plan) == [
         "deregister 1 tagged ECS task definition(s) in family pdt-my-app "
         "(older Fargate deployment)"]
-
-
-def test_the_ecs_cluster_stays_while_a_task_is_running():
-    ecs = FakeEcs(running=True)
-    assert lines(legacy_fargate_cleanup(ecs, FakeLogs(), FakeIam(), NAMES)) == []

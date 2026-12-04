@@ -28,9 +28,6 @@ class CutOff(io.BytesIO):
 
 
 class FakeOpener:
-    """The network of the real api_json: each request gets the next of `answers`, a dict to
-    send as JSON, bytes to send as they are, or an exception to raise."""
-
     def __init__(self, *answers):
         self.answers = list(answers)
         self.requests = []
@@ -215,7 +212,6 @@ def test_an_old_token_is_read_again(monkeypatch):
 
 
 def pages(monkeypatch, answers):
-    """api_json that gives `answers` in turn; an exception in the list is raised."""
     urls = []
 
     def read(url, data=None):

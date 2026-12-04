@@ -53,8 +53,6 @@ def test_a_pipe_listing_that_fails_forwards_nothing(monkeypatch):
 def test_azure_docker_build_forwards_the_agent(tmp_path, monkeypatch):
     stage = tmp_path / "stage"
     stage.mkdir()
-    app_dir = tmp_path / "report"
-    app_dir.mkdir()
     socket = tmp_path / "agent.sock"
     socket.touch()
     calls = []
@@ -68,8 +66,6 @@ def test_azure_docker_build_forwards_the_agent(tmp_path, monkeypatch):
 def test_google_cloud_docker_build_forwards_the_agent(tmp_path, monkeypatch):
     stage = tmp_path / "stage"
     stage.mkdir()
-    app_dir = tmp_path / "report"
-    app_dir.mkdir()
     socket = tmp_path / "agent.sock"
     socket.touch()
     calls = []

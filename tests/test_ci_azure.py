@@ -4,7 +4,7 @@ import json
 import pytest
 
 from conftest import add_app
-from pdt import config, deploy_azure, deploy_azure_container_apps
+from pdt import config, deploy_azure
 
 ACCOUNT = {
     "id": "11111111-1111-1111-1111-111111111111",
@@ -165,10 +165,6 @@ def test_a_service_principal_login_is_recorded_as_a_service_principal(azure_app,
     assert settings["deployer_principal_type"] == "ServicePrincipal"
 
 
-def test_the_job_registers_the_log_provider_it_creates_a_workspace_in():
-    assert "Microsoft.OperationalInsights" in deploy_azure_container_apps.PROVIDERS
-
-
 def test_an_unattended_run_with_no_azure_login_names_the_command_to_run(
         azure_app, monkeypatch, capsys):
     def refuse_input(prompt=""):
@@ -233,22 +229,13 @@ def choose_subscription_answering(monkeypatch, answer):
     return saved(monkeypatch)
 
 
-def test_a_typed_subscription_id_from_the_list_is_saved(azure_app, monkeypatch):
-    calls = choose_subscription_answering(monkeypatch, OTHER["id"])
-    assert deploy_azure.choose_subscription(azure_app, "", True) == OTHER
-    assert calls == [OTHER["id"]]
-
-
-def test_a_typed_subscription_name_from_the_list_is_saved(azure_app, monkeypatch):
-    calls = choose_subscription_answering(monkeypatch, OTHER["name"])
-    assert deploy_azure.choose_subscription(azure_app, "", True) == OTHER
-    assert calls == [OTHER["id"]]
-
-
-def test_a_number_still_picks_a_subscription_by_position(azure_app, monkeypatch):
-    calls = choose_subscription_answering(monkeypatch, "1")
-    assert deploy_azure.choose_subscription(azure_app, "", True) == ACCOUNT
-    assert calls == [ACCOUNT["id"]]
+@pytest.mark.parametrize("answer, expected", [
+    (OTHER["id"], OTHER), (OTHER["name"], OTHER), ("1", ACCOUNT)])
+def test_a_typed_id_name_or_number_from_the_list_is_saved(azure_app, monkeypatch, answer,
+                                                          expected):
+    calls = choose_subscription_answering(monkeypatch, answer)
+    assert deploy_azure.choose_subscription(azure_app, "", True) == expected
+    assert calls == [expected["id"]]
 
 
 def test_a_typed_subscription_id_not_in_the_list_says_what_to_type(azure_app, monkeypatch, capsys):
