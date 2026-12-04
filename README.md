@@ -47,6 +47,12 @@ Web apps (`app_profile: web`) run on Google Cloud Run behind Identity-Aware Prox
 
 Download and run the [pdt installer](https://github.com/AutoIDM/pdt/releases/latest/download/pdt-windows-x64.msi).
 
+Or install pdt with winget, then open a new terminal:
+
+```
+winget install AutoIDM.pdt
+```
+
 ### macOS / Linux
 
 Paste this line into a terminal. It installs [uv](https://docs.astral.sh/uv/) if you do not have it, then installs pdt. Run it again to update pdt.
