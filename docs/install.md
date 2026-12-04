@@ -37,13 +37,3 @@ Clone this repository and run `./pdt` (or `.\pdt.bat` on Windows). It installs `
 ## Check a download
 
 Each release file (the installer, `pdt-windows-x64.zip`, the `pdt.exe` inside it, `install.sh`, and the PyPI wheel and source archive) has a build provenance attestation. It proves that GitHub Actions built the file from a commit of this repository. To check a file you downloaded, run `gh attestation verify <file> --repo AutoIDM/pdt` with the [GitHub CLI](https://cli.github.com/). The command prints the commit and the workflow that built the file, and fails if the file changed after the build.
-
-To check `install.sh` before it runs, download it, check it, then run it:
-
-```
-curl -LsSfO https://github.com/AutoIDM/pdt/releases/latest/download/install.sh
-gh attestation verify install.sh --repo AutoIDM/pdt
-sh install.sh
-```
-
-`install.sh` installs the pdt version of its release. When `uv` is not installed, it downloads uv 0.13.5 from the uv GitHub release and stops if the SHA256 of the download is not the one in the script.
