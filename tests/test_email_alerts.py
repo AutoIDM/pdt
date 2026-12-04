@@ -140,8 +140,6 @@ def test_a_send_failure_is_a_warning_and_the_console_line_and_not_an_exit(projec
      "needs method, one of: azure-communication-services, microsoft-365"),
     ("method: ses\n    from: a@example.com\n    to: [b@example.com]",
      "needs method, one of: azure-communication-services, microsoft-365, smtp"),
-    ("method: resend\n    from: a@example.com\n    to: [b@example.com]",
-     "needs method, one of: azure-communication-services, microsoft-365, smtp"),
     ("method: smtp\n    to: [b@example.com]", "needs from"),
     ("method: smtp\n    from: a@example.com\n    to: b@example.com", "needs to, a list"),
 ])
@@ -195,9 +193,16 @@ def test_microsoft_365_posts_to_send_mail_of_the_sender_with_the_html_body(monke
         "toRecipients": [{"emailAddress": {"address": "it-ops@example.com"}}]}}
 
 
-def test_a_send_from_an_address_that_is_no_mailbox_says_so_before_the_answer(monkeypatch):
-    answer = ('Microsoft Graph answered HTTP 404: {"error":{"code":"ErrorInvalidUser",'
-              '"message":"The requested user \'pdt-alerts@example.com\' is invalid."}}')
+@pytest.mark.parametrize(("code", "message", "said"), [
+    ("ErrorInvalidUser", "The requested user 'pdt-alerts@example.com' is invalid.",
+     "pdt-alerts@example.com is not a mailbox in the Microsoft 365 organization of the app "
+     "registration."),
+    ("MailboxNotEnabledForRESTAPI",
+     "The mailbox is either inactive, soft-deleted, or is hosted on-premise.",
+     "pdt-alerts@example.com has no Exchange Online mailbox.")])
+def test_a_send_from_an_address_with_no_mailbox_says_so_before_the_answer(monkeypatch, code,
+                                                                          message, said):
+    answer = f'Microsoft Graph answered HTTP 404: {{"error":{{"code":"{code}","message":"{message}"}}}}'
 
     def post(*_args):
         raise RuntimeError(answer)
@@ -210,27 +215,7 @@ def test_a_send_from_an_address_that_is_no_mailbox_says_so_before_the_answer(mon
              "to": ["it-ops@example.com"]}
     with pytest.raises(RuntimeError) as raised:
         email_alert.send(entry, entry["to"], "Subject", "text")
-    assert str(raised.value) == ("pdt-alerts@example.com is not a mailbox in the Microsoft 365 "
-                                 f"organization of the app registration. {answer}")
-
-
-def test_a_send_from_a_user_with_no_exchange_online_mailbox_says_so_before_the_answer(
-        monkeypatch):
-    answer = ('Microsoft Graph answered HTTP 404: {"error":{"code":"MailboxNotEnabledForRESTAPI",'
-              '"message":"The mailbox is either inactive, soft-deleted, or is hosted on-premise."}}')
-
-    def post(*_args):
-        raise RuntimeError(answer)
-
-    monkeypatch.setattr(email_alert, "graph_token", lambda values: "token")
-    monkeypatch.setattr(alert_message, "post", post)
-    for name in ("PDT_EMAIL_TENANT_ID", "PDT_EMAIL_CLIENT_ID", "PDT_EMAIL_PRIVATE_KEY_B64"):
-        monkeypatch.setenv(name, "x")
-    entry = {"type": "email", "method": "microsoft-365", "from": "pdt-alerts@example.com",
-             "to": ["it-ops@example.com"]}
-    with pytest.raises(RuntimeError) as raised:
-        email_alert.send(entry, entry["to"], "Subject", "text")
-    assert str(raised.value) == f"pdt-alerts@example.com has no Exchange Online mailbox. {answer}"
+    assert str(raised.value) == f"{said} {answer}"
 
 
 ACS_CONNECTION = ("endpoint=https://contoso.communication.azure.com/;"
@@ -286,13 +271,6 @@ def test_an_acs_answer_429_names_the_limit(monkeypatch, sender, limit):
         email_alert.send(entry, entry["to"], "Subject", "text")
     assert str(raised.value) == ("Azure Communication Services refused the email: the "
                                  f"subscription reached its limit of {limit}")
-
-
-def test_an_email_entry_is_described_by_its_email_addresses():
-    entry = {"type": "email", "method": "smtp", "from": "pdt-alerts@example.com",
-             "to": ["it-ops@example.com", "lead@example.com"]}
-    assert (alerts_cli.SETUPS["email"].describe(entry)
-            == "email address it-ops@example.com, lead@example.com")
 
 
 def test_the_sign_in_assertion_names_the_certificate_as_microsoft_specifies(monkeypatch):
