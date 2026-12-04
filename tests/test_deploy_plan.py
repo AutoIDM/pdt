@@ -141,6 +141,11 @@ def test_a_plan_asks_nothing(plan_env, terminal):
         assert not config.can_prompt(None)
 
 
+def test_a_build_server_with_a_terminal_asks_nothing(terminal, monkeypatch):
+    monkeypatch.setenv("CI", "true")
+    assert not config.can_prompt(None)
+
+
 class Profiles:
     available_profiles = ["one", "two"]
 
