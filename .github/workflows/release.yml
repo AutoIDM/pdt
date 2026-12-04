@@ -136,11 +136,23 @@ jobs:
           path: pdt-windows-x64.zip
 
       - if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          VERSION: ${{ steps.zip.outputs.version }}
+        run: |
+          sed -i "s/^pdt_version=\"\"\$/pdt_version=\"${VERSION}\"/" install.sh
+          grep -qx "pdt_version=\"${VERSION}\"" install.sh
+          sed -i "s/^    \$PdtVersion = ''\$/    \$PdtVersion = '${VERSION}'/" install.ps1
+          grep -qx "    \$PdtVersion = '${VERSION}'" install.ps1
+
+      - if: startsWith(github.ref, 'refs/tags/')
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             dist/launcher/pdt.exe
             pdt-windows-x64.zip
+            install.sh
+            install.ps1
 
       - if: startsWith(github.ref, 'refs/tags/')
         shell: bash
@@ -160,7 +172,10 @@ jobs:
       - if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
-          files: pdt-windows-x64.zip
+          files: |
+            pdt-windows-x64.zip
+            install.sh
+            install.ps1
           body_path: release-notes.md
 
   windows-msi:
