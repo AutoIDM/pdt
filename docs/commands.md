@@ -19,7 +19,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 | `pdt health [APP \| --all] [--json]` | Check whether each deployed app's last run succeeded (exits 1 on failure) |
 | `pdt runs APP [--since ...] [--span ...] [--count N] [--open \| --json]` | List a deployed app's recent runs and exit codes |
 | `pdt logs APP [N] [--failed] [--id ID] [--errors] [--follow] [--json]` | Read or tail logs for a deployed app (or `--list` to list run logs) |
-| `pdt alerts setup` / `pdt alerts test` | Configure or test Slack and Microsoft Teams notifications |
+| `pdt alerts setup` / `pdt alerts test` | Configure or test Slack, Microsoft Teams, and email notifications |
 | `pdt gui [--port N] [--background] [--no-browser] [--stop]` | Open the local browser dashboard and DuckDB SQL workbench |
 | `pdt secrets APP [diff \| save \| get \| set NAME] [--yes]` | Compare, push, fetch, or set a deployed app's secrets |
 | `pdt storage APP ls\|get\|query\|unlock\|destroy` | Browse, download, query with SQL, unlock state, or delete an app's stored files |
@@ -64,7 +64,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
   - Filtering & paging: `--errors` omits `DEBUG` and `INFO` lines; defaults to the last 20 lines (`--lines N`, `--head` for first lines, `--full` for all lines).
   - Live tailing: `--follow` streams lines in time order until the run finishes (using Azure container log stream, Cloud Logging tail, or CloudWatch Logs Live Tail while running).
   - Opening: `--open` opens the logs folder on Windows or the cloud console (for the app, or for a specific run when given `N`, `--failed`, or `--id`).
-- **`pdt alerts setup` / `pdt alerts test`** — Interactively configure Slack or Microsoft Teams alert entries in `pdt.yml` and save webhook URLs in `.env`, or send a test notification to every configured alert. See [Alerts](alerts.md).
+- **`pdt alerts setup` / `pdt alerts test`** — Interactively configure Slack, Microsoft Teams, or email alert entries in `pdt.yml` and save webhook URLs and email credentials in `.env`, or send a test notification to every configured alert. See [Alerts](alerts.md).
 - **`pdt gui [--port N] [--background] [--no-browser] [--stop]`** — Start the local browser dashboard (`--background` leaves it running; `--stop` ends a background server). See [The dashboard](dashboard.md).
 
 ## Manage app data

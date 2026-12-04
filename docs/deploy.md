@@ -62,7 +62,7 @@ echo "secret" | pdt secrets my-report set API_TOKEN
 
 `diff` (the default) shows which `.env` keys differ from the deployed app, `save` uploads local `.env` values to the cloud secret store, `get` writes deployed values into `.env.<provider>`, and `set` updates one key from stdin.
 
-To send deploy and run notifications to Slack or Microsoft Teams, run `pdt alerts setup` and `pdt alerts test` (see [Alerts](alerts.md)).
+To send deploy and run notifications to Slack, Microsoft Teams, or email, run `pdt alerts setup` and `pdt alerts test` (see [Alerts](alerts.md)).
 
 To sign in again, or to switch to a different cloud account:
 
