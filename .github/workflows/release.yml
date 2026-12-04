@@ -130,6 +130,17 @@ jobs:
           "version=$(uv version --short)" >> $env:GITHUB_OUTPUT
           "sha256=$hash" >> $env:GITHUB_OUTPUT
 
+      - name: Start pdt after a setup that was stopped
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        run: |
+          $env:LOCALAPPDATA = "$env:RUNNER_TEMP\launcher-test"
+          dist/launcher/pdt.exe --version
+          if ($LASTEXITCODE) { throw "First start: pdt.exe exited with $LASTEXITCODE" }
+          Remove-Item "$env:LOCALAPPDATA\AutoIDM\pdt\bin\pdt.exe", "$env:LOCALAPPDATA\AutoIDM\pdt\tools\pdt-cli\uv-receipt.toml"
+          dist/launcher/pdt.exe --version
+          if ($LASTEXITCODE) { throw "Start after a stopped setup: pdt.exe exited with $LASTEXITCODE" }
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: winget-launcher
