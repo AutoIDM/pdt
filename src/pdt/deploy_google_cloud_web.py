@@ -63,9 +63,10 @@ from typing import Callable, Iterator
 from pdt import console, deploy_google_cloud as gc, regions, runs_cli
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, STORE_TAGS, CostEstimate, build_in_cloud, cached_price, ensure_image,
-    fail, fetch_json, gather_secrets, image_action, secret_contents, skip_unchanged,
-    store_kept_line, store_plan_lines, target_labels, warn_if_locked)
+    BUILD_TAG, DEPLOY_TAG, PROJECT_TAG, STORE_TAGS, CostEstimate, build_in_cloud, cached_price,
+    described_project, ensure_image, fail, fetch_json, gather_secrets, image_action, keep_taken,
+    refuse_taken, secret_contents, skip_unchanged, store_kept_line, store_plan_lines,
+    target_labels, warn_if_locked)
 from pdt import web_app
 
 IAP_API = "iap.googleapis.com"
@@ -281,7 +282,7 @@ def deploy_args(app: dict, project: str, region: str, sa: str, image: str, url: 
             "--min-instances", str(size["min_instances"]),
             "--max-instances", str(size["max_instances"]),
             "--concurrency", str(size["concurrency"]), "--timeout", str(size["timeout"]),
-            "--labels", f"managed-by=pdt,{BUILD_TAG}={fingerprint}",
+            "--labels", f"managed-by=pdt,{PROJECT_TAG}={app['project_id']},{BUILD_TAG}={fingerprint}",
             "--no-allow-unauthenticated", "--iap",
             "--image", image, "--port", port, "--cpu", str(size["cpu"]),
             "--memory", f"{web_app.memory_mib(size['memory'])}Mi",
@@ -576,6 +577,11 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         deployed = (((current or {}).get("metadata") or {}).get("labels") or {}).get(BUILD_TAG)
         secret = secret_read()
         gc.require_managed(secret, f"Secret Manager secret {console.value(sid)}")
+        refuse_taken(app, gc.place(project, region), {
+            f"Cloud Run service {console.value(service)}": gc.run_labels(current).get(PROJECT_TAG),
+            f"secret {console.value(sid)}": ((secret or {}).get("labels") or {}).get(PROJECT_TAG),
+            f"service account {console.value(sa)}":
+                described_project((account or {}).get("description"))})
         payload = json.dumps(values, sort_keys=True)
         secret_state = None
         if values:
@@ -695,7 +701,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         console.step(f"creating service account {console.value(sa)}")
         gc.run_quiet("iam", "service-accounts", "create", service_account_id(name),
                      "--project", project, "--display-name", f"{SA_DISPLAY_NAME} {name}",
-                     "--description", "Managed by PDT")
+                     "--description", gc.account_description(app))
+    else:
+        gc.claim_account(project, account, app)
     if needs_bucket and not bucket_exists:
         console.step(f"creating bucket {console.value(bucket)}")
         gc.run_quiet("storage", "buckets", "create", f"gs://{bucket}",
@@ -711,13 +719,15 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if secret_state == "create":
         console.step(f"creating secret {console.value(sid)}")
         gc.run_quiet("secrets", "create", sid, "--project", project,
-                     "--replication-policy", "automatic", "--labels", "managed-by=pdt",
+                     "--replication-policy", "automatic", "--labels",
+                     f"managed-by=pdt,{PROJECT_TAG}={app['project_id']}",
                      "--data-file", "-", data=payload)
     elif secret_state == "update":
         console.step(f"updating secret {console.value(sid)}")
         gc.run_quiet("secrets", "versions", "add", sid, "--project", project,
                      "--data-file", "-", data=payload)
         gc.destroy_old_secret_versions(project, sid)
+    gc.claim_secret(project, sid, secret, app)
     if values:
         for role in ("roles/secretmanager.secretAccessor",
                      "roles/secretmanager.secretVersionManager"):
@@ -783,6 +793,15 @@ def destroy(app: dict, assume_yes: bool) -> int:
         gc.refuse_profile_change(app, gc.other_profile(app, project, region), "destroy")
         current = gc.read_json_or_none("run", "services", "describe", service,
                                        "--region", region, "--project", project)
+        secret = gc.read_json_or_none("secrets", "describe", sid, "--project", project)
+        account = gc.service_account_or_none(project, sa)
+        if keep_taken(app, gc.place(project, region), {
+                f"Cloud Run service {console.value(service)}":
+                    gc.run_labels(current).get(PROJECT_TAG),
+                f"secret {console.value(sid)}": ((secret or {}).get("labels") or {}).get(PROJECT_TAG),
+                f"service account {console.value(sa)}":
+                    described_project((account or {}).get("description"))}):
+            return 0
         delete_service = gc.managed_by_pdt(current)
         if current is not None and not delete_service:
             console.note(f"Cloud Run service {console.value(service)} is not managed by PDT; "
@@ -796,7 +815,6 @@ def destroy(app: dict, assume_yes: bool) -> int:
         accounts, pairs = gc.deploy_uses([*other_jobs, *other_services])
         elsewhere = [item for item in [*jobs, *services]
                      if gc.run_job_identity(item)[0] == service]
-        secret = gc.read_json_or_none("secrets", "describe", sid, "--project", project)
         secret_owned = gc.managed_by_pdt(secret)
         delete_secret = secret_owned and not elsewhere and not incomplete
         revoke_secret = ([] if delete_secret or not secret_owned or incomplete
@@ -806,7 +824,6 @@ def destroy(app: dict, assume_yes: bool) -> int:
         if secret is not None and not secret_owned:
             console.note(f"Secret Manager secret {console.value(sid)} is not managed by PDT; "
                          "keeping it")
-        account = gc.service_account_or_none(project, sa)
         delete_account = (service_account_owned(account, name) and sa not in accounts
                           and not incomplete and not secret_unread)
         repository = gc.read_json_or_none("artifacts", "repositories", "describe", repo,

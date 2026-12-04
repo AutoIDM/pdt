@@ -8,6 +8,9 @@ Analytics workspace are shared by every pdt project in the subscription,
 one environment per region, unless the user names an environment of their
 own. Each app owns one tagged job, named by `job_name`. A job named the
 old way, by `legacy_job_name`, is deleted on the next deploy of its app.
+The job and its Key Vault secret carry the tag `pdt-project`, the `id` in the
+project's pdt.yml, because two projects that keep the default resource group
+share the job names and the Key Vault.
 
 The job holds DEPLOY_TAG and SECRET_TAG (`deploy_common.target_labels`),
 which deploy removes before its first write and writes as its last step, in
@@ -75,15 +78,16 @@ from pdt.deploy_azure import (
     managed_by_pdt, note_if_unreadable, other_pdt_apps, owned_by, preflight,
     portal_url, purge_secret, purge_vault, report_shared_kept, require_managed, resource_id, retail_price,
     read_json, read_roles, revoke_role, run_basis, run_quiet, secret_actions, secret_name,
-    secret_owned, secret_reads, secret_scope, secret_state, set_key_vault_secret,
+    secret_owner, secret_reads, secret_scope, secret_state, set_key_vault_secret,
     store_condition, store_description, store_exists, store_plan, store_reads, store_settings,
     store_url, store_usage, workspace_keys, workspace_resource,
 )
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, convert_from_usd,
-    ensure_image, fail, gather_secrets, image_action, only_secrets_changed, report_cloud_name,
-    run_build, run_secrets, secret_contents, skip_unchanged, ssh_build_args, store_cost_label,
-    store_kept_line, target_labels, warn_if_locked)
+    BUILD_TAG, DEPLOY_TAG, PROJECT_TAG, SECRET_TAG, CostEstimate, build_in_cloud,
+    convert_from_usd, ensure_image, fail, gather_secrets, image_action, keep_taken,
+    only_secrets_changed, refuse_taken, report_cloud_name, run_build, run_secrets,
+    secret_contents, skip_unchanged, ssh_build_args, store_cost_label, store_kept_line,
+    target_labels, warn_if_locked)
 
 PROVIDERS = ("Microsoft.App", "Microsoft.ContainerRegistry",
              "Microsoft.OperationalInsights")
@@ -354,7 +358,7 @@ def set_job_secret(job: str, rg: str, secret_uri: str, identity_id: str) -> None
 
 def job_body(registry: str, job: str, image: str, cron: str, identity_id: str,
              secret_uri: str | None, storage_url: str | None, app_name: str,
-             fingerprint: str) -> dict:
+             fingerprint: str, project: str) -> dict:
     """The parts of the job resource that deploy sets, as the resource manager API takes them."""
     env = []
     if secret_uri:
@@ -366,7 +370,7 @@ def job_body(registry: str, job: str, image: str, cron: str, identity_id: str,
     return {
         "identity": {"type": "SystemAssigned,UserAssigned",
                      "userAssignedIdentities": {identity_id: {}}},
-        "tags": job_tags(app_name, fingerprint),
+        "tags": job_tags(app_name, fingerprint, project),
         "properties": {
             "configuration": {
                 "triggerType": "Schedule", "replicaTimeout": 1800, "replicaRetryLimit": 0,
@@ -427,11 +431,12 @@ def normalized_job(resource: dict) -> dict:
 
 def reconcile_job(settings: dict[str, str], job: str, image: str, cron: str,
                   identity_id: str, secret_uri: str | None, storage_url: str | None,
-                  current: dict | None, app_name: str, fingerprint: str) -> dict | None:
+                  current: dict | None, app_name: str, fingerprint: str,
+                  project: str) -> dict | None:
     """Create or update the job. Return it as Azure now holds it, or None after a create."""
     rg = settings["resource_group"]
     body = job_body(settings["registry"], job, image, cron, identity_id, secret_uri,
-                    storage_url, app_name, fingerprint)
+                    storage_url, app_name, fingerprint, project)
     if current is None:
         env = body["properties"]["template"]["containers"][0]["env"]
         args = [
@@ -440,7 +445,7 @@ def reconcile_job(settings: dict[str, str], job: str, image: str, cron: str,
             "--cron-expression", cron, "--cpu", CPU, "--memory", MEMORY,
             "--replica-timeout", "1800", "--replica-retry-limit", "0",
             "--parallelism", "1", "--replica-completion-count", "1",
-            "--tags", "managed-by=pdt", f"pdt-app={app_name}", f"{BUILD_TAG}={fingerprint}",
+            "--tags", *(f"{key}={value}" for key, value in body["tags"].items()),
             "--environment", settings["environment"].resource_id(settings["subscription"]),
             "--trigger-type", "Schedule",
             "--mi-system-assigned", "--mi-user-assigned", identity_id,
@@ -1043,8 +1048,18 @@ def write_tags(settings: dict, job: str, tags: dict[str, str]) -> bool:
                    "--body", json.dumps({"tags": tags})) is not None
 
 
-def job_tags(app_name: str, fingerprint: str) -> dict[str, str]:
-    return {"managed-by": "pdt", "pdt-app": app_name, BUILD_TAG: fingerprint}
+def job_tags(app_name: str, fingerprint: str, project: str) -> dict[str, str]:
+    return {"managed-by": "pdt", "pdt-app": app_name, PROJECT_TAG: project, BUILD_TAG: fingerprint}
+
+
+def place(settings: dict) -> str:
+    return (f"Azure subscription {console.value(settings['subscription'])} (resource group "
+            f"{console.value(settings['resource_group'])})")
+
+
+def secret_project(secret: tuple[dict | None, dict | None, list] | None) -> str | None:
+    """The PROJECT_TAG of the latest version of the secret that `secret_reads` read."""
+    return (((secret or (None, None))[1] or {}).get("tags") or {}).get(PROJECT_TAG)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1165,14 +1180,19 @@ def secrets(app: dict, action: str, assume_yes: bool, name: str | None = None) -
     with console.waiting("reading: resources"), ThreadPoolExecutor(READ_THREADS) as pool:
         job_read = pool.submit(find_job, settings, app_name)
         secret_read = pool.submit(secret_reads, settings, access_token(VAULT_RESOURCE), app_name, True)
-    job, _current = job_read.result()
+    job, current_job = job_read.result()
     secret_result = secret_read.result()
+    refuse_taken(app, place(settings), {
+        f"Container Apps Job {console.value(job)}":
+            ((current_job or {}).get("tags") or {}).get(PROJECT_TAG),
+        f"Key Vault secret {console.value(sid)}": secret_project(secret_result)})
     previous_secret_id = (secret_result[1] or {}).get("id") if secret_result else None
     _vault_exists, current = secret_state(settings, sid, app_name, secret_result)
 
     def write(values: dict[str, str]) -> None:
         payload = json.dumps(values, sort_keys=True)
-        secret_uri = ensure_secret(settings, sid, values, payload, current, app_name)
+        secret_uri = ensure_secret(settings, sid, values, payload, current, app_name,
+                                   app["project_id"])
         identity_id = az_tsv("identity", "show", "--name", settings["identity"],
                              "--resource-group", settings["resource_group"], "--query", "id")
         set_job_secret(job, settings["resource_group"], secret_uri, identity_id)
@@ -1183,7 +1203,7 @@ def secrets(app: dict, action: str, assume_yes: bool, name: str | None = None) -
 
 
 def deploy_secret(settings: dict, name: str, job: str, values: dict[str, str],
-                  tags: dict[str, str], assume_yes: bool, plan_only: bool) -> int:
+                  tags: dict[str, str], assume_yes: bool, plan_only: bool, project: str) -> int:
     """The deploy of a job whose env values are its one change: a new version of its Key Vault
     secret, which the job reads at the start of each run. `tags` are the job's tags with the
     new DEPLOY_TAG and SECRET_TAG."""
@@ -1198,7 +1218,8 @@ def deploy_secret(settings: dict, name: str, job: str, values: dict[str, str],
     previous = az_json("keyvault", "secret", "show", "--vault-name", settings["vault"],
                        "--name", sid)
     console.step(f"writing Key Vault secret {console.value(sid)}")
-    set_key_vault_secret(settings["vault"], sid, json.dumps(values, sort_keys=True), name)
+    set_key_vault_secret(settings["vault"], sid, json.dumps(values, sort_keys=True), name,
+                         project)
     disable_secret_version((previous or {}).get("id"))
     if not write_tags(settings, job, tags):
         console.warn(f"Writing tag {console.value(DEPLOY_TAG)} on Container Apps Job "
@@ -1225,7 +1246,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         return 0
     if only_secrets_changed(held_tags, target):
         return deploy_secret(settings, name, job, values, without_target(held_tags) | target,
-                             assume_yes, plan_only)
+                             assume_yes, plan_only, app["project_id"])
     cloud = build_in_cloud(app, "ACR Tasks", "linux/amd64")
     cron = config.cron_expression(app["schedule"])
     payload = json.dumps(values, sort_keys=True)
@@ -1273,6 +1294,12 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     missing_locks = state["missing_locks"]
     if not owned_by(legacy_job, name):
         legacy_job = None
+    refuse_taken(app, place(settings), {
+        f"Container Apps Job {console.value(job)}":
+            ((current_job or {}).get("tags") or {}).get(PROJECT_TAG),
+        f"Container Apps Job {console.value(legacy)}":
+            ((legacy_job or {}).get("tags") or {}).get(PROJECT_TAG),
+        f"Key Vault secret {console.value(sid)}": secret_project(state["secret"])})
     vault_exists, current_secret = secret_state(settings, sid, name, state["secret"])
     store_present = False
     usage = None
@@ -1392,14 +1419,19 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
 
     fingerprint = ensure_image(app, image, "linux/amd64", "ACR Tasks" if cloud else "",
                                deployed, current, build)
-    secret_uri = ensure_secret(settings, sid, values, payload, current_secret, name)
+    secret_uri = ensure_secret(settings, sid, values, payload, current_secret, name,
+                               app["project_id"])
+    if secret_uri and current_secret == payload and not secret_project(state["secret"]):
+        run_quiet("keyvault", "secret", "set-attributes", "--vault-name", settings["vault"],
+                  "--name", sid, "--tags", "managed-by=pdt", f"pdt-app={name}",
+                  f"{PROJECT_TAG}={app['project_id']}", retry_access=True)
     if legacy_job:
         retire_job(settings, legacy, legacy_job, store, sid)
     console.step(f"reconciling Container Apps Job {console.value(job)}")
     try:
         resource = reconcile_job(settings, job, pinned, cron, identity_id, secret_uri,
                                  store_url(store, name) if store else None, current_job, name,
-                                 fingerprint)
+                                 fingerprint, app["project_id"])
     except SystemExit:
         report_job_failure(settings, job)
         raise
@@ -1416,7 +1448,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                     condition=store_condition(name, config.storage_read(app)))
     for lock in locks:
         lock.remove()
-    if not write_tags(settings, job, job_tags(name, fingerprint) | target):
+    if not write_tags(settings, job, job_tags(name, fingerprint, app["project_id"]) | target):
         console.warn(f"Writing tag {console.value(DEPLOY_TAG)} on Container Apps Job "
                      f"{console.value(job)} failed, so the next deploy deploys every resource "
                      "again.")
@@ -1557,8 +1589,8 @@ def destroy(app: dict, assume_yes: bool) -> int:
         registry_read = pool.submit(registry_resource, settings)
         held_read = pool.submit(lambda: [lock for lock in locks if lock.exists(token)])
         store_read = pool.submit(store_reads, token, store) if store else None
-        secret_owned_read = pool.submit(
-            lambda: secret_owned(settings, access_token(VAULT_RESOURCE), sid, name))
+        secret_read = pool.submit(
+            lambda: secret_owner(settings, access_token(VAULT_RESOURCE), sid, name))
         group_exists = group_read.result() is not None
         others = other_pdt_apps(resources_read.result() or [], name)
         # A run that stopped after the project group went may still owe the
@@ -1573,8 +1605,14 @@ def destroy(app: dict, assume_yes: bool) -> int:
             # The Azure CLI runs in this process, so its one read here stays on this thread.
             image_exists = has_image(settings, name, registry_read.result())
         job, current_job = job_read.result()
+        secret_tag = secret_read.result()
+        if keep_taken(app, place(settings), {
+                f"Container Apps Job {console.value(job)}":
+                    ((current_job or {}).get("tags") or {}).get(PROJECT_TAG),
+                f"Key Vault secret {console.value(sid)}": secret_tag}):
+            return 0
         managed_job = owned_by(current_job, name)
-        owned_secret = secret_owned_read.result()
+        owned_secret = secret_tag is not None
         if current_job and not managed_job:
             console.note(f"Container Apps Job {console.value(job)} is not owned by this app; "
                          "keeping it")

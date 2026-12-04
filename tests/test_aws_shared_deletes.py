@@ -115,7 +115,7 @@ def destroy(monkeypatch):
 
     def run(clients):
         monkeypatch.setattr(batch_deploy, "batch_clients", lambda session: clients)
-        return batch_deploy.destroy({"name": "my-app", "storage": False}, assume_yes=True), notes
+        return batch_deploy.destroy({"name": "my-app", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "storage": False}, assume_yes=True), notes
     return run
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+import uuid
 from pathlib import Path
 
 from pdt import __version__, config, console, deploy, powershell, pwsh, regions, watch
@@ -537,6 +538,9 @@ def project_yaml(platform: dict) -> str:
     lines = [
         "# This file marks the top of your pdt project.",
         "# Every app folder next to this file is a job pdt can run and deploy.",
+        "",
+        "# This project's id. pdt tags each cloud resource it creates with it.",
+        f"id: {uuid.uuid4()}",
         "",
     ]
     if platform:

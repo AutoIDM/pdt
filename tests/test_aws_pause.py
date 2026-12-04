@@ -14,11 +14,14 @@ TARGET = {
 }
 
 
+PROJECT = "1b4e28ba-2fa1-41d2-883f-0016d3cca427"
+
+
 def schedule(state: str) -> dict:
     return {"Name": "pdt-my-app", "GroupName": "pdt", "Arn": "arn:aws:scheduler:...",
             "ScheduleExpression": "cron(0 6 * * ? *)", "ScheduleExpressionTimezone": "Etc/UTC",
             "FlexibleTimeWindow": {"Mode": "OFF"}, "State": state, "Target": TARGET,
-            "Description": "Managed by PDT", "CreationDate": "2026-09-23"}
+            "Description": deploy_aws.schedule_description(PROJECT), "CreationDate": "2026-09-23"}
 
 
 class FakeScheduler:
@@ -69,10 +72,10 @@ def no_retry_wait(monkeypatch):
 def test_ensure_schedule_creates_a_paused_schedule_disabled():
     scheduler = FakeScheduler(None)
     deploy_aws.ensure_schedule(scheduler, "pdt-my-app", "cron(0 6 * * ? *)", "Etc/UTC",
-                               TARGET["RoleArn"], {"Arn": TARGET["Arn"]}, paused=True)
+                               TARGET["RoleArn"], {"Arn": TARGET["Arn"]}, PROJECT, paused=True)
     assert scheduler.created[0]["State"] == "DISABLED"
     deploy_aws.ensure_schedule(scheduler, "pdt-my-app", "cron(0 6 * * ? *)", "Etc/UTC",
-                               TARGET["RoleArn"], {"Arn": TARGET["Arn"]})
+                               TARGET["RoleArn"], {"Arn": TARGET["Arn"]}, PROJECT)
     assert scheduler.created[1]["State"] == "ENABLED"
 
 
@@ -80,10 +83,10 @@ def test_ensure_schedule_writes_a_schedule_only_when_it_differs():
     scheduler = FakeScheduler({**schedule("ENABLED"), "Target": {
         **TARGET, "RetryPolicy": {"MaximumRetryAttempts": 1, "MaximumEventAgeInSeconds": 86400}}})
     deploy_aws.ensure_schedule(scheduler, "pdt-my-app", "cron(0 6 * * ? *)", "Etc/UTC",
-                               TARGET["RoleArn"], {"Arn": TARGET["Arn"]})
+                               TARGET["RoleArn"], {"Arn": TARGET["Arn"]}, PROJECT)
     assert scheduler.updated == []
     deploy_aws.ensure_schedule(scheduler, "pdt-my-app", "cron(0 7 * * ? *)", "Etc/UTC",
-                               TARGET["RoleArn"], {"Arn": TARGET["Arn"]})
+                               TARGET["RoleArn"], {"Arn": TARGET["Arn"]}, PROJECT)
     assert scheduler.updated[0]["ScheduleExpression"] == "cron(0 7 * * ? *)"
 
 
@@ -94,7 +97,8 @@ def test_pause_updates_the_schedule_with_its_own_fields_and_the_new_state(capsys
     assert scheduler.updated == [{
         "Name": "pdt-my-app", "GroupName": "pdt", "ScheduleExpression": "cron(0 6 * * ? *)",
         "ScheduleExpressionTimezone": "Etc/UTC", "FlexibleTimeWindow": {"Mode": "OFF"},
-        "Target": TARGET, "Description": "Managed by PDT", "State": "DISABLED"}]
+        "Target": TARGET, "Description": deploy_aws.schedule_description(PROJECT),
+        "State": "DISABLED"}]
     assert "Paused my-app" in capsys.readouterr().out
 
 

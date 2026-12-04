@@ -2,6 +2,7 @@ import io
 import os
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 import pytest
@@ -62,6 +63,7 @@ def test_project_yaml_is_valid_and_carries_the_platform():
     data = yaml.safe_load(text)
     assert data["platform"] == {"provider": "aws", "region": "us-east-1"}
     assert data["apps"] == []
+    assert str(uuid.UUID(data["id"])) == data["id"]
 
 
 def test_project_yaml_without_a_platform_is_still_valid():

@@ -212,6 +212,7 @@ def _deploy(app_name: str, assume_yes: bool, run: bool | None, rebuild: bool,
     code = leave_old_place(app_name, assume_yes)
     if code != 0:
         return code
+    config.project_id()
     if plan_only:
         code = dispatch(provider, "deploy", app_name, True, ["--plan"], force=force)
         if code == 0:

@@ -1,5 +1,6 @@
 import base64
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -96,7 +97,7 @@ def test_deploy_creates_the_folders_before_registering_the_task(project, monkeyp
     scripts = []
     monkeypatch.setattr(deploy_windows, "_preflight",
                         lambda require_uv=True: ("powershell.exe", "uv.exe"))
-    monkeypatch.setattr(deploy_windows, "_task_state", lambda powershell, name: "absent")
+    monkeypatch.setattr(deploy_windows, "_task_state", lambda powershell, name, app: ("absent", ""))
     monkeypatch.setattr(deploy_windows, "_deploying_user", lambda: r"PC\jon")
     monkeypatch.setattr(deploy_windows, "_run",
                         lambda powershell, script, **kw: scripts.append((script, kw)) or True)
@@ -107,11 +108,52 @@ def test_deploy_creates_the_folders_before_registering_the_task(project, monkeyp
         "Register-ScheduledTask")
 
 
+OTHER_PROJECT = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa"
+PROJECT = "1b4e28ba-2fa1-41d2-883f-0016d3cca427"
+
+
+@pytest.mark.parametrize(("described", "owner"), [(OTHER_PROJECT, OTHER_PROJECT), (PROJECT, "")])
+def test_the_task_state_names_the_other_project_in_the_task_description(monkeypatch, described,
+                                                                        owner):
+    monkeypatch.setattr(deploy_windows.subprocess, "run", lambda *args, **kwargs: SimpleNamespace(
+        returncode=0, stdout=f"Managed by pdt; pdt-project {described}; runs my-report\n",
+        stderr=""))
+    assert deploy_windows._task_state("powershell.exe", "pdt-my-report",
+                                      {"project_id": PROJECT}) == ("managed", owner)
+
+
+def test_the_task_description_names_the_project(project):
+    app = {**windows_app(project), "project_id": PROJECT}
+    _schedule, xml = deploy_windows.task_xml(app, "uv.exe", False)
+    assert f"<Description>Managed by pdt; pdt-project {PROJECT}; runs " in xml
+
+
+def other_project_task(project, monkeypatch):
+    monkeypatch.setattr(deploy_windows, "_preflight",
+                        lambda require_uv=True: ("powershell.exe", "uv.exe"))
+    monkeypatch.setattr(deploy_windows, "_task_state",
+                        lambda powershell, name, app: ("managed", OTHER_PROJECT))
+    monkeypatch.setattr(deploy_windows, "_run", lambda *args, **kw: pytest.fail("ran a script"))
+    return {**windows_app(project), "project_id": PROJECT}
+
+
+def test_a_task_of_another_project_stops_the_deploy(project, monkeypatch, capsys):
+    with pytest.raises(SystemExit):
+        deploy_windows.deploy(other_project_task(project, monkeypatch), assume_yes=True)
+    assert (f"Windows scheduled task pdt-my-report in Task Scheduler on this computer belongs to "
+            f"another pdt project (id {OTHER_PROJECT})") in plain([capsys.readouterr().out])[0]
+
+
+def test_destroy_keeps_a_task_of_another_project(project, monkeypatch, capsys):
+    assert deploy_windows.destroy(other_project_task(project, monkeypatch), assume_yes=True) == 0
+    assert "Kept:" in capsys.readouterr().out
+
+
 def test_a_plan_shows_the_plan_and_registers_nothing(project, monkeypatch, capsys):
     app = windows_app(project)
     monkeypatch.setattr(deploy_windows, "_preflight",
                         lambda require_uv=True: ("powershell.exe", "uv.exe"))
-    monkeypatch.setattr(deploy_windows, "_task_state", lambda powershell, name: "absent")
+    monkeypatch.setattr(deploy_windows, "_task_state", lambda powershell, name, app: ("absent", ""))
     monkeypatch.setattr(deploy_windows, "_deploying_user", lambda: r"PC\jon")
     monkeypatch.setattr(deploy_windows, "_run", lambda *args, **kw: pytest.fail("ran a script"))
     monkeypatch.setattr(deploy_windows, "confirm", lambda *args: pytest.fail("asked to proceed"))
@@ -124,7 +166,7 @@ def test_deploy_says_what_it_does_before_each_slow_step(project, monkeypatch, ca
     app = windows_app(project)
     monkeypatch.setattr(deploy_windows, "_preflight",
                         lambda require_uv=True: ("powershell.exe", "uv.exe"))
-    monkeypatch.setattr(deploy_windows, "_task_state", lambda powershell, name: "managed")
+    monkeypatch.setattr(deploy_windows, "_task_state", lambda powershell, name, app: ("managed", ""))
     monkeypatch.setattr(deploy_windows, "_deploying_user", lambda: r"PC\jon")
     monkeypatch.setattr(deploy_windows, "_run", lambda powershell, script, **kw: True)
     assert deploy_windows.deploy(app, assume_yes=True) == 0
@@ -159,7 +201,7 @@ def powershell_deploy(project, monkeypatch):
     monkeypatch.setattr(deploy_windows.regions, "local_currency", lambda: "USD")
     monkeypatch.setattr(deploy_windows, "_preflight",
                         lambda require_uv=True: ("powershell.exe", "uv.exe"))
-    monkeypatch.setattr(deploy_windows, "_task_state", lambda powershell, name: "absent")
+    monkeypatch.setattr(deploy_windows, "_task_state", lambda powershell, name, app: ("absent", ""))
     monkeypatch.setattr(deploy_windows, "_deploying_user", lambda: r"PC\jon")
     monkeypatch.setattr(deploy_windows, "_run",
                         lambda powershell, script, **kw: runs.append(powershell) or scripts.append(script) or True)
@@ -269,7 +311,7 @@ def test_deploy_registers_the_event_source_before_the_task(project, monkeypatch)
     scripts = []
     monkeypatch.setattr(deploy_windows, "_preflight",
                         lambda require_uv=True: ("powershell.exe", "uv.exe"))
-    monkeypatch.setattr(deploy_windows, "_task_state", lambda powershell, name: "absent")
+    monkeypatch.setattr(deploy_windows, "_task_state", lambda powershell, name, app: ("absent", ""))
     monkeypatch.setattr(deploy_windows, "_deploying_user", lambda: r"PC\jon")
     monkeypatch.setattr(deploy_windows, "_run",
                         lambda powershell, script, **kw: scripts.append(script) or True)

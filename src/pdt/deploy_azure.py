@@ -90,8 +90,8 @@ if "pdt" not in sys.modules:
     _spec.loader.exec_module(sys.modules["pdt"])
 from pdt import config, console, storage_cli
 from pdt.deploy_common import (
-    STORE_TAGS, CostEstimate, FatalAPIError, RetriableAPIError, cached_price, fail, fetch_json,
-    run_main, secret_contents, store_plan_lines, store_suffix)
+    PROJECT_TAG, STORE_TAGS, CostEstimate, FatalAPIError, RetriableAPIError, cached_price, fail,
+    fetch_json, run_main, secret_contents, store_plan_lines, store_suffix)
 from pdt.utils.email_auth import can_prompt
 from pdt.utils.storage import Store
 
@@ -630,7 +630,8 @@ def secret_scope(settings: dict[str, str], sid: str) -> str:
     return resource_id(settings, "Microsoft.KeyVault", "vaults", settings["vault"]) + f"/secrets/{sid}"
 
 
-def set_key_vault_secret(vault: str, name: str, payload: str, app_name: str) -> str:
+def set_key_vault_secret(vault: str, name: str, payload: str, app_name: str,
+                         project: str) -> str:
     fd, filename = tempfile.mkstemp(prefix="pdt-secret-")
     try:
         os.chmod(filename, 0o600)
@@ -639,7 +640,7 @@ def set_key_vault_secret(vault: str, name: str, payload: str, app_name: str) -> 
         return run_quiet(
             "keyvault", "secret", "set", "--vault-name", vault, "--name", name,
             "--file", filename, "--encoding", "utf-8", "--tags",
-            "managed-by=pdt", f"pdt-app={app_name}",
+            "managed-by=pdt", f"pdt-app={app_name}", f"{PROJECT_TAG}={project}",
             "--query", "id", "--output", "tsv", retry_access=True).strip()
     finally:
         Path(filename).unlink(missing_ok=True)
@@ -824,20 +825,25 @@ def secret_versions(settings: dict[str, str], vault_token: str, sid: str) -> lis
                     missing=SECRET_MISSING_OR_NOT_GRANTED) or []
 
 
-def secret_owned(settings: dict[str, str], vault_token: str, sid: str, app_name: str) -> bool:
-    """Whether the secret belongs to `app_name`, checking the latest version before listing all."""
+def secret_owner(settings: dict[str, str], vault_token: str, sid: str,
+                 app_name: str) -> str | None:
+    """The PROJECT_TAG of the secret ("" when it has none), or None when the secret does not
+    belong to `app_name`; checks the latest version before listing all."""
     vault = arm_get(settings["token"], arm_url(resource_id(
         settings, "Microsoft.KeyVault", "vaults", settings["vault"])),
         ("keyvault", "show", "--name", settings["vault"]))
     if vault is None:
-        return False
+        return None
     url = f"https://{settings['vault']}.vault.azure.net/secrets/{sid}"
     current = arm_get(vault_token, f"{url}?api-version={VAULT_API_VERSION}",
                       ("keyvault", "secret", "show", "--vault-name", settings["vault"]),
                       missing=SECRET_MISSING_OR_NOT_GRANTED)
     if current is not None and owned_by(current, app_name):
-        return True
-    return managed_secret(secret_versions(settings, vault_token, sid), app_name)
+        return current["tags"].get(PROJECT_TAG, "")
+    owned = [version["tags"] for version in secret_versions(settings, vault_token, sid)
+             if owned_by(version, app_name)]
+    return next((tags[PROJECT_TAG] for tags in owned if PROJECT_TAG in tags),
+                "" if owned else None)
 
 
 def secret_state(settings: dict[str, str], sid: str, app_name: str,
@@ -980,7 +986,7 @@ def workspace_keys(settings: dict) -> tuple[str, str]:
 
 
 def ensure_secret(settings: dict[str, str], sid: str, values: dict,
-                  payload: str, current: str | None, app_name: str) -> str | None:
+                  payload: str, current: str | None, app_name: str, project: str) -> str | None:
     """Write the secret when it changed; return its URI without a version.
 
     A URI that names a version pins the job to that version, so a later
@@ -990,7 +996,7 @@ def ensure_secret(settings: dict[str, str], sid: str, values: dict,
         return None
     if current != payload:
         console.step(f"writing Key Vault secret {console.value(sid)}")
-        uri = set_key_vault_secret(settings["vault"], sid, payload, app_name)
+        uri = set_key_vault_secret(settings["vault"], sid, payload, app_name, project)
     else:
         uri = az_tsv("keyvault", "secret", "show", "--vault-name", settings["vault"],
                      "--name", sid, "--query", "id")

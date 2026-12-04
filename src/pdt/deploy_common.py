@@ -160,10 +160,11 @@ DEPLOY_TAG = "pdt-deploy"
 SECRET_TAG = "pdt-secret"
 FORCE_ENV = "PDT_FORCE"
 CLOUD_NAME_ENV = "PDT_CLOUD_NAME_FILE"
-DEPLOY_ONLY_KEYS = ("schedule", "timezone", "pause", "enabled", "job")
+DEPLOY_ONLY_KEYS = ("id", "schedule", "timezone", "pause", "enabled", "job")
 SECRET_HASH_ITERATIONS = 200_000
 STORE_PREFIX = "pdt-data"
 STORE_TAGS = {"managed-by": "pdt", "pdt-lifecycle": "retain"}
+PROJECT_TAG = "pdt-project"
 
 
 def store_suffix(seed: str) -> str:
@@ -364,6 +365,51 @@ def report_cloud_name(line: str) -> None:
     path = os.environ.get(CLOUD_NAME_ENV)
     if path:
         Path(path).write_text(line, encoding="utf-8")
+
+
+def other_project(project: str | None, owner: str | None) -> str:
+    """`owner`, the PROJECT_TAG of a per-app resource, when it names a pdt project other than
+    `project`, else "". A resource without one (from an older pdt) counts as this project's."""
+    return owner if owner and owner != project else ""
+
+
+def described_project(text: str | None) -> str | None:
+    """The project id in the description of a resource that has no tags."""
+    found = re.search(rf"{PROJECT_TAG} ([0-9a-f-]{{36}})", text or "")
+    return found.group(1) if found else None
+
+
+def taken(app: dict, owners: dict[str, str | None]) -> dict[str, str]:
+    """Each per-app resource of `owners` (its label: its PROJECT_TAG) that another pdt project
+    owns."""
+    return {label: owner for label, owner in owners.items()
+            if other_project(app["project_id"], owner)}
+
+
+def refuse_taken(app: dict, where: str, owners: dict[str, str | None]) -> None:
+    """Stop a deploy, before it changes anything, when another pdt project owns a per-app
+    resource of `owners` (its label: its PROJECT_TAG)."""
+    found = taken(app, owners)
+    if found:
+        what = ", ".join(found)
+        fail(f"{what} in {where} {'belongs' if len(found) == 1 else 'belong'} to "
+             f"another pdt project (id {console.value(next(iter(found.values())))}). Rename "
+             f"the folder {console.value(app['name'])} to deploy this app under another name, "
+             "or deploy it from that project.")
+
+
+def keep_taken(app: dict, where: str, owners: dict[str, str | None]) -> bool:
+    """For a destroy: when another pdt project owns a per-app resource of `owners`, say that
+    each such resource stays, and return True, so the destroy removes nothing."""
+    found = taken(app, owners)
+    if not found:
+        return False
+    console.done(f"Nothing to remove for {console.value(app['name'])} in {where}: another pdt "
+                 f"project (id {console.value(next(iter(found.values())))}) uses its names.")
+    console.heading("Kept:")
+    for what in found:
+        console.bullet(what)
+    return True
 
 
 def skip_unchanged(app: dict, deployed: dict, target: dict[str, str], plan_only: bool) -> bool:

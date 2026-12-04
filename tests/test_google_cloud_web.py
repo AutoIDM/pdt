@@ -214,7 +214,7 @@ def test_deploy_builds_the_service_behind_iap_with_a_mounted_read_folder(google,
     assert "--container" not in deploy and "--depends-on" not in deploy
     assert flag(deploy, "--execution-environment") == "gen2"
     assert flag(deploy, "--ingress") == "all" and flag(deploy, "--min-instances") == "0"
-    assert flag(deploy, "--labels").startswith(f"managed-by=pdt,{BUILD_TAG}=")
+    assert flag(deploy, "--labels").startswith(f"managed-by=pdt,pdt-project={app['project_id']},{BUILD_TAG}=")
     assert "--clear-volumes" in deploy and "--clear-volume-mounts" in deploy
     volume = flag(deploy, "--add-volume")
     assert volume.startswith("name=read-warehouse,type=cloud-storage,bucket=pdt-data-")

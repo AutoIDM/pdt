@@ -53,6 +53,7 @@ Each kind of setting merges in its own way:
 | Key | Allowed values | Default | What it does |
 | --- | --- | --- | --- |
 | `platform` | A block of [`platform:` keys](#platform-keys). | No block. | Sets where every app runs. An app can replace each key. |
+| `id` | A lowercase GUID. | `pdt init` writes a new GUID. A project without one gets it at its next deploy. | Identifies the project. pdt tags each resource it creates with `pdt-project=<id>`, and does not change or delete a resource that has the id of another project. Do not copy it to another project. |
 | `apps` | A list of [app entries](#app-keys). Each entry needs `name`. | No list. | Holds settings for each app. pdt finds an app from its folder, so an app does not need an entry. |
 | `docker-build` | `auto`, `local`, or `cloud`. | `auto` | Sets where a deploy builds the image. See [`docker-build`](#app-keys). |
 | `alerts` | A list of [alert entries](#alerts-entries), or `false`. | No list. | Sets where pdt sends events. An app can replace the list. |
@@ -62,6 +63,7 @@ This `pdt.yml` shows every key at the top level:
 
 ```yaml
 # pdt.yml
+id: 1b4e28ba-2fa1-41d2-883f-0016d3cca427
 platform:
   provider: aws
   region: us-east-1

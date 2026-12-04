@@ -137,6 +137,7 @@ def deploy_events(monkeypatch):
         "gather_secrets": lambda app: {},
         "target_labels": lambda *args: {DEPLOY_TAG: "0" * 32},
         "resource_exists": lambda *args, **kwargs: events.append("state read") or False,
+        "project_owners": lambda *args: {},
         "cost_estimate_for": lambda *args: events.append("prices fetched"),
         "confirm": lambda *args: events.append("asked to proceed") or False,
         "batch_clients": lambda session: {
@@ -145,7 +146,7 @@ def deploy_events(monkeypatch):
     }.items():
         monkeypatch.setattr(batch_deploy, name, value)
     monkeypatch.setattr(batch_deploy.console, "warn", lambda message: None)
-    app = {"name": "my-app", "storage": False, "schedule": "0 6 * * *",
+    app = {"name": "my-app", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "storage": False, "schedule": "0 6 * * *",
            "timezone": "UTC", "dir": ".", "pause": False}
     return events, lambda: batch_deploy.deploy(app, assume_yes=False)
 

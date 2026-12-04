@@ -30,7 +30,8 @@ def test_a_long_value_shows_two_chars_at_each_end_and_a_short_one_shows_none():
 
 def test_the_job_gets_a_secret_uri_without_a_version(monkeypatch):
     monkeypatch.setattr(deploy_azure, "az_tsv", lambda *args: f"{URI}/0123abcd")
-    uri = deploy_azure.ensure_secret(SETTINGS, "pdt-demo-env", {"A": "1"}, "same", "same", "demo")
+    uri = deploy_azure.ensure_secret(SETTINGS, "pdt-demo-env", {"A": "1"}, "same", "same", "demo",
+                                     "1b4e28ba-2fa1-41d2-883f-0016d3cca427")
     assert uri == URI
 
 
@@ -44,28 +45,28 @@ def test_disable_secret_version_disables_only_the_named_version(monkeypatch):
                       "--enabled", "false")]
 
 
-def test_secret_owned_skips_version_listing_when_latest_has_app_tags(monkeypatch):
+def test_secret_owner_skips_version_listing_when_latest_has_app_tags(monkeypatch):
     listed = []
     settings = {"token": "t", "subscription": "sub", "resource_group": "rg", "vault": "pdt-abc"}
     responses = [
         {"name": "pdt-abc"},
-        {"id": f"{URI}/v2", "tags": {"managed-by": "pdt", "pdt-app": "demo"}},
+        {"id": f"{URI}/v2", "tags": {"managed-by": "pdt", "pdt-app": "demo", "pdt-project": "a"}},
     ]
     monkeypatch.setattr(deploy_azure, "arm_get", lambda *args, **kwargs: responses.pop(0))
     monkeypatch.setattr(deploy_azure, "secret_versions",
                         lambda *args: listed.append(args) or [])
-    assert deploy_azure.secret_owned(settings, "vt", "pdt-demo-env", "demo") is True
+    assert deploy_azure.secret_owner(settings, "vt", "pdt-demo-env", "demo") == "a"
     assert listed == []
 
 
-def test_secret_owned_falls_back_to_versions_when_latest_has_no_tags(monkeypatch):
+def test_secret_owner_falls_back_to_versions_when_latest_has_no_tags(monkeypatch):
     settings = {"token": "t", "subscription": "sub", "resource_group": "rg", "vault": "pdt-abc"}
     responses = [{"name": "pdt-abc"}, {"id": f"{URI}/portal"}]
     monkeypatch.setattr(deploy_azure, "arm_get", lambda *args, **kwargs: responses.pop(0))
     monkeypatch.setattr(deploy_azure, "secret_versions",
                         lambda *args: [version("pdt", "2026-01-01",
                                                tags={"managed-by": "pdt", "pdt-app": "demo"})])
-    assert deploy_azure.secret_owned(settings, "vt", "pdt-demo-env", "demo") is True
+    assert deploy_azure.secret_owner(settings, "vt", "pdt-demo-env", "demo") == ""
 
 
 def test_a_version_added_in_the_portal_keeps_the_secret_owned():
@@ -88,7 +89,7 @@ def test_every_google_version_but_the_latest_is_destroyed(monkeypatch):
 
 
 def app_dir(tmp_path):
-    return {"name": "demo", "dir": tmp_path, "platform": {"provider": "aws"}}
+    return {"name": "demo", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "dir": tmp_path, "platform": {"provider": "aws"}}
 
 
 def test_env_line_reads_back_to_the_same_value(tmp_path):
@@ -135,7 +136,8 @@ def test_get_uses_the_file_name_the_user_types(tmp_path, monkeypatch):
 def test_azure_set_stores_the_value_under_the_env_var_name(project, monkeypatch):
     from pdt import deploy_azure_container_apps as aca
     written = {}
-    monkeypatch.setattr(aca, "preflight", lambda app, settings: {"identity": "id", "resource_group": "rg"})
+    monkeypatch.setattr(aca, "preflight", lambda app, settings: {"identity": "id", "resource_group": "rg",
+                                                             "subscription": "sub"})
     monkeypatch.setattr(aca, "azure_settings", lambda app: {})
     monkeypatch.setattr(aca, "find_job", lambda settings, name: ("pdt-demo", None))
     monkeypatch.setattr(aca, "access_token", lambda resource="": "token")
@@ -147,7 +149,7 @@ def test_azure_set_stores_the_value_under_the_env_var_name(project, monkeypatch)
     monkeypatch.setattr(aca, "set_job_secret", lambda *args: None)
     monkeypatch.setattr(aca, "disable_secret_version", lambda *args: None)
     monkeypatch.setattr("sys.stdin", io.StringIO("new\n"))
-    assert aca.secrets({"name": "demo", "platform": {"provider": "azure"}}, "set", True,
+    assert aca.secrets({"name": "demo", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "platform": {"provider": "azure"}}, "set", True,
                        "TOKEN") == 0
     assert written == {"TOKEN": "new"}
 

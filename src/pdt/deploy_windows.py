@@ -69,7 +69,8 @@ if "pdt" not in sys.modules:
 from pdt import config, console, regions, runs_cli
 from pdt import powershell as ps
 from pdt.deploy import DECLINED, confirm, show_plan
-from pdt.deploy_common import CostEstimate, run_main, warn_if_locked
+from pdt.deploy_common import (PROJECT_TAG, CostEstimate, described_project, keep_taken,
+                               other_project, refuse_taken, run_main, warn_if_locked)
 from pdt.pwsh import ensure_pwsh
 from pdt.run_windows_task import EVENT_SOURCE, LINE_TIME, MANUAL_START
 
@@ -222,7 +223,7 @@ def task_xml(app: dict, uv: str, on_machine_path: bool) -> tuple[str, str]:
     arguments = html.escape(task_arguments(app))
     workdir = html.escape(str(Path(app["dir"]).resolve()))
     task_description = html.escape(
-        f"Managed by pdt; runs {app['name']} from "
+        f"Managed by pdt; {PROJECT_TAG} {app['project_id']}; runs {app['name']} from "
         f"{Path(app['dir']).resolve()}")
     xml = f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -345,24 +346,26 @@ def _folder_script(app: dict, user: str) -> str:
     )
 
 
-def _task_state(powershell: str, name: str) -> str:
+def _task_state(powershell: str, name: str, app: dict) -> tuple[str, str]:
+    """managed, absent, or unmanaged, and the id of the other pdt project whose task it is."""
     quoted = _ps_string(name)
     script = (
         f"$name = {quoted}; $task = Get-ScheduledTask -TaskName $name "
         "-TaskPath '\\' -ErrorAction SilentlyContinue; "
         "if ($null -eq $task) { exit 3 }; "
-        "if (-not $task.Description.StartsWith('Managed by pdt;')) { exit 4 }"
+        "if (-not $task.Description.StartsWith('Managed by pdt;')) { exit 4 }; "
+        "$task.Description"
     )
     proc = subprocess.run(
         [powershell, "-NoLogo", "-NoProfile", "-NonInteractive",
          "-ExecutionPolicy", "Bypass", "-EncodedCommand", _encoded(script)],
         stdin=subprocess.DEVNULL, capture_output=True, text=True)
     if proc.returncode == 0:
-        return "managed"
+        return "managed", other_project(app["project_id"], described_project(proc.stdout))
     if proc.returncode == 3:
-        return "absent"
+        return "absent", ""
     if proc.returncode == 4:
-        return "unmanaged"
+        return "unmanaged", ""
     detail = (proc.stderr or proc.stdout).strip()
     raise WindowsDeployError(
         "Windows Task Scheduler command failed"
@@ -461,7 +464,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         console.status(f"Checking Windows scheduled task {console.value(name)}...")
         user = _deploying_user()
         description, xml = task_xml(app, uv, on_machine_path)
-        state = _task_state(powershell, name)
+        state, owner = _task_state(powershell, name, app)
+        refuse_taken(app, "Task Scheduler on this computer",
+                     {f"Windows scheduled task {console.value(name)}": owner})
         if state == "unmanaged":
             raise WindowsDeployError(
                 f"Windows scheduled task {name} exists but is not managed by PDT")
@@ -514,7 +519,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
         powershell, _uv = _preflight(require_uv=False)
         name = _task_name(app["name"])
         console.status(f"Checking Windows scheduled task {console.value(name)}...")
-        state = _task_state(powershell, name)
+        state, owner = _task_state(powershell, name, app)
         if state == "unmanaged":
             raise WindowsDeployError(
                 f"Windows scheduled task {name} exists but is not managed by PDT")
@@ -522,6 +527,9 @@ def destroy(app: dict, assume_yes: bool) -> int:
     except WindowsDeployError as exc:
         console.error(console.escape(str(exc)))
         return 1
+    if keep_taken(app, "Task Scheduler on this computer",
+                  {f"Windows scheduled task {console.value(name)}": owner}):
+        return 0
     logs = logs_folder(app["name"])
     logs_exist = logs.is_dir()
     if not exists and not logs_exist:
@@ -567,10 +575,13 @@ def _managed_task(app: dict) -> tuple[str, str]:
     """The PowerShell path and the task name, once the task exists and is pdt's."""
     powershell, _uv = _preflight(require_uv=False)
     name = _task_name(app["name"])
-    state = _task_state(powershell, name)
+    state, owner = _task_state(powershell, name, app)
     if state == "unmanaged":
         raise WindowsDeployError(
             f"Windows scheduled task {name} exists but is not managed by PDT")
+    if owner:
+        raise WindowsDeployError(
+            f"Windows scheduled task {name} belongs to another pdt project (id {owner})")
     if state == "absent":
         raise WindowsDeployError(
             f"Windows scheduled task {name} does not exist; run pdt deploy {app['name']} first")
@@ -580,11 +591,11 @@ def _managed_task(app: dict) -> tuple[str, str]:
 def deployed(app: dict) -> int:
     try:
         powershell, _uv = _preflight(require_uv=False)
-        state = _task_state(powershell, _task_name(app["name"]))
+        state, owner = _task_state(powershell, _task_name(app["name"]), app)
     except WindowsDeployError as exc:
         console.error(console.escape(str(exc)))
         return 1
-    console.data("true" if state == "managed" else "false")
+    console.data("true" if state == "managed" and not owner else "false")
     return 0
 
 

@@ -97,7 +97,7 @@ def test_job_create_retries_an_internal_error(monkeypatch):
          "environment": deploy_azure.Environment("pdt-shared", "pdt-eastus", True)},
         "pdt-report", "pdtregistry.azurecr.io/report:latest", "0 0 * * *",
         "/identity/pdt-runner", "https://vault.vault.azure.net/secrets/env", None,
-        None, "report", "f" * 32)
+        None, "report", "f" * 32, "1b4e28ba-2fa1-41d2-883f-0016d3cca427")
 
     assert len(calls) == 2
     assert calls[0] == calls[1]

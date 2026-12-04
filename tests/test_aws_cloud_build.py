@@ -10,8 +10,9 @@ from botocore.exceptions import ClientError
 
 from conftest import add_app, plain
 from pdt import deploy_aws_batch as batch_deploy
-from pdt.deploy_aws import deployer_policy
-from pdt.deploy_common import BUILD_TAG, DEPLOY_TAG, FORCE_ENV, REBUILD_ENV, SECRET_TAG
+from pdt.deploy_aws import deployer_policy, ensure_role, ensure_secret, trust_policy
+from pdt.deploy_common import (
+    BUILD_TAG, DEPLOY_TAG, FORCE_ENV, PROJECT_TAG, REBUILD_ENV, SECRET_TAG)
 from pdt.deploy_aws_batch import (
     BUILD_LOG_GROUP, BUILD_PROJECT, BUILD_ROLE, DEPLOYER_ACTIONS, REPOSITORY,
     build_bucket,
@@ -23,6 +24,7 @@ BUCKET = build_bucket(ACCOUNT, REGION)
 REGISTRY = f"{ACCOUNT}.dkr.ecr.{REGION}.amazonaws.com"
 IMAGE = f"{REGISTRY}/{REPOSITORY}:my-app-latest"
 MANAGED = [{"Key": "managed-by", "Value": "pdt"}]
+OTHER_PROJECT = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa"
 
 
 def client_error(code: str) -> ClientError:
@@ -210,12 +212,13 @@ def deploy(project, monkeypatch):
         "find_security_group": lambda ec2, vpc_id: None,
         "describe": lambda batch, resource: None,
         "resource_exists": lambda client, operation, **kwargs: False,
+        "project_owners": lambda *args: {},
         "find_log_group": lambda logs, name: None,
         "ensure_repository": lambda ecr: f"{REGISTRY}/{REPOSITORY}",
         "ensure_security_group": lambda ec2, vpc_id, group: "sg-pdt",
         "ensure_compute_environment": lambda *args: "arn:ce",
         "ensure_job_queue": lambda *args: "arn:queue",
-        "ensure_log_group": lambda logs, name: log_groups.append(name),
+        "ensure_log_group": lambda logs, name, project=None: log_groups.append(name),
         "ensure_secret": lambda *args: "arn:secret",
         "ensure_roles": lambda *args: ("arn:execution", "arn:job", "arn:scheduler"),
         "ensure_role": lambda iam, name, service, policy, statements: roles.setdefault(
@@ -243,7 +246,7 @@ def deploy(project, monkeypatch):
                  "scheduler": None, "secretsmanager": secrets, "sts": None,
                  "definitions": definitions}
         monkeypatch.setattr(batch_deploy, "batch_clients", lambda session: fakes)
-        app = {"name": "my-app", "dir": app_dir, "storage": False, "schedule": "0 6 * * *",
+        app = {"name": "my-app", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "dir": app_dir, "storage": False, "schedule": "0 6 * * *",
                "timezone": "UTC", "pause": False, "platform": {"provider": "aws"}}
         try:
             code = batch_deploy.deploy(app, assume_yes=not plan, plan_only=plan)
@@ -395,7 +398,7 @@ def recorded(fingerprint, digest="sha256:abc"):
 @pytest.mark.parametrize("cloud", [True, False])
 def test_an_unchanged_app_skips_the_build_and_the_build_resources(deploy, capsys, cloud):
     _code, fakes, _commands, _roles, _logs = deploy(cloud=False)
-    [(_batch, _desired, digest, fingerprint)] = fakes["definitions"]
+    [(_batch, _desired, digest, fingerprint, _project)] = fakes["definitions"]
     assert digest == "sha256:abc" and len(fingerprint) == 32
     capsys.readouterr()
     code, fakes, commands, roles, log_groups = deploy(cloud=cloud, revisions=recorded(fingerprint))
@@ -406,7 +409,7 @@ def test_an_unchanged_app_skips_the_build_and_the_build_resources(deploy, capsys
     assert fakes["s3"].calls == [] and BUILD_ROLE not in roles
     assert BUILD_LOG_GROUP not in log_groups
     assert f"Image {IMAGE} is unchanged; skipped the build and push." in out
-    assert fakes["definitions"][0][2:] == ("sha256:abc", fingerprint)
+    assert fakes["definitions"][0][2:4] == ("sha256:abc", fingerprint)
 
 
 def test_a_changed_app_builds_and_records_the_new_fingerprint(deploy):
@@ -467,7 +470,7 @@ def destroy(monkeypatch):
         clients = {"scheduler": Ignore(), "secretsmanager": Ignore(), "batch": Ignore(),
                    "ecs": Ignore(), "ec2": Ignore(), "ecr": Ecr(others), "sts": None, **fakes}
         monkeypatch.setattr(batch_deploy, "batch_clients", lambda session: clients)
-        return batch_deploy.destroy({"name": "my-app", "storage": False}, assume_yes=True)
+        return batch_deploy.destroy({"name": "my-app", "project_id": "1b4e28ba-2fa1-41d2-883f-0016d3cca427", "storage": False}, assume_yes=True)
     return run
 
 
@@ -495,6 +498,57 @@ def test_destroy_keeps_the_build_resources_while_another_app_has_an_image(destro
     assert fakes["iam"].deleted == []
     assert BUCKET in fakes["s3"].buckets
     assert BUILD_LOG_GROUP in fakes["logs"].groups
+
+
+def test_a_resource_of_another_project_stops_the_deploy_before_the_build(deploy, monkeypatch,
+                                                                         capsys):
+    monkeypatch.setattr(batch_deploy, "project_owners", lambda *args: {
+        "IAM role pdt-my-app-job": OTHER_PROJECT})
+    code, fakes, commands, roles, log_groups = deploy(cloud=False)
+    assert code == "failed"
+    assert commands == [] and log_groups == [] and fakes["definitions"] == []
+    assert (f"IAM role pdt-my-app-job in AWS account {ACCOUNT} ({REGION}) belongs to another pdt "
+            f"project (id {OTHER_PROJECT})") in plain([capsys.readouterr().out])[0]
+
+
+class OtherProjectIam(FakeIam):
+    def get_role(self, RoleName):
+        found = super().get_role(RoleName)
+        found["Role"]["Tags"] = [*MANAGED, {"Key": PROJECT_TAG, "Value": OTHER_PROJECT}]
+        return found
+
+
+def test_destroy_keeps_every_resource_when_a_role_is_of_another_project(destroy, capsys):
+    fakes = {**built_once(), "iam": OtherProjectIam(["pdt-my-app-job", BUILD_ROLE])}
+    assert destroy(fakes) == 0
+    assert fakes["iam"].deleted == [] and BUCKET in fakes["s3"].buckets
+    assert "Kept:" in capsys.readouterr().out
+
+
+class Recorder:
+    """An AWS client that answers each operation from `replies` and keeps every call."""
+
+    def __init__(self, replies):
+        self.replies, self.calls = replies, []
+
+    def __getattr__(self, operation):
+        return lambda **kwargs: self.calls.append((operation, kwargs)) or self.replies.get(
+            operation, {})
+
+
+def test_a_deploy_tags_a_role_and_a_secret_without_a_project_id_with_its_own():
+    project = "1b4e28ba-2fa1-41d2-883f-0016d3cca427"
+    iam = Recorder({"get_role": {"Role": {"Arn": "arn:role", "Tags": MANAGED,
+                                          "AssumeRolePolicyDocument": yaml.safe_load(
+                                              trust_policy("ecs-tasks.amazonaws.com"))}}})
+    ensure_role(iam, "pdt-my-app-job", "ecs-tasks.amazonaws.com", "pdt-job", [], project)
+    secrets = Recorder({"describe_secret": {"ARN": "arn:secret", "Tags": MANAGED},
+                        "get_secret_value": {"SecretString": "{}"}})
+    ensure_secret(secrets, "pdt-my-app-env", "{}", project)
+    tag = {"Key": PROJECT_TAG, "Value": project}
+    assert any(operation == "tag_role" and tag in kwargs["Tags"] for operation, kwargs in iam.calls)
+    assert any(operation == "tag_resource" and tag in kwargs["Tags"]
+               for operation, kwargs in secrets.calls)
 
 
 def test_destroy_without_any_cloud_build_does_not_fail(destroy):
