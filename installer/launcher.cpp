@@ -204,7 +204,8 @@ int wmain() {
     if (!folder.empty() && is_file(folder + L"uv.exe")) {
         SetEnvironmentVariableW(L"PATH", (folder.substr(0, folder.size() - 1) + L";" + environment(L"PATH")).c_str());
     }
-    if (!pdt_at_least_launcher_version(home)) {
+    // uv writes the dist-info before bin\pdt.exe, so a setup that was stopped can leave only the dist-info.
+    if (!pdt_at_least_launcher_version(home) || !is_file(home + L"\\bin\\pdt.exe")) {
         std::wstring uv = find_uv();
         if (uv.empty()) {
             write(NEEDS_UV);
