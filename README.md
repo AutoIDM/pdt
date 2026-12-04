@@ -61,6 +61,8 @@ Paste this line into a terminal. It installs [uv](https://docs.astral.sh/uv/) if
 curl -LsSf https://github.com/AutoIDM/pdt/releases/latest/download/install.sh | sh
 ```
 
+Without `curl`, use `wget -qO- https://github.com/AutoIDM/pdt/releases/latest/download/install.sh | sh`. To check the script before it runs, see [Check a download](docs/install.md#check-a-download).
+
 To install uv yourself, run these lines instead:
 
 ```
