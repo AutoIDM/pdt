@@ -16,8 +16,8 @@
 - [Choosing where apps run](docs/platforms.md): AWS, Azure, Google Cloud, Windows Task Scheduler, cloud builds, custom Dockerfiles
 - [Deploying and operating](docs/deploy.md): `--plan`, deploy, run, secrets, pause/unpause, destroy, CI, troubleshooting
 - [Keeping files between runs](docs/storage.md): Persistent storage, locked state sync, `pdt storage query` (DuckDB), cross-app reads
-- [Alerts](docs/alerts.md): Slack and Microsoft Teams notifications (`pdt alerts setup`, `pdt alerts test`)
-- [Sending email](docs/email.md): SMTP, Microsoft Graph, SES, and Resend transports
+- [Alerts](docs/alerts.md): Slack, Microsoft Teams, and email notifications (`pdt alerts setup`, `pdt alerts test`)
+- [Sending email](docs/email.md): email alerts over Azure Communication Services, Microsoft 365, or SMTP, and `alert.emit` for app reports
 - [The dashboard](docs/dashboard.md): `pdt gui` local browser dashboard and CSV SQL workbench
 
 ## Reference and AI agents
