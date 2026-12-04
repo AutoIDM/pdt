@@ -81,7 +81,7 @@ def read(secret: bool = True) -> dict:
 
 
 def test_every_read_finds_what_exists(monkeypatch):
-    requests, _ = opener(monkeypatch)
+    requests, tokens = opener(monkeypatch)
     state = read()
     for key in ("group", "registry", "environment", "identity", "shared_group", "workspace"):
         assert state[key] == MANAGED
@@ -91,6 +91,9 @@ def test_every_read_finds_what_exists(monkeypatch):
     assert state["secret"] == (MANAGED, {"value": "{}"}, [MANAGED])
     assert state["store"] == ((MANAGED, MANAGED, FOUND[f"/containers/{STORE['container']}"]), (2, 2048))
     assert f"/jobs/{LEGACY}" not in [end for end, _ in requests]
+    assert tokens == [deploy_azure.VAULT_RESOURCE]
+    for end, header in requests:
+        assert header == ("Bearer vault-token" if end.startswith("/secrets/") else "Bearer arm-token")
 
 
 @pytest.mark.parametrize("end, missing", [
@@ -162,14 +165,6 @@ def test_a_read_error_prints_what_run_quiet_prints_for_the_same_az_command(monke
         deploy_azure.main()
     assert exit_code.value.code == 1
     assert capsys.readouterr().out.endswith(from_az)
-
-
-def test_every_read_uses_the_token_preflight_read_and_one_vault_token(monkeypatch):
-    requests, tokens = opener(monkeypatch)
-    read()
-    assert tokens == [deploy_azure.VAULT_RESOURCE]
-    for end, header in requests:
-        assert header == ("Bearer vault-token" if end.startswith("/secrets/") else "Bearer arm-token")
 
 
 def test_a_latest_secret_version_with_the_app_tags_owns_the_secret_without_a_versions_read(

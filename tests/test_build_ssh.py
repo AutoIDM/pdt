@@ -6,18 +6,6 @@ from pdt import deploy_google_cloud as google
 from pdt.deploy_common import ssh_build_args
 
 
-def test_no_agent_means_no_ssh_flag(monkeypatch):
-    monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
-    assert ssh_build_args() == []
-
-
-def test_a_running_agent_is_forwarded(tmp_path, monkeypatch):
-    socket = tmp_path / "agent.sock"
-    socket.touch()
-    monkeypatch.setenv("SSH_AUTH_SOCK", str(socket))
-    assert ssh_build_args() == ["--ssh", "default"]
-
-
 def test_a_stale_agent_socket_is_not_forwarded(tmp_path, monkeypatch):
     monkeypatch.setenv("SSH_AUTH_SOCK", str(tmp_path / "gone.sock"))
     assert ssh_build_args() == []

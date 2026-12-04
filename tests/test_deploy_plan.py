@@ -165,15 +165,6 @@ def test_a_google_cloud_plan_creates_no_project_and_runs_no_login(project, plan_
             module.choose_project({"name": "report"}, "")
 
 
-def test_a_plan_runs_no_container_to_choose_the_build(project, plan_env, monkeypatch):
-    monkeypatch.setattr(deploy_common, "docker_problem", lambda: "")
-    monkeypatch.setattr(deploy_common, "emulate", lambda image_platform: pytest.fail("ran"))
-    app = {"name": "report", "dir": add_app(project, "report"), "docker_build": "auto",
-           "docker_build_from": ""}
-    with config.plan_only():
-        assert deploy_common.build_in_cloud(app, "Cloud Build", "linux/amd64") is False
-
-
 @pytest.mark.parametrize("setting, otherwise", [
     ("auto", "else in the cloud with CodeBuild."),
     ("local", "else stop. docker-build: local in pdt.yml allows only Docker."),

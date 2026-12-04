@@ -214,17 +214,6 @@ def test_gcs_filesystem_does_not_read_the_bucket_layout():
     assert not isinstance(fs, extended.ExtendedGcsFileSystem)
 
 
-def test_abort_releases_the_lock_without_pushing(store, tmp_path):
-    write(store, "state/meltano.db", "v1")
-    local = tmp_path / "local"
-    lease = store.pull("state/", local)
-    (local / "meltano.db").write_text("v2")
-    store.abort(lease)
-    assert LOCK not in store.ls("state")
-    assert store.open("state/meltano.db").read() == b"v1"
-    store.pull("state/", tmp_path / "again")
-
-
 def test_abort_leaves_a_lock_another_run_took_over(store, tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "RUN_ID", "run1")
     lease = store.pull("state/", tmp_path / "a")

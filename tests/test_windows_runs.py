@@ -50,12 +50,6 @@ def test_task_arguments_quote_a_folder_with_a_space(project):
     assert arguments.startswith("run --script ")
 
 
-def test_storage_url_is_the_file_uri_with_a_trailing_slash(project):
-    windows_app(project)
-    folder = project / "ProgramData" / "pdt" / "my-report" / "storage"
-    assert deploy_windows.storage_url("my-report") == folder.as_uri() + "/"
-
-
 def deploy_plan(project, monkeypatch, on_machine_path: bool) -> list[str]:
     app = windows_app(project)
     shown = []

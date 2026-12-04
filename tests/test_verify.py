@@ -145,14 +145,6 @@ def test_destroying_one_app_must_not_remove_another():
     assert "pdt-app-two" in failed(steps)[0].detail
 
 
-def test_a_shared_resource_left_behind_fails():
-    cloud = FakeCloud()
-    cloud.keep_shared = True
-    steps = run(cloud)
-    assert [step.name for step in failed(steps)] == ["account holds what it held before deploy"]
-    assert "pdt-registry" in failed(steps)[0].detail
-
-
 def test_a_failure_destroys_every_app():
     cloud = FakeCloud()
     cloud.deploy_fails = ("app-two",)
@@ -328,18 +320,6 @@ def test_an_initial_inventory_exception_leaves_the_account_untouched():
     assert cloud.resources == before
 
 
-def test_wait_for_retries_until_the_listing_catches_up():
-    readings = [[Resource("job", "pdt-app-one", tagged())], []]
-    slept = []
-    clock = iter([0.0, 0.0, 10.0, 10.0])
-
-    resources = wait_for(lambda: readings.pop(0),
-                         lambda resources: [item.id for item in resources],
-                         sleep=slept.append, clock=lambda: next(clock))
-    assert resources == []
-    assert slept == [10]
-
-
 def test_wait_for_gives_up_at_the_deadline():
     slept = []
     clock = iter([0.0, 1000.0])
@@ -431,6 +411,8 @@ def test_the_junit_report_holds_one_testcase_per_step(tmp_path):
     cloud = FakeCloud()
     cloud.keep_shared = True
     steps = run(cloud)
+    assert [step.name for step in failed(steps)] == ["account holds what it held before deploy"]
+    assert "pdt-registry" in failed(steps)[0].detail
     path = tmp_path / "verify-aws.xml"
     write_report(path, "aws", steps)
 

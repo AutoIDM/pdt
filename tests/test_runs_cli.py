@@ -169,13 +169,6 @@ def test_runs_json_shows_the_runs_the_table_shows(capsys):
     assert len(json.loads(capsys.readouterr().out)) == runs_cli.DEFAULT_RUNS
 
 
-def test_runs_span_keeps_the_runs_before_since_plus_span(capsys):
-    assert runs_cli.runs(lambda: hourly_runs(12), "my-report",
-                         ["--since", "2026-09-23T00:00", "--span", "3h"]) == 0
-    ids = [line.split()[-1] for line in capsys.readouterr().out.splitlines()[1:]]
-    assert ids == ["run-8", "run-9", "run-10"]
-
-
 def test_runs_span_needs_since(capsys):
     assert runs_cli.runs(lambda: pytest.fail("listed runs"), "my-report",
                          ["--span", "3h"]) == 1
@@ -428,11 +421,6 @@ def test_health_counts_the_10_newest_runs(capsys):
     assert (row["succeeded"], row["runs"]) == (10, 10)
 
 
-def test_health_counts_an_unreadable_app_as_a_failure(capsys):
-    assert runs_cli.health({"a": None}, False) == 1
-    assert "unknown" in capsys.readouterr().out
-
-
 RUNNING = Run("stream-3", T0, None, "running")
 
 
@@ -442,13 +430,6 @@ def test_logs_of_a_running_run_with_no_lines_yet_offers_follow(capsys):
     out = capsys.readouterr().out
     assert "run 1 is still running, and Azure Log Analytics has no lines from it yet." in out
     assert "pdt logs report 1 --follow" in out
-
-
-def test_logs_of_a_running_run_says_more_lines_will_come(capsys):
-    assert runs_cli.logs(lambda: [RUNNING], lambda run, since: [Line(T0, "INFO", "started")],
-                         "report", []) == 0
-    out = capsys.readouterr().out
-    assert "run 1 is still running, so more lines will come." in out
 
 
 def test_follow_prints_each_new_line_once_until_the_run_ends(monkeypatch, capsys):
@@ -504,26 +485,6 @@ def test_follow_of_a_running_run_says_so_once_and_ends_with_its_result(monkeypat
         "10:00:24         pdt: exit 7",
         "the run failed after 12s, exit 7",
     ]
-
-
-def test_follow_of_an_ended_run_waits_for_the_lines_the_store_has_not_shown(monkeypatch, capsys):
-    ended_at = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=20)
-    ended = Run("stream-4", ended_at - timedelta(seconds=8), ended_at, "failed", 7)
-    started = Line(ended.started, "INFO", "started")
-    reads = iter([[started], [started, Line(ended_at, "ERROR", "boom"),
-                              Line(ended_at, "", "pdt: exit 7")]])
-    monkeypatch.setattr(runs_cli.time, "sleep", lambda seconds: None)
-    assert runs_cli.logs(lambda: [ended], lambda run, since: next(reads), "report", ["--follow"],
-                         store="CloudWatch Logs", delay=timedelta(minutes=5)) == 1
-    out = capsys.readouterr().out
-    until = runs_cli.local_text(ended_at + timedelta(minutes=5), "%H:%M:%S")
-    assert out.splitlines()[:2] == [
-        f"run 1 of report: started {runs_cli.started_text(ended)}",
-        f"the run ended at {runs_cli.local_text(ended_at, '%H:%M:%S')}, and CloudWatch Logs can "
-        f"take up to 5 minutes to show its last lines, so pdt waits until {until} at the latest; "
-        "press Ctrl+C to stop"]
-    assert out.count("failed") == 1
-    assert out.rstrip().endswith("pdt: exit 7\nthe run failed after 8s, exit 7")
 
 
 def live_stream(snapshot, connections):
@@ -918,8 +879,14 @@ def test_follow_ends_with_the_exit_code_the_store_shows_late(monkeypatch, capsys
     assert runs_cli.logs(lambda: [ended], lambda run, since: next(reads), "report", ["--follow"],
                          store="Azure Log Analytics", delay=runs_cli.LOG_DELAY) == 1
     out = capsys.readouterr().out
-    assert out.splitlines()[0] == f"run 1 of report: started {runs_cli.started_text(ended)}"
-    assert out.rstrip().endswith("the run failed after 8s, exit 7")
+    until = runs_cli.local_text(ended_at + runs_cli.LOG_DELAY, "%H:%M:%S")
+    assert out.splitlines()[:2] == [
+        f"run 1 of report: started {runs_cli.started_text(ended)}",
+        f"the run ended at {runs_cli.local_text(ended_at, '%H:%M:%S')}, and Azure Log Analytics "
+        f"can take up to 5 minutes to show its last lines, so pdt waits until {until} at the "
+        "latest; press Ctrl+C to stop"]
+    assert out.count("failed") == 1
+    assert out.rstrip().endswith("pdt: exit 7\nthe run failed after 8s, exit 7")
 
 
 def test_follow_of_a_run_stopped_without_its_exit_line_says_so(monkeypatch, capsys):

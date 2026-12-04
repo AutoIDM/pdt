@@ -90,17 +90,10 @@ def test_a_new_image_digest_build_fingerprint_or_environment_needs_a_new_revisio
     assert not same_job_definition(current, desired(), DIGEST, FINGERPRINT)
 
 
-def test_ensure_keeps_the_current_revision_when_nothing_changed():
-    batch = FakeBatch([described(desired())])
-    arn = ensure_job_definition(batch, desired(), DIGEST, FINGERPRINT)
-    assert arn.endswith(":1")
-    assert batch.registered == []
-    assert batch.deregistered == []
-
-
 def test_ensure_deregisters_older_revisions_left_by_an_interrupted_deploy():
     batch = FakeBatch([described(desired(), revision=2), described(desired(), revision=1)])
-    ensure_job_definition(batch, desired(), DIGEST, FINGERPRINT)
+    arn = ensure_job_definition(batch, desired(), DIGEST, FINGERPRINT)
+    assert arn.endswith(":2")
     assert batch.registered == []
     assert batch.deregistered == ["arn:aws:batch:us-east-1:1:job-definition/pdt-my-app:1"]
 

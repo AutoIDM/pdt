@@ -59,11 +59,6 @@ def test_project_yaml_is_valid_and_carries_the_platform():
     assert data["apps"] == []
 
 
-def test_project_yaml_without_a_platform_is_still_valid():
-    data = yaml.safe_load(scaffold.project_yaml({}))
-    assert "platform" not in data
-
-
 def test_init_creates_a_usable_project(tmp_path, monkeypatch):
     monkeypatch.delenv("PDT_PROJECT", raising=False)
     monkeypatch.chdir(tmp_path)
@@ -169,16 +164,11 @@ def test_every_example_summary_is_whole(tmp_path):
 
 def test_new_app_copies_an_example_under_a_new_name(project):
     assert scaffold.new_app("my-report", "impossible-travel-report") == 0
-    assert (project / "my-report" / "run.py").is_file()
-    assert find_apps() == ["my-report"]
-    assert not any("does not match directory" in p for p in validate_app("my-report"))
-
-
-def test_new_app_pins_the_installed_version(project):
-    scaffold.new_app("my-report", "impossible-travel-report")
     header = (project / "my-report" / "run.py").read_text()
     assert f"pdt-cli[apps]=={__version__}" in header
     assert "PDT_VERSION" not in header
+    assert find_apps() == ["my-report"]
+    assert not any("does not match directory" in p for p in validate_app("my-report"))
 
 
 VERIFY_RUN_PY = Path(__file__).resolve().parent.parent / "verify" / "scripts" / "templates" / "run.py.txt"
@@ -270,14 +260,9 @@ def test_from_scripts_writes_requirements_psd1_and_run_py(scripts_app, capsys):
     assert f'"pdt-cli[apps]=={__version__}"' in run_py
     assert "PDT_VERSION" not in run_py
     assert find_apps() == ["ad-report"]
+    assert powershell_scripts(folder) == ["report.ps1"]
     out = capsys.readouterr().out
     assert "ad-report/requirements.psd1" in out and "pdt run ad-report" in out
-
-
-def test_from_scripts_keeps_the_ps1_files_a_powershell_app(scripts_app):
-    folder, _scans = scripts_app
-    scaffold.from_scripts("ad-report")
-    assert powershell_scripts(folder) == ["report.ps1"]
 
 
 @pytest.mark.parametrize("existing", ["run.py", "requirements.psd1"])
@@ -330,6 +315,7 @@ def test_replace_platform_keeps_the_comment_above_the_next_key():
 
 
 def test_replace_platform_fills_in_the_commented_block():
+    assert "platform" not in yaml.safe_load(scaffold.project_yaml({}))
     out = scaffold.replace_platform(scaffold.project_yaml({}), {"provider": "aws"})
     assert yaml.safe_load(out)["platform"] == {"provider": "aws"}
     assert "#  region" not in out

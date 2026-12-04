@@ -109,14 +109,6 @@ def test_diff_writes_nothing_and_names_the_save_command(tmp_path, monkeypatch, c
     assert "updated" in out and "pdt secrets demo save" in out
 
 
-def test_save_writes_the_env_values(project, tmp_path, monkeypatch):
-    monkeypatch.setattr(deploy_common, "gather_secrets", lambda app: {"A": "new"})
-    written = []
-    code = deploy_common.run_secrets("save", app_dir(tmp_path),
-                                     json.dumps({"A": "old"}), written.append, True)
-    assert code == 0 and written == [{"A": "new"}]
-
-
 def test_get_writes_a_dotenv_file_named_for_the_provider(tmp_path, monkeypatch):
     monkeypatch.setattr(deploy_common, "can_prompt", lambda interactive: False)
     code = deploy_common.run_secrets("get", app_dir(tmp_path),
@@ -178,9 +170,11 @@ def test_set_emits_secrets_updated_with_no_env_var_name_or_value(project, monkey
 def test_save_emits_the_count_of_changed_values(project, monkeypatch):
     seen = emitted(monkeypatch)
     monkeypatch.setattr(deploy_common, "gather_secrets", lambda app: {"A": "new", "B": "same"})
-    deploy_common.run_secrets("save", app_dir(project),
-                              json.dumps({"A": "old", "B": "same", "C": "gone"}), lambda values: None,
-                              True)
+    written = []
+    code = deploy_common.run_secrets("save", app_dir(project),
+                                     json.dumps({"A": "old", "B": "same", "C": "gone"}),
+                                     written.append, True)
+    assert code == 0 and written == [{"A": "new", "B": "same"}]
     assert [(event.params["action"], event.params["count"]) for event in seen] == [("save", 2)]
 
 

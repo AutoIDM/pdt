@@ -408,6 +408,7 @@ def test_deploy_all_with_yes_deploys_one_app_alone_then_the_rest_in_parallel(pro
                                                                               capsys):
     four_apps(project)
     calls = fake_deploys(monkeypatch, {})
+    monkeypatch.setattr(deploy, "start_run", lambda name: pytest.fail("started a run"))
     assert run_cli(monkeypatch, "deploy", "--all", "--yes") == 0
     assert calls[0] == ("alpha", True)
     assert sorted(calls[1:]) == [("bravo", True), ("charlie", True), ("delta", True)]
@@ -1087,13 +1088,6 @@ def test_deploy_all_with_run_deploys_every_app_then_runs_each_one(project, monke
     assert "Running alpha (1 of 3)" in out
     assert "Not deployed: bravo" in out
     assert "Runs that failed: charlie" in out
-
-
-def test_deploy_all_without_run_starts_no_run(project, monkeypatch):
-    four_apps(project)
-    fake_deploys(monkeypatch, {})
-    monkeypatch.setattr(deploy, "start_run", lambda name: pytest.fail("started a run"))
-    assert run_cli(monkeypatch, "deploy", "--all", "--yes") == 0
 
 
 @pytest.mark.parametrize("argv, rebuild", [((), None), (("--rebuild",), "1")])

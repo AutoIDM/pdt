@@ -75,16 +75,10 @@ def fingerprint_of(app, image_platform="linux/amd64"):
     return context_fingerprint(stage_build_context(app), image_platform)
 
 
-def test_the_fingerprint_is_stable_and_fits_a_cloud_run_label(project):
-    app = app_in(project)
-    first = fingerprint_of(app)
-    assert fingerprint_of(app) == first
-    assert len(first) == 32 and set(first) <= set("0123456789abcdef")
-
-
 def test_the_fingerprint_ignores_mtimes_and_left_out_files(project):
     app = app_in(project)
     first = fingerprint_of(app)
+    assert len(first) == 32 and set(first) <= set("0123456789abcdef")
     os.utime(app["dir"] / "run.py", (0, 0))
     (app["dir"] / ".env").write_text("TOKEN=secret\n")
     assert fingerprint_of(app) == first

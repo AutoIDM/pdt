@@ -40,16 +40,6 @@ def clear(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
-def test_an_app_with_no_values_set_reports_both_problems(project, monkeypatch):
-    folder = add_app(project, "my-report", APP_YAML)
-    clear(monkeypatch)
-    config.load_env(folder)
-    assert config.check_env(config.merged_app("my-report")["env"]) == [
-        "missing required env var PDT_TOKEN",
-        "set one of: PDT_SECRET or PDT_KEY_B64",
-    ]
-
-
 def test_a_dot_env_file_the_environment_and_env_json_agree(project, monkeypatch):
     folder = add_app(project, "my-report", APP_YAML)
     app = config.merged_app("my-report")

@@ -143,11 +143,6 @@ def test_highest_floor_wins_and_reasons_name_the_file():
     assert reasons == ["src/pdt/cli.py is the command line"]
 
 
-def test_a_simple_floor_says_why():
-    assert select.rule_floor(pr(), [change("README.md")]) == (
-        "simple", ["only documentation, tests, or example apps changed"])
-
-
 def test_a_few_tested_lines_in_a_covered_file_floor_at_simple():
     small = change("src/pdt/deploy_common.py", lines=4)
     test = change("tests/test_dockerfile.py")

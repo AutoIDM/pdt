@@ -51,18 +51,13 @@ def test_a_job_rejects_the_web_and_auth_sections(project):
                for p in validate_app("my-report"))
 
 
-def test_a_web_app_says_who_may_use_it(project):
+def test_a_web_app_is_never_open_to_everyone(project):
     (project / "pdt.yml").write_text(GOOGLE_CLOUD)
     add_app(project, "warehouse", "schedule: hourly\n")
     add_app(project, "dashboard", CLOUD_WEB_APP.replace("  auth:\n    provider: google\n"
                                                         "    allowed_domains: [example.com]\n", ""))
     assert any("web.auth.provider must be google" in p
                for p in validate_app("dashboard"))
-
-
-def test_a_web_app_is_never_open_to_everyone(project):
-    (project / "pdt.yml").write_text(GOOGLE_CLOUD)
-    add_app(project, "warehouse", "schedule: hourly\n")
     add_app(project, "dashboard", CLOUD_WEB_APP.replace("provider: google", "provider: public"))
     assert any("web.auth.provider must be google" in p
                for p in validate_app("dashboard"))

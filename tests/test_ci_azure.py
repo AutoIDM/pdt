@@ -63,6 +63,8 @@ def test_an_unset_subscription_uses_the_active_azure_login(azure_app, monkeypatc
     settings = deploy_azure.preflight(azure_app, deploy_azure.azure_settings(azure_app))
     assert calls == []
     assert settings["subscription"] == ACCOUNT["id"]
+    assert settings["deployer_object_id"] == DEPLOYER
+    assert settings["deployer_principal_type"] == "User"
 
 
 def test_a_placeholder_subscription_uses_the_active_azure_login(project, azure_app, monkeypatch):
@@ -139,13 +141,6 @@ def test_a_token_without_an_object_id_claim_gives_an_empty_answer():
 @pytest.mark.parametrize("token", ["one.two", "a.@@@@.c"])
 def test_an_unreadable_token_gives_an_empty_answer(token):
     assert deploy_azure.object_id_from_token(token) == ""
-
-
-def test_preflight_reads_the_deployer_object_id_from_the_token(azure_app, monkeypatch):
-    chosen(monkeypatch)
-    settings = deploy_azure.preflight(azure_app, deploy_azure.azure_settings(azure_app))
-    assert settings["deployer_object_id"] == DEPLOYER
-    assert settings["deployer_principal_type"] == "User"
 
 
 def test_the_deployer_object_id_environment_variable_wins(azure_app, monkeypatch):
