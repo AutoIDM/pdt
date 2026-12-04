@@ -55,7 +55,7 @@ winget install AutoIDM.pdt
 
 ### macOS / Linux
 
-Paste this line into a terminal. It installs [uv](https://docs.astral.sh/uv/) if you do not have it, then installs pdt. Run it again to update pdt.
+Paste this line into a terminal. It installs [uv](https://docs.astral.sh/uv/) if you do not have it, then installs pdt. To update pdt later, run `pdt upgrade`, or paste this line again.
 
 ```
 curl -LsSf https://github.com/AutoIDM/pdt/releases/latest/download/install.sh | sh
