@@ -229,7 +229,6 @@ def teams_test(entry: dict, project: str) -> None:
 
 
 # method: (the label of the choice, then each env var as (name, question, typed hidden)).
-# The user may leave the answer for a name in email_alert.optional empty.
 EMAIL_METHODS = {
     "azure-communication-services": (
         "Azure Communication Services: no mailbox needed; pdt creates the Azure email service",
@@ -250,17 +249,7 @@ def email_configure() -> tuple[dict, dict[str, str]] | None:
         return None
     methods = list(EMAIL_METHODS)
     console.heading("How should pdt send the email?")
-    if console.can_menu():
-        answer = str(console.choose_one([EMAIL_METHODS[method][0] for method in methods]) + 1)
-    else:
-        for number, method in enumerate(methods, 1):
-            console.choice(number, EMAIL_METHODS[method][0])
-        while True:
-            answer = console.ask("Which one?", "1") or "1"
-            if answer.isdigit() and 1 <= int(answer) <= len(methods):
-                break
-            console.say(f"Please answer a number from 1 to {console.value(len(methods))}.")
-    method = methods[int(answer) - 1]
+    method = methods[email_setup.choose([EMAIL_METHODS[method][0] for method in methods])]
     if method == "azure-communication-services":
         sender = console.ask("Which address should the email come from? Press Enter to use an "
                              "Azure address with no setup, or type an address of your own "

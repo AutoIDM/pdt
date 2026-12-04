@@ -36,7 +36,7 @@ from pdt import alert_message, config, console, email_alert, regions
 from pdt.config import data_home
 
 AZURE_DIR = data_home() / "pdt" / "email-azure"
-GRAPH ="https://graph.microsoft.com/v1.0"
+GRAPH = "https://graph.microsoft.com/v1.0"
 GRAPH_APP_ID = "00000003-0000-0000-c000-000000000000"
 REGISTRATION = "pdt-email"
 TAG = "managed-by=pdt"

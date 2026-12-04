@@ -317,14 +317,13 @@ SENDERS = {"azure-communication-services": send_azure_communication_services,
 
 
 def send(entry: dict, to: list[str], subject: str, text: str, html: str = "") -> str | None:
-    """Send one email, and return what the sender of the method returns."""
     needed, read = METHODS[entry["method"]]
     values = {name: alert_message.secret_value(name) for name in (*needed, *read)}
     missing = [name for name in needed if not config.is_set(values, name)]
     if missing:
         raise RuntimeError(f"{', '.join(missing)} is not set; run pdt alerts setup to connect "
                            "email")
-    return SENDERS[entry["method"]](values, str(entry["from"]), to, " ".join(subject.split()),
+    return SENDERS[entry["method"]](values, entry["from"], to, " ".join(subject.split()),
                                     text, html)
 
 
