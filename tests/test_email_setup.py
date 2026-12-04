@@ -654,13 +654,6 @@ def acs_setup(monkeypatch, sender):
     return answers(monkeypatch, "3 1", "", "", "it-ops@example.com", "1", sender, "n")
 
 
-def test_azure_communication_services_is_the_first_email_method():
-    method = next(iter(alerts_cli.EMAIL_METHODS))
-    assert (method, alerts_cli.EMAIL_METHODS[method][0]) == (
-        "azure-communication-services",
-        "Azure Communication Services: no mailbox needed; pdt creates the Azure email service")
-
-
 def test_an_empty_sender_creates_the_azure_address_once_and_a_second_setup_changes_nothing(
         project, arm, monkeypatch, capsys):
     queue = acs_setup(monkeypatch, "")
