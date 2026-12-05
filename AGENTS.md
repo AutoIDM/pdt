@@ -53,6 +53,7 @@ Both install routes must keep working, and a change is not done until both do:
 - `src/pdt/utils/` is code the user's apps import. It is public API. Changing it breaks every deployed app, so treat a change here as breaking.
 - `src/pdt/examples/<name>/` ships inside the wheel. `pdt new` copies one into the user's project. An example never sets `name:` in its `pdt.yml`, because the copy takes the new folder's name.
 - `tests/` runs with pytest and needs no network and no cloud account.
+- `skills/<name>/SKILL.md` holds an Agent Skill (the open format of https://agentskills.io, with `name` and `description` frontmatter) for a person who is not a developer. Any agent can fetch it by its raw GitHub URL on `main`, for example from the website prompts of https://github.com/AutoIDM/pdt-sample-integrations, so a change of the file or its path changes what those agents do. It must work as plain Markdown read from that URL: link other files by absolute raw URL, and use no frontmatter key, slash command, or tool that only one agent has.
 
 ## Config rules
 
