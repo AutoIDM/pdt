@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import difflib
 import os
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 
 from pdt import __version__, config, console, deploy, powershell, pwsh, regions, watch
 from pdt.config import (APP_FILE, PROJECT_FILE, ConfigError, app_name_problem, find_project,
                         merged_app, powershell_scripts)
+from pdt.utils.email_auth import can_prompt
 from pdt.utils.env_secret import private_file
 
 EXAMPLES = Path(__file__).resolve().parent / "examples"
@@ -317,6 +320,74 @@ def ask_platform(assume_yes: bool) -> dict:
     if settings is None:
         raise ConfigError("cancelled")
     return settings
+
+
+_decided_later = False
+
+
+def fix_provider(app_name: str) -> None:
+    """When the app's platform.provider is missing or not a provider, ask for one and save it,
+    so the command that needs it goes on. A missing provider gets the questions of `pdt init`.
+    A provider that is not valid gets the closest provider as a [Y/n] question, or else the
+    provider menu. Without a person to answer, nothing changes and the command shows the
+    error."""
+    if (console.on_stderr() or not can_prompt(None)
+            or threading.current_thread() is not threading.main_thread()):
+        return
+    app = config.merged_app(app_name)
+    provider = app["platform"].get("provider")
+    if provider in config.PROVIDERS:
+        return
+    project_file = find_project() / PROJECT_FILE
+    root_cfg = config.load_yaml(project_file)
+    if provider is None:
+        global _decided_later
+        if _decided_later:
+            return
+        console.say()
+        console.warn(f"{console.value(PROJECT_FILE)} does not say where your jobs run.")
+        provider = ask_provider()
+        if provider == "":
+            _decided_later = True
+            return
+        platform = ask_settings(provider, kept_settings(root_cfg.get("platform") or {}, provider))
+        if platform is None:
+            return
+        with config.locked(project_file):
+            text = project_file.read_bytes().decode("utf-8")
+            bom = "\ufeff" if text.startswith("\ufeff") else ""
+            config.write_text_atomically(
+                project_file, bom + replace_platform(text.removeprefix(bom), platform), newline="")
+        console.done(f"Saved the {console.value('platform:')} settings to "
+                     f"{console.value(PROJECT_FILE)}.")
+        console.say()
+        return
+    own_file = config.app_file(app["dir"])
+    sections = [(own_file, config.load_yaml(own_file)),
+                (None, config.root_app_entry(root_cfg, app_name)),
+                (project_file, root_cfg)]
+    path = next((file for file, section in sections
+                 if "provider" in (section.get("platform") or {})), None)
+    if path is None:
+        return
+    console.say()
+    console.warn(f"{console.value(path.relative_to(find_project()))} sets "
+                 f"{console.value('provider')} to {console.value(provider)}, which is not a "
+                 "place pdt can run jobs.")
+    match = difflib.get_close_matches(str(provider), list(config.PROVIDERS), n=1)
+    if match:
+        try:
+            if not console.confirm(f"Change it to {match[0]}?", default=True):
+                return
+        except EOFError:
+            return
+        provider = match[0]
+    else:
+        provider = ask_provider()
+        if provider == "":
+            return
+    config.save_platform_key(app, "provider", provider, path=path)
+    console.say()
 
 
 def platform_lines(platform: dict) -> list[str]:
