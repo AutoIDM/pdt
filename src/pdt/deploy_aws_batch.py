@@ -62,9 +62,9 @@ from pdt.deploy_aws import (
 )
 from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, ensure_image, fail,
-    gather_secrets, image_action, only_secrets_changed, run_build, run_secrets, secret_contents,
-    skip_unchanged, ssh_build_args, store_kept_line, store_name, store_plan_lines, store_suffix,
-    target_labels, warn_if_locked,
+    gather_secrets, image_action, only_secrets_changed, report_job_page, run_build, run_secrets,
+    secret_contents, skip_unchanged, ssh_build_args, store_kept_line, store_name,
+    store_plan_lines, store_suffix, target_labels, warn_if_locked,
 )
 
 REPOSITORY = "pdt"
@@ -875,6 +875,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         revisions = [item for item in active_job_definitions(clients["batch"], names["job_definition"])
                      if managed(item)]
     recorded = (revisions[0].get("tags") or {}) if revisions else {}
+    page = f"https://{region}.console.aws.amazon.com/batch/home?region={region}#job-definition/detail/"
+    if revisions:
+        report_job_page(console_url(session, page + revisions[0]["jobDefinitionArn"]))
     if skip_unchanged(app, recorded, target, plan_only):
         return 0
     if only_secrets_changed(recorded, target):
@@ -1033,6 +1036,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     ensure_schedule(clients["scheduler"], names["schedule"], expression,
                     app["timezone"], scheduler_role, submit_job_target(names), app["pause"])
     write_deploy_tags(clients["batch"], definition, names["job_definition"], target)
+    report_job_page(console_url(session, page + definition))
     console.done(f"Deployed {console.value(app['name'])}.")
     return 0
 

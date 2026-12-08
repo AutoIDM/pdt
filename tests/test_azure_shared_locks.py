@@ -21,7 +21,7 @@ def settings() -> dict:
         "subscription": SUBSCRIPTION, "resource_group": "pdt", "region": "eastus2",
         "registry": "pdtregistry", "environment": SHARED, "identity": "pdt-runner",
         "workspace": "pdt-logs", "vault": "pdt-vault", "deployer_object_id": "d",
-        "deployer_principal_type": "User", "suffix": "abc1234def", "token": "t",
+        "deployer_principal_type": "User", "suffix": "abc1234def", "token": "t", "tenant": "t",
     }
 
 

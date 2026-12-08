@@ -160,6 +160,7 @@ DEPLOY_TAG = "pdt-deploy"
 SECRET_TAG = "pdt-secret"
 FORCE_ENV = "PDT_FORCE"
 CLOUD_NAME_ENV = "PDT_CLOUD_NAME_FILE"
+JOB_PAGE_ENV = "PDT_JOB_PAGE_FILE"
 DEPLOY_ONLY_KEYS = ("schedule", "timezone", "pause", "enabled", "job")
 SECRET_HASH_ITERATIONS = 200_000
 STORE_PREFIX = "pdt-data"
@@ -364,6 +365,13 @@ def report_cloud_name(line: str) -> None:
     path = os.environ.get(CLOUD_NAME_ENV)
     if path:
         Path(path).write_text(line, encoding="utf-8")
+
+
+def report_job_page(url: str) -> None:
+    """Have `pdt deploy` print `url`, the job's page in the cloud console, with the next steps."""
+    path = os.environ.get(JOB_PAGE_ENV)
+    if path:
+        Path(path).write_text(url, encoding="utf-8")
 
 
 def skip_unchanged(app: dict, deployed: dict, target: dict[str, str], plan_only: bool) -> bool:

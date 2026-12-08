@@ -193,6 +193,7 @@ def deploy(project, monkeypatch):
     definitions = []
     for name, value in {
         "ensure_session": lambda app: None,
+        "console_url": lambda session, url: url,
         "aws_settings": lambda app, session: (ACCOUNT, REGION),
         "preflight": lambda *args: (ACCOUNT, lambda: None),
         "gather_secrets": lambda app: {},
@@ -375,8 +376,8 @@ def test_the_plan_names_where_the_image_builds_and_each_build_resource(deploy, m
 
 
 def recorded(fingerprint, digest="sha256:abc"):
-    return [{"revision": 1, "tags": {"managed-by": "pdt", "image-digest": digest,
-                                     BUILD_TAG: fingerprint}}]
+    return [{"revision": 1, "jobDefinitionArn": "arn:definition",
+             "tags": {"managed-by": "pdt", "image-digest": digest, BUILD_TAG: fingerprint}}]
 
 
 @pytest.mark.parametrize("cloud", [True, False])
@@ -425,6 +426,7 @@ def test_a_build_whose_image_is_not_in_the_registry_stops_before_the_job_definit
 @pytest.fixture
 def destroy(monkeypatch):
     monkeypatch.setattr(batch_deploy, "ensure_session", lambda app: None)
+    monkeypatch.setattr(batch_deploy, "console_url", lambda session, url: url)
     monkeypatch.setattr(batch_deploy, "aws_settings", lambda app, session: (ACCOUNT, REGION))
     monkeypatch.setattr(batch_deploy, "preflight", lambda *args: (ACCOUNT, lambda: None))
     monkeypatch.setattr(batch_deploy, "confirm", lambda actions, assume_yes: True)
