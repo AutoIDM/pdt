@@ -1,6 +1,6 @@
 from email.message import Message
 
-from pdt.utils.auth import ENTRA_NAME_HEADER, GATE_ENV, IAP_EMAIL_HEADER, current_user
+from pdt.utils.auth import AZURE_APP_ENV, ENTRA_NAME_HEADER, IAP_EMAIL_HEADER, current_user
 
 
 def test_the_iap_header_names_the_visitor():
@@ -29,6 +29,6 @@ def test_the_entra_header_names_the_visitor_only_behind_the_azure_gate(monkeypat
                IAP_EMAIL_HEADER: "accounts.google.com:cy@example.com"}
     assert current_user(headers) == "cy@example.com"
     assert current_user({ENTRA_NAME_HEADER: "bo@example.com"}) == ""
-    monkeypatch.setenv(GATE_ENV, "microsoft")
+    monkeypatch.setenv(AZURE_APP_ENV, "pdt-site-0a1b2c3")
     assert current_user(headers) == "bo@example.com"
     assert current_user({IAP_EMAIL_HEADER: "accounts.google.com:cy@example.com"}) == ""

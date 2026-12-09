@@ -59,7 +59,7 @@ def test_the_app_body_sets_ingress_size_scale_and_probe(site):
     container, = props["template"]["containers"]
     env = {var["name"]: var.get("value", f"secret:{var.get('secretRef')}")
            for var in container["env"]}
-    assert env == {"PDT_PORT": "8050", "PDT_URL": URL, "PDT_WEB_GATE": "microsoft", "PDT_ENV_JSON": "secret:pdt-env",
+    assert env == {"PDT_PORT": "8050", "PDT_URL": URL, "PDT_ENV_JSON": "secret:pdt-env",
                    "PDT_ENV_SECRET_RESOURCE": "https://vault/secrets/pdt-site-env",
                    "PDT_STORAGE_URL": "abfs://store/site"}
     assert container["resources"] == {"cpu": 2.0, "memory": "4Gi"}
@@ -73,34 +73,46 @@ def test_an_app_with_no_env_values_and_no_storage_gets_no_secret(site):
     body = web_az.app_body(SETTINGS, site_app(), "image", IDENTITY, None, None, "f" * 32, URL)
     assert body["properties"]["configuration"]["secrets"] == []
     container, = body["properties"]["template"]["containers"]
-    assert [var["name"] for var in container["env"]] == ["PDT_PORT", "PDT_URL", "PDT_WEB_GATE"]
+    assert [var["name"] for var in container["env"]] == ["PDT_PORT", "PDT_URL"]
     assert container["resources"] == {"cpu": 1.0, "memory": "2Gi"}
 
 
 def test_the_gate_sends_each_visitor_to_the_microsoft_sign_in_of_the_tenant():
-    body = web_az.auth_body(SETTINGS, "client-1", [])["properties"]
+    body = web_az.auth_body(SETTINGS, "client-1", [GROUP])["properties"]
     assert body["platform"] == {"enabled": True}
     assert body["globalValidation"] == {"unauthenticatedClientAction": "RedirectToLoginPage",
                                         "redirectToProvider": "azureactivedirectory"}
     assert body["identityProviders"]["azureActiveDirectory"] == {
         "enabled": True, "registration": {
             "clientId": "client-1",
-            "openIdIssuer": "https://login.microsoftonline.com/tenant-1/v2.0"}}
+            "openIdIssuer": "https://login.microsoftonline.com/tenant-1/v2.0"},
+        "validation": {"defaultAuthorizationPolicy": {"allowedPrincipals": {"groups": [GROUP]}}}}
 
 
-def test_the_gate_admits_only_the_listed_groups():
-    provider = web_az.auth_body(SETTINGS, "client-1", [GROUP])["properties"][
-        "identityProviders"]["azureActiveDirectory"]
-    assert provider["validation"] == {
-        "defaultAuthorizationPolicy": {"allowedPrincipals": {"groups": [GROUP]}}}
+def test_the_members_group_holds_member_accounts_by_rule(monkeypatch):
+    calls = []
+    monkeypatch.setattr(web_az, "az_json", lambda *args: calls.append(args) or {"id": "members-1"})
+    assert web_az.ensure_members_group({"id": "members-0"}) == "members-0" and calls == []
+    assert web_az.ensure_members_group(None) == "members-1"
+    body = json.loads(calls[0][calls[0].index("--body") + 1])
+    assert body["membershipRule"] == '(user.userType -eq "Member")'
+    assert body["groupTypes"] == ["DynamicMembership"] and body["securityEnabled"] is True
 
 
-def test_groups_limit_entry_only_when_no_domain_is_listed(site):
-    both = site_app(WEB_APP + "    allowed_groups: [sales]\n")
-    assert web_az.gate_groups(both) == []
-    only_groups = site_app(WEB_APP.replace("allowed_domains: [example.com]",
-                                           "allowed_groups: [sales]"))
-    assert web_az.gate_groups(only_groups) == ["sales"]
+def test_a_tenant_that_cannot_make_the_members_group_stops_the_deploy(monkeypatch):
+    monkeypatch.setattr(web_az, "az_json", lambda *args: None)
+    with pytest.raises(SystemExit):
+        web_az.ensure_members_group(None)
+
+
+@pytest.mark.parametrize("plans, premium", ((["AAD_PREMIUM"], True), (["AAD_PREMIUM_P2"], True),
+                                            (["FLOW_P2_VIRAL"], False)))
+def test_the_license_read_finds_entra_id_p1_or_p2(monkeypatch, plans, premium):
+    monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": [{"servicePlans": [
+        {"servicePlanName": plan} for plan in plans]}]})
+    assert web_az.has_premium() is premium
+    monkeypatch.setattr(web_az, "az_json", lambda *args: None)
+    assert web_az.has_premium() is None
 
 
 def test_a_domain_outside_the_tenant_stops_the_deploy(site):
@@ -148,7 +160,7 @@ def test_a_new_app_is_registered_for_tenant_accounts_and_marked_as_pdt_s(monkeyp
     answers = {("ad", "app", "create"): {"id": "object-1", "appId": "client-1"},
                ("ad", "sp", "show"): None}
     monkeypatch.setattr(web_az, "az_json", lambda *args: calls.append(args) or answers[args[:3]])
-    assert web_az.ensure_registration(NAME, URL, True, None) == "client-1"
+    assert web_az.ensure_registration(NAME, URL, None) == "client-1"
     create, patch, _show, service_principal = calls
     assert create[:4] == ("ad", "app", "create", "--display-name")
     assert create[create.index("--sign-in-audience") + 1] == "AzureADMyOrg"
@@ -165,9 +177,9 @@ def test_an_existing_registration_is_updated_and_not_created_again(monkeypatch):
     monkeypatch.setattr(web_az, "run_quiet", lambda *args, **kw: calls.append(args) or "")
     monkeypatch.setattr(web_az, "az_json", lambda *args: {"id": "sp"})
     existing = {"id": "object-9", "appId": "client-9"}
-    assert web_az.ensure_registration(NAME, URL, False, existing) == "client-9"
+    assert web_az.ensure_registration(NAME, URL, existing) == "client-9"
     patch, = calls
-    assert json.loads(patch[patch.index("--body") + 1])["groupMembershipClaims"] is None
+    assert json.loads(patch[patch.index("--body") + 1])["groupMembershipClaims"] == "SecurityGroup"
 
 
 def test_the_deploy_waits_until_the_gate_answers(monkeypatch):
@@ -239,9 +251,10 @@ def test_a_new_app_costs_what_its_assumed_visits_run(site):
     prices = Future()
     prices.set_result(({"vCPU": 0.01, "memory": 0.001, "registry": 0.1}, "USD", ""))
     cost = web_az.web_cost(site_app(), SETTINGS, prices, None, 0)
-    seconds = 7 * (20 * 21.7 + 2 * 8.7)
+    seconds = (7 + 300) * (20 * 21.7 + 2 * 8.7)
     label, amount = cost.items[0]
-    assert label == f"Container App: {seconds / 60:,.0f} min a month (new app)"
+    assert label == (f"Container App: {seconds / 3600:,.0f} h a month (new app; an instance "
+                     "runs 300 s more after its last request)")
     assert amount == pytest.approx(seconds * (1 * 0.01 + 2 * 0.001))
     assert [item[0] for item in cost.items[1:]] == [
         "Container Apps built-in authentication", "Container Registry (Basic, shared)"]

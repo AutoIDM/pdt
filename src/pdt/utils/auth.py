@@ -7,7 +7,7 @@ such as X-Forwarded-Email, so no other header names the visitor. On Azure the
 gate is Container Apps built-in authentication, which sets
 X-MS-CLIENT-PRINCIPAL-NAME to the visitor's sign-in name and removes that
 header from a request that carries it. `current_user` reads that header only
-when PDT_WEB_GATE is `microsoft`, which only an Azure deploy sets, because
+on Azure Container Apps, which sets CONTAINER_APP_NAME in each app, because
 Identity-Aware Proxy lets a visitor send it. A local `pdt run` has no gate, so
 `current_user` returns "" there.
 
@@ -22,7 +22,7 @@ import os
 # The value is "accounts.google.com:<email>".
 IAP_EMAIL_HEADER = "X-Goog-Authenticated-User-Email"
 ENTRA_NAME_HEADER = "X-MS-CLIENT-PRINCIPAL-NAME"
-GATE_ENV = "PDT_WEB_GATE"
+AZURE_APP_ENV = "CONTAINER_APP_NAME"
 
 
 def current_user(headers) -> str:
@@ -32,7 +32,7 @@ def current_user(headers) -> str:
     `http.server.BaseHTTPRequestHandler.headers`, or a plain dict whose
     keys match the header name as written here.
     """
-    if os.environ.get(GATE_ENV) == "microsoft":
+    if os.environ.get(AZURE_APP_ENV):
         return str(headers.get(ENTRA_NAME_HEADER) or headers.get(ENTRA_NAME_HEADER.lower())
                    or "").strip()
     value = headers.get(IAP_EMAIL_HEADER) or headers.get(IAP_EMAIL_HEADER.lower())
