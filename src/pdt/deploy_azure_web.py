@@ -37,7 +37,9 @@ import datetime
 import json
 import re
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import webbrowser
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
@@ -73,6 +75,7 @@ ENV_SECRET = "pdt-env"
 # The app has this long to answer web.health_path after a start: 18 tries, 5 s apart.
 PROBE_PERIOD, PROBE_FAILURES = 5, 18
 UPDATE_POLLS, UPDATE_POLL_SECONDS = 150, 2
+READY_POLLS, READY_POLL_SECONDS = 60, 3
 GRAPH = "https://graph.microsoft.com/v1.0"
 # Marks the Microsoft Entra application that pdt registered, so destroy deletes no other one.
 REGISTRATION_TAG = "managed-by-pdt"
@@ -192,6 +195,36 @@ def set_stopped(settings: dict, name: str, stopped: bool, resource: dict) -> Non
     run_quiet("rest", "--method", "post",
               "--url", app_url(settings, name, "/stop" if stopped else "/start"),
               slow=f"{'stopping' if stopped else 'starting'}: Container App {console.value(name)}")
+
+
+def gate_status(url: str) -> int:
+    """The HTTP status of a request with no sign-in, or 0 when no answer came."""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/json"}),
+                                    timeout=READY_POLL_SECONDS) as answer:
+            return answer.status
+    except urllib.error.HTTPError as error:
+        return error.code
+    except OSError:
+        return 0
+
+
+def wait_for_gate(url: str, name: str) -> None:
+    """Wait until the deployed app answers at `url`. A request with no sign-in must get the
+    gate's 401: a 5xx answer means no replica passed its startup check yet."""
+    with console.waiting(f"waiting: {console.value(url)} to answer"):
+        for _ in range(READY_POLLS):
+            status = gate_status(url)
+            if status == 401:
+                return
+            if 200 <= status < 400:
+                fail(f"{console.value(url)} answers a request that has no sign-in (HTTP "
+                     f"{console.value(status)}), so {console.value(name)} is open to everyone; "
+                     f"run {console.value(f'pdt destroy {name}')} and deploy again")
+            time.sleep(READY_POLL_SECONDS)
+    fail(f"{console.value(url)} did not answer in "
+         f"{console.value(READY_POLLS * READY_POLL_SECONDS)} seconds (last HTTP status "
+         f"{console.value(status)}); {console.value(f'pdt logs {name}')} shows what the app wrote")
 
 
 def tenant_domains() -> set[str] | None:
@@ -549,18 +582,29 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     secret_uri = ensure_secret(settings, sid, values, payload, current_secret, name)
     client_id = ensure_registration(resource_name, url, bool(groups), registered)
     console.step(f"deploying Container App {console.value(resource_name)}")
-    resource = put_app(settings, resource_name,
-                       app_body(settings, app, pinned, identity_id, secret_uri,
-                                store_url(store, name) if store else None, fingerprint, url),
-                       current is not None)
+    body = app_body(settings, app, pinned, identity_id, secret_uri,
+                    store_url(store, name) if store else None, fingerprint, url)
+    gate_body = json.dumps(auth_body(settings, client_id, groups))
+    ingress = body["properties"]["configuration"]["ingress"]
+    if current is None:
+        # A new app gets its public address only after the sign-in is in front of it.
+        ingress["external"] = False
+        put_app(settings, resource_name, body, False)
+        run_quiet("rest", "--method", "put",
+                  "--url", app_url(settings, resource_name, "/authConfigs/current"),
+                  "--body", gate_body)
+        ingress["external"] = True
+    resource = put_app(settings, resource_name, body, True)
     principal = (resource.get("identity") or {}).get("principalId")
     if not principal:
         fail(f"could not read the identity of Container App {console.value(resource_name)}")
     console.step(f"putting {console.value(gate)} in front of {console.value(url)}")
     run_quiet("rest", "--method", "put",
               "--url", app_url(settings, resource_name, "/authConfigs/current"),
-              "--body", json.dumps(auth_body(settings, client_id, groups)))
+              "--body", gate_body)
     set_stopped(settings, resource_name, app["pause"], resource)
+    if not app["pause"]:
+        wait_for_gate(url, name)
     if secret_uri:
         if current_secret != payload:
             previous_secret = state["secret"][1] if state["secret"] else None
