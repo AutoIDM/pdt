@@ -21,7 +21,9 @@ gives each vCPU 2 GiB and stops a request after 240 seconds, so there `memory` a
 `storage.read` names the apps whose files this app may read. The deployed app
 finds each one's folder read-only under STORAGE_READ_DIR/<app>/, the way the
 platform does it best (a Cloud Storage volume on Cloud Run), and the folder URLs
-in PDT_STORAGE_READ_URLS. Azure has no way yet, so `pdt validate` refuses the key there.
+in PDT_STORAGE_READ_URLS. Azure Container Apps cannot mount Blob Storage, so there the
+app has no such folder: it reads each file with `pdt storage read` or
+`pdt.utils.storage.read_only`, which work on every provider.
 """
 
 from __future__ import annotations
@@ -206,7 +208,7 @@ def problems(app: dict, provider: str) -> list[str]:
         problems.append(f"{where}: web.auth: list who may enter in allowed_domains, "
                         "allowed_groups, or both")
     problems.extend(resource_problems(web.get("resources"), where, provider))
-    if provider == "azure" and app["storage_read"]:
-        problems.append(f"{where}: storage: read: a web app on the azure provider cannot read "
-                        "another app's files yet; remove the key")
+    if provider == "azure" and app["storage_read"] and not app["storage"]:
+        problems.append(f"{where}: storage.read needs storage.enabled: true on the azure provider, "
+                        "because the app reads other folders through its own store")
     return problems

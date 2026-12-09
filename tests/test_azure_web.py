@@ -281,8 +281,8 @@ def test_an_idle_instance_is_priced_at_the_idle_rate(site, monkeypatch):
      "web.resources.cpu must be one of 1, 2 on the azure provider"),
     (("  port: 8050", "  port: 8050\n  resources: {timeout: 600}"),
      "web.resources.timeout: on the azure provider a request may take 240 seconds"),
-    (("app_profile: web", "app_profile: web\nstorage: {read: [other]}"),
-     "storage: read: a web app on the azure provider cannot read another app's files yet"),
+    (("app_profile: web", "app_profile: web\nstorage: {enabled: false, read: [other]}"),
+     "storage.read needs storage.enabled: true on the azure provider"),
 ))
 def test_validate_names_what_azure_does_not_take(site, change, problem):
     add_app(site, "other", "schedule: hourly\n")
@@ -292,6 +292,12 @@ def test_validate_names_what_azure_does_not_take(site, change, problem):
 
 def test_a_web_app_with_microsoft_sign_in_is_valid_on_azure(site):
     site_app(WEB_APP + "  resources: {cpu: 2, memory: 4GiB, timeout: 240}\n")
+    assert config.validate_app("site") == []
+
+
+def test_a_web_app_that_reads_another_app_s_files_is_valid_on_azure(site):
+    add_app(site, "other", "schedule: hourly\n")
+    site_app(WEB_APP.replace("app_profile: web", "app_profile: web\nstorage: {read: [other]}"))
     assert config.validate_app("site") == []
 
 

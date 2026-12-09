@@ -29,7 +29,7 @@ An app's profile sets which services pdt picks for it on each cloud.
 | **Logs** | Log Analytics | Cloud Logging |
 | **Alerts** | Slack, Teams, email | Slack, Teams, email |
 
-A web app on Azure cannot read another app's files yet (`storage.read`).
+A web app on Azure reads another app's files (`storage.read`) with `pdt storage read` or `pdt.utils.storage.read_only`, not from a folder at `/pdt/storage/`, because Azure Container Apps cannot mount Blob Storage.
 
 ### How a visitor signs in
 
