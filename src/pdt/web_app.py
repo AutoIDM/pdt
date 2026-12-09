@@ -4,13 +4,17 @@ The app is any container that listens on the port in `web.port` (PDT_PORT), or a
 `run.py` that does. It needs no sign-in code. The platform's own gate stands in
 front of it and lets no request through until the visitor signed in: Identity-Aware
 Proxy on Cloud Run, built-in authentication on Azure Container Apps. `web.auth.provider`
-names where visitors sign in (`google` on Google Cloud, `microsoft` on Azure). A
+names where visitors sign in: `google` on Google Cloud, and `microsoft` on Google Cloud
+(Identity-Aware Proxy through a workforce pool) and on Azure. A
 web app is never open to everyone: `pdt validate` requires a provider and at least
 one of `web.auth.allowed_domains` and `web.auth.allowed_groups`. The gate sets a
 header with the visitor's email, and the
 app may ignore it.
 
-`web.auth.allowed_domains` and `web.auth.allowed_groups` say who may enter.
+`web.auth.allowed_domains` and `web.auth.allowed_groups` say who may enter, and each
+adds people: with Microsoft sign-in on Google Cloud, a domain admits every member
+account of the Microsoft Entra tenant that holds it (not its guests), and a group
+admits its members, guests too.
 
 `web.resources` sizes the deployed app: cpu, memory, timeout (seconds a request
 may take), min_instances, max_instances, and concurrency (requests one instance
@@ -56,6 +60,7 @@ PROVIDERS = ("google-cloud", "azure")
 # Which sign-in gate each (provider, web.auth.provider) pair gets.
 GATES = {
     ("google-cloud", "google"): "Identity-Aware Proxy",
+    ("google-cloud", "microsoft"): "Identity-Aware Proxy with Workforce Identity Federation",
     ("azure", "microsoft"): "Container Apps built-in authentication",
 }
 

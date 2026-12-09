@@ -97,6 +97,11 @@ def test_each_cloud_gate_is_a_known_pair(project):
     app = merged_app("dashboard")
     assert web_app.gate(app, "google-cloud") == "Identity-Aware Proxy"
     assert web_app.health_path(app) == "/"
+    add_app(project, "dashboard", CLOUD_WEB_APP.replace("google", "microsoft"))
+    assert validate_app("dashboard") == []
+    assert web_app.gate(merged_app("dashboard"), "google-cloud") == \
+        "Identity-Aware Proxy with Workforce Identity Federation"
+    add_app(project, "dashboard", CLOUD_WEB_APP)
     (project / "pdt.yml").write_text("platform:\n  provider: azure\n")
     assert any("not yet available on the azure provider" in p for p in validate_app("dashboard"))
     (project / "pdt.yml").write_text("platform:\n  provider: windows\n")

@@ -5,7 +5,7 @@ An app's profile sets which services pdt picks for it on each cloud.
 | Profile | What it is | Where it runs |
 | --- | --- | --- |
 | `job` | A script that runs on a schedule and exits. The default. | AWS, Azure, Google Cloud, Windows |
-| `web` | An HTTP server behind a Google sign-in. | Google Cloud |
+| `web` | An HTTP server behind a Google or Microsoft sign-in. | Azure, Google Cloud |
 
 ## Scheduled Jobs
 
@@ -23,7 +23,7 @@ An app's profile sets which services pdt picks for it on each cloud.
 | | Azure | Google Cloud |
 | --- | --- | --- |
 | **Compute** | Container Apps | Cloud Run services |
-| **Sign-in** | Container Apps built-in authentication (Microsoft accounts) | Identity-Aware Proxy (Google accounts) |
+| **Sign-in** | Container Apps built-in authentication (Microsoft accounts) | Identity-Aware Proxy (Google accounts, or Microsoft accounts through Workforce Identity Federation) |
 | **Secrets** | Key Vault | Secret Manager |
 | **Storage** (app files) | Blob Storage | Cloud Storage |
 | **Logs** | Log Analytics | Cloud Logging |

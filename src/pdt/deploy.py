@@ -63,14 +63,18 @@ def _load(app_name: str):
 SLOW_INSTALLS = {"deploy_azure.py": "the Azure CLI"}
 
 
+def script_ready(script: Path) -> bool:
+    """Whether uv has installed every package of the script's header already."""
+    return subprocess.run(["uv", "sync", "--script", str(script), "--offline", "--check",
+                           "--inexact"], capture_output=True).returncode == 0
+
+
 def announce_install(script: Path) -> None:
     """Say so before uv installs a slow provider script's packages for the first time."""
     tool = SLOW_INSTALLS.get(script.name)
     if tool is None:
         return
-    ready = subprocess.run(["uv", "sync", "--script", str(script), "--offline", "--check",
-                            "--inexact"], capture_output=True).returncode == 0
-    if not ready:
+    if not script_ready(script):
         console.status(f"Installing {tool}. This happens once and can take several minutes...")
 
 
