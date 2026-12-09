@@ -324,7 +324,7 @@ def test_a_held_assignment_is_revoked_by_its_id(monkeypatch):
 
 def test_roles_read_together_are_filtered_as_az_filters_them_and_used_once(monkeypatch):
     role = deploy_azure.ROLE_IDS["AcrPull"]
-    found = [{"id": f"/a{index}", "properties": {
+    found = [{"id": f"/a{index}", "name": f"a{index}", "properties": {
         "scope": scope, "principalId": principal, "condition": None,
         "roleDefinitionId": f"/subscriptions/s/providers/Microsoft.Authorization/roleDefinitions/{role_id}"}}
         for index, (scope, principal, role_id) in enumerate([
@@ -338,7 +338,7 @@ def test_roles_read_together_are_filtered_as_az_filters_them_and_used_once(monke
                     "roleAssignments?$filter=atScope()&api-version=2022-04-01"]
     monkeypatch.setattr(deploy_azure, "az_json", lambda *args: [{"id": "/from-az"}])
     assert deploy_azure.role_assignments("/scope", "runner", "AcrPull") == [
-        {"id": "/a0", **found[0]["properties"]}]
+        {"id": "/a0", "name": "a0", **found[0]["properties"]}]
     assert deploy_azure.role_assignments("/scope", "runner", "AcrPull") == [{"id": "/from-az"}]
 
 

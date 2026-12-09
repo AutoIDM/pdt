@@ -661,7 +661,8 @@ def read_roles(token: str, wanted: list[tuple[str, str, str]]) -> None:
                              ("role", "assignment", "list"))
         except ReadError:
             return None
-        return [{"id": item["id"], **item["properties"]} for item in found or []
+        return [{"id": item["id"], "name": item["name"], **item["properties"]}
+                for item in found or []
                 if item["properties"]["scope"].lower() == scope.lower()
                 and item["properties"]["principalId"] == principal_id
                 and item["properties"]["roleDefinitionId"].endswith(f"/{ROLE_IDS[role]}")]
@@ -1202,28 +1203,20 @@ def store_condition(app_name: str, read_apps: list[str] | tuple[str, ...] = ()) 
     https://learn.microsoft.com/en-us/azure/storage/blobs/storage-auth-abac-examples
     """
     read = f"ActionMatches{{'{BLOB_ACTION}/read'}}"
-    if read_apps:
-        folders = [f"{name}/" for name in [app_name, *read_apps]]
-        paths = " OR ".join(f"@Resource[{BLOB_ACTION}:path] StringStartsWith '{folder}'"
-                            for folder in folders)
-        prefixes = " OR ".join(f"@Request[{BLOB_ACTION}:prefix] StringStartsWith '{folder}'"
-                               for folder in folders)
-        return (
-            f"((!(ActionMatches{{'{BLOB_ACTION}/write'}})"
-            f" AND !(ActionMatches{{'{BLOB_ACTION}/add/action'}})"
-            f" AND !(ActionMatches{{'{BLOB_ACTION}/delete'}}))"
-            f" OR (@Resource[{BLOB_ACTION}:path] StringStartsWith '{app_name}/'))"
-            f" AND ((!({read} AND NOT SubOperationMatches{{'Blob.List'}}))"
-            f" OR ({paths}))"
-            f" AND ((!({read} AND SubOperationMatches{{'Blob.List'}}))"
-            f" OR ({prefixes}))")
+    folders = [f"{name}/" for name in [app_name, *read_apps]]
+    paths = " OR ".join(f"@Resource[{BLOB_ACTION}:path] StringStartsWith '{folder}'"
+                        for folder in folders)
+    prefixes = " OR ".join(f"@Request[{BLOB_ACTION}:prefix] StringStartsWith '{folder}'"
+                           for folder in folders)
     return (
-        f"((!({read} AND NOT SubOperationMatches{{'Blob.List'}})"
-        f" AND !(ActionMatches{{'{BLOB_ACTION}/write'}})"
+        f"((!(ActionMatches{{'{BLOB_ACTION}/write'}})"
+        f" AND !(ActionMatches{{'{BLOB_ACTION}/add/action'}})"
         f" AND !(ActionMatches{{'{BLOB_ACTION}/delete'}}))"
         f" OR (@Resource[{BLOB_ACTION}:path] StringStartsWith '{app_name}/'))"
+        f" AND ((!({read} AND NOT SubOperationMatches{{'Blob.List'}}))"
+        f" OR ({paths}))"
         f" AND ((!({read} AND SubOperationMatches{{'Blob.List'}}))"
-        f" OR (@Request[{BLOB_ACTION}:prefix] StringStartsWith '{app_name}/'))")
+        f" OR ({prefixes}))")
 
 
 def check_condition_size(app_name: str, read_apps: list[str]) -> None:
