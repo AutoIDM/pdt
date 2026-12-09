@@ -47,7 +47,7 @@ This writes `requirements.psd1` (which replaces module auto-detection; `pdt vali
 
 ## Web apps
 
-A web app is an HTTP server that pdt deploys behind a platform sign-in gate. Set `app_profile: web` in the app's `pdt.yml` (do not set `schedule`). Web apps deploy to Google Cloud Run behind Identity-Aware Proxy (IAP).
+A web app is an HTTP server that pdt deploys behind a platform sign-in gate. Set `app_profile: web` in the app's `pdt.yml` (do not set `schedule`). Web apps deploy to Google Cloud Run behind Identity-Aware Proxy (IAP, `provider: google`), or to Azure Container Apps behind built-in authentication (`provider: microsoft`).
 
 ```yaml
 app_profile: web
@@ -64,7 +64,7 @@ storage:
 
 A web app is either a `run.py` or a folder with a `Dockerfile` and `pdt.yml`. It must listen on `0.0.0.0` at the port given in `PDT_PORT` and respond `2xx` or `3xx` on `health_path` within 90 seconds of startup.
 
-Visitors sign in at IAP before any request reaches your server, so the app needs no login code. Read the signed-in visitor's email with `pdt.utils.auth.current_user(headers)` (from `X-Goog-Authenticated-User-Email`; returns `""` during local `pdt run`).
+Visitors sign in at the platform's gate before any request reaches your server, so the app needs no login code. Read the signed-in visitor's email with `pdt.utils.auth.current_user(headers)` (from `X-Goog-Authenticated-User-Email` on Google Cloud and `X-MS-CLIENT-PRINCIPAL-NAME` on Azure; returns `""` during local `pdt run`).
 
 `pdt run APP` serves the app on `http://127.0.0.1:<port>/` and opens it in your browser (`Ctrl+C` stops it). `pdt run APP --deployed` opens the deployed URL.
 
@@ -110,7 +110,7 @@ Uses whichever transport env vars are configured (SMTP, Microsoft Graph, SES, or
 ```python
 from pdt.utils.auth import current_user
 
-email = current_user(self.headers)  # returns email behind IAP, or "" locally
+email = current_user(self.headers)  # returns email behind the sign-in, or "" locally
 ```
 
 ### Microsoft Graph app-only auth (`pdt.utils.entra`)

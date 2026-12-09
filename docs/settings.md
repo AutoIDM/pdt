@@ -251,13 +251,15 @@ Every web app has a sign-in. `web.auth` needs `provider`, and `allowed_domains`,
 
 | Key | Allowed values | Default | What it does |
 | --- | --- | --- | --- |
-| `provider` | `google`. | No default. The block needs it. | Puts Identity-Aware Proxy (IAP) in front of the app. A visitor signs in with a Google account before any request reaches the app. |
-| `allowed_domains` | A list of Google Workspace domains, for example `[example.com]`. | Empty. | Lets every account of each domain enter. |
-| `allowed_groups` | A list of Google group addresses, for example `[sales@example.com]`. | Empty. | Lets every member of each group enter. |
+| `provider` | `google` on Google Cloud. `microsoft` on Azure. | No default. The block needs it. | Puts the platform's sign-in in front of the app: Identity-Aware Proxy (IAP) on Google Cloud, Container Apps built-in authentication on Azure. A visitor signs in with a Google account or a Microsoft account before any request reaches the app. |
+| `allowed_domains` | A list of domains of your organization, for example `[example.com]`. | Empty. | Lets every account of each domain enter. |
+| `allowed_groups` | A list of group addresses, for example `[sales@example.com]`. On Azure, a group's name or object ID also works. | Empty. | Lets every member of each group enter. |
 
 IAP signs visitors in with a Google-managed OAuth client, which serves only accounts of the Google Cloud project's own organization. A group member from outside the organization cannot sign in. A deploy stops before it changes anything when the project has no organization. It also stops when a domain in `allowed_domains` is not a domain of the organization. pdt can list the organization's domains only when the deployer is a Google Workspace admin and the token has the `admin.directory.domain.readonly` scope. Otherwise, pdt accepts the organization's primary domain and the deployer's own domain, and warns about each other domain.
 
 IAP sends the email of the visitor to the app in the header `X-Goog-Authenticated-User-Email`, as `accounts.google.com:<email>`.
+
+On Azure, a deploy registers an application named for the app in your Microsoft Entra tenant, so your account needs a role that allows it, such as Application Developer. The sign-in admits only accounts of that tenant. A deploy stops before it changes anything when a domain in `allowed_domains` is not a verified domain of the tenant. With `allowed_domains`, every account of the tenant can enter, guest accounts too, and `allowed_groups` does not limit them. With only `allowed_groups`, only members of those groups can enter; every other account gets a 403 answer. Azure sends the sign-in name of the visitor to the app in the header `X-MS-CLIENT-PRINCIPAL-NAME`.
 
 ### `web.resources:` keys
 
@@ -269,6 +271,8 @@ IAP sends the email of the visitor to the app in the header `X-Goog-Authenticate
 | `min_instances` | A number from 0 to `max_instances`. | `0` | Sets the instances that keep running with no requests. Each one costs money all the time. With `0`, the first request after an idle time waits for an instance to start. |
 | `max_instances` | A number from 1 to 1000. | `3` | Sets the most instances that run at the same time. |
 | `concurrency` | A number from 1 to 1000. | `80` | Sets the most requests that one instance serves at the same time. |
+
+Azure Container Apps offers fewer sizes. On Azure, `cpu` is `1` or `2`, each vCPU has 2 GiB of memory (so `memory`, when set, is `2GiB` or `4GiB`), and one request may take at most 240 seconds (so `timeout`, when set, is `240`).
 
 ```yaml
 # dashboard/pdt.yml
@@ -546,7 +550,8 @@ Do not set these env vars yourself.
 | `PDT_STORAGE_READ_URLS` | JSON of the storage folder URL of each app in `storage.read`. |
 | `PDT_STORAGE_READ_DIR` | A web app: the folder that holds a read-only folder for each app in `storage.read`. `/pdt/storage` when deployed. |
 | `PDT_PORT` | A web app: the port to listen on, from `web.port`. |
-| `PDT_URL` | A deployed web app: its own URL, `https://pdt-<app>-<project number>.<region>.run.app/`. |
+| `PDT_URL` | A deployed web app: its own URL, `https://pdt-<app>-<project number>.<region>.run.app/` on Google Cloud or `https://pdt-<app>-<hash>.<environment domain>/` on Azure. |
+| `PDT_WEB_GATE` | A web app deployed to Azure: `microsoft`. It tells `pdt.utils.auth.current_user` which header names the visitor. |
 | `PDT_RUN_ID` | The ID of this run. |
 | `PDT_CONFIG_JSON` | The app's merged `config:` block as JSON, for a PowerShell script. |
 | `PDT_OUTPUT_DIR` | The folder for a PowerShell script's files. pdt keeps each file in the storage folder. |

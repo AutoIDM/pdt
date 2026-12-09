@@ -7,77 +7,84 @@ job's (deploy_azure_container_apps.py); this module reuses that code.
 
 Per app there is one Container App, named by `job_name` (pdt-<app>-<hash>,
 unique across the shared environment), with external HTTPS ingress on
-`web.port`, the default name https://<app>.<environment domain>/, min 0 and
-max 2 replicas, and a startup probe on `web.health_path`. Built-in
-authentication (Easy Auth) in front of it redirects every unauthenticated
-request to the sign-in page: with `auth.provider: microsoft`, deploy registers
-an application pdt-<app>-<hash> in the signed-in tenant and gives Easy Auth its
-client id and a fresh client secret; with `google`, it gives Easy Auth the OAuth
-client in PDT_AUTH_CLIENT_ID and PDT_AUTH_CLIENT_SECRET, whose redirect URI the
-plan prints. `auth: public` turns the gate off. The gate forwards the visitor in
-X-MS-CLIENT-PRINCIPAL-NAME; allowed_domains and allowed_groups are not enforced
-by the gate yet, and the plan says so.
+`web.port` at https://<name>.<environment domain>/ and a startup probe on
+`web.health_path`. `web.resources` sets the size and the scale: each vCPU gets
+2 GiB, `min_instances` and `max_instances` are the replica limits, and
+`concurrency` is the HTTP scale rule. With `min_instances: 0` the app stops
+300 seconds after its last request and starts on the next one.
 
-With `storage.read`, a second container, the pdt storage sidecar
-(`pdt.storage_sync`, image pdt-storage-sync in the project's ACR), copies each
-named app's folder of the data store to /pdt/storage/<app>/ on a volume both
-containers share, and refreshes it every minute. The app's system-assigned
-identity gets Storage Blob Data Reader on those folders, and Storage Blob Data
-Contributor on its own, as the job does.
+Built-in authentication in front of the app sends every request with no
+sign-in to the Microsoft sign-in page. Deploy registers an application
+pdt-<app>-<hash> in the signed-in Microsoft Entra tenant for it, limited to
+accounts of that tenant, with no client secret: the sign-in returns an ID
+token straight to the gate. `web.auth.allowed_domains` must name domains of
+the tenant, and then every account of the tenant may enter, guests too.
+With only `web.auth.allowed_groups`, the gate admits members of those groups
+and answers 403 to every other account. The gate gives the app the visitor in
+X-MS-CLIENT-PRINCIPAL-NAME and removes that header from a request that
+carries it.
+
+`pause` stops the app (the resource manager's stop action), and `unpause`
+starts it. A deploy keeps a paused app stopped. `runs` shows the deployed app
+as one row, so `pdt health` reads it; `logs` reads what the app wrote since
+its last deploy, its output and the platform's system log, from the
+environment's Log Analytics workspace.
 """
 
 from __future__ import annotations
 
 import datetime
 import json
-import os
-import shutil
+import re
 import time
+import urllib.parse
+import webbrowser
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
-from pdt import console, regions, runs_cli
+from pdt import console, regions, runs_cli, web_app
+from pdt.utils.auth import GATE_ENV
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_azure import (
-    BLOB_ACTION, COMMON_PROVIDERS, JOBS_API_VERSION, MANAGEMENT_API, READ_ROLE, SECRET_ROLE,
-    STORAGE_RESOURCE, STORE_ROLE, VAULT_RESOURCE, access_token, arm_get, arm_list, arm_url,
-    assign_role, az_json, az_tsv, azure_settings, check_shared_names, cli_credential_store,
-    cost_estimate, disable_old_secret_versions, ensure_group_and_vault, ensure_secret,
-    ensure_store, held_token_store, managed_secret, note_if_unreadable, other_pdt_apps, owned_by,
-    portal_url, preflight, purge_secret, report_shared_kept, require_managed, resource_id, revoke_role,
-    run_quiet, secret_actions, secret_name, secret_reads, secret_scope, secret_state,
-    secret_versions, store_condition, store_description, store_exists, store_plan, store_settings,
-    store_url,
+    COMMON_PROVIDERS, JOBS_API_VERSION, MANAGEMENT_API, SECRET_ROLE, STORAGE_RESOURCE, STORE_ROLE,
+    VAULT_RESOURCE, access_token, arm_get, arm_list, arm_url, assign_role, az_json, az_tsv,
+    azure_settings, check_shared_names, cli_credential_store, cost_estimate, deleted_vault,
+    destroy_group, disable_secret_version, ensure_group_and_vault, ensure_secret, ensure_store,
+    exchange_rate, group_can_be_deleted, held_token_store, list_remaining, managed_by_pdt, note_if_unreadable,
+    other_pdt_apps, owned_by, portal_url, preflight, purge_secret, purge_vault, report_shared_kept,
+    refuse_profile_change, require_managed, resource_id, retail_price, revoke_role, run_quiet, secret_actions,
+    secret_name, secret_owned, secret_reads, secret_scope, secret_state, store_condition,
+    store_description, store_exists, store_plan, store_reads, store_settings, store_url,
 )
 from pdt.deploy_azure_container_apps import (
-    PROVIDERS, acr_arm_auth_enabled, build_image, check_environment, enable_acr_arm_auth,
-    ensure_environment, environment_actions, environment_resource, has_image, job_name, log_query,
-    lock_owner, pushed_image, read_state, registry_resource, shared_locks,
+    PROVIDERS, READ_THREADS, acr_arm_auth_enabled, build_image, check_environment,
+    enable_acr_arm_auth, ensure_environment, environment_actions, environment_release,
+    environment_resource, has_image, job_name, job_tags, kept_line, lock_owner, log_query,
+    place_values, pushed_image, read_state, registry_reader, registry_resource, release_actions,
+    release_environment, shared_locks, without_target,
 )
 from pdt.deploy_common import (
-    BUILD_TAG, SYNC_IMAGE, CostEstimate, build_in_cloud, context_fingerprint, ensure_image, fail,
-    gather_secrets, image_action, run_secrets, stage_sync_context, store_cost_label, store_kept_line,
-    warn_if_locked,
-)
-from pdt.profiles import web
+    BUILD_TAG, DEPLOY_TAG, CostEstimate, build_in_cloud, convert_from_usd, ensure_image, fail, gather_secrets,
+    image_action, report_cloud_name, run_secrets, skip_unchanged, store_cost_label, target_labels,
+    warn_if_locked)
 
-APPS_API_VERSION = JOBS_API_VERSION
-APP_CPU, APP_MEMORY = 0.5, "1Gi"
-SIDECAR_CPU, SIDECAR_MEMORY = 0.25, "0.5Gi"
-APP_CONTAINER, SYNC_CONTAINER, VOLUME = "app", "storage-sync", "pdt-storage"
-SYNC_TAG = "pdt-sync-build"
-MIN_REPLICAS, MAX_REPLICAS = 0, 2
-# The app has this long to answer health_path after a start: 60 x 5 s.
-PROBE_PERIOD, PROBE_FAILURES = 5, 60
+APP_CONTAINER = "app"
+ENV_SECRET = "pdt-env"
+# The app has this long to answer web.health_path after a start: 18 tries, 5 s apart.
+PROBE_PERIOD, PROBE_FAILURES = 5, 18
 UPDATE_POLLS, UPDATE_POLL_SECONDS = 150, 2
-MICROSOFT_SECRET = "microsoft-provider-authentication-secret"
-GOOGLE_SECRET = "google-provider-authentication-secret"
-REVISION_STATUS = {"Running": "running", "Provisioning": "running", "Activating": "running",
-                   "Failed": "failed", "Degraded": "failed"}
+GRAPH = "https://graph.microsoft.com/v1.0"
+# Marks the Microsoft Entra application that pdt registered, so destroy deletes no other one.
+REGISTRATION_TAG = "managed-by-pdt"
+GUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
+REGISTER_HINT = ("Your Azure account must be allowed to register applications in Microsoft "
+                 "Entra: the role Application Developer allows it.")
+FREE_REQUESTS = 2_000_000
 
 
-def app_url(settings: dict, name: str) -> str:
-    return (f"{MANAGEMENT_API}{resource_id(settings, 'Microsoft.App', 'containerApps', name)}"
-            f"?api-version={APPS_API_VERSION}")
+def app_url(settings: dict, name: str, action: str = "") -> str:
+    path = resource_id(settings, "Microsoft.App", "containerApps", name)
+    return f"{MANAGEMENT_API}{path}{action}?api-version={JOBS_API_VERSION}"
 
 
 def app_resource(settings: dict, name: str) -> dict | None:
@@ -94,137 +101,64 @@ def site_url(name: str, domain: str) -> str:
     return f"https://{name}.{domain}/" if domain else ""
 
 
-def redirect_uri(url: str, provider: str) -> str:
-    return url + ".auth/login/" + ("aad" if provider == "microsoft" else provider) + "/callback"
+def redirect_uri(url: str) -> str:
+    return url + ".auth/login/aad/callback"
 
 
-def read_condition(app_names: list[str]) -> str:
-    """Limit Storage Blob Data Reader to the folders of `app_names`, read and list only.
-
-    The grammar is `store_condition`'s; several folders are joined with OR.
-    """
-    read = f"ActionMatches{{'{BLOB_ACTION}/read'}}"
-    paths = " OR ".join(f"(@Resource[{BLOB_ACTION}:path] StringStartsWith '{name}/')"
-                        for name in app_names)
-    prefixes = " OR ".join(f"(@Request[{BLOB_ACTION}:prefix] StringStartsWith '{name}/')"
-                           for name in app_names)
-    return (f"((!({read} AND NOT SubOperationMatches{{'Blob.List'}})) OR ({paths}))"
-            f" AND ((!({read} AND SubOperationMatches{{'Blob.List'}})) OR ({prefixes}))")
+def memory_gib(app: dict) -> int:
+    return web_app.resources(app)["cpu"] * web_app.AZURE_MIB_A_CPU // 1024
 
 
-def read_urls(store: dict, app: dict) -> dict[str, str]:
-    return {other: store_url(store, other) for other in app["storage_read"]}
-
-
-def app_body(settings: dict, app: dict, name: str, image: str, sync_image: str | None,
-             identity_id: str, secret_uri: str | None, store: dict | None, fingerprint: str,
-             sync_fingerprint: str, url: str, auth_secret: str | None) -> dict:
+def app_body(settings: dict, app: dict, image: str, identity_id: str, secret_uri: str | None,
+             storage_url: str | None, fingerprint: str, url: str) -> dict:
     """The Container App as the resource manager API takes it."""
-    env = [{"name": web.ENV_PORT, "value": str(web.port(app))},
-           {"name": web.ENV_URL, "value": url}]
+    size = web_app.resources(app)
+    port = web_app.port(app)
+    env = [{"name": web_app.ENV_PORT, "value": str(port)},
+           {"name": web_app.ENV_URL, "value": url},
+           {"name": GATE_ENV, "value": "microsoft"}]
     if secret_uri:
-        env.append({"name": "PDT_ENV_JSON", "secretRef": "pdt-env"})
+        env.append({"name": "PDT_ENV_JSON", "secretRef": ENV_SECRET})
         env.append({"name": "PDT_ENV_SECRET_RESOURCE", "value": secret_uri})
-    if store and app["storage"]:
-        env.append({"name": "PDT_STORAGE_URL", "value": store_url(store, app["name"])})
-    secrets = []
-    if secret_uri:
-        secrets.append({"name": "pdt-env", "keyVaultUrl": secret_uri, "identity": identity_id})
-    if auth_secret is not None:
-        secrets.append({"name": MICROSOFT_SECRET if web.auth_provider(app) == "microsoft"
-                        else GOOGLE_SECRET, "value": auth_secret})
-    containers = [{
-        "name": APP_CONTAINER, "image": image, "env": env,
-        "resources": {"cpu": APP_CPU, "memory": APP_MEMORY},
-        "probes": [{"type": "Startup", "periodSeconds": PROBE_PERIOD,
-                    "failureThreshold": PROBE_FAILURES,
-                    "httpGet": {"path": web.health_path(app), "port": web.port(app)}}],
-    }]
-    volumes = []
-    tags = {"managed-by": "pdt", "pdt-app": app["name"], BUILD_TAG: fingerprint}
-    if sync_image and store:
-        urls = json.dumps(read_urls(store, app), sort_keys=True)
-        env += [{"name": web.ENV_STORAGE_READ_DIR, "value": web.STORAGE_READ_DIR},
-                {"name": "PDT_STORAGE_READ_URLS", "value": urls}]
-        mount = [{"volumeName": VOLUME, "mountPath": web.STORAGE_READ_DIR}]
-        containers[0]["volumeMounts"] = mount
-        containers.append({
-            "name": SYNC_CONTAINER, "image": sync_image,
-            "env": [{"name": "PDT_STORAGE_READ_URLS", "value": urls},
-                    {"name": web.ENV_STORAGE_READ_DIR, "value": web.STORAGE_READ_DIR}],
-            "resources": {"cpu": SIDECAR_CPU, "memory": SIDECAR_MEMORY},
-            "volumeMounts": mount,
-        })
-        volumes.append({"name": VOLUME, "storageType": "EmptyDir"})
-        tags[SYNC_TAG] = sync_fingerprint
+    if storage_url:
+        env.append({"name": "PDT_STORAGE_URL", "value": storage_url})
+    secrets = [{"name": ENV_SECRET, "keyVaultUrl": secret_uri, "identity": identity_id}]
     return {
         "location": settings["region"],
         "identity": {"type": "SystemAssigned,UserAssigned",
                      "userAssignedIdentities": {identity_id: {}}},
-        "tags": tags,
+        "tags": job_tags(app["name"], fingerprint),
         "properties": {
-            "managedEnvironmentId": settings["environment"].resource_id(settings["subscription"]),
+            "environmentId": settings["environment"].resource_id(settings["subscription"]),
             "configuration": {
                 "activeRevisionsMode": "Single",
-                "ingress": {"external": True, "targetPort": web.port(app), "transport": "auto",
+                "ingress": {"external": True, "targetPort": port, "transport": "auto",
                             "allowInsecure": False},
                 "registries": [{"server": f"{settings['registry']}.azurecr.io",
                                 "identity": identity_id}],
-                "secrets": secrets,
+                "secrets": secrets if secret_uri else [],
             },
             "template": {
-                "containers": containers,
-                "volumes": volumes,
-                "scale": {"minReplicas": MIN_REPLICAS, "maxReplicas": MAX_REPLICAS},
+                "containers": [{
+                    "name": APP_CONTAINER, "image": image, "env": env,
+                    "resources": {"cpu": float(size["cpu"]), "memory": f"{memory_gib(app)}Gi"},
+                    "probes": [{"type": "Startup", "periodSeconds": PROBE_PERIOD,
+                                "timeoutSeconds": PROBE_PERIOD, "failureThreshold": PROBE_FAILURES,
+                                "httpGet": {"path": web_app.health_path(app), "port": port}}],
+                }],
+                "scale": {"minReplicas": size["min_instances"],
+                          "maxReplicas": size["max_instances"],
+                          "rules": [{"name": "http", "http": {"metadata": {
+                              "concurrentRequests": str(size["concurrency"])}}}]},
             },
         },
     }
 
 
-def normalized_app(resource: dict) -> dict:
-    """What `app_body` sets, read from the app or a body in one form, so equal settings compare
-    equal. Secret values never come back from Azure, so only secret names compare."""
-    identity = resource.get("identity") or {}
-    properties = resource.get("properties") or {}
-    configuration = properties.get("configuration") or {}
-    template = properties.get("template") or {}
-    ingress = configuration.get("ingress") or {}
-    scale = template.get("scale") or {}
-    return {
-        "identity": sorted(part.strip() for part in (identity.get("type") or "").split(",")),
-        "user_identities": sorted(key.lower() for key in identity.get("userAssignedIdentities") or {}),
-        "tags": {key: value for key, value in (resource.get("tags") or {}).items()
-                 if key in ("managed-by", "pdt-app", BUILD_TAG, SYNC_TAG)},
-        "ingress": [bool(ingress.get("external")), ingress.get("targetPort"),
-                    bool(ingress.get("allowInsecure"))],
-        "registries": [[registry.get("server"), (registry.get("identity") or "").lower()]
-                       for registry in configuration.get("registries") or []],
-        "secrets": sorted(secret.get("name") for secret in configuration.get("secrets") or []),
-        "scale": [scale.get("minReplicas") or 0, scale.get("maxReplicas")],
-        "volumes": sorted(volume.get("name") for volume in template.get("volumes") or []),
-        "containers": [{
-            "name": container.get("name"),
-            "image": container.get("image"),
-            "env": sorted([var.get("name"), var.get("value") or None, var.get("secretRef") or None]
-                          for var in container.get("env") or []),
-            "cpu": float((container.get("resources") or {}).get("cpu") or 0),
-            "memory": str((container.get("resources") or {}).get("memory") or "")
-            .replace("1.0Gi", "1Gi"),
-            "mounts": sorted(mount.get("mountPath") for mount in container.get("volumeMounts") or []),
-            "probe": [(probe.get("httpGet") or {}).get("path")
-                      for probe in container.get("probes") or []],
-        } for container in template.get("containers") or []],
-    }
-
-
-def reconcile_app(settings: dict, name: str, body: dict, current: dict | None) -> dict:
+def put_app(settings: dict, name: str, body: dict, exists: bool) -> dict:
     """Create or update the Container App with one PUT. Return it as Azure now holds it."""
-    desired = normalized_app(body)
-    if current is not None and normalized_app(current) == desired:
-        console.done(f"Container App {console.value(name)} is unchanged; skipped the update.")
-        return current
-    verb = "update" if current else "create"
-    with console.waiting(f"{verb[:-1]}ing: Container App {console.value(name)}"):
+    verb = "update" if exists else "create"
+    with console.waiting(f"{console.escape(verb[:-1])}ing: Container App {console.value(name)}"):
         run_quiet("rest", "--method", "put", "--url", app_url(settings, name),
                   "--body", json.dumps(body), retry_access=True, retry_internal=True)
         for _ in range(UPDATE_POLLS):
@@ -232,156 +166,230 @@ def reconcile_app(settings: dict, name: str, body: dict, current: dict | None) -
                                             "--url", app_url(settings, name)) or "{}")
             state = (resource.get("properties") or {}).get("provisioningState")
             if state in ("Failed", "Canceled"):
-                fail(f"Azure could not {verb} Container App {console.value(name)} "
-                     f"(provisioning state {console.value(state)})")
+                fail(f"Azure could not {console.escape(verb)} Container App {console.value(name)} "
+                     f"(provisioning state {console.value(state)}); "
+                     f"{console.value(f'pdt logs {body['tags']['pdt-app']}')} shows what the app "
+                     "wrote")
             if state == "Succeeded":
                 return resource
             time.sleep(UPDATE_POLL_SECONDS)
-        fail(f"Container App {console.value(name)} did not finish the {verb} after "
+        fail(f"Container App {console.value(name)} did not finish the {console.escape(verb)} after "
              f"{console.value(UPDATE_POLLS * UPDATE_POLL_SECONDS)} seconds (provisioning state "
              f"{console.value(state)})")
 
 
+def write_tags(settings: dict, name: str, tags: dict[str, str]) -> bool:
+    """Replace the app's tags with `tags`; a PATCH of the tags alone makes no new revision.
+    False when the write failed."""
+    return az_json("rest", "--method", "patch", "--url", app_url(settings, name),
+                   "--body", json.dumps({"tags": tags})) is not None
+
+
+def set_stopped(settings: dict, name: str, stopped: bool, resource: dict) -> None:
+    """`resource` is the app as the resource manager API just returned it."""
+    if ((resource.get("properties") or {}).get("runningStatus") == "Stopped") == stopped:
+        return
+    run_quiet("rest", "--method", "post",
+              "--url", app_url(settings, name, "/stop" if stopped else "/start"),
+              slow=f"{'stopping' if stopped else 'starting'}: Container App {console.value(name)}")
+
+
+def tenant_domains() -> set[str] | None:
+    """The domains of the signed-in Microsoft Entra tenant, or None when this sign-in may not
+    read them."""
+    answer = az_json("rest", "--method", "get",
+                     "--url", f"{GRAPH}/organization?$select=verifiedDomains")
+    if answer is None:
+        return None
+    return {str(domain.get("name")).lower() for tenant in answer.get("value") or []
+            for domain in tenant.get("verifiedDomains") or []}
+
+
+def audience_problems(app: dict, domains: set[str] | None) -> tuple[list[str], list[str]]:
+    """Who cannot sign in, as (problems that stop the deploy, cautions): the application pdt
+    registers admits only accounts of the signed-in tenant."""
+    wanted = app["auth"].get("allowed_domains") or []
+    if domains is None:
+        return [], (["pdt may not read the domains of your Microsoft Entra tenant, so it cannot "
+                     "check that the accounts in allowed_domains can sign in"] if wanted else [])
+    return [f"{other} is not a domain of your Microsoft Entra tenant, so its accounts cannot "
+            "sign in" for other in wanted if other.lower() not in domains], []
+
+
+def group_id(group: str) -> str:
+    """The object ID of the Microsoft Entra group with this email address, name, or object ID."""
+    if GUID.fullmatch(group):
+        return group.lower()
+    quoted = group.replace("'", "''")
+    query = urllib.parse.quote(f"mail eq '{quoted}' or displayName eq '{quoted}'")
+    answer = az_json("rest", "--method", "get",
+                     "--url", f"{GRAPH}/groups?$filter={query}&$select=id")
+    if answer is None:
+        fail(f"web.auth.allowed_groups: pdt could not read group {console.value(group)} from "
+             "your Microsoft Entra tenant; write the group's object ID in its place")
+    found = answer.get("value") or []
+    if len(found) != 1:
+        fail(f"web.auth.allowed_groups: {console.value(group)} names "
+             f"{'no group' if not found else f'{console.value(len(found))} groups'} in your Microsoft Entra "
+             "tenant; write the email address, the name, or the object ID of one group")
+    return str(found[0]["id"])
+
+
+def gate_groups(app: dict) -> list[str]:
+    """The groups the gate limits entry to. With allowed_domains, every account of the tenant
+    may enter, so the gate checks no group."""
+    if app["auth"].get("allowed_domains"):
+        return []
+    return app["auth"].get("allowed_groups") or []
+
+
 def registration(name: str) -> dict | None:
-    """The Entra application pdt registered for this app, or None."""
+    """The Microsoft Entra application named `name`, or None."""
     found = az_json("ad", "app", "list", "--display-name", name) or []
     return found[0] if found else None
 
 
-def ensure_registration(name: str, url: str) -> tuple[str, str]:
-    """The Entra application for the Microsoft sign-in: its client id and a new client secret."""
-    uri = redirect_uri(url, "microsoft")
-    existing = registration(name)
+def ensure_registration(name: str, url: str, groups: bool, existing: dict | None) -> str:
+    """Register the application built-in authentication signs visitors in with, or update it.
+    Returns its client ID."""
     if existing is None:
         console.step(f"registering application {console.value(name)} in Microsoft Entra")
         existing = az_json("ad", "app", "create", "--display-name", name,
-                           "--sign-in-audience", "AzureADMyOrg",
-                           "--web-redirect-uris", uri, "--enable-id-token-issuance", "true")
+                           "--sign-in-audience", "AzureADMyOrg")
         if not existing:
-            fail(f"could not register application {console.value(name)} in Microsoft Entra")
-    else:
-        run_quiet("ad", "app", "update", "--id", existing["appId"],
-                  "--web-redirect-uris", uri, "--enable-id-token-issuance", "true")
-    app_id = existing["appId"]
-    if not az_json("ad", "sp", "show", "--id", app_id):
-        run_quiet("ad", "sp", "create", "--id", app_id)
-    secret = az_tsv("ad", "app", "credential", "reset", "--id", app_id, "--display-name", "pdt",
-                    "--years", "2", "--query", "password")
-    return app_id, secret
+            fail(f"could not register application {console.value(name)} in Microsoft Entra. "
+                 + REGISTER_HINT)
+    # The token names the visitor's groups only when the application asks for them.
+    run_quiet("rest", "--method", "patch", "--url", f"{GRAPH}/applications/{existing['id']}",
+              "--headers", "Content-Type=application/json", "--body", json.dumps({
+                  "tags": [REGISTRATION_TAG],
+                  "groupMembershipClaims": "SecurityGroup" if groups else None,
+                  "web": {"redirectUris": [redirect_uri(url)],
+                          "implicitGrantSettings": {"enableIdTokenIssuance": True}}}),
+              hints={"Authorization_RequestDenied": REGISTER_HINT})
+    if az_json("ad", "sp", "show", "--id", existing["appId"]) is None:
+        run_quiet("ad", "sp", "create", "--id", existing["appId"])
+    return str(existing["appId"])
 
 
-def configure_auth(settings: dict, app: dict, name: str, app_id: str | None) -> None:
-    """Point built-in authentication at the sign-in provider, or turn it off."""
-    rg = settings["resource_group"]
-    where = ("--name", name, "--resource-group", rg)
-    provider = web.auth_provider(app)
-    if web.is_public(app):
-        run_quiet("containerapp", "auth", "update", *where, "--enabled", "false", "--yes")
-        return
-    console.step(f"setting up {console.value(provider)} sign-in on {console.value(name)}")
-    if provider == "microsoft":
-        run_quiet("containerapp", "auth", "microsoft", "update", *where,
-                  "--client-id", app_id, "--client-secret-name", MICROSOFT_SECRET,
-                  "--tenant-id", settings["tenant"],
-                  "--issuer", f"https://login.microsoftonline.com/{settings['tenant']}/v2.0",
-                  "--yes")
-        redirect = "azureactivedirectory"
-    else:
-        run_quiet("containerapp", "auth", "google", "update", *where,
-                  "--client-id", os.environ[web.ENV_CLIENT_ID],
-                  "--client-secret-name", GOOGLE_SECRET, "--yes")
-        redirect = "google"
-    run_quiet("containerapp", "auth", "update", *where, "--enabled", "true",
-              "--unauthenticated-client-action", "RedirectToLoginPage",
-              "--redirect-provider", redirect, "--require-https", "true", "--yes")
+def auth_body(settings: dict, client_id: str, groups: list[str]) -> dict:
+    """Built-in authentication for the app: Microsoft sign-in for every request, and entry
+    for the members of `groups` alone when it names any (their object IDs)."""
+    provider = {"enabled": True, "registration": {
+        "clientId": client_id,
+        "openIdIssuer": f"https://login.microsoftonline.com/{settings['tenant']}/v2.0"}}
+    if groups:
+        provider["validation"] = {"defaultAuthorizationPolicy": {
+            "allowedPrincipals": {"groups": groups}}}
+    return {"properties": {
+        "platform": {"enabled": True},
+        "globalValidation": {"unauthenticatedClientAction": "RedirectToLoginPage",
+                             "redirectToProvider": "azureactivedirectory"},
+        "identityProviders": {"azureActiveDirectory": provider}}}
 
 
-def set_ingress(settings: dict, app: dict, name: str, enabled: bool) -> None:
-    where = ("--name", name, "--resource-group", settings["resource_group"])
-    if enabled:
-        run_quiet("containerapp", "ingress", "enable", *where, "--type", "external",
-                  "--target-port", str(web.port(app)), "--transport", "auto",
-                  slow=f"enabling: ingress of Container App {console.value(name)}")
-    else:
-        run_quiet("containerapp", "ingress", "disable", *where,
-                  slow=f"disabling: ingress of Container App {console.value(name)}")
+def web_prices(region: str, currency: str) -> dict[str, float]:
+    """The prices `price_list` does not read, in the currency it shows."""
+    meters = {"idle vCPU": "Standard vCPU Idle Usage", "idle memory": "Standard Memory Idle Usage",
+              "requests": "Standard Requests"}
+
+    def read(in_currency: str) -> dict[str, float]:
+        return {name: retail_price(region, "Azure Container Apps", meter, "Standard", "",
+                                   currency=in_currency)[0] for name, meter in meters.items()}
+
+    try:
+        return read(currency)
+    except Exception:
+        if currency == "USD":
+            raise
+    prices, _shown, _converted = convert_from_usd(
+        list(read("USD").items()), currency, ("Azure's rate", lambda: exchange_rate(currency)))
+    return dict(prices)
 
 
-def auth_plan(app: dict, url: str, name: str) -> list[console.Markup]:
-    provider = web.auth_provider(app)
-    if web.is_public(app):
-        return [console.Markup(f"serve {console.value(url or 'the app')} to everyone "
-                               "(auth: public; no sign-in)")]
-    lines = []
-    if provider == "microsoft":
-        lines.append(console.Markup(
-            f"register application {console.value(name)} in your Microsoft Entra tenant with "
-            f"redirect URI {console.value(redirect_uri(url, provider) if url else '(known after the environment exists)')}, "
-            "and give built-in authentication its client id and a new client secret; only "
-            "accounts of that tenant can sign in"))
-    else:
-        lines.append(console.Markup(
-            f"give built-in authentication the Google OAuth client in "
-            f"{console.value(web.ENV_CLIENT_ID)} and {console.value(web.ENV_CLIENT_SECRET)}; "
-            f"register {console.value(redirect_uri(url, provider) if url else '<URL>/.auth/login/google/callback')} "
-            "as its redirect URI in the Google Cloud console"))
-    lines.append(console.Markup(
-        "send every unauthenticated request to the sign-in page; the app sees the visitor in "
-        f"{console.value('X-MS-CLIENT-PRINCIPAL-NAME')}"))
-    for key in ("allowed_domains", "allowed_groups"):
-        if app["auth"].get(key):
-            lines.append(console.Markup(
-                f"note: {console.value(key)} is not enforced by the gate on Azure yet; the app "
-                "must check the header itself"))
-    return lines
-
-
-def web_cost(settings: dict, price_read, usage: tuple[int, int] | None,
-             num_secrets: int, sidecar: bool) -> CostEstimate:
+def web_cost(app: dict, settings: dict, price_read: Future, usage: tuple[int, int] | None,
+             num_secrets: int) -> CostEstimate:
+    """Monthly cost at the use a new web app gets on every provider (web_app.VISITS_A_WEEKDAY)."""
+    size = web_app.resources(app)
+    cpu, gib = size["cpu"], memory_gib(app)
+    visits = (web_app.VISITS_A_WEEKDAY * web_app.WEEKDAYS_A_MONTH
+              + web_app.VISITS_A_WEEKEND_DAY * web_app.WEEKEND_DAYS_A_MONTH)
+    seconds, requests = visits * web_app.SECONDS_A_VISIT, visits * web_app.REQUESTS_A_VISIT
     try:
         unit, shown, converted = price_read.result()
+        items = [(f"Container App: {seconds / 60:,.0f} min a month (new app)",
+                  seconds * (cpu * unit["vCPU"] + gib * unit["memory"]))]
+        if size["min_instances"] or requests > FREE_REQUESTS:
+            extra = web_prices(settings["region"], regions.local_currency())
+            if size["min_instances"]:
+                items.append((f"{size['min_instances']} idle instance(s) kept running",
+                              size["min_instances"] * web_app.MONTH_SECONDS
+                              * (cpu * extra["idle vCPU"] + gib * extra["idle memory"])))
+            items.append((f"Requests: {requests:,.0f} a month (2 million free)",
+                          max(0.0, requests - FREE_REQUESTS) / 1_000_000 * extra["requests"]))
     except Exception as exc:
         fail(f"could not calculate the required monthly cost estimate: "
              f"{console.escape(str(exc))}")
-    cpu = APP_CPU + (SIDECAR_CPU if sidecar else 0)
-    gib = float(APP_MEMORY.rstrip("Gi")) + (float(SIDECAR_MEMORY.rstrip("Gi")) if sidecar else 0)
-    hourly = 3600 * (cpu * unit["vCPU"] + gib * unit["memory"])
-    items = [(f"Container App: 0 replicas while idle ({cpu:g} vCPU / {gib:g} GiB per replica, "
-              f"{hourly:.3f}/hour while one serves)", 0.0),
-             ("Container Registry (Basic, shared)", unit["registry"] * 30.44)]
+    items += [(web_app.GATES["azure", "microsoft"], 0.0),
+              ("Container Registry (Basic, shared)", unit["registry"] * 30.44)]
     if num_secrets:
         items.append(("Key Vault: 1 secret, read at each start", 0.0))
     if usage is not None:
-        count, size = usage
-        items.append((store_cost_label(count, size), size / 1024 ** 3 * unit["storage"]))
-    return cost_estimate(settings["region"], items,
-                         "excludes replica time, ACR storage, and Log Analytics ingestion",
-                         shown, converted)
+        count, size_bytes = usage
+        items.append((store_cost_label(count, size_bytes),
+                      size_bytes / 1024 ** 3 * unit["storage"]))
+    estimate = cost_estimate(settings["region"], items,
+                             "excludes ACR storage, Log Analytics ingestion, and network egress",
+                             shown, converted)
+    estimate.prices += f", {cpu:g} vCPU / {gib:g} GiB billed per second while a replica runs"
+    return estimate
 
 
 def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
-    cloud = build_in_cloud(app, "ACR Tasks", "linux/amd64")
     console.status("Checking your Azure sign-in...")
     settings = preflight(app, azure_settings(app))
     name = app["name"]
     resource_name = job_name(settings, name)
+    report_cloud_name(f"Azure web app {console.value(name)} -> {console.value(resource_name)}")
     values = gather_secrets(app)
+    target = target_labels(app, "linux/amd64", values, place_values(settings))
+    with console.waiting(f"reading: Container App {console.value(resource_name)}"):
+        current = app_resource(settings, resource_name)
+    held_tags = (current or {}).get("tags") or {}
+    if skip_unchanged(app, held_tags, target, plan_only):
+        return 0
+    cloud = build_in_cloud(app, "ACR Tasks", "linux/amd64")
     payload = json.dumps(values, sort_keys=True)
     sid = secret_name(name)
     rg = settings["resource_group"]
-    sidecar = bool(app["storage_read"])
-    store_needed = app["storage"] or sidecar
+    gate = web_app.gate(app, "azure")
 
     console.status("Checking current state in Azure subscription "
                    f"{console.value(settings['subscription'])} "
                    f"({console.value(settings['region'])})...")
     locks = shared_locks(settings, lock_owner(name))
-    store = store_settings(settings) if store_needed else None
-    state = read_state(settings, resource_name, resource_name, sid, bool(values), locks, store,
-                       held_token_store(settings, name, access_token(STORAGE_RESOURCE))
+    store = store_settings(settings) if app["storage"] else None
+    state = read_state(settings, resource_name, resource_name, None, name, bool(values), locks,
+                       store, held_token_store(settings, name, access_token(STORAGE_RESOURCE))
                        if store else None, regions.local_currency())
-    current = app_resource(settings, resource_name)
+    with console.waiting("reading: Microsoft Entra"):
+        stops, cautions = audience_problems(app, tenant_domains())
+        if stops:
+            fail("web.auth: " + "; ".join(console.escape(problem) for problem in stops))
+        groups = [group_id(group) for group in gate_groups(app)]
+        registered = registration(resource_name)
+    for caution in cautions:
+        console.warn(f"web.auth: {console.escape(caution)}")
+    if registered is not None and REGISTRATION_TAG not in (registered.get("tags") or []):
+        fail(f"Microsoft Entra application {console.value(resource_name)} exists but is not "
+             "managed by PDT")
+    if not groups:
+        console.warn(f"Guest accounts of tenant {console.value(settings['tenant'])} can also "
+                     f"open {console.value(name)}. List only "
+                     f"{console.value('web.auth.allowed_groups')}, with no "
+                     f"{console.value('allowed_domains')}, to limit who can enter.")
     check_shared_names(settings, state["resources"])
+    refuse_profile_change(state["resources"], name, "web")
     group = state["group"]
     require_managed(group, f"resource group {console.value(rg)}")
     registry = state["registry"]
@@ -408,22 +416,17 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
              f"PDT app {console.value(name)}; choose another resource group")
     missing_locks = state["missing_locks"]
     vault_exists, current_secret = secret_state(settings, sid, name, state["secret"])
-    store_present, usage = False, None
+    store_present = False
+    usage = None
     if store:
         store_found, store_used = state["store"]
         store_present = store_exists(store, store_found)
-        usage = (store_used if store_present else (0, 0)) if app["storage"] else None
-        if app["storage"]:
-            note_if_unreadable(usage)
+        usage = store_used if store_present else (0, 0)
+        note_if_unreadable(usage)
     url = site_url(resource_name, default_domain(environment))
-    if web.auth_provider(app) == "google" and not web.is_public(app):
-        for var in (web.ENV_CLIENT_ID, web.ENV_CLIENT_SECRET):
-            if not os.environ.get(var, "").strip():
-                fail(f"{console.value(var)} is not set; put the Google OAuth client's values in "
-                     f"{console.value('.env')} and run the deploy again")
+    shown_url = url or f"https://{resource_name}.<environment domain>/"
 
     image = f"{settings['registry']}.azurecr.io/{name}:latest"
-    tags = (current or {}).get("tags") or {}
     actions = ["register required Azure resource providers"]
     actions += environment_actions(settings, environment_exists, logs_exist, shared_group_exists)
     actions.append(console.Markup(("use existing" if group else "create")
@@ -436,50 +439,53 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         "(required for managed-identity image pulls)"))
     for lock in locks:
         actions.append(console.Markup(
-            f"create lock {console.value(lock.name)} on {lock.label} (keeps it while "
-            f"{console.value(name)} is deployed)"
-            if lock in missing_locks
-            else f"use existing lock {console.value(lock.name)} on {lock.label}"))
+            f"hold lock {console.value(lock.name)} on {lock.label} during the deploy"))
     actions.append(console.Markup(("use existing" if identity else "create")
                                   + f" managed identity {console.value(settings['identity'])}"))
     actions.append(console.Markup(("use existing" if vault_exists else "create")
                                   + f" Key Vault {console.value(settings['vault'])} (RBAC)"))
     actions.append("ensure scoped Key Vault secret permissions for the deployer "
                    "and managed identity")
-    if store and app["storage"]:
+    if store:
         actions += store_plan(store, store_present, name, resource_name)
     actions.append(image_action(
         app, console.Markup(f"build and push image {console.value(image)}"),
         "ACR Tasks" if cloud else ""))
-    if sidecar:
-        actions.append(console.Markup(
-            f"build and push the pdt storage sidecar image {console.value(SYNC_IMAGE)} when the "
-            "registry lacks this pdt's copy"))
-        actions.append(console.Markup(
-            f"run the sidecar next to the app; it copies the files of "
-            f"{', '.join(console.value(other) for other in app['storage_read'])} to "
-            f"{console.value(web.STORAGE_READ_DIR)} every minute, and the app's identity gets "
-            f"{console.value(READ_ROLE)} on those folders"))
     actions += secret_actions(sid, values, current_secret, payload)
     if values:
         actions.append(console.Markup(f"allow {console.value(resource_name)} to update its own "
                                       f"Key Vault secret {console.value(sid)}"))
+    size = web_app.resources(app)
     actions.append(console.Markup(
-        ("update, if it changed," if current else "create")
-        + f" Container App {console.value(resource_name)}: HTTPS at "
-        f"{console.value(url or '<app>.<environment domain>')}, port "
-        f"{console.value(web.port(app))}, {console.value(MIN_REPLICAS)} to "
-        f"{console.value(MAX_REPLICAS)} replicas, startup probe on "
-        f"{console.value(web.health_path(app))}"
-        + (" (paused: ingress disabled)" if app["pause"] else "")))
-    actions += auth_plan(app, url, resource_name)
-    cost = web_cost(settings, state["price_read"], usage, 1 if values else 0, sidecar)
+        ("update" if current else "create")
+        + f" Container App {console.value(resource_name)}: {console.value(str(size['cpu']))} vCPU, "
+        f"{console.value(f'{memory_gib(app)}GiB')}, {console.value(str(size['min_instances']))} to "
+        f"{console.value(str(size['max_instances']))} instances, "
+        f"{console.value(str(size['concurrency']))} requests each, "
+        f"{console.value(str(web_app.AZURE_TIMEOUT))} s timeout, port "
+        f"{console.value(str(web_app.port(app)))}, health check on "
+        f"{console.value(web_app.health_path(app))}"
+        + (" (paused)" if app["pause"] else "")))
+    actions.append(console.Markup(
+        ("use existing" if registered else "register")
+        + f" application {console.value(resource_name)} in your Microsoft Entra tenant, for the "
+        "sign-in of accounts of that tenant"))
+    actions.append(console.Markup(f"put {console.value(gate)} in front of "
+                                  f"{console.value(shown_url)}"))
+    for group_name in gate_groups(app):
+        actions.append(console.Markup(f"allow only the members of {console.value(group_name)} "
+                                      "to enter"))
+    cost = web_cost(app, settings, state["price_read"], usage, 1 if values else 0)
     if plan_only:
         return show_plan(actions, cost)
     if not confirm(actions, assume_yes, cost):
         console.warn("Aborted; nothing was changed.")
         return DECLINED
 
+    if without_target(held_tags) != held_tags and not write_tags(settings, resource_name,
+                                                                 without_target(held_tags)):
+        fail(f"removing tag {console.value(DEPLOY_TAG)} from Container App "
+             f"{console.value(resource_name)} failed; nothing was changed. Run the deploy again.")
     found = {"Microsoft.App": environment_exists or current is not None,
              "Microsoft.ContainerRegistry": registry is not None,
              "Microsoft.OperationalInsights": logs_exist,
@@ -529,8 +535,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     pinned = containers[0].get("image") or ""
 
     def image_current() -> bool:
-        return az_json("acr", "manifest", "show", "--registry", settings["registry"],
-                       "--name", pinned.rpartition("/")[2]) is not None
+        repository, _, digest = pinned.rpartition("/")[2].partition("@")
+        return registry_reader(settings, repository)(
+            f"/v2/{repository}/manifests/{digest}") is not None
 
     def build(stage: Path) -> None:
         nonlocal pinned
@@ -538,132 +545,132 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         pinned = pushed_image(settings, name)
 
     fingerprint = ensure_image(app, image, "linux/amd64", "ACR Tasks" if cloud else "",
-                               tags.get(BUILD_TAG), image_current, build)
-    sync_image = sync_fingerprint = None
-    if sidecar:
-        sync_image, sync_fingerprint = ensure_sync_image(settings, cloud, tags.get(SYNC_TAG))
+                               held_tags.get(BUILD_TAG), image_current, build)
     secret_uri = ensure_secret(settings, sid, values, payload, current_secret, name)
-    app_id = auth_secret = None
-    if not web.is_public(app):
-        if web.auth_provider(app) == "microsoft":
-            app_id, auth_secret = ensure_registration(resource_name, url)
-        else:
-            auth_secret = os.environ[web.ENV_CLIENT_SECRET]
-    console.step(f"reconciling Container App {console.value(resource_name)}")
-    body = app_body(settings, app, resource_name, pinned, sync_image, identity_id, secret_uri,
-                    store, fingerprint, sync_fingerprint or "", url, auth_secret)
-    resource = reconcile_app(settings, resource_name, body, current)
+    client_id = ensure_registration(resource_name, url, bool(groups), registered)
+    console.step(f"deploying Container App {console.value(resource_name)}")
+    resource = put_app(settings, resource_name,
+                       app_body(settings, app, pinned, identity_id, secret_uri,
+                                store_url(store, name) if store else None, fingerprint, url),
+                       current is not None)
     principal = (resource.get("identity") or {}).get("principalId")
     if not principal:
         fail(f"could not read the identity of Container App {console.value(resource_name)}")
-    configure_auth(settings, app, resource_name, app_id)
-    ingress_on = bool(((resource.get("properties") or {}).get("configuration") or {}).get("ingress"))
-    if ingress_on == app["pause"]:
-        set_ingress(settings, app, resource_name, not app["pause"])
+    console.step(f"putting {console.value(gate)} in front of {console.value(url)}")
+    run_quiet("rest", "--method", "put",
+              "--url", app_url(settings, resource_name, "/authConfigs/current"),
+              "--body", json.dumps(auth_body(settings, client_id, groups)))
+    set_stopped(settings, resource_name, app["pause"], resource)
     if secret_uri:
         if current_secret != payload:
-            disable_old_secret_versions(settings, sid)
+            previous_secret = state["secret"][1] if state["secret"] else None
+            disable_secret_version((previous_secret or {}).get("id"))
         assign_role(secret_scope(settings, sid), principal, SECRET_ROLE)
-    if store and app["storage"]:
+    if store:
         assign_role(store["container_id"], principal, STORE_ROLE, condition=store_condition(name))
-    if store and sidecar:
-        assign_role(store["container_id"], principal, READ_ROLE,
-                    condition=read_condition(sorted(app["storage_read"])))
+    for lock in locks:
+        lock.remove()
+    if not write_tags(settings, resource_name, job_tags(name, fingerprint) | target):
+        console.warn(f"Writing tag {console.value(DEPLOY_TAG)} on Container App "
+                     f"{console.value(resource_name)} failed, so the next deploy deploys every "
+                     "resource again.")
     console.done(f"Deployed {console.value(name)}: {console.value(url)}")
+    if app["pause"]:
+        console.note(f"{console.value(name)} is paused; {console.value(f'pdt unpause {name}')} "
+                     "starts it")
     return 0
 
 
-def ensure_sync_image(settings: dict, cloud: bool, deployed: str | None) -> tuple[str, str]:
-    """Build and push the storage sidecar image unless the registry holds this pdt's copy.
-    Returns the image by digest and its fingerprint."""
-    stage = stage_sync_context()
-    try:
-        fingerprint = context_fingerprint(stage, "linux/amd64")
-        exists = az_json("acr", "repository", "show", "--name", settings["registry"],
-                         "--repository", SYNC_IMAGE) is not None
-        if deployed == fingerprint and exists:
-            console.done(f"Sidecar image {console.value(SYNC_IMAGE)} is unchanged; skipped the "
-                         "build and push.")
-        else:
-            console.step(f"building the storage sidecar image {console.value(SYNC_IMAGE)}")
-            build_image(stage, settings, SYNC_IMAGE, cloud)
-    finally:
-        shutil.rmtree(stage, ignore_errors=True)
-    return pushed_image(settings, SYNC_IMAGE), fingerprint
+def deployed_runs(settings: dict, name: str) -> list[runs_cli.Run]:
+    """The deployed app as one run: started at its last deploy, running while it serves. []
+    when nothing is deployed."""
+    current = app_resource(settings, name)
+    if current is None:
+        return []
+    props = current.get("properties") or {}
+    revision = arm_get(settings["token"],
+                       app_url(settings, name, f"/revisions/{props.get('latestRevisionName')}"),
+                       ("containerapp", "revision", "show", "--name", name)) or {}
+    latest = revision.get("properties") or {}
+    when = latest.get("createdTime") or (current.get("systemData") or {}).get("createdAt")
+    status = "running"
+    if (props.get("provisioningState") == "Failed" or latest.get("healthState") == "Unhealthy"
+            or latest.get("runningState") in ("Failed", "Degraded")):
+        status = "failed"
+    if props.get("runningStatus") == "Stopped":
+        status = "stopped"
+    return [runs_cli.Run(name, datetime.datetime.fromisoformat(when), None, status)]
 
 
-def revision_run(revision: dict) -> runs_cli.Run:
-    props = revision.get("properties") or {}
-    started = datetime.datetime.fromisoformat(props["createdTime"])
-    active = bool(props.get("active"))
-    state = str(props.get("runningState") or "")
-    status = REVISION_STATUS.get(state, "failed") if active else "succeeded"
-    return runs_cli.Run(str(revision.get("name") or ""), started, None if active else started,
-                        status)
-
-
-def list_runs(settings: dict, name: str) -> list[runs_cli.Run]:
-    """One row per revision of the app, newest first; the active one is the running server."""
-    revisions = az_json("containerapp", "revision", "list", "--name", name,
-                        "--resource-group", settings["resource_group"]) or []
-    found = [revision_run(revision) for revision in revisions]
-    found.sort(key=lambda run: run.started, reverse=True)
-    return found
-
-
-def read_lines(settings: dict, name: str, revision: str,
+def read_lines(settings: dict, name: str,
                since: datetime.datetime | None = None) -> list[runs_cli.Line]:
+    """The app's output and the platform's system log about it, oldest first."""
     after = "" if since is None else (
         f"| where written >= datetime({since.astimezone(datetime.UTC):%Y-%m-%dT%H:%M:%S.%fZ}) ")
-    rows = log_query(settings, f"ContainerAppConsoleLogs_CL | where ContainerAppName_s == '{name}' "
-                               f"and RevisionName_s == '{revision}' | extend written = coalesce("
-                               "column_ifexists('time_t', datetime(null)), TimeGenerated) "
-                               f"{after}| project written, Log_s | order by written asc")
-    return [runs_cli.parse_line(log, datetime.datetime.fromisoformat(written))
-            for written, log in rows]
+    rows = log_query(settings, (
+        "union isfuzzy=true "
+        f"(ContainerAppConsoleLogs_CL | where ContainerAppName_s == '{name}' | extend written = "
+        "coalesce(column_ifexists('time_t', datetime(null)), TimeGenerated), line = Log_s), "
+        f"(ContainerAppSystemLogs_CL | where ContainerAppName_s == '{name}' | extend written = "
+        "TimeGenerated, line = strcat('[system] ', Log_s)) "
+        f"{after}| project written, line | order by written asc"))
+    return [runs_cli.parse_line(line, datetime.datetime.fromisoformat(written))
+            for written, line in rows]
 
 
-def app_page(settings: dict, name: str) -> str:
+def app_page(settings: dict, name: str, tab: str = "") -> str:
     return portal_url(settings, "resource" + resource_id(settings, "Microsoft.App",
-                                                           "containerApps", name))
+                                                           "containerApps", name) + tab)
 
 
 def runs(app: dict, settings: dict, rest: list[str]) -> int:
     name = job_name(settings, app["name"])
-    return runs_cli.runs(lambda: list_runs(settings, name), app["name"], rest,
-                         page=app_page(settings, name))
+    return runs_cli.runs(lambda: deployed_runs(settings, name), app["name"], rest,
+                         page=app_page(settings, name),
+                         note="The deployed app; it started at its last deploy.")
 
 
 def logs(app: dict, settings: dict, rest: list[str]) -> int:
     name = job_name(settings, app["name"])
-    return runs_cli.logs(lambda: list_runs(settings, name),
-                         lambda run, since: read_lines(settings, name, run.id, since),
+    return runs_cli.logs(lambda: deployed_runs(settings, name),
+                         lambda run, since: read_lines(settings, name, since or run.started),
                          app["name"], rest, store="Azure Log Analytics", delay=runs_cli.LOG_DELAY,
                          hold=datetime.timedelta(seconds=150),
-                         place=runs_cli.LogPlace("Log Analytics workspace",
-                                                 f"{settings['workspace']}, by revision name",
-                                                 "Revision", lambda runs: [run.id for run in runs],
-                                                 lambda: app_page(settings, name),
-                                                 lambda revision: app_page(settings, name)))
+                         place=runs_cli.LogPlace(
+                             "Log Analytics workspace",
+                             f"{settings['workspace']}, by app name", "App",
+                             lambda runs: [run.id for run in runs],
+                             lambda: app_page(settings, name, "/logs"),
+                             lambda revision: app_page(settings, name, "/logs")))
+
+
+def deployed(app: dict, settings: dict) -> int:
+    console.data(json.dumps(app_resource(settings, job_name(settings, app["name"])) is not None))
+    return 0
 
 
 def pause(app: dict, settings: dict, paused: bool) -> int:
     name = job_name(settings, app["name"])
-    if app_resource(settings, name) is None:
-        fail(f"{console.value(app['name'])} has no Container App yet; run "
-             f"{console.value('pdt deploy ' + app['name'])} first.")
-    set_ingress(settings, app, name, not paused)
-    console.done(f"{'Paused' if paused else 'Unpaused'} {console.value(app['name'])}: the ingress "
-                 f"of Container App {console.value(name)} is "
-                 f"{'disabled, so nothing reaches it and it scales to zero' if paused else 'enabled'}.")
+    current = app_resource(settings, name)
+    if current is None:
+        fail(f"Container App {console.value(name)} does not exist; run "
+             f"{console.value(f'pdt deploy {app['name']}')} first")
+    set_stopped(settings, name, paused, current)
+    console.done(f"{'Paused' if paused else 'Unpaused'} {console.value(app['name'])}: Container "
+                 f"App {console.value(name)} is {'stopped' if paused else 'started'}.")
     return 0
 
 
-def start(app: dict, settings: dict, follow: bool = False) -> int:
-    console.error(f"{console.value(app['name'])} is a web app; it runs all the time, so it has no "
-                  f"run to start. {console.value(f'pdt deploy {app['name']}')} restarts it with "
-                  "the deployed code.")
-    return 1
+def start(app: dict, settings: dict) -> int:
+    """`pdt run APP --deployed` opens the deployed app in the browser."""
+    name = job_name(settings, app["name"])
+    url = site_url(name, default_domain(environment_resource(settings)))
+    if not url:
+        fail(f"Container Apps environment {console.value(settings['environment'])} does not "
+             f"exist; run {console.value(f'pdt deploy {app['name']}')} first")
+    console.done(f"Opening {console.value(url)}")
+    webbrowser.open(url)
+    return 0
 
 
 def secrets(app: dict, settings: dict, action: str, assume_yes: bool,
@@ -671,44 +678,28 @@ def secrets(app: dict, settings: dict, action: str, assume_yes: bool,
     app_name = app["name"]
     sid = secret_name(app_name)
     resource_name = job_name(settings, app_name)
-    _vault_exists, current = secret_state(
-        settings, sid, app_name, secret_reads(settings, access_token(VAULT_RESOURCE), sid, True))
+    with console.waiting("reading: resources"):
+        current_app = app_resource(settings, resource_name)
+        secret_result = secret_reads(settings, access_token(VAULT_RESOURCE), app_name, True)
+    previous_secret_id = (secret_result[1] or {}).get("id") if secret_result else None
+    _vault_exists, current = secret_state(settings, sid, app_name, secret_result)
 
     def write(values: dict[str, str]) -> None:
         payload = json.dumps(values, sort_keys=True)
-        secret_uri = ensure_secret(settings, sid, values, payload, current, app_name)
-        identity_id = az_tsv("identity", "show", "--name", settings["identity"],
-                             "--resource-group", settings["resource_group"], "--query", "id")
-        run_quiet("containerapp", "secret", "set", "--name", resource_name,
-                  "--resource-group", settings["resource_group"], "--secrets",
-                  f"pdt-env=keyvaultref:{secret_uri},identityref:{identity_id}",
-                  retry_access=True)
-        disable_old_secret_versions(settings, sid)
+        ensure_secret(settings, sid, values, payload, current, app_name)
+        if current != payload:
+            disable_secret_version(previous_secret_id)
+        # A running server holds the values it started with.
+        revision = ((current_app or {}).get("properties") or {}).get("latestRevisionName")
+        if revision:
+            run_quiet("containerapp", "revision", "restart", "--name", resource_name,
+                      "--resource-group", settings["resource_group"], "--revision", revision,
+                      slow=f"restarting: Container App {console.value(resource_name)}")
 
     return run_secrets(action, app, current, write, assume_yes, name)
 
 
-def environment_web_users(settings: dict) -> int:
-    """Container Apps outside this project's group that run in the environment. The job's
-    `environment_users` counts jobs only, so a destroy that may release the environment asks
-    here too."""
-    wanted = settings["environment"].resource_id(settings["subscription"]).lower()
-    count = 0
-    for item in arm_list(settings["token"], arm_url(
-            f"/subscriptions/{settings['subscription']}/providers/Microsoft.App/containerApps"),
-            ("containerapp", "list")) or []:
-        if f"/resourcegroups/{settings['resource_group'].lower()}/" in str(item.get("id")).lower():
-            continue
-        if str((item.get("properties") or {}).get("managedEnvironmentId") or "").lower() == wanted:
-            count += 1
-    return count
-
-
 def destroy(app: dict, assume_yes: bool) -> int:
-    from pdt.deploy_azure_container_apps import (
-        environment_release, release_actions, release_environment)
-    from pdt.deploy_azure import (
-        destroy_group, group_can_be_deleted, list_remaining, store_reads, store_usage)
     console.status("Checking your Azure sign-in...")
     settings = preflight(app, azure_settings(app))
     name = app["name"]
@@ -716,74 +707,92 @@ def destroy(app: dict, assume_yes: bool) -> int:
     sid = secret_name(name)
     rg = settings["resource_group"]
     token = settings["token"]
-    group_id = f"/subscriptions/{settings['subscription']}/resourceGroups/{rg}"
+    group_id_path = f"/subscriptions/{settings['subscription']}/resourceGroups/{rg}"
     locks = shared_locks(settings, lock_owner(name))
-    store = store_settings(settings) if app["storage"] or app["storage_read"] else None
+    store = store_settings(settings) if app["storage"] else None
     console.status("Checking current state in Azure subscription "
                    f"{console.value(settings['subscription'])} "
                    f"({console.value(settings['region'])})...")
-    with console.waiting("reading: resources"):
-        current = app_resource(settings, resource_name)
-        group = arm_get(token, arm_url(group_id), ("group", "show", "--name", rg))
-        resources = arm_list(token, arm_url(f"{group_id}/resources"),
-                             ("resource", "list", "--resource-group", rg))
-        held = [lock for lock in locks if lock.exists(token)]
-        vault_token = access_token(VAULT_RESOURCE)
-        vault, _secret, _versions = secret_reads(settings, vault_token, sid, False)
-        secret_owned = vault is not None and managed_secret(
-            secret_versions(settings, vault_token, sid), name)
-        entra = registration(resource_name) if web.auth_provider(app) == "microsoft" else None
-        others = other_pdt_apps(resources or [], name)
-        deletable = group is None or group_can_be_deleted(group, resources, others)
-        image_exists = False if deletable else has_image(settings, name, registry_resource(settings))
-        store_present = store_exists(store, store_reads(token, store)) if store else False
-        deployer = cli_credential_store(settings, name) if store_present and app["storage"] else None
-        if deployer:
+    release_read = vault_read = None
+    image_exists = False
+    with console.waiting("reading: resources"), ThreadPoolExecutor(READ_THREADS) as pool:
+        app_read = pool.submit(app_resource, settings, resource_name)
+        group_read = pool.submit(arm_get, token, arm_url(group_id_path),
+                                 ("group", "show", "--name", rg))
+        resources_read = pool.submit(arm_list, token, arm_url(f"{group_id_path}/resources"),
+                                     ("resource", "list", "--resource-group", rg))
+        registry_read = pool.submit(registry_resource, settings)
+        held_read = pool.submit(lambda: [lock for lock in locks if lock.exists(token)])
+        store_read = pool.submit(store_reads, token, store) if store else None
+        secret_owned_read = pool.submit(
+            lambda: secret_owned(settings, access_token(VAULT_RESOURCE), sid, name))
+        group_exists = group_read.result() is not None
+        others = other_pdt_apps(resources_read.result() or [], name)
+        deletable = not group_exists or group_can_be_deleted(
+            group_read.result(), resources_read.result(), others)
+        if deletable:
+            release_read = pool.submit(environment_release, settings)
+            if not group_exists:
+                vault_read = pool.submit(deleted_vault, settings)
+        else:
+            # The Azure CLI runs in this process, so its reads here stay on this thread.
+            image_exists = has_image(settings, name, registry_read.result())
+        registered = registration(resource_name)
+        current = app_read.result()
+        managed = owned_by(current, name)
+        owned_secret = secret_owned_read.result()
+        if current and not managed:
+            console.note(f"Container App {console.value(resource_name)} is not owned by this "
+                         "app; keeping it")
+        store_present = store_exists(store, store_read.result()) if store else False
+        deployer = cli_credential_store(settings, name) if store_present else None
+        principal_id = ((current or {}).get("identity") or {}).get("principalId")
+        grant = ""
+        if deployer and managed and principal_id:
+            grant = console.Markup(f"revoke {console.value(resource_name)}'s write access to "
+                                   f"{console.value(f'{name}/')} in {store_description(store)}")
             warn_if_locked(deployer, name)
-    managed = owned_by(current, name)
-    if current and not managed:
-        console.note(f"Container App {console.value(resource_name)} is not owned by this app; "
-                     "keeping it")
-    principal_id = ((current or {}).get("identity") or {}).get("principalId")
+    if registered is not None and REGISTRATION_TAG not in (registered.get("tags") or []):
+        console.note(f"Microsoft Entra application {console.value(resource_name)} is not "
+                     "managed by PDT; keeping it")
+        registered = None
+    held = held_read.result()
     actions = [console.Markup(f"remove lock {console.value(lock.name)} from {lock.label}")
                for lock in held]
-    if store_present and managed and principal_id:
-        if app["storage"]:
-            actions.append(console.Markup(f"revoke {console.value(resource_name)}'s write access "
-                                          f"to {console.value(f'{name}/')} in "
-                                          f"{store_description(store)}"))
-        if app["storage_read"]:
-            actions.append(console.Markup(f"revoke {console.value(resource_name)}'s read access "
-                                          f"to {', '.join(console.value(f'{other}/') for other in app['storage_read'])} "
-                                          f"in {store_description(store)}"))
-    if managed:
-        actions.append(console.Markup(f"delete Container App {console.value(resource_name)}"))
-    if entra:
-        actions.append(console.Markup(f"delete the Microsoft Entra application "
+    if grant:
+        actions.append(grant)
+    if registered:
+        actions.append(console.Markup(f"delete Microsoft Entra application "
                                       f"{console.value(resource_name)}"))
+    orphan_vault = vault_read is not None and managed_by_pdt(
+        (vault_read.result() or {}).get("properties"))
     release = None
     if deletable:
-        if group is not None:
+        release = release_read.result()
+        if group_exists:
             actions += [
                 console.Markup(f"delete resource group {console.value(rg)} and everything in "
-                               "it: the shared ACR (with images), managed identity, and Key Vault"),
+                               "it: the web app and the shared ACR (with images), managed "
+                               "identity, and Key Vault"),
                 console.Markup(f"purge the soft-deleted Key Vault "
                                f"{console.value(settings['vault'])}"),
             ]
-        release = environment_release(settings)
-        if release.environment and environment_web_users(settings):
-            release = type(release)(note=f"Container Apps environment "
-                                         f"{console.value(settings['environment'])} still runs "
-                                         "web apps of other projects; keeping it")
+        if orphan_vault:
+            actions.append(console.Markup(f"purge the soft-deleted Key Vault "
+                                          f"{console.value(settings['vault'])}"))
         actions += release_actions(settings, release)
         if release.note:
             console.note(release.note)
     else:
+        if managed:
+            actions.append(console.Markup(f"delete Container App "
+                                          f"{console.value(resource_name)}"))
         if image_exists:
-            actions.append(console.Markup(f"delete image repository {console.value(name)} from ACR "
-                                          f"{console.value(settings['registry'])}"))
-        if secret_owned:
-            actions.append(console.Markup(f"delete and purge Key Vault secret {console.value(sid)}"))
+            actions.append(console.Markup(f"delete image repository {console.value(name)} from "
+                                          f"ACR {console.value(settings['registry'])}"))
+        if owned_secret:
+            actions.append(console.Markup(f"delete and purge Key Vault secret "
+                                          f"{console.value(sid)}"))
     if not actions:
         console.done(f"Nothing owned by {console.value(name)} to remove.")
         return 0
@@ -792,57 +801,56 @@ def destroy(app: dict, assume_yes: bool) -> int:
         return DECLINED
     for lock in held:
         lock.remove()
-    if store_present and managed and principal_id:
-        if app["storage"]:
-            revoke_role(store["container_id"], principal_id, STORE_ROLE)
-        if app["storage_read"]:
-            revoke_role(store["container_id"], principal_id, READ_ROLE)
-    if managed:
-        if secret_owned and principal_id:
-            revoke_role(secret_scope(settings, sid), principal_id, SECRET_ROLE)
-        run_quiet("containerapp", "delete", "--name", resource_name, "--resource-group", rg,
-                  "--yes", slow=f"deleting: Container App {console.value(resource_name)}")
-    if entra:
-        run_quiet("ad", "app", "delete", "--id", entra["appId"])
-    if deletable:
-        if group is not None and not destroy_group(settings, name):
-            settings["token"] = access_token()
-            if has_image(settings, name, registry_resource(settings)):
-                run_quiet("acr", "repository", "delete", "--name", settings["registry"],
-                          "--repository", name, "--yes",
-                          slow=f"deleting: ACR repository {console.value(name)}")
-            if secret_owned:
-                purge_secret(settings, sid)
-            list_remaining(rg)
-        else:
-            release_environment(settings, release)
+    if grant:
+        revoke_role(store["container_id"], principal_id, STORE_ROLE)
+    if registered:
+        run_quiet("ad", "app", "delete", "--id", registered["id"])
+    if orphan_vault:
+        purge_vault(settings)
+    if deletable and (not group_exists or destroy_group(settings, name)):
+        release_environment(settings, release)
     else:
+        if deletable:
+            # Another app joined the group meanwhile, so this one leaves the way it would have
+            # with a sibling. The token preflight read can expire while the user reads the
+            # question.
+            settings["token"] = access_token()
+            image_exists = has_image(settings, name, registry_resource(settings))
+        if owned_secret and managed and principal_id:
+            revoke_role(secret_scope(settings, sid), principal_id, SECRET_ROLE)
+        if managed:
+            run_quiet("containerapp", "delete", "--name", resource_name, "--resource-group", rg,
+                      "--yes", slow=f"deleting: Container App {console.value(resource_name)}")
         if image_exists:
             run_quiet("acr", "repository", "delete", "--name", settings["registry"],
                       "--repository", name, "--yes",
                       slow=f"deleting: ACR repository {console.value(name)}")
-        if secret_owned:
+        if owned_secret:
             purge_secret(settings, sid)
-        report_shared_kept(rg, others)
+        if deletable:
+            list_remaining(rg)
+        else:
+            report_shared_kept(rg, others)
     if deployer:
-        usage = store_usage(deployer)
-        if not note_if_unreadable(usage):
-            console.say(store_kept_line(store_description(store), usage[0], name))
+        console.say(kept_line(store, deployer, name))
     return 0
 
 
 def command(app: dict, name: str, rest: list[str], assume_yes: bool, plan_only: bool) -> int:
     """One provider command for a web app; `deploy_azure.run_command` calls it."""
-    if name == "secrets":
-        return secrets(app, preflight(app, azure_settings(app)), rest[0], assume_yes, *rest[1:])
-    if name == "runs":
-        return runs(app, preflight(app, azure_settings(app)), rest)
-    if name == "logs":
-        return logs(app, preflight(app, azure_settings(app)), rest)
-    if name in ("pause", "unpause"):
-        return pause(app, preflight(app, azure_settings(app)), name == "pause")
-    if name == "start":
-        return start(app, preflight(app, azure_settings(app)), "--follow" in rest)
     if name == "deploy":
         return deploy(app, assume_yes, plan_only)
-    return destroy(app, assume_yes)
+    if name == "destroy":
+        return destroy(app, assume_yes)
+    settings = preflight(app, azure_settings(app))
+    if name == "secrets":
+        return secrets(app, settings, rest[0], assume_yes, *rest[1:])
+    if name == "runs":
+        return runs(app, settings, rest)
+    if name == "logs":
+        return logs(app, settings, rest)
+    if name in ("pause", "unpause"):
+        return pause(app, settings, name == "pause")
+    if name == "deployed":
+        return deployed(app, settings)
+    return start(app, settings)

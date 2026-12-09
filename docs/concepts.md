@@ -11,7 +11,7 @@ An **app** is a single folder inside the project that pdt validates, builds, run
 An app's **profile** (`app_profile` in the app's `pdt.yml`) tells pdt what shape of workload it is and which services to provision on the target platform:
 
 - **`job` (default):** A **scheduled job** that runs on a schedule (or on demand with `pdt run APP --deployed`) and exits when finished. Jobs run on AWS, Azure, Google Cloud, or Windows Task Scheduler.
-- **`web`:** A **web app** that runs an HTTP server behind a platform sign-in gate. Web apps run on Google Cloud Run behind Identity-Aware Proxy (IAP).
+- **`web`:** A **web app** that runs an HTTP server behind a platform sign-in gate. Web apps run on Google Cloud Run behind Identity-Aware Proxy (IAP), or on Azure Container Apps behind built-in authentication.
 
 As new profiles are added, every profile uses the same project layout, config merging, secret handling, and CLI lifecycle (`pdt validate`, `pdt run`, `pdt deploy`, `pdt logs`, `pdt health`, `pdt pause`, `pdt destroy`). See [Types of apps](types-of-apps.md) for the exact service mapping per profile and cloud.
 

@@ -2,7 +2,7 @@
 
 Set `platform:` in the project's `pdt.yml` for every app, or in an app's own `pdt.yml` for one app. An app's own file wins. `timezone` may live under `platform:` as the default for every scheduled job, and a job's own `timezone` overrides it.
 
-Scheduled jobs (`app_profile: job`, the default) run on AWS, Azure, Google Cloud, or Windows Task Scheduler. Web apps (`app_profile: web`) run on Google Cloud Run behind Identity-Aware Proxy (see [Types of apps](types-of-apps.md)).
+Scheduled jobs (`app_profile: job`, the default) run on AWS, Azure, Google Cloud, or Windows Task Scheduler. Web apps (`app_profile: web`) run on Google Cloud Run behind Identity-Aware Proxy, or on Azure Container Apps behind built-in authentication (see [Types of apps](types-of-apps.md)).
 
 A deploy to AWS, Azure, or Google Cloud builds each app's image in one of two places, and it says which place and why:
 

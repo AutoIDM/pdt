@@ -10,7 +10,7 @@ pdt builds, runs, and deploys apps—scheduled jobs and web apps—to AWS, Azure
 
 1. **Bring your scripts** - Drop in your PowerShell or Python files, or a web app with its own `Dockerfile`. pdt finds what they need and runs them.
 2. **One command to deploy** - No cloud skills needed. `pdt deploy` installs the tools it needs and opens the sign-in page for you.
-3. **Any cloud** - Move a job between AWS, Azure, Google Cloud, and Windows by changing one line, or deploy a web app behind Google sign-in on Google Cloud.
+3. **Any cloud** - Move a job between AWS, Azure, Google Cloud, and Windows by changing one line, or deploy a web app behind Google sign-in on Google Cloud or Microsoft sign-in on Azure.
 4. **Know the cost first** - See the plan and a monthly cost estimate before anything changes.
 5. **Know when it breaks** - Health checks, logs, a local dashboard, and alerts to Slack, Teams, or email.
 
@@ -29,7 +29,7 @@ Every app gets the same building blocks for its [app profile](docs/types-of-apps
 | **Logs** | CloudWatch Logs | Log Analytics | Cloud Logging | Log files |
 | **Alerts** | Slack, Teams, email | Slack, Teams, email | Slack, Teams, email | Slack, Teams, email |
 
-Web apps (`app_profile: web`) run on Google Cloud Run behind Identity-Aware Proxy; see [Types of apps](docs/types-of-apps.md).
+Web apps (`app_profile: web`) run on Google Cloud Run behind Identity-Aware Proxy, or on Azure Container Apps behind built-in authentication; see [Types of apps](docs/types-of-apps.md).
 
 ### Practices
 
