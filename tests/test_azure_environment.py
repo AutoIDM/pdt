@@ -59,6 +59,8 @@ def plan_for(monkeypatch, settings, resources):
     monkeypatch.setattr(deploy_azure_container_apps, "gather_secrets", lambda app: {})
     monkeypatch.setattr(deploy_azure_container_apps, "check_shared_names",
                         lambda settings, resources: None)
+    monkeypatch.setattr(deploy_azure_container_apps, "refuse_profile_change",
+                        lambda resources, name, profile: None)
     fake_azure_reads(monkeypatch, read)
     monkeypatch.setattr(deploy_azure_container_apps, "az_json", read)
     monkeypatch.setattr(deploy_azure, "az_json", read)
@@ -137,7 +139,7 @@ def test_destroy_releases_the_environment_and_the_shared_group_when_nothing_uses
     release = release_with(monkeypatch, [job_in("pdt", SHARED)])
     assert release == deploy_azure_container_apps.Release(environment=True, group=True)
     assert plain(deploy_azure_container_apps.release_actions(deploy_settings(SHARED), release)) == [
-        "delete Container Apps environment pdt-shared/pdt-eastus2 (no other job uses it)",
+        "delete Container Apps environment pdt-shared/pdt-eastus2 (no other app uses it)",
         "delete resource group pdt-shared and the Log Analytics workspace pdt-logs in it",
     ]
 
@@ -164,7 +166,7 @@ def test_destroy_keeps_the_environment_another_project_uses(monkeypatch):
                                          job_in("pdt-other", OWN)])
     assert (release.environment, release.group) == (False, False)
     assert plain([release.note]) == [
-        "Container Apps environment pdt-shared/pdt-eastus2 still runs 1 job "
+        "Container Apps environment pdt-shared/pdt-eastus2 still runs 1 app "
         "in resource group pdt-other; keeping it"]
 
 

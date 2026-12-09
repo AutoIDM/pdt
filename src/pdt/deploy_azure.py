@@ -21,7 +21,8 @@
 
 Shared login, subscription, resource group, Key Vault, price, and cost code
 lives here. The job itself, a scheduled Container Apps Job, is in
-deploy_azure_container_apps.py.
+deploy_azure_container_apps.py. A web app, a Container App behind built-in
+authentication, is in deploy_azure_web.py.
 
 The Azure CLI is a Python package, so the script header installs it and
 `az` runs it inside this process. A new `python -m azure.cli` process for
@@ -794,6 +795,21 @@ def check_shared_names(settings: dict[str, str], group_resources: list | None) -
                  f"  {console.value(delete_command)}")
 
 
+PROFILE_TYPES = {"job": "microsoft.app/jobs", "web": "microsoft.app/containerapps"}
+
+
+def refuse_profile_change(group_resources: list | None, name: str, profile: str) -> None:
+    """Stop when the app is deployed under its other profile: neither profile's deploy or
+    destroy removes the other's resources."""
+    other = "job" if profile == "web" else "web"
+    if any(str(item.get("type")).lower() == PROFILE_TYPES[other] and owned_by(item, name)
+           for item in group_resources or []):
+        fail(f"{console.value(name)} is still deployed from when it was a {console.value(other)} "
+             f"app; set app_profile: {console.value(other)} and run "
+             f"{console.value(f'pdt destroy {name}')}, then set app_profile: "
+             f"{console.value(profile)} and run {console.value(f'pdt deploy {name}')} again")
+
+
 SECRET_MISSING_OR_NOT_GRANTED = (403, 404)
 
 
@@ -1356,6 +1372,9 @@ def run_command(app: dict, args: argparse.Namespace) -> int:
         return relogin("" if requested == PLACEHOLDER_SUBSCRIPTION else requested)
     if args.command == "storage":
         return storage(app, preflight(app, azure_settings(app)), args.rest, args.yes)
+    if app["app_profile"] == "web":
+        from pdt import deploy_azure_web as web_module
+        return web_module.command(app, args.command, args.rest, args.yes, args.plan)
     from pdt import deploy_azure_container_apps as module
     if args.command == "runs":
         return module.runs(app, preflight(app, azure_settings(app)), args.rest)

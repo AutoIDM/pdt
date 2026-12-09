@@ -73,7 +73,8 @@ from pdt.deploy_azure import (
     destroy_group, disable_secret_version, exchange_rate, ensure_group, ensure_group_and_vault,
     ensure_secret, ensure_store, ensure_workspace, group_can_be_deleted, held_token_store, list_remaining,
     managed_by_pdt, note_if_unreadable, other_pdt_apps, owned_by, preflight,
-    portal_url, purge_secret, purge_vault, report_shared_kept, require_managed, resource_id, retail_price,
+    portal_url, purge_secret, purge_vault, report_shared_kept, refuse_profile_change, require_managed,
+    resource_id, retail_price,
     read_json, read_roles, revoke_role, run_basis, run_quiet, secret_actions, secret_name,
     secret_owned, secret_reads, secret_scope, secret_state, set_key_vault_secret,
     store_condition, store_description, store_exists, store_plan, store_reads, store_settings,
@@ -1242,6 +1243,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                        held_token_store(settings, name, access_token(STORAGE_RESOURCE))
                        if store else None, regions.local_currency())
     check_shared_names(settings, state["resources"])
+    refuse_profile_change(state["resources"], name, "job")
     group = state["group"]
     require_managed(group, f"resource group {console.value(rg)}")
     group_exists = group is not None
@@ -1425,18 +1427,21 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
 
 
 def environment_users(settings: dict, token: str) -> dict[str, int]:
-    """Jobs outside this project's group that run in the environment, by group."""
+    """Jobs and web apps outside this project's group that run in the environment, by group."""
     wanted = settings["environment"].resource_id(settings["subscription"]).lower()
     users: dict[str, int] = {}
-    for job in arm_list(token, arm_url(
-            f"/subscriptions/{settings['subscription']}/providers/Microsoft.App/jobs"),
-            ("containerapp", "job", "list")) or []:
-        match = re.search(r"/resourceGroups/([^/]+)/", str(job.get("id") or ""), re.IGNORECASE)
-        group = match.group(1) if match else ""
-        if group.lower() == settings["resource_group"].lower():
-            continue
-        if str((job.get("properties") or {}).get("environmentId") or "").lower() == wanted:
-            users[group] = users.get(group, 0) + 1
+    for kind, az_command in (("jobs", ("containerapp", "job", "list")),
+                             ("containerApps", ("containerapp", "list"))):
+        for item in arm_list(token, arm_url(
+                f"/subscriptions/{settings['subscription']}/providers/Microsoft.App/{kind}"),
+                az_command) or []:
+            match = re.search(r"/resourceGroups/([^/]+)/", str(item.get("id") or ""),
+                              re.IGNORECASE)
+            group = match.group(1) if match else ""
+            if group.lower() == settings["resource_group"].lower():
+                continue
+            if str((item.get("properties") or {}).get("environmentId") or "").lower() == wanted:
+                users[group] = users.get(group, 0) + 1
     return users
 
 
@@ -1480,7 +1485,7 @@ def environment_release(settings: dict) -> Release:
 def users_note(settings: dict, users: dict[str, int]) -> str:
     count = sum(users.values())
     return (f"Container Apps environment {console.value(settings['environment'])} still runs "
-            f"{count} job{'s' if count != 1 else ''} in resource group"
+            f"{count} app{'s' if count != 1 else ''} in resource group"
             f"{'s' if len(users) != 1 else ''} "
             f"{', '.join(console.value(group) for group in sorted(users))}; keeping it")
 
@@ -1490,7 +1495,7 @@ def release_actions(settings: dict, release: Release) -> list[console.Markup]:
     actions = []
     if release.environment:
         actions.append(console.Markup(f"delete Container Apps environment "
-                                      f"{console.value(environment)} (no other job uses it)"))
+                                      f"{console.value(environment)} (no other app uses it)"))
     if release.group:
         actions.append(console.Markup(
             f"delete resource group {console.value(environment.resource_group)} and the Log "
