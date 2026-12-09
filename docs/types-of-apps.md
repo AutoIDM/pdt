@@ -25,7 +25,7 @@ A web app runs an HTTP server in your cloud account. The cloud platform checks e
 | | Azure | Google Cloud |
 | --- | --- | --- |
 | **Compute** | Container Apps | Cloud Run services |
-| **Sign-in** | [Container Apps built-in authentication](https://learn.microsoft.com/en-us/azure/container-apps/authentication) (Microsoft accounts) | [Identity-Aware Proxy](https://cloud.google.com/iap/docs/concepts-overview) (Google accounts) |
+| **Sign-in** | [Container Apps built-in authentication](https://learn.microsoft.com/en-us/azure/container-apps/authentication) (Microsoft or Google accounts) | [Identity-Aware Proxy](https://cloud.google.com/iap/docs/concepts-overview) (Google accounts) |
 | **Secrets** | Key Vault | Secret Manager |
 | **Storage** (app files) | Blob Storage | Cloud Storage |
 | **Logs** | Log Analytics | Cloud Logging |

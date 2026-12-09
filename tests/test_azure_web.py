@@ -297,8 +297,9 @@ def test_an_idle_instance_is_priced_at_the_idle_rate(site, monkeypatch):
 
 
 @pytest.mark.parametrize("change, problem", (
-    (("provider: microsoft", "provider: google"),
-     "web.auth.provider: google sign-in is not yet available on the azure provider"),
+    (("provider: microsoft", "provider: google\n    allowed_groups: [sales@example.com]"),
+     "site/pdt.yml: web.auth.allowed_groups: Container Apps built-in authentication on the "
+     "azure provider cannot check the groups of a Google account"),
     (("  port: 8050", "  port: 8050\n  resources: {memory: 512MiB}"),
      "web.resources.memory: on the azure provider 1 vCPU always gets 2GiB; remove the key"),
     (("  port: 8050", "  port: 8050\n  resources: {cpu: 4}"),
@@ -341,3 +342,116 @@ def test_the_shared_environment_counts_web_apps_of_other_projects_as_users(monke
 
     monkeypatch.setattr(deploy_azure_container_apps, "arm_list", listed)
     assert deploy_azure_container_apps.environment_users(SETTINGS, "t") == {"pdt-other": 2}
+
+
+GOOGLE_APP = WEB_APP.replace("provider: microsoft", "provider: google")
+CLIENT = "1234-abcd.apps.googleusercontent.com"
+CALLBACK = URL + ".auth/login/google/callback"
+
+
+def test_a_web_app_with_google_sign_in_is_valid_on_azure(site):
+    site_app(GOOGLE_APP)
+    assert config.validate_app("site") == []
+
+
+def test_the_gate_sends_each_visitor_to_the_google_sign_in():
+    body = web_az.google_auth_body(CLIENT)["properties"]
+    assert body["globalValidation"] == {"unauthenticatedClientAction": "RedirectToLoginPage"}
+    assert body["identityProviders"] == {"google": {
+        "enabled": True,
+        "registration": {"clientId": CLIENT,
+                         "clientSecretSettingName": "google-provider-authentication-secret"},
+        "login": {"scopes": ["openid", "profile", "email"]}}}
+
+
+def test_the_app_reads_the_google_client_secret_from_key_vault(site):
+    google_uri = "https://pdt-abc1234def.vault.azure.net/secrets/pdt-google-signin"
+    body = web_az.app_body(SETTINGS, site_app(GOOGLE_APP), "image", IDENTITY, None, None,
+                           "f" * 32, URL, google_uri)
+    assert body["properties"]["configuration"]["secrets"] == [
+        {"name": "google-provider-authentication-secret", "keyVaultUrl": google_uri,
+         "identity": IDENTITY}]
+
+
+def test_the_person_creates_the_google_client_and_pastes_it(monkeypatch, capsys):
+    answers = ["1234", CLIENT]
+    monkeypatch.setattr(web_az.console, "confirm", lambda question: True)
+    monkeypatch.setattr(web_az.console, "ask", lambda question: answers.pop(0))
+    monkeypatch.setattr(web_az.console, "secret", lambda prompt: "s3cret")
+    assert web_az.ask_google_client(CALLBACK) == (CLIENT, "s3cret")
+    shown = capsys.readouterr().out
+    assert CALLBACK in shown and "Internal" in shown and web_az.GOOGLE_CLIENTS in shown
+
+
+def test_a_client_whose_audience_is_not_internal_stops_the_deploy(monkeypatch):
+    monkeypatch.setattr(web_az.console, "confirm", lambda question: False)
+    with pytest.raises(SystemExit):
+        web_az.ask_google_client(CALLBACK)
+
+
+def test_the_redirect_step_waits_only_for_a_person(monkeypatch, capsys):
+    waited = []
+    monkeypatch.setattr(web_az.console, "read", lambda prompt: waited.append(prompt) or "")
+    web_az.add_redirect(CLIENT, CALLBACK, False)
+    assert waited == [] and CALLBACK in capsys.readouterr().out
+    web_az.add_redirect(CLIENT, CALLBACK, True)
+    assert len(waited) == 1
+
+
+def test_destroy_keeps_the_google_client_secret_that_another_app_reads(monkeypatch):
+    held = {"pdt-other-1": {"properties": {"configuration": {"secrets": [
+        {"name": "google-provider-authentication-secret"}]}}},
+        "pdt-third-1": {"properties": {"configuration": {"secrets": []}}}}
+    monkeypatch.setattr(web_az, "app_resource", lambda settings, name: held.get(name))
+    resources = [{"name": name, "type": "Microsoft.App/containerApps"}
+                 for name in (NAME, "pdt-other-1", "pdt-third-1")]
+    resources.append({"name": "pdt-runner", "type": "Microsoft.ManagedIdentity/x"})
+    assert web_az.google_users(SETTINGS, resources, NAME) == ["pdt-other-1"]
+    assert web_az.google_users(SETTINGS, resources[2:], NAME) == []
+
+
+@pytest.fixture
+def google_deploy(site, monkeypatch):
+    """`deploy` of a new Google sign-in app with every Azure read patched; returns the plan."""
+    prices = Future()
+    prices.set_result(({"vCPU": 0.01, "memory": 0.001, "registry": 0.1}, "USD", ""))
+    state = {"resources": [], "group": {"tags": {"managed-by": "pdt"}},
+             "registry": {"tags": {"managed-by": "pdt"}},
+             "environment": {"properties": {"defaultDomain": URL[len(f"https://{NAME}."):-1]}},
+             "identity": None, "shared_group": None, "workspace": None, "missing_locks": [],
+             "secret": None, "store": None, "price_read": prices}
+    for function, result in (("preflight", dict(SETTINGS)), ("azure_settings", {}),
+                             ("gather_secrets", {}), ("target_labels", {}), ("app_resource", None),
+                             ("skip_unchanged", False), ("build_in_cloud", False),
+                             ("shared_locks", []), ("read_state", state),
+                             ("check_shared_names", None), ("refuse_profile_change", None),
+                             ("check_environment", None), ("acr_arm_auth_enabled", True),
+                             ("secret_state", (True, None)), ("job_name", NAME),
+                             ("report_cloud_name", None), ("google_secret", None),
+                             ("store_settings", None)):
+        monkeypatch.setattr(web_az, function, lambda *args, result=result, **kw: result)
+    plan = []
+    monkeypatch.setattr(web_az, "show_plan", lambda actions, cost: plan.extend(actions) or 0)
+    site_app(GOOGLE_APP)
+    return plan
+
+
+def test_a_deploy_with_yes_and_no_stored_client_stops_and_names_the_command(google_deploy,
+                                                                            capsys):
+    with pytest.raises(SystemExit):
+        web_az.deploy(config.merged_app("site"), assume_yes=True)
+    assert google_deploy == []
+    assert "pdt deploy site" in capsys.readouterr().out.replace("\n", " ")
+
+
+def test_the_plan_says_what_the_deploy_will_ask(google_deploy, monkeypatch):
+    assert web_az.deploy(config.merged_app("site"), assume_yes=False, plan_only=True) == 0
+    plan = "\n".join(google_deploy)
+    assert "ask you to create a Google sign-in client" in plan and CALLBACK in plan
+    assert "Microsoft Entra" not in plan
+    google_deploy.clear()
+    monkeypatch.setattr(web_az, "google_secret", lambda settings: {
+        "tags": {"managed-by": "pdt", "google-client-id": CLIENT}})
+    web_az.deploy(config.merged_app("site"), assume_yes=False, plan_only=True)
+    plan = "\n".join(google_deploy)
+    assert CLIENT in plan and "ask you to add" in plan and CALLBACK in plan

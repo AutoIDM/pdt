@@ -47,7 +47,7 @@ This writes `requirements.psd1` (which replaces module auto-detection; `pdt vali
 
 ## Web apps
 
-A web app runs an HTTP server in your cloud account. Set `app_profile: web` in the app's `pdt.yml`, and omit `schedule`. A web app deploys to Google Cloud Run (`provider: google`) or to Azure Container Apps (`provider: microsoft`).
+A web app runs an HTTP server in your cloud account. Set `app_profile: web` in the app's `pdt.yml`, and omit `schedule`. A web app deploys to Google Cloud Run (`provider: google`) or to Azure Container Apps (`provider: microsoft` or `provider: google`; with `google`, list domains only).
 
 pdt runs no sign-in code. On Google Cloud, [Identity-Aware Proxy](https://cloud.google.com/iap/docs/concepts-overview) is a Google service that checks each visitor before Google Cloud forwards the request to your server. On Azure, [Container Apps built-in authentication](https://learn.microsoft.com/en-us/azure/container-apps/authentication) is a feature of Microsoft Azure, not a part of pdt. Microsoft's code does the Azure sign-in. Azure adds it as a second container to each instance of your app and runs it. Your image holds no sign-in code. `pdt deploy` only sends sign-in settings to Google Cloud, or to Azure and [Microsoft Entra](https://learn.microsoft.com/en-us/azure/container-apps/authentication-entra), one time. See [Who can sign in](settings.md#who-can-sign-in) for how `allowed_domains` and `allowed_groups` work on each cloud.
 
@@ -66,7 +66,7 @@ storage:
 
 A web app folder holds either a `run.py` file or a `Dockerfile`, plus a `pdt.yml` file. Your server must listen on `0.0.0.0` at the port in the env var `PDT_PORT`. Your server must answer `health_path` with a 2xx or 3xx status within 90 seconds of startup.
 
-Your app needs no sign-in code. Read the signed-in visitor's name with `pdt.utils.auth.current_user(headers)`. On Google Cloud, `current_user` reads the header `X-Goog-Authenticated-User-Email`. On Azure, `current_user` reads the header `X-MS-CLIENT-PRINCIPAL-NAME`. During a local `pdt run`, `current_user` returns `""`.
+Your app needs no sign-in code. Read the signed-in visitor's name with `pdt.utils.auth.current_user(headers)`. On Google Cloud, `current_user` reads the header `X-Goog-Authenticated-User-Email`. On Azure with Microsoft sign-in, `current_user` reads the header `X-MS-CLIENT-PRINCIPAL-NAME`. On Azure with Google sign-in, it reads the email claim of the header `X-MS-CLIENT-PRINCIPAL`. During a local `pdt run`, `current_user` returns `""`.
 
 `pdt run APP` serves the app on `http://127.0.0.1:<port>/` and opens it in your browser. Press `Ctrl+C` to stop it. `pdt run APP --deployed` opens the deployed URL in your browser.
 

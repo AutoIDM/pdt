@@ -8,8 +8,11 @@ gate is Container Apps built-in authentication, which sets
 X-MS-CLIENT-PRINCIPAL-NAME to the visitor's sign-in name and removes that
 header from a request that carries it. `current_user` reads that header only
 on Azure Container Apps, which sets CONTAINER_APP_NAME in each app, because
-Identity-Aware Proxy lets a visitor send it. A local `pdt run` has no gate, so
-`current_user` returns "" there.
+Identity-Aware Proxy lets a visitor send it. With Google sign-in on Azure
+(X-MS-CLIENT-PRINCIPAL-IDP is `google`) it returns the email claim of
+X-MS-CLIENT-PRINCIPAL, the base64 JSON of the visitor's claims that the gate
+also sets, and the sign-in name when that has no email. A local `pdt run` has
+no gate, so `current_user` returns "" there.
 
     from pdt.utils.auth import current_user
     email = current_user(self.headers)
@@ -17,12 +20,17 @@ Identity-Aware Proxy lets a visitor send it. A local `pdt run` has no gate, so
 
 from __future__ import annotations
 
+import base64
+import json
 import os
 
 # The value is "accounts.google.com:<email>".
 IAP_EMAIL_HEADER = "X-Goog-Authenticated-User-Email"
 ENTRA_NAME_HEADER = "X-MS-CLIENT-PRINCIPAL-NAME"
 AZURE_APP_ENV = "CONTAINER_APP_NAME"
+AZURE_IDP_HEADER = "X-MS-CLIENT-PRINCIPAL-IDP"
+AZURE_CLAIMS_HEADER = "X-MS-CLIENT-PRINCIPAL"
+EMAIL_CLAIMS = ("email", "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress")
 
 
 def current_user(headers) -> str:
@@ -33,6 +41,15 @@ def current_user(headers) -> str:
     keys match the header name as written here.
     """
     if os.environ.get(AZURE_APP_ENV):
+        if str(headers.get(AZURE_IDP_HEADER) or headers.get(AZURE_IDP_HEADER.lower())) == "google":
+            try:
+                principal = json.loads(base64.b64decode(
+                    headers.get(AZURE_CLAIMS_HEADER) or headers.get(AZURE_CLAIMS_HEADER.lower())))
+            except (TypeError, ValueError):
+                principal = {}
+            for claim in principal.get("claims") or []:
+                if claim.get("typ") in EMAIL_CLAIMS and claim.get("val"):
+                    return str(claim["val"]).strip()
         return str(headers.get(ENTRA_NAME_HEADER) or headers.get(ENTRA_NAME_HEADER.lower())
                    or "").strip()
     value = headers.get(IAP_EMAIL_HEADER) or headers.get(IAP_EMAIL_HEADER.lower())
