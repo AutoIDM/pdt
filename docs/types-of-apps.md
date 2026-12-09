@@ -56,6 +56,31 @@ sequenceDiagram
     S-->>B: 200, the page
 ```
 
+**Google Cloud with `provider: microsoft`.** Identity-Aware Proxy uses [Workforce Identity Federation](https://docs.cloud.google.com/iap/docs/use-workforce-identity-federation) to accept sign-in from Microsoft Entra. `pdt deploy` creates a workforce pool pointing at your Entra tenant and registers an Entra application for it. Identity-Aware Proxy checks IAM roles so `allowed_domains` admits tenant members and `allowed_groups` admits members of each listed Entra security group.
+
+```mermaid
+sequenceDiagram
+    participant B as Browser (the visitor)
+    participant P as Identity-Aware Proxy (Google's service)
+    participant W as Workforce Identity Federation (Google's service)
+    participant E as Microsoft Entra (Microsoft's service)
+    participant S as Your server (your container)
+    B->>P: GET / (no session)
+    P-->>B: 302 to the sign-in page of the workforce pool
+    B->>W: Open the sign-in page
+    W-->>B: 302 to the tenant sign-in page
+    B->>E: The visitor signs in
+    E-->>B: 302 to the callback of the workforce pool with a code
+    B->>W: Return with the code
+    W->>E: Exchange the code, with the client secret
+    E-->>W: An ID token with the account type and the groups
+    W-->>B: 302 back to the app
+    B->>P: Return with the sign-in of the workforce pool
+    Note over P: IAM check: a role by account type or by group. No role: 403
+    P->>S: GET / + signed token (X-Goog-IAP-JWT-Assertion)
+    S-->>B: 200, the page
+```
+
 **Azure.** [Container Apps built-in authentication](https://learn.microsoft.com/en-us/azure/container-apps/authentication) runs Microsoft's sign-in code as a sidecar container alongside each instance of your app, outside your image. During deploy, pdt registers an application in [Microsoft Entra](https://learn.microsoft.com/en-us/azure/container-apps/authentication-entra) and saves a client secret for it in Key Vault. When a visitor signs in, the sidecar exchanges the authorization code with Entra, checks group membership, returns HTTP 403 to unauthorized accounts, and forwards approved requests to your container with the `X-MS-CLIENT-PRINCIPAL` claims header.
 
 All apps and jobs in the same Container Apps environment share one network. If you run untrusted workloads in the same subscription, see [Azure environment trust boundary](platforms.md#azure-environment-trust-boundary).
