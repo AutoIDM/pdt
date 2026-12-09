@@ -170,6 +170,22 @@ def test_an_existing_registration_is_updated_and_not_created_again(monkeypatch):
     assert json.loads(patch[patch.index("--body") + 1])["groupMembershipClaims"] is None
 
 
+def test_the_deploy_waits_until_the_gate_answers(monkeypatch):
+    statuses = [503, 0, 401]
+    monkeypatch.setattr(web_az, "gate_status", lambda url: statuses.pop(0))
+    monkeypatch.setattr(web_az.time, "sleep", lambda seconds: None)
+    web_az.wait_for_gate(URL, "site")
+    assert statuses == []
+
+
+@pytest.mark.parametrize("status", [200, 302, 503])
+def test_an_open_app_or_an_app_that_never_answers_fails_the_deploy(monkeypatch, status):
+    monkeypatch.setattr(web_az, "gate_status", lambda url: status)
+    monkeypatch.setattr(web_az.time, "sleep", lambda seconds: None)
+    with pytest.raises(SystemExit):
+        web_az.wait_for_gate(URL, "site")
+
+
 def test_pause_stops_a_running_app_and_leaves_a_stopped_one(monkeypatch):
     calls = []
     monkeypatch.setattr(web_az, "run_quiet", lambda *args, **kw: calls.append(args) or "")
