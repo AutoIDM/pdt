@@ -7,6 +7,7 @@ import pytest
 
 from conftest import add_app, built_image
 from pdt import config, deploy_google_cloud as gc, deploy_google_cloud_web as gweb
+from pdt import entra_signin as entra
 from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, FORCE_ENV, REBUILD_ENV, SECRET_TAG, target_labels)
 
@@ -122,6 +123,7 @@ def fake_cloud(monkeypatch, fake: FakeCloud, secrets=None):
     monkeypatch.setattr(gweb, "CATALOG_WAITS", ())
     monkeypatch.setattr(gweb, "organization",
                         lambda project: gweb.Organization("example.com", {"example.com"}, True))
+    monkeypatch.setattr(gweb, "iap_identity_sources", lambda number, region, service: [])
     return fake
 
 
@@ -771,3 +773,266 @@ def test_a_web_app_deployed_earlier_as_a_job_must_be_destroyed_as_a_job_first(go
     with pytest.raises(SystemExit):
         gweb.destroy(web_app(google), True)
     assert fake.ran("run", "services", "delete") == []
+
+
+MS_APP = """\
+app_profile: web
+web:
+  auth:
+    provider: microsoft
+    allowed_domains: [contoso.com]
+    allowed_groups: [Sales]
+"""
+TENANT = "11111111-2222-3333-4444-555555555555"
+GROUP = "66666666-7777-8888-9999-000000000000"
+ORG = "4242"
+POOL = gweb.pool_id(PROJECT, TENANT)
+MEMBERS = f"principalSet://iam.googleapis.com/locations/global/workforcePools/{POOL}"
+REGISTERED = {"id": "obj-1", "appId": "app-1", "displayName": gweb.registration_name(PROJECT),
+              "passwordCredentials": [{"keyId": "key-old", "displayName": "pdt",
+                                       "endDateTime": "2099-01-01T00:00:00Z"}]}
+CLIENT = {"clientId": "client-1", "description": gweb.OWNED, "state": "ACTIVE",
+          "allowedRedirectUris": [gweb.IAP_REDIRECT.format(client="client-1")]}
+
+
+class WorkforceCloud(FakeCloud):
+    """FakeCloud that also answers the reads a deploy makes right after it creates the OAuth
+    client and its credential."""
+
+    def run_quiet(self, *args, data=None, slow="", transient=None):
+        if args[:3] == ("iam", "oauth-clients", "describe"):
+            self.calls.append(args)
+            return json.dumps({**CLIENT, "allowedRedirectUris": ["https://localhost/"]})
+        if args[:4] == ("iam", "oauth-clients", "credentials", "describe"):
+            self.calls.append(args)
+            return json.dumps({"clientSecret": "iap-secret"})
+        return super().run_quiet(*args, data=data, slow=slow, transient=transient)
+
+    def gcloud(self, *args, data=None, slow=""):
+        if args[:4] == ("iam", "oauth-clients", "credentials", "create"):
+            self.calls.append(args)
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return super().gcloud(*args, data=data, slow=slow)
+
+
+def microsoft(monkeypatch, found=None, registered=(), token="graph-token", sources=()):
+    """A Google Cloud project in organization ORG and an Entra tenant that holds contoso.com
+    and the security group Sales. Returns the fake cloud, the Graph writes, and the REST writes."""
+    fake = fake_cloud(monkeypatch, WorkforceCloud(found=found))
+    monkeypatch.setattr(gweb, "organization_id", lambda project: ORG)
+    monkeypatch.setattr(gweb, "organization", lambda project: pytest.fail("read Google domains"))
+    monkeypatch.setattr(gweb, "iap_identity_sources", lambda number, region, service: list(sources))
+    monkeypatch.setattr(gweb.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(entra, "tenant_of", lambda domain: {"contoso.com": TENANT,
+                                                            "fabrikam.com": "9" * 8 + TENANT[8:]}
+                        .get(domain, ""))
+    monkeypatch.setattr(entra, "graph_token", lambda tenant, plan_only: token)
+    graph = []
+
+    def fake_graph(token, method, path, body=None):
+        graph.append((method, path, body))
+        if path.startswith("/organization"):
+            return {"value": [{"verifiedDomains": [{"name": "contoso.com"}]}]}
+        if path.startswith("/groups?"):
+            return {"value": [{"id": GROUP, "securityEnabled": True}]}
+        if path.startswith("/applications?"):
+            return {"value": [{**item, "tags": [entra.REGISTRATION_TAG]} for item in registered]}
+        if path == "/applications":
+            return {"id": "obj-1", "appId": "app-1", "displayName": body["displayName"]}
+        if path.endswith("/addPassword"):
+            return {"keyId": "key-new", "secretText": "entra-secret"}
+        if path.startswith("/servicePrincipals("):
+            return None
+        return {}
+
+    monkeypatch.setattr(entra, "graph", fake_graph)
+    rest = []
+
+    def api(url, data=None, method=None):
+        if not (url.startswith(gweb.IAM) or ":iapSettings" in url):
+            raise gc.ApiReadError(url)
+        rest.append((url, method, json.loads(data) if data else None))
+        return {"name": "operations/1", "done": True} if url.startswith(gweb.IAM) else {}
+
+    monkeypatch.setattr(gc, "api_json", api)
+    return fake, graph, rest
+
+
+def test_microsoft_sign_in_deploys_through_a_workforce_pool(google, monkeypatch, capsys):
+    fake, graph, rest = microsoft(monkeypatch)
+    assert gweb.deploy(web_app(google, MS_APP), True) == 0
+    created = next(body for method, path, body in graph if path.startswith("/applications/")
+                   and method == "PATCH")
+    assert created["web"]["redirectUris"] == [gweb.SIGNIN_CALLBACK.format(pool=POOL)]
+    assert created["optionalClaims"] == {"idToken": [{"name": "acct", "essential": False}]}
+    assert created["groupMembershipClaims"] == "SecurityGroup"
+    assert ("POST", "/servicePrincipals", {"appId": "app-1"}) in graph
+    [pool] = fake.ran("iam", "workforce-pools", "create")
+    assert pool[3] == POOL and f"--organization={ORG}" in pool
+    [(url, method, provider)] = [item for item in rest if "/providers" in item[0]]
+    assert url.endswith("/providers?workforcePoolProviderId=entra") and method is None
+    assert provider["oidc"]["issuerUri"] == f"https://login.microsoftonline.com/{TENANT}/v2.0"
+    assert provider["oidc"]["clientId"] == "app-1"
+    assert provider["oidc"]["clientSecret"] == {"value": {"plainText": "entra-secret"}}
+    assert provider["oidc"]["webSsoConfig"]["responseType"] == "CODE"
+    assert provider["attributeMapping"]["attribute.acct"] == "string(assertion.acct)"
+    assert provider["description"].endswith("key-new")
+    [update] = fake.ran("iam", "oauth-clients", "update")
+    assert update[-1] == f"--allowed-redirect-uris={gweb.IAP_REDIRECT.format(client='client-1')}"
+    [(url, method, settings)] = [item for item in rest if ":iapSettings" in item[0]]
+    assert method == "PATCH" and f"/cloud_run-{REGION}/services/pdt-dashboard:" in url
+    assert settings["accessSettings"] == {
+        "identitySources": ["WORKFORCE_IDENTITY_FEDERATION"],
+        "workforceIdentitySettings": {"workforcePools": [f"locations/global/workforcePools/{POOL}"],
+                                      "oauth2": {"clientId": "client-1",
+                                                 "clientSecret": "iap-secret"}}}
+    adds = [flag(c, "--member") for c in fake.ran("iap", "web", "add-iam-policy-binding")]
+    assert adds == [f"{MEMBERS}/attribute.acct/0", f"{MEMBERS}/group/{GROUP}"]
+    [deploy] = fake.ran("run", "deploy")
+    assert flag(deploy, "--labels").endswith(f",{gweb.POOL_LABEL}={POOL}")
+
+
+def test_a_usable_client_secret_leaves_the_provider_alone(google, monkeypatch):
+    provider = {"state": "ACTIVE", "description": f"{gweb.OWNED}; client secret key-old",
+                "attributeMapping": gweb.ATTRIBUTE_MAPPING,
+                "oidc": {"issuerUri": gweb.issuer(TENANT), "clientId": "app-1",
+                         "webSsoConfig": {"responseType": "CODE",
+                                          "assertionClaimsBehavior": "ONLY_ID_TOKEN_CLAIMS"}}}
+    found = {("iam", "workforce-pools", "describe"): {"state": "ACTIVE",
+                                                      "description": gweb.OWNED},
+             ("iam", "workforce-pools", "providers", "describe"): provider,
+             ("iam", "oauth-clients", "describe"): CLIENT,
+             ("iam", "oauth-clients", "credentials", "describe"): {"clientSecret": "iap-secret"}}
+    fake, graph, rest = microsoft(monkeypatch, found=found, registered=[REGISTERED])
+    assert gweb.deploy(web_app(google, MS_APP), True) == 0
+    assert not [path for _, path, _ in graph if path.endswith(("/addPassword", "/removePassword"))]
+    assert not [item for item in rest if "/providers" in item[0]]
+    assert fake.ran("iam", "workforce-pools", "create") == []
+    assert fake.ran("iam", "oauth-clients", "create") == []
+    assert fake.ran("iam", "oauth-clients", "update") == []
+
+
+def test_a_client_secret_that_ends_soon_is_replaced(google, monkeypatch):
+    ending = {**REGISTERED, "passwordCredentials": [
+        {**REGISTERED["passwordCredentials"][0], "endDateTime": "2000-01-01T00:00:00Z"}]}
+    provider = {"state": "ACTIVE", "description": f"{gweb.OWNED}; client secret key-old",
+                "oidc": {"issuerUri": gweb.issuer(TENANT), "clientId": "app-1"}}
+    found = {("iam", "workforce-pools", "describe"): {"state": "ACTIVE",
+                                                      "description": gweb.OWNED},
+             ("iam", "workforce-pools", "providers", "describe"): provider}
+    fake, graph, rest = microsoft(monkeypatch, found=found, registered=[ending])
+    assert gweb.deploy(web_app(google, MS_APP), True) == 0
+    [(url, method, body)] = [item for item in rest if "/providers" in item[0]]
+    assert method == "PATCH" and url.endswith(",oidc.clientSecret")
+    assert body["oidc"]["clientSecret"] == {"value": {"plainText": "entra-secret"}}
+    assert ("POST", "/applications/obj-1/removePassword", {"keyId": "key-old"}) in graph
+
+
+def test_a_plan_with_no_microsoft_sign_in_reads_google_cloud_only(google, monkeypatch, capsys):
+    fake, graph, rest = microsoft(monkeypatch, token="")
+    monkeypatch.setattr(gweb, "confirm", lambda *a, **k: pytest.fail("asked"))
+    assert gweb.deploy(web_app(google, MS_APP), True, plan_only=True) == 0
+    assert graph == [] and rest == []
+    assert fake.ran("run", "deploy") == [] and fake.ran("iam", "workforce-pools", "create") == []
+    out = " ".join(capsys.readouterr().out.split())
+    assert "sign in to Microsoft (the plan read nothing from Microsoft Entra" in out
+    assert f"create workforce pool {POOL} in organization {ORG}" in out
+    assert "Workforce Identity Federation" in out
+    assert f"allow every member account of Microsoft Entra tenant {TENANT} (contoso.com)" in out
+    assert "allow the members of Microsoft Entra group Sales to enter" in out
+
+
+def test_domains_of_two_tenants_stop_the_deploy_before_any_change(google, monkeypatch, capsys):
+    fake, graph, rest = microsoft(monkeypatch)
+    text = MS_APP.replace("[contoso.com]", "[contoso.com, fabrikam.com]")
+    with pytest.raises(SystemExit):
+        gweb.deploy(web_app(google, text), True)
+    assert fake.ran("run", "deploy") == [] and graph == []
+    assert "the domains belong to 2 Microsoft Entra tenants" in " ".join(
+        capsys.readouterr().out.split())
+
+
+def test_a_domain_of_no_tenant_stops_the_deploy(google, monkeypatch, capsys):
+    microsoft(monkeypatch)
+    with pytest.raises(SystemExit):
+        gweb.deploy(web_app(google, MS_APP.replace("contoso.com", "example.org")), True)
+    assert "example.org is not a domain of a Microsoft Entra tenant" in " ".join(
+        capsys.readouterr().out.split())
+
+
+def test_no_right_to_manage_workforce_pools_names_the_role_to_add(google, monkeypatch, capsys):
+    fake, graph, rest = microsoft(monkeypatch)
+    plain = fake.gcloud
+
+    def gcloud(*args, data=None, slow=""):
+        if args[:3] == ("iam", "workforce-pools", "describe"):
+            return subprocess.CompletedProcess(args, 1, "", "ERROR: PERMISSION_DENIED")
+        if args[:2] == ("auth", "list"):
+            return subprocess.CompletedProcess(args, 0, "ann@contoso.com\n", "")
+        return plain(*args, data=data, slow=slow)
+
+    monkeypatch.setattr(gc, "gcloud", gcloud)
+    assert gweb.deploy(web_app(google, MS_APP), True, plan_only=True) == 0
+    assert "(needs roles/iam.workforcePoolAdmin on the organization" in " ".join(
+        capsys.readouterr().out.split())
+    with pytest.raises(SystemExit):
+        gweb.deploy(web_app(google, MS_APP), True)
+    assert fake.ran("run", "deploy") == []
+    assert (f"gcloud organizations add-iam-policy-binding {ORG} --member=user:ann@contoso.com "
+            "--role=roles/iam.workforcePoolAdmin") in " ".join(capsys.readouterr().out.split())
+
+
+def test_google_sign_in_again_resets_the_identity_source(google, monkeypatch, capsys):
+    found = {("run", "services", "describe"): {"metadata": {"labels": {"managed-by": "pdt"}}}}
+    fake, graph, rest = microsoft(monkeypatch, found=found,
+                                  sources=["WORKFORCE_IDENTITY_FEDERATION"])
+    fake.members = [f"{MEMBERS}/attribute.acct/0"]
+    monkeypatch.setattr(gweb, "organization",
+                        lambda project: gweb.Organization("example.com", {"example.com"}, True))
+    assert gweb.deploy(web_app(google), True) == 0
+    [(url, method, settings)] = [item for item in rest if ":iapSettings" in item[0]]
+    assert url.endswith("?updateMask=iapSettings.accessSettings.identitySources")
+    assert settings == {"accessSettings": {"identitySources": []}}
+    removes = [flag(c, "--member") for c in fake.ran("iap", "web", "remove-iam-policy-binding")]
+    assert removes == [f"{MEMBERS}/attribute.acct/0"]
+    assert graph == []
+
+
+def workforce_destroy(google, monkeypatch, services=()):
+    pooled = {"managed-by": "pdt", gweb.POOL_LABEL: POOL}
+    found = {("run", "services", "describe"): {"metadata": {"labels": pooled}},
+             ("iam", "workforce-pools", "describe"): {"state": "ACTIVE",
+                                                      "description": gweb.OWNED},
+             ("iam", "workforce-pools", "providers", "describe"): {
+                 "oidc": {"issuerUri": gweb.issuer(TENANT)}},
+             ("iam", "oauth-clients", "describe"): CLIENT}
+    fake, graph, rest = microsoft(monkeypatch, found=found, registered=[REGISTERED])
+    tokens = []
+    monkeypatch.setattr(entra, "graph_token", lambda tenant, plan_only: tokens.append(tenant)
+                        or "graph-token")
+    monkeypatch.setattr(gc, "cloud_run_list", lambda project, kind: (
+        list(services) if kind == "services" else [], [], ""))
+    monkeypatch.setattr(gc, "list_json", lambda *args: (
+        [item for item in services if gc.run_job_identity(item)[1] == REGION]
+        if args[:2] == ("run", "services") else []))
+    assert gweb.destroy(web_app(google, MS_APP), True) == 0
+    return fake, graph, tokens
+
+
+def test_destroy_of_the_last_microsoft_app_removes_the_pool_the_application_and_the_client(
+        google, monkeypatch):
+    fake, graph, tokens = workforce_destroy(google, monkeypatch)
+    assert [call[3] for call in fake.ran("iam", "workforce-pools", "delete")] == [POOL]
+    assert [call[3] for call in fake.ran("iam", "oauth-clients", "delete")] == [gweb.OAUTH_CLIENT]
+    assert ("DELETE", "/applications/obj-1", None) in graph
+    assert tokens == [TENANT]
+
+
+def test_destroy_keeps_the_pool_another_service_signs_in_through(google, monkeypatch, capsys):
+    other = run_item("europe-west1", "pdt-web-other@x", name="pdt-other")
+    other["metadata"]["labels"][gweb.POOL_LABEL] = POOL
+    fake, graph, tokens = workforce_destroy(google, monkeypatch, services=[other])
+    assert fake.ran("iam", "workforce-pools", "delete") == []
+    assert fake.ran("iam", "oauth-clients", "delete") == []
+    assert graph == [] and tokens == []
+    assert f"workforce pool {POOL}" in " ".join(capsys.readouterr().out.split())
