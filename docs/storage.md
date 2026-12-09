@@ -78,6 +78,6 @@ other = storage.store(app="other-app")
 storage.read_only("other-app").fetch("state/warehouse.duckdb", Path(".cache/warehouse.duckdb"))
 ```
 
-- **Web apps (Google Cloud):** Each listed app's folder is mounted read-only at `/pdt/storage/<app>/` (and `PDT_STORAGE_READ_DIR` holds the parent directory locally and in the cloud). New files appear within about a minute. A web app on Azure cannot use `storage.read` yet; `pdt validate` reports it.
+- **Web apps (Google Cloud):** Google Cloud mounts each listed app's folder read-only at `/pdt/storage/<app>/`. The env var `PDT_STORAGE_READ_DIR` holds the parent folder on your computer and on Google Cloud. New files appear within about a minute. A web app on Azure cannot use `storage.read` yet, and `pdt validate` reports it.
 
 Run `pdt deploy APP` after you change `storage.read`.
