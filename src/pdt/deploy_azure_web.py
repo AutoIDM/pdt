@@ -17,10 +17,13 @@ Built-in authentication in front of the app sends every request with no
 sign-in to the Microsoft sign-in page. Deploy registers an application
 pdt-<app>-<hash> in the signed-in Microsoft Entra tenant for it, limited to
 accounts of that tenant, with no client secret: the sign-in returns an ID
-token straight to the gate. `web.auth.allowed_domains` must name domains of
-the tenant, and then every account of the tenant may enter, guests too.
-With only `web.auth.allowed_groups`, the gate admits members of those groups
-and answers 403 to every other account. The gate gives the app the visitor in
+token straight to the gate. The gate admits a member of one of a list of
+groups and answers 403 to every other account. `web.auth.allowed_groups` adds
+each group it names to that list. `web.auth.allowed_domains` must name domains
+of the tenant, and adds the group pdt-members: every member account of the
+tenant and no guest, by a membership rule, which needs a Microsoft Entra ID P1
+license. One such group serves every pdt app of the tenant, and destroy deletes
+it with the last application pdt registered. The gate gives the app the visitor in
 X-MS-CLIENT-PRINCIPAL-NAME and removes that header from a request that
 carries it.
 
@@ -45,7 +48,6 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 from pdt import console, regions, runs_cli, web_app
-from pdt.utils.auth import GATE_ENV
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_azure import (
     COMMON_PROVIDERS, JOBS_API_VERSION, MANAGEMENT_API, SECRET_ROLE, STORAGE_RESOURCE, STORE_ROLE,
@@ -82,6 +84,13 @@ REGISTRATION_TAG = "managed-by-pdt"
 GUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 REGISTER_HINT = ("Your Azure account must be allowed to register applications in Microsoft "
                  "Entra: the role Application Developer allows it.")
+# A group with a membership rule is the only way the gate can tell a member from a guest: it
+# checks group IDs and user IDs and no other claim
+# (https://learn.microsoft.com/en-us/azure/container-apps/authentication).
+MEMBERS_GROUP = "pdt-members"
+MEMBERS_HINT = ("The sign-in can keep guest accounts out of allowed_domains only with a group "
+                "that holds every member account, and that group needs a Microsoft Entra ID P1 "
+                "license. Remove allowed_domains and list who may enter in allowed_groups.")
 FREE_REQUESTS = 2_000_000
 
 
@@ -118,8 +127,7 @@ def app_body(settings: dict, app: dict, image: str, identity_id: str, secret_uri
     size = web_app.resources(app)
     port = web_app.port(app)
     env = [{"name": web_app.ENV_PORT, "value": str(port)},
-           {"name": web_app.ENV_URL, "value": url},
-           {"name": GATE_ENV, "value": "microsoft"}]
+           {"name": web_app.ENV_URL, "value": url}]
     if secret_uri:
         env.append({"name": "PDT_ENV_JSON", "secretRef": ENV_SECRET})
         env.append({"name": "PDT_ENV_SECRET_RESOURCE", "value": secret_uri})
@@ -268,12 +276,40 @@ def group_id(group: str) -> str:
     return str(found[0]["id"])
 
 
-def gate_groups(app: dict) -> list[str]:
-    """The groups the gate limits entry to. With allowed_domains, every account of the tenant
-    may enter, so the gate checks no group."""
-    if app["auth"].get("allowed_domains"):
-        return []
-    return app["auth"].get("allowed_groups") or []
+def members_group() -> dict | None:
+    """The group that holds every member account of the tenant and no guest, or None."""
+    answer = az_json("rest", "--method", "get", "--url",
+                     f"{GRAPH}/groups?$filter=displayName eq '{MEMBERS_GROUP}'&$select=id") or {}
+    found = answer.get("value") or []
+    return found[0] if found else None
+
+
+def has_premium() -> bool | None:
+    """Whether the tenant has a Microsoft Entra ID P1 or P2 license, which a group with a
+    membership rule needs. None when this sign-in may not read the licenses."""
+    answer = az_json("rest", "--method", "get",
+                     "--url", f"{GRAPH}/subscribedSkus?$select=servicePlans")
+    if answer is None:
+        return None
+    return any(str(plan.get("servicePlanName")).startswith("AAD_PREMIUM")
+               for sku in answer.get("value") or [] for plan in sku.get("servicePlans") or [])
+
+
+def ensure_members_group(existing: dict | None) -> str:
+    """Create the members group when it is missing. Returns its object ID."""
+    if existing:
+        return existing["id"]
+    console.step(f"creating group {console.value(MEMBERS_GROUP)} in Microsoft Entra")
+    created = az_json("rest", "--method", "post", "--url", f"{GRAPH}/groups", "--body", json.dumps({
+        "displayName": MEMBERS_GROUP, "mailNickname": MEMBERS_GROUP, "mailEnabled": False,
+        "securityEnabled": True, "groupTypes": ["DynamicMembership"],
+        "membershipRule": '(user.userType -eq "Member")',
+        "membershipRuleProcessingState": "On",
+        "description": "Every member account of the tenant, no guest. Managed by PDT."}))
+    if not created:
+        fail(f"could not create group {console.value(MEMBERS_GROUP)} in Microsoft Entra. "
+             + MEMBERS_HINT)
+    return created["id"]
 
 
 def registration(name: str) -> dict | None:
@@ -282,7 +318,7 @@ def registration(name: str) -> dict | None:
     return found[0] if found else None
 
 
-def ensure_registration(name: str, url: str, groups: bool, existing: dict | None) -> str:
+def ensure_registration(name: str, url: str, existing: dict | None) -> str:
     """Register the application built-in authentication signs visitors in with, or update it.
     Returns its client ID."""
     if existing is None:
@@ -296,7 +332,7 @@ def ensure_registration(name: str, url: str, groups: bool, existing: dict | None
     run_quiet("rest", "--method", "patch", "--url", f"{GRAPH}/applications/{existing['id']}",
               "--headers", "Content-Type=application/json", "--body", json.dumps({
                   "tags": [REGISTRATION_TAG],
-                  "groupMembershipClaims": "SecurityGroup" if groups else None,
+                  "groupMembershipClaims": "SecurityGroup",
                   "web": {"redirectUris": [redirect_uri(url)],
                           "implicitGrantSettings": {"enableIdTokenIssuance": True}}}),
               hints={"Authorization_RequestDenied": REGISTER_HINT})
@@ -307,13 +343,11 @@ def ensure_registration(name: str, url: str, groups: bool, existing: dict | None
 
 def auth_body(settings: dict, client_id: str, groups: list[str]) -> dict:
     """Built-in authentication for the app: Microsoft sign-in for every request, and entry
-    for the members of `groups` alone when it names any (their object IDs)."""
+    for a member of one of `groups` alone (their object IDs)."""
     provider = {"enabled": True, "registration": {
         "clientId": client_id,
-        "openIdIssuer": f"https://login.microsoftonline.com/{settings['tenant']}/v2.0"}}
-    if groups:
-        provider["validation"] = {"defaultAuthorizationPolicy": {
-            "allowedPrincipals": {"groups": groups}}}
+        "openIdIssuer": f"https://login.microsoftonline.com/{settings['tenant']}/v2.0"},
+        "validation": {"defaultAuthorizationPolicy": {"allowedPrincipals": {"groups": groups}}}}
     return {"properties": {
         "platform": {"enabled": True},
         "globalValidation": {"unauthenticatedClientAction": "RedirectToLoginPage",
@@ -347,10 +381,12 @@ def web_cost(app: dict, settings: dict, price_read: Future, usage: tuple[int, in
     cpu, gib = size["cpu"], memory_gib(app)
     visits = (web_app.VISITS_A_WEEKDAY * web_app.WEEKDAYS_A_MONTH
               + web_app.VISITS_A_WEEKEND_DAY * web_app.WEEKEND_DAYS_A_MONTH)
-    seconds, requests = visits * web_app.SECONDS_A_VISIT, visits * web_app.REQUESTS_A_VISIT
+    seconds = visits * (web_app.SECONDS_A_VISIT + web_app.AZURE_COOL_DOWN)
+    requests = visits * web_app.REQUESTS_A_VISIT
     try:
         unit, shown, converted = price_read.result()
-        items = [(f"Container App: {seconds / 60:,.0f} min a month (new app)",
+        items = [(f"Container App: {seconds / 3600:,.0f} h a month (new app; an instance runs "
+                  f"{web_app.AZURE_COOL_DOWN} s more after its last request)",
                   seconds * (cpu * unit["vCPU"] + gib * unit["memory"]))]
         if size["min_instances"] or requests > FREE_REQUESTS:
             extra = web_prices(settings["region"], regions.local_currency())
@@ -409,18 +445,18 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         stops, cautions = audience_problems(app, tenant_domains())
         if stops:
             fail("web.auth: " + "; ".join(console.escape(problem) for problem in stops))
-        groups = [group_id(group) for group in gate_groups(app)]
+        groups = [group_id(group) for group in app["auth"].get("allowed_groups") or []]
+        members = None
+        if app["auth"].get("allowed_domains"):
+            members = members_group()
+            if members is None and has_premium() is False:
+                fail("web.auth.allowed_domains: " + MEMBERS_HINT)
         registered = registration(resource_name)
     for caution in cautions:
         console.warn(f"web.auth: {console.escape(caution)}")
     if registered is not None and REGISTRATION_TAG not in (registered.get("tags") or []):
         fail(f"Microsoft Entra application {console.value(resource_name)} exists but is not "
              "managed by PDT")
-    if not groups:
-        console.warn(f"Guest accounts of tenant {console.value(settings['tenant'])} can also "
-                     f"open {console.value(name)}. List only "
-                     f"{console.value('web.auth.allowed_groups')}, with no "
-                     f"{console.value('allowed_domains')}, to limit who can enter.")
     check_shared_names(settings, state["resources"])
     refuse_profile_change(state["resources"], name, "web")
     group = state["group"]
@@ -505,9 +541,13 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         "sign-in of accounts of that tenant"))
     actions.append(console.Markup(f"put {console.value(gate)} in front of "
                                   f"{console.value(shown_url)}"))
-    for group_name in gate_groups(app):
-        actions.append(console.Markup(f"allow only the members of {console.value(group_name)} "
-                                      "to enter"))
+    if app["auth"].get("allowed_domains"):
+        actions.append(console.Markup(
+            ("use existing" if members else "create")
+            + f" Microsoft Entra group {console.value(MEMBERS_GROUP)} (every member account of "
+            "the tenant, no guest) and let its members enter"))
+    for group_name in app["auth"].get("allowed_groups") or []:
+        actions.append(console.Markup(f"let the members of {console.value(group_name)} enter"))
     cost = web_cost(app, settings, state["price_read"], usage, 1 if values else 0)
     if plan_only:
         return show_plan(actions, cost)
@@ -580,7 +620,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     fingerprint = ensure_image(app, image, "linux/amd64", "ACR Tasks" if cloud else "",
                                held_tags.get(BUILD_TAG), image_current, build)
     secret_uri = ensure_secret(settings, sid, values, payload, current_secret, name)
-    client_id = ensure_registration(resource_name, url, bool(groups), registered)
+    if app["auth"].get("allowed_domains"):
+        groups = [ensure_members_group(members)] + groups
+    client_id = ensure_registration(resource_name, url, registered)
     console.step(f"deploying Container App {console.value(resource_name)}")
     body = app_body(settings, app, pinned, identity_id, secret_uri,
                     store_url(store, name) if store else None, fingerprint, url)
@@ -653,7 +695,7 @@ def read_lines(settings: dict, name: str,
         f"| where written >= datetime({since.astimezone(datetime.UTC):%Y-%m-%dT%H:%M:%S.%fZ}) ")
     rows = log_query(settings, (
         "union isfuzzy=true "
-        f"(ContainerAppConsoleLogs_CL | where ContainerAppName_s == '{name}' | extend written = "
+        f"(ContainerAppConsoleLogs_CL | where ContainerAppName_s == '{name}' and ContainerName_s == '{APP_CONTAINER}' | extend written = "
         "coalesce(column_ifexists('time_t', datetime(null)), TimeGenerated), line = Log_s), "
         f"(ContainerAppSystemLogs_CL | where ContainerAppName_s == '{name}' | extend written = "
         "TimeGenerated, line = strcat('[system] ', Log_s)) "
@@ -805,9 +847,17 @@ def destroy(app: dict, assume_yes: bool) -> int:
                for lock in held]
     if grant:
         actions.append(grant)
+    members = None
     if registered:
         actions.append(console.Markup(f"delete Microsoft Entra application "
                                       f"{console.value(resource_name)}"))
+        others = az_json("ad", "app", "list", "--filter",
+                         f"tags/any(tag: tag eq '{REGISTRATION_TAG}')", "--query", "[].id")
+        if others == [registered["id"]]:
+            members = members_group()
+    if members:
+        actions.append(console.Markup(f"delete Microsoft Entra group {console.value(MEMBERS_GROUP)}"
+                                      " (no other pdt app uses it)"))
     orphan_vault = vault_read is not None and managed_by_pdt(
         (vault_read.result() or {}).get("properties"))
     release = None
@@ -849,6 +899,8 @@ def destroy(app: dict, assume_yes: bool) -> int:
         revoke_role(store["container_id"], principal_id, STORE_ROLE)
     if registered:
         run_quiet("ad", "app", "delete", "--id", registered["id"])
+    if members:
+        run_quiet("rest", "--method", "delete", "--url", f"{GRAPH}/groups/{members['id']}")
     if orphan_vault:
         purge_vault(settings)
     if deletable and (not group_exists or destroy_group(settings, name)):

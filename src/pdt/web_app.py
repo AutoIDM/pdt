@@ -44,6 +44,9 @@ CONCURRENCY_MAX = 1000
 AZURE_CPUS = (1, 2)
 AZURE_MIB_A_CPU = 2048
 AZURE_TIMEOUT = 240
+# Azure removes the last instance 300 seconds after the last request, and bills them
+# (https://learn.microsoft.com/en-us/azure/container-apps/scale-app).
+AZURE_COOL_DOWN = 300
 AUTH_PROVIDERS = ("google", "microsoft")
 DEFAULT_PORT = 8080
 DEFAULT_HEALTH_PATH = "/"

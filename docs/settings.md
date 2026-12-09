@@ -259,7 +259,7 @@ IAP signs visitors in with a Google-managed OAuth client, which serves only acco
 
 IAP sends the email of the visitor to the app in the header `X-Goog-Authenticated-User-Email`, as `accounts.google.com:<email>`.
 
-On Azure, a deploy registers an application named for the app in your Microsoft Entra tenant, so your account needs a role that allows it, such as Application Developer. The sign-in admits only accounts of that tenant. A deploy stops before it changes anything when a domain in `allowed_domains` is not a verified domain of the tenant. With `allowed_domains`, every account of the tenant can enter, guest accounts too, and `allowed_groups` does not limit them. With only `allowed_groups`, only members of those groups can enter; every other account gets a 403 answer. Azure sends the sign-in name of the visitor to the app in the header `X-MS-CLIENT-PRINCIPAL-NAME`.
+On Azure, a deploy registers an application named for the app in your Microsoft Entra tenant, so your account needs a role that allows it, such as Application Developer. The sign-in admits only accounts of that tenant. A deploy stops before it changes anything when a domain in `allowed_domains` is not a verified domain of the tenant. A person enters who is a member account of the tenant when `allowed_domains` is set, or a member of a group in `allowed_groups`; every other account gets a 403 answer. `allowed_groups` adds people and does not limit `allowed_domains`, on Azure and on Google Cloud. A guest account of the tenant enters only through a listed group. To keep guests out of `allowed_domains`, the deploy creates one group in the tenant, `pdt-members`, with the rule that it holds every member account. Microsoft allows such a group only in a tenant with a Microsoft Entra ID P1 license; without it, the deploy stops before it changes anything and says to list groups. Azure sends the sign-in name of the visitor to the app in the header `X-MS-CLIENT-PRINCIPAL-NAME`.
 
 ### `web.resources:` keys
 
@@ -551,7 +551,6 @@ Do not set these env vars yourself.
 | `PDT_STORAGE_READ_DIR` | A web app: the folder that holds a read-only folder for each app in `storage.read`. `/pdt/storage` when deployed. |
 | `PDT_PORT` | A web app: the port to listen on, from `web.port`. |
 | `PDT_URL` | A deployed web app: its own URL, `https://pdt-<app>-<project number>.<region>.run.app/` on Google Cloud or `https://pdt-<app>-<hash>.<environment domain>/` on Azure. |
-| `PDT_WEB_GATE` | A web app deployed to Azure: `microsoft`. It tells `pdt.utils.auth.current_user` which header names the visitor. |
 | `PDT_RUN_ID` | The ID of this run. |
 | `PDT_CONFIG_JSON` | The app's merged `config:` block as JSON, for a PowerShell script. |
 | `PDT_OUTPUT_DIR` | The folder for a PowerShell script's files. pdt keeps each file in the storage folder. |
