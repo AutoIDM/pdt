@@ -44,16 +44,18 @@ def test_plan_lines_use_the_shared_words():
         "use existing ")
 
 
-def test_the_grant_condition_of_an_app_with_no_read_list_is_the_released_string():
-    released = (
-        "((!(ActionMatches{'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read'} AND NOT SubOperationMatches{'Blob.List'})"
-        " AND !(ActionMatches{'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write'})"
+def test_the_grant_condition_of_an_app_with_no_read_list_holds_it_to_its_own_folder():
+    condition = (
+        "((!(ActionMatches{'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write'})"
+        " AND !(ActionMatches{'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/add/action'})"
         " AND !(ActionMatches{'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/delete'}))"
+        " OR (@Resource[Microsoft.Storage/storageAccounts/blobServices/containers/blobs:path] StringStartsWith 'my-report/'))"
+        " AND ((!(ActionMatches{'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read'} AND NOT SubOperationMatches{'Blob.List'}))"
         " OR (@Resource[Microsoft.Storage/storageAccounts/blobServices/containers/blobs:path] StringStartsWith 'my-report/'))"
         " AND ((!(ActionMatches{'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read'} AND SubOperationMatches{'Blob.List'}))"
         " OR (@Request[Microsoft.Storage/storageAccounts/blobServices/containers/blobs:prefix] StringStartsWith 'my-report/'))")
-    assert deploy_azure.store_condition("my-report") == released
-    assert deploy_azure.store_condition("my-report", []) == released
+    assert deploy_azure.store_condition("my-report") == condition
+    assert deploy_azure.store_condition("my-report", []) == condition
 
 
 def test_the_grant_condition_adds_read_and_list_of_each_named_folder():
