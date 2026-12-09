@@ -78,6 +78,46 @@ other = storage.store(app="other-app")
 storage.read_only("other-app").fetch("state/warehouse.duckdb", Path(".cache/warehouse.duckdb"))
 ```
 
-- **Web apps (Google Cloud):** Each listed app's folder is mounted read-only at `/pdt/storage/<app>/` (and `PDT_STORAGE_READ_DIR` holds the parent directory locally and in the cloud). New files appear within about a minute. A web app on Azure cannot use `storage.read` yet; `pdt validate` reports it.
+- **Web apps (Google Cloud):** Each listed app's folder is mounted read-only at `/pdt/storage/<app>/` (and `PDT_STORAGE_READ_DIR` holds the parent directory locally and in the cloud). New files appear within about a minute.
+- **Web apps (Azure):** Azure Container Apps cannot mount Blob Storage, so the app has no folder at `/pdt/storage/`. The app reads each file when it needs it: a Python app calls `storage.read_only("<app>").fetch(...)`, and an app in any language starts `pdt storage read <app> ls [PATH]` and `pdt storage read <app> get PATH [DEST]` from its app folder. The command reads as the deployed app itself, so it needs no sign-in. An app with its own `Dockerfile` must install `pdt-cli` to use the command.
+- **Every provider:** The same function and the same command also work in a job, in a web app on Google Cloud, and under `pdt run`, so an app that uses them needs no change when it moves to another provider.
+
+### How a web app reads another app's files
+
+In both diagrams, a job named `warehouse` writes a file, and a web app that lists `warehouse` under `storage: read:` reads it. On both clouds, `pdt deploy` gives the identity of the web app read access to the folder of `warehouse`, and to no other folder.
+
+**Google Cloud.** Cloud Run mounts the folder. Your server opens a file with a normal file call, and Google's program reads it from the bucket at that moment.
+
+```mermaid
+sequenceDiagram
+    participant W as warehouse (a job)
+    participant C as Cloud Storage bucket
+    participant F as Cloud Storage FUSE (Google's program in the instance)
+    participant S as Your server (your container)
+    W->>C: Write warehouse/sales.csv
+    S->>F: open("/pdt/storage/warehouse/sales.csv")
+    F->>C: Read warehouse/sales.csv as the service account of the web app
+    C-->>F: The file
+    F-->>S: The file content
+    Note over F: The list of file names stays in memory for about 1 minute
+```
+
+**Azure.** Azure Container Apps cannot mount Blob Storage, so no folder exists. Your server asks for each file when it needs it, with `pdt storage read` or with `pdt.utils.storage.read_only`.
+
+```mermaid
+sequenceDiagram
+    participant W as warehouse (a job)
+    participant C as Blob Storage container
+    participant P as pdt storage read (a command in your container)
+    participant S as Your server (your container)
+    W->>C: Write warehouse/sales.csv
+    S->>P: pdt storage read warehouse get sales.csv /tmp/sales.csv
+    P->>C: Read warehouse/sales.csv as the managed identity of the web app
+    C-->>P: The file
+    P-->>S: /tmp/sales.csv is written, exit 0
+    Note over S: The copy does not change later. Start the command again to get a new version
+```
+
+The command and the function also work on Google Cloud and under `pdt run`, so an app that uses them runs on each provider with no change.
 
 Run `pdt deploy APP` after you change `storage.read`.

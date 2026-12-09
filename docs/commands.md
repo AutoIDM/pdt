@@ -80,6 +80,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
   - `query SQL` — Run a DuckDB SQL query against stored CSV/Parquet/JSON files referenced in single quotes.
   - `unlock [--yes]` — Release a stale state lock left behind by a crashed run.
   - `destroy [--yes]` — Delete all stored files for `APP` (the only command that deletes storage data).
+  - `read OTHER ls [PATH]` and `read OTHER get PATH [DEST]` — Run in an app folder, with `read` in place of `APP`: list every file under `PATH`, or copy one file, of `OTHER`, an app that this app lists under `storage: read:`. A deployed app can start it, because it reads as the app itself.
   - `--open` (with no subcommand) — Open the app's storage folder in File Explorer or the cloud console.
 
 ## Cloud CLIs
