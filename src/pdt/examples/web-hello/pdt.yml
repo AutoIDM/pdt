@@ -12,7 +12,7 @@ web:
   health_path: /healthz
   # Who may use the app. A web app always has a sign-in.
   auth:
-    # Where visitors sign in: google.
+    # Where visitors sign in: google on Google Cloud, microsoft on Azure.
     provider: google
     # Only people from these domains may enter.
     allowed_domains: [example.com]

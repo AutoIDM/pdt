@@ -5,7 +5,7 @@
 # ///
 """Sample web app. Use as a template to create your own.
 
-It serves at the port in PDT_PORT. Identity-Aware Proxy signs each visitor in
+It serves at the port in PDT_PORT. The sign-in of the platform signs each visitor in
 and sends their email in a header; `pdt.utils.auth.current_user` reads it. A
 local `pdt run` has no sign-in, so the greeting says "visitor".
 """

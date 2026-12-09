@@ -28,6 +28,7 @@ ALLOWED = {
                         "len(read_apps)", "len(condition)", "CONDITION_LIMIT"},
     "deploy_azure_container_apps.py": {"timestamp", "shared", "self.label", "lock.label",
                                        "release.note"},
+    "deploy_azure_web.py": {"lock.label", "release.note", "REGISTER_HINT"},
     "deploy_google_cloud.py": {"wait", "label", "secret_state", "resource", "runner_kept", "later", "held_by_runs"},
     "deploy_google_cloud_web.py": {"secret_state", "resource"},
     "deploy_windows.py": {"verb", "names"},

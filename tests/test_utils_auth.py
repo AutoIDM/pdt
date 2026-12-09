@@ -1,6 +1,6 @@
 from email.message import Message
 
-from pdt.utils.auth import IAP_EMAIL_HEADER, current_user
+from pdt.utils.auth import ENTRA_NAME_HEADER, GATE_ENV, IAP_EMAIL_HEADER, current_user
 
 
 def test_the_iap_header_names_the_visitor():
@@ -22,3 +22,13 @@ def test_a_header_the_visitor_can_send_names_no_one():
     headers[IAP_EMAIL_HEADER] = "accounts.google.com:bo@example.com"
     assert current_user(headers) == "bo@example.com"
     assert current_user({"X-Forwarded-Email": "admin@example.com"}) == ""
+
+
+def test_the_entra_header_names_the_visitor_only_behind_the_azure_gate(monkeypatch):
+    headers = {ENTRA_NAME_HEADER: "bo@example.com",
+               IAP_EMAIL_HEADER: "accounts.google.com:cy@example.com"}
+    assert current_user(headers) == "cy@example.com"
+    assert current_user({ENTRA_NAME_HEADER: "bo@example.com"}) == ""
+    monkeypatch.setenv(GATE_ENV, "microsoft")
+    assert current_user(headers) == "bo@example.com"
+    assert current_user({IAP_EMAIL_HEADER: "accounts.google.com:cy@example.com"}) == ""

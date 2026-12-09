@@ -3,7 +3,8 @@
 The app is any container that listens on the port in `web.port` (PDT_PORT), or a
 `run.py` that does. It needs no sign-in code. The platform's own gate stands in
 front of it and lets no request through until the visitor signed in: Identity-Aware
-Proxy on Cloud Run. `web.auth.provider` names where visitors sign in (`google`). A
+Proxy on Cloud Run, built-in authentication on Azure Container Apps. `web.auth.provider`
+names where visitors sign in (`google` on Google Cloud, `microsoft` on Azure). A
 web app is never open to everyone: `pdt validate` requires a provider and at least
 one of `web.auth.allowed_domains` and `web.auth.allowed_groups`. The gate sets a
 header with the visitor's email, and the
@@ -13,12 +14,14 @@ app may ignore it.
 
 `web.resources` sizes the deployed app: cpu, memory, timeout (seconds a request
 may take), min_instances, max_instances, and concurrency (requests one instance
-serves at once). Each key that is not set takes RESOURCE_DEFAULTS.
+serves at once). Each key that is not set takes RESOURCE_DEFAULTS. Azure Container Apps
+gives each vCPU 2 GiB and stops a request after 240 seconds, so there `memory` and
+`timeout` take those values and no others.
 
 `storage.read` names the apps whose files this app may read. The deployed app
 finds each one's folder read-only under STORAGE_READ_DIR/<app>/, the way the
 platform does it best (a Cloud Storage volume on Cloud Run), and the folder URLs
-in PDT_STORAGE_READ_URLS.
+in PDT_STORAGE_READ_URLS. Azure has no way yet, so `pdt validate` refuses the key there.
 """
 
 from __future__ import annotations
@@ -34,16 +37,34 @@ CPU_MEMORY = {1: (512, 4096), 2: (512, 8192), 4: (2048, 16384), 6: (4096, 24576)
               8: (4096, 32768)}
 TIMEOUT_MAX = 3600
 CONCURRENCY_MAX = 1000
-AUTH_PROVIDERS = ("google",)
+# Azure Container Apps takes only fixed pairs of vCPU and memory, 2 GiB for each vCPU
+# (https://learn.microsoft.com/en-us/azure/container-apps/containers), and at most 2 vCPU in
+# an environment with no workload profiles. Its HTTP ingress stops a request after 240 seconds
+# (https://learn.microsoft.com/en-us/azure/container-apps/ingress-overview).
+AZURE_CPUS = (1, 2)
+AZURE_MIB_A_CPU = 2048
+AZURE_TIMEOUT = 240
+AUTH_PROVIDERS = ("google", "microsoft")
 DEFAULT_PORT = 8080
 DEFAULT_HEALTH_PATH = "/"
 # The providers that can run this profile today. The others are refused at validation
 # time, so a deploy never gets as far as the cloud.
-PROVIDERS = ("google-cloud",)
+PROVIDERS = ("google-cloud", "azure")
 # Which sign-in gate each (provider, web.auth.provider) pair gets.
 GATES = {
     ("google-cloud", "google"): "Identity-Aware Proxy",
+    ("azure", "microsoft"): "Container Apps built-in authentication",
 }
+
+# A new app has no use to measure yet. These defaults come from the first web app pdt ran:
+# each visit starts an instance (a cold start), serves about 3 requests, and bills about 7 s.
+VISITS_A_WEEKDAY = 20
+VISITS_A_WEEKEND_DAY = 2
+SECONDS_A_VISIT = 7
+REQUESTS_A_VISIT = 3
+WEEKDAYS_A_MONTH = 21.7
+WEEKEND_DAYS_A_MONTH = 8.7
+MONTH_SECONDS = 730 * 3600
 
 # What the app reads.
 ENV_PORT = "PDT_PORT"
@@ -77,7 +98,7 @@ def resources(app: dict) -> dict:
     return {**RESOURCE_DEFAULTS, **(app["web"].get("resources") or {})}
 
 
-def resource_problems(value, where: str) -> list[str]:
+def resource_problems(value, where: str, provider: str = "") -> list[str]:
     from pdt import config
 
     if value is None:
@@ -96,19 +117,32 @@ def resource_problems(value, where: str) -> list[str]:
         return True
 
     cpu = merged["cpu"]
-    cpu_ok = cpu in CPU_MEMORY and not isinstance(cpu, bool)
-    if not cpu_ok:
-        problems.append(f"{where}: web.resources.cpu must be one of "
-                        + ", ".join(str(count) for count in CPU_MEMORY))
-    memory = memory_mib(merged["memory"])
-    if memory is None:
-        problems.append(f"{where}: web.resources.memory must be a size such as 512MiB or 2GiB")
-    elif cpu_ok and not CPU_MEMORY[cpu][0] <= memory <= CPU_MEMORY[cpu][1]:
-        low, high = CPU_MEMORY[cpu]
-        problems.append(f"{where}: web.resources.memory: {cpu} vCPU needs from "
-                        f"{low if low < 1024 else low // 1024}{'MiB' if low < 1024 else 'GiB'} "
-                        f"to {high // 1024}GiB")
-    whole("timeout", 1, TIMEOUT_MAX)
+    if provider == "azure":
+        if cpu not in AZURE_CPUS or isinstance(cpu, bool):
+            problems.append(f"{where}: web.resources.cpu must be one of "
+                            + ", ".join(str(count) for count in AZURE_CPUS)
+                            + " on the azure provider")
+        elif "memory" in value and memory_mib(value["memory"]) != cpu * AZURE_MIB_A_CPU:
+            problems.append(f"{where}: web.resources.memory: on the azure provider {cpu} vCPU "
+                            f"always gets {cpu * AZURE_MIB_A_CPU // 1024}GiB; remove the key")
+        if "timeout" in value and value["timeout"] != AZURE_TIMEOUT:
+            problems.append(f"{where}: web.resources.timeout: on the azure provider a request "
+                            f"may take {AZURE_TIMEOUT} seconds, and no setting changes that; "
+                            "remove the key")
+    else:
+        cpu_ok = cpu in CPU_MEMORY and not isinstance(cpu, bool)
+        if not cpu_ok:
+            problems.append(f"{where}: web.resources.cpu must be one of "
+                            + ", ".join(str(count) for count in CPU_MEMORY))
+        memory = memory_mib(merged["memory"])
+        if memory is None:
+            problems.append(f"{where}: web.resources.memory must be a size such as 512MiB or 2GiB")
+        elif cpu_ok and not CPU_MEMORY[cpu][0] <= memory <= CPU_MEMORY[cpu][1]:
+            low, high = CPU_MEMORY[cpu]
+            problems.append(f"{where}: web.resources.memory: {cpu} vCPU needs from "
+                            f"{low if low < 1024 else low // 1024}{'MiB' if low < 1024 else 'GiB'} "
+                            f"to {high // 1024}GiB")
+        whole("timeout", 1, TIMEOUT_MAX)
     whole("concurrency", 1, CONCURRENCY_MAX)
     if whole("max_instances", 1, 1000) & whole("min_instances", 0, 1000):
         if merged["min_instances"] > merged["max_instances"]:
@@ -168,5 +202,8 @@ def problems(app: dict, provider: str) -> list[str]:
     if not auth.get("allowed_domains") and not auth.get("allowed_groups"):
         problems.append(f"{where}: web.auth: list who may enter in allowed_domains, "
                         "allowed_groups, or both")
-    problems.extend(resource_problems(web.get("resources"), where))
+    problems.extend(resource_problems(web.get("resources"), where, provider))
+    if provider == "azure" and app["storage_read"]:
+        problems.append(f"{where}: storage: read: a web app on the azure provider cannot read "
+                        "another app's files yet; remove the key")
     return problems

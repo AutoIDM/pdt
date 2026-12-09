@@ -1,14 +1,14 @@
-"""The web profile on Azure: a Container App behind built-in authentication, with the storage
-sidecar. No test needs Azure or the network: every az call is patched."""
+"""The web profile on Azure: a Container App behind built-in authentication. No test needs
+Azure or the network: every az call is patched."""
 
 import argparse
-import datetime
 import json
+from concurrent.futures import Future
 
 import pytest
 
-from pdt import config, deploy_azure, deploy_azure_web as web_az
-from pdt.profiles import web
+from conftest import add_app
+from pdt import config, deploy_azure, deploy_azure_container_apps, deploy_azure_web as web_az
 
 SETTINGS = {
     "subscription": "sub-1", "resource_group": "pdt", "region": "eastus", "suffix": "abc1234def",
@@ -18,238 +18,273 @@ SETTINGS = {
 }
 IDENTITY = ("/subscriptions/sub-1/resourceGroups/pdt/providers/Microsoft.ManagedIdentity"
             "/userAssignedIdentities/pdt-runner")
-STORE = deploy_azure.store_settings(SETTINGS)
+NAME = "pdt-site-1234567"
+URL = f"https://{NAME}.nice.eastus.azurecontainerapps.io/"
+GROUP = "11111111-2222-3333-4444-555555555555"
 WEB_APP = """\
 app_profile: web
 web:
-  port: 80
-auth:
-  provider: microsoft
-  allowed_domains: [example.com]
-storage:
-  enabled: false
-  read: [github-data]
+  port: 8050
+  health_path: /health
+  auth:
+    provider: microsoft
+    allowed_domains: [example.com]
 """
 
 
 @pytest.fixture
 def site(project):
-    from conftest import add_app
-    add_app(project, "github-data", "schedule: hourly\n")
-    folder = project / "site"
-    folder.mkdir()
-    (folder / "Dockerfile").write_text("FROM nginx:alpine\n")
-    (folder / "config.yml").write_text(WEB_APP)
+    add_app(project, "site", WEB_APP)
     return project
 
 
 def site_app(text=WEB_APP):
-    (config.find_project() / "site" / "config.yml").write_text(text)
+    (config.find_project() / "site" / "pdt.yml").write_text(text)
     return config.merged_app("site")
 
 
-def body_for(app, auth_secret="s3cret", sync="pdtabc1234def.azurecr.io/pdt-storage-sync@sha256:aa"):
-    return web_az.app_body(SETTINGS, app, "pdt-site-1234567", "pdtabc1234def.azurecr.io/site@sha256:bb",
-                           sync, IDENTITY, "https://vault/secrets/pdt-site-env/v1", STORE,
-                           "f" * 32, "e" * 32, "https://pdt-site-1234567.nice.eastus.azurecontainerapps.io/",
-                           auth_secret)
-
-
-def test_the_app_body_has_the_app_the_sidecar_and_the_shared_volume(site):
-    body = body_for(site_app())
+def test_the_app_body_sets_ingress_size_scale_and_probe(site):
+    app = site_app(WEB_APP + "  resources: {cpu: 2, min_instances: 1, max_instances: 4, "
+                   "concurrency: 20}\n")
+    body = web_az.app_body(SETTINGS, app, "registry/site@sha256:bb", IDENTITY,
+                           "https://vault/secrets/pdt-site-env", "abfs://store/site", "f" * 32, URL)
     props = body["properties"]
-    assert props["configuration"]["ingress"] == {"external": True, "targetPort": 80,
+    assert props["configuration"]["ingress"] == {"external": True, "targetPort": 8050,
                                                  "transport": "auto", "allowInsecure": False}
-    assert props["configuration"]["activeRevisionsMode"] == "Single"
+    assert props["configuration"]["secrets"] == [
+        {"name": "pdt-env", "keyVaultUrl": "https://vault/secrets/pdt-site-env",
+         "identity": IDENTITY}]
     assert body["identity"]["type"] == "SystemAssigned,UserAssigned"
-    assert IDENTITY in body["identity"]["userAssignedIdentities"]
-    assert body["tags"] == {"managed-by": "pdt", "pdt-app": "site", "pdt-build": "f" * 32,
-                            "pdt-sync-build": "e" * 32}
-    assert [secret["name"] for secret in props["configuration"]["secrets"]] == [
-        "pdt-env", "microsoft-provider-authentication-secret"]
-    app_container, sidecar = props["template"]["containers"]
+    assert body["tags"] == {"managed-by": "pdt", "pdt-app": "site", "pdt-build": "f" * 32}
+    container, = props["template"]["containers"]
     env = {var["name"]: var.get("value", f"secret:{var.get('secretRef')}")
-           for var in app_container["env"]}
-    assert env["PDT_PORT"] == "80"
-    assert env["PDT_URL"] == "https://pdt-site-1234567.nice.eastus.azurecontainerapps.io/"
-    assert env["PDT_ENV_JSON"] == "secret:pdt-env"
-    assert env["PDT_STORAGE_READ_DIR"] == "/pdt/storage"
-    assert json.loads(env["PDT_STORAGE_READ_URLS"]) == {
-        "github-data": deploy_azure.store_url(STORE, "github-data")}
-    assert "PDT_STORAGE_URL" not in env
-    assert app_container["probes"][0]["httpGet"] == {"path": "/", "port": 80}
-    assert app_container["volumeMounts"] == sidecar["volumeMounts"] == [
-        {"volumeName": "pdt-storage", "mountPath": "/pdt/storage"}]
-    assert sidecar["name"] == "storage-sync" and sidecar["image"].endswith("pdt-storage-sync@sha256:aa")
-    assert sidecar["resources"] == {"cpu": 0.25, "memory": "0.5Gi"}
-    assert app_container["resources"] == {"cpu": 0.5, "memory": "1Gi"}
-    assert props["template"]["volumes"] == [{"name": "pdt-storage", "storageType": "EmptyDir"}]
-    assert props["template"]["scale"] == {"minReplicas": 0, "maxReplicas": 2}
+           for var in container["env"]}
+    assert env == {"PDT_PORT": "8050", "PDT_URL": URL, "PDT_WEB_GATE": "microsoft", "PDT_ENV_JSON": "secret:pdt-env",
+                   "PDT_ENV_SECRET_RESOURCE": "https://vault/secrets/pdt-site-env",
+                   "PDT_STORAGE_URL": "abfs://store/site"}
+    assert container["resources"] == {"cpu": 2.0, "memory": "4Gi"}
+    assert container["probes"][0]["httpGet"] == {"path": "/health", "port": 8050}
+    assert props["template"]["scale"] == {
+        "minReplicas": 1, "maxReplicas": 4,
+        "rules": [{"name": "http", "http": {"metadata": {"concurrentRequests": "20"}}}]}
 
 
-def test_a_public_app_without_storage_read_has_one_container_and_no_auth_secret(site):
-    app = site_app("app_profile: web\nauth: public\n")
-    body = web_az.app_body(SETTINGS, app, "pdt-site-1234567", "img", None, IDENTITY, None, STORE,
-                           "f" * 32, "", "https://x/", None)
-    props = body["properties"]
-    assert len(props["template"]["containers"]) == 1
-    assert props["configuration"]["secrets"] == [] and props["template"]["volumes"] == []
-    assert "pdt-sync-build" not in body["tags"]
-    env = {var["name"]: var["value"] for var in props["template"]["containers"][0]["env"]}
-    assert env == {"PDT_PORT": "8080", "PDT_URL": "https://x/", "PDT_STORAGE_URL":
-                   deploy_azure.store_url(STORE, "site")}
-    lines = [str(line) for line in web_az.auth_plan(app, "https://x/", "pdt-site-1234567")]
-    assert len(lines) == 1 and "to everyone" in lines[0]
+def test_an_app_with_no_env_values_and_no_storage_gets_no_secret(site):
+    body = web_az.app_body(SETTINGS, site_app(), "image", IDENTITY, None, None, "f" * 32, URL)
+    assert body["properties"]["configuration"]["secrets"] == []
+    container, = body["properties"]["template"]["containers"]
+    assert [var["name"] for var in container["env"]] == ["PDT_PORT", "PDT_URL", "PDT_WEB_GATE"]
+    assert container["resources"] == {"cpu": 1.0, "memory": "2Gi"}
 
 
-def test_azure_s_own_shape_of_the_body_compares_equal(site):
-    body = body_for(site_app())
-    returned = json.loads(json.dumps(body))
-    returned["identity"]["type"] = "SystemAssigned, UserAssigned"
-    returned["identity"]["userAssignedIdentities"] = {IDENTITY.lower(): {"clientId": "c"}}
-    returned["properties"]["template"]["containers"][0]["resources"]["memory"] = "1.0Gi"
-    returned["properties"]["template"]["containers"][0]["resources"]["cpu"] = "0.5"
-    returned["properties"]["configuration"]["secrets"][1] = {
-        "name": "microsoft-provider-authentication-secret"}
-    returned["properties"]["provisioningState"] = "Succeeded"
-    returned["tags"]["extra"] = "ignored"
-    assert web_az.normalized_app(returned) == web_az.normalized_app(body)
-    returned["properties"]["configuration"]["ingress"]["targetPort"] = 81
-    assert web_az.normalized_app(returned) != web_az.normalized_app(body)
+def test_the_gate_sends_each_visitor_to_the_microsoft_sign_in_of_the_tenant():
+    body = web_az.auth_body(SETTINGS, "client-1", [])["properties"]
+    assert body["platform"] == {"enabled": True}
+    assert body["globalValidation"] == {"unauthenticatedClientAction": "RedirectToLoginPage",
+                                        "redirectToProvider": "azureactivedirectory"}
+    assert body["identityProviders"]["azureActiveDirectory"] == {
+        "enabled": True, "registration": {
+            "clientId": "client-1",
+            "openIdIssuer": "https://login.microsoftonline.com/tenant-1/v2.0"}}
 
 
-def test_microsoft_sign_in_registers_the_app_and_points_easy_auth_at_it(site, monkeypatch):
+def test_the_gate_admits_only_the_listed_groups():
+    provider = web_az.auth_body(SETTINGS, "client-1", [GROUP])["properties"][
+        "identityProviders"]["azureActiveDirectory"]
+    assert provider["validation"] == {
+        "defaultAuthorizationPolicy": {"allowedPrincipals": {"groups": [GROUP]}}}
+
+
+def test_groups_limit_entry_only_when_no_domain_is_listed(site):
+    both = site_app(WEB_APP + "    allowed_groups: [sales]\n")
+    assert web_az.gate_groups(both) == []
+    only_groups = site_app(WEB_APP.replace("allowed_domains: [example.com]",
+                                           "allowed_groups: [sales]"))
+    assert web_az.gate_groups(only_groups) == ["sales"]
+
+
+def test_a_domain_outside_the_tenant_stops_the_deploy(site):
     app = site_app()
+    assert web_az.audience_problems(app, {"example.com"}) == ([], [])
+    stops, cautions = web_az.audience_problems(app, {"other.com"})
+    assert stops == ["example.com is not a domain of your Microsoft Entra tenant, so its "
+                     "accounts cannot sign in"] and cautions == []
+    stops, cautions = web_az.audience_problems(app, None)
+    assert stops == [] and "cannot check" in cautions[0]
+
+
+def test_the_tenant_domains_come_from_microsoft_graph(monkeypatch):
+    monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": [{"verifiedDomains": [
+        {"name": "Example.com"}, {"name": "example.onmicrosoft.com"}]}]})
+    assert web_az.tenant_domains() == {"example.com", "example.onmicrosoft.com"}
+    monkeypatch.setattr(web_az, "az_json", lambda *args: None)
+    assert web_az.tenant_domains() is None
+
+
+def test_a_group_is_found_by_its_email_name_or_object_id(monkeypatch):
+    calls = []
+
+    def az_json(*args):
+        calls.append(args)
+        return {"value": [{"id": GROUP}]}
+
+    monkeypatch.setattr(web_az, "az_json", az_json)
+    assert web_az.group_id(GROUP.upper()) == GROUP and calls == []
+    assert web_az.group_id("sales team") == GROUP
+    assert "mail%20eq%20%27sales%20team%27%20or%20displayName%20eq%20%27sales%20team%27" in \
+        calls[0][calls[0].index("--url") + 1]
+
+
+@pytest.mark.parametrize("found", ([], [{"id": "a"}, {"id": "b"}]))
+def test_a_group_name_that_is_not_one_group_stops_the_deploy(monkeypatch, found):
+    monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": found})
+    with pytest.raises(SystemExit):
+        web_az.group_id("sales")
+
+
+def test_a_new_app_is_registered_for_tenant_accounts_and_marked_as_pdt_s(monkeypatch):
     calls = []
     monkeypatch.setattr(web_az, "run_quiet", lambda *args, **kw: calls.append(args) or "")
-    monkeypatch.setattr(web_az, "az_tsv", lambda *args: calls.append(args) or "new-secret")
-    answers = {("ad", "app", "list"): [], ("ad", "app", "create"): {"appId": "app-1"},
+    answers = {("ad", "app", "create"): {"id": "object-1", "appId": "client-1"},
                ("ad", "sp", "show"): None}
     monkeypatch.setattr(web_az, "az_json", lambda *args: calls.append(args) or answers[args[:3]])
-    url = "https://pdt-site-1234567.nice.eastus.azurecontainerapps.io/"
-    assert web_az.ensure_registration("pdt-site-1234567", url) == ("app-1", "new-secret")
-    web_az.configure_auth(SETTINGS, app, "pdt-site-1234567", "app-1")
-    heads = [call[:4] for call in calls]
-    assert heads == [
-        ("ad", "app", "list", "--display-name"),
-        ("ad", "app", "create", "--display-name"),
-        ("ad", "sp", "show", "--id"),
-        ("ad", "sp", "create", "--id"),
-        ("ad", "app", "credential", "reset"),
-        ("containerapp", "auth", "microsoft", "update"),
-        ("containerapp", "auth", "update", "--name"),
-    ]
-    create = calls[1]
-    assert create[create.index("--web-redirect-uris") + 1] == url + ".auth/login/aad/callback"
-    assert "AzureADMyOrg" in create
-    microsoft = calls[5]
-    assert microsoft[microsoft.index("--client-secret-name") + 1] == \
-        "microsoft-provider-authentication-secret"
-    assert microsoft[microsoft.index("--tenant-id") + 1] == "tenant-1"
-    update = calls[6]
-    assert update[update.index("--redirect-provider") + 1] == "azureactivedirectory"
-    assert update[update.index("--unauthenticated-client-action") + 1] == "RedirectToLoginPage"
-    assert update[update.index("--enabled") + 1] == "true"
+    assert web_az.ensure_registration(NAME, URL, True, None) == "client-1"
+    create, patch, _show, service_principal = calls
+    assert create[:4] == ("ad", "app", "create", "--display-name")
+    assert create[create.index("--sign-in-audience") + 1] == "AzureADMyOrg"
+    assert patch[patch.index("--url") + 1] == "https://graph.microsoft.com/v1.0/applications/object-1"
+    assert json.loads(patch[patch.index("--body") + 1]) == {
+        "tags": ["managed-by-pdt"], "groupMembershipClaims": "SecurityGroup",
+        "web": {"redirectUris": [URL + ".auth/login/aad/callback"],
+                "implicitGrantSettings": {"enableIdTokenIssuance": True}}}
+    assert service_principal == ("ad", "sp", "create", "--id", "client-1")
 
 
-def test_an_existing_registration_is_reused_and_its_redirect_uri_refreshed(site, monkeypatch):
+def test_an_existing_registration_is_updated_and_not_created_again(monkeypatch):
     calls = []
     monkeypatch.setattr(web_az, "run_quiet", lambda *args, **kw: calls.append(args) or "")
-    monkeypatch.setattr(web_az, "az_tsv", lambda *args: "s")
-    answers = {("ad", "app", "list"): [{"appId": "app-9"}], ("ad", "sp", "show"): {"id": "sp"}}
-    monkeypatch.setattr(web_az, "az_json", lambda *args: answers[args[:3]])
-    assert web_az.ensure_registration("pdt-site-1234567", "https://x/") == ("app-9", "s")
-    assert [call[:3] for call in calls] == [("ad", "app", "update")]
+    monkeypatch.setattr(web_az, "az_json", lambda *args: {"id": "sp"})
+    existing = {"id": "object-9", "appId": "client-9"}
+    assert web_az.ensure_registration(NAME, URL, False, existing) == "client-9"
+    patch, = calls
+    assert json.loads(patch[patch.index("--body") + 1])["groupMembershipClaims"] is None
 
 
-def test_google_sign_in_uses_the_oauth_client_from_the_env(site, monkeypatch):
-    app = site_app(WEB_APP.replace("provider: microsoft", "provider: google"))
-    monkeypatch.setenv("PDT_AUTH_CLIENT_ID", "client-id")
-    monkeypatch.setenv("PDT_AUTH_CLIENT_SECRET", "client-secret")
+def test_pause_stops_a_running_app_and_leaves_a_stopped_one(monkeypatch):
     calls = []
     monkeypatch.setattr(web_az, "run_quiet", lambda *args, **kw: calls.append(args) or "")
-    web_az.configure_auth(SETTINGS, app, "pdt-site-1234567", None)
-    assert [call[:4] for call in calls] == [("containerapp", "auth", "google", "update"),
-                                           ("containerapp", "auth", "update", "--name")]
-    google = calls[0]
-    assert google[google.index("--client-id") + 1] == "client-id"
-    assert google[google.index("--client-secret-name") + 1] == "google-provider-authentication-secret"
-    assert calls[1][calls[1].index("--redirect-provider") + 1] == "google"
-    body = body_for(app, auth_secret="client-secret")
-    assert body["properties"]["configuration"]["secrets"][1] == {
-        "name": "google-provider-authentication-secret", "value": "client-secret"}
-    lines = [str(line) for line in web_az.auth_plan(app, "https://x/", "pdt-site-1234567")]
-    assert "https://x/.auth/login/google/callback" in lines[0]
-    assert any("allowed_domains" in line and "not enforced" in line for line in lines)
+    running = {"properties": {"runningStatus": "Running"}}
+    stopped = {"properties": {"runningStatus": "Stopped"}}
+    web_az.set_stopped(SETTINGS, NAME, True, stopped)
+    web_az.set_stopped(SETTINGS, NAME, False, running)
+    assert calls == []
+    web_az.set_stopped(SETTINGS, NAME, True, running)
+    web_az.set_stopped(SETTINGS, NAME, False, stopped)
+    assert [call[call.index("--url") + 1].split("?")[0].rsplit("/", 1)[1] for call in calls] == [
+        "stop", "start"]
 
 
-def test_a_public_app_turns_the_gate_off(site, monkeypatch):
-    app = site_app("app_profile: web\nauth: public\n")
-    calls = []
-    monkeypatch.setattr(web_az, "run_quiet", lambda *args, **kw: calls.append(args) or "")
-    web_az.configure_auth(SETTINGS, app, "pdt-site-1234567", None)
-    assert calls == [("containerapp", "auth", "update", "--name", "pdt-site-1234567",
-                      "--resource-group", "pdt", "--enabled", "false", "--yes")]
+@pytest.mark.parametrize("app_props, revision_props, status", (
+    ({"runningStatus": "Running"}, {"runningState": "Running"}, "running"),
+    ({"runningStatus": "Running"}, {"runningState": "ScaledToZero"}, "running"),
+    ({"runningStatus": "Running"}, {"runningState": "Failed"}, "failed"),
+    ({"runningStatus": "Running"}, {"healthState": "Unhealthy"}, "failed"),
+    ({"runningStatus": "Stopped"}, {"runningState": "Stopped"}, "stopped"),
+))
+def test_the_deployed_app_is_one_run_since_its_last_deploy(monkeypatch, app_props,
+                                                           revision_props, status):
+    def get(token, url, az_command, missing=(404,)):
+        if "/revisions/site--abc" in url:
+            return {"properties": {"createdTime": "2026-12-09T10:00:00+00:00", **revision_props}}
+        return {"properties": {"latestRevisionName": "site--abc", **app_props}}
+
+    monkeypatch.setattr(web_az, "arm_get", get)
+    run, = web_az.deployed_runs(SETTINGS, NAME)
+    assert (run.id, run.status, run.ended) == (NAME, status, None)
+    assert run.started.isoformat() == "2026-12-09T10:00:00+00:00"
+
+
+def test_an_app_that_is_not_deployed_has_no_run(monkeypatch):
+    monkeypatch.setattr(web_az, "arm_get", lambda *args, **kw: None)
+    assert web_az.deployed_runs(SETTINGS, NAME) == []
+
+
+def test_the_log_query_reads_the_app_s_output_and_the_system_log(monkeypatch):
+    queries = []
+    monkeypatch.setattr(web_az, "log_query", lambda settings, query: queries.append(query) or [
+        ["2026-12-09T10:00:01+00:00", "listening"]])
+    line, = web_az.read_lines(SETTINGS, NAME)
+    assert line.message == "listening"
+    assert f"ContainerAppConsoleLogs_CL | where ContainerAppName_s == '{NAME}'" in queries[0]
+    assert f"ContainerAppSystemLogs_CL | where ContainerAppName_s == '{NAME}'" in queries[0]
+
+
+def test_a_new_app_costs_what_its_assumed_visits_run(site):
+    prices = Future()
+    prices.set_result(({"vCPU": 0.01, "memory": 0.001, "registry": 0.1}, "USD", ""))
+    cost = web_az.web_cost(site_app(), SETTINGS, prices, None, 0)
+    seconds = 7 * (20 * 21.7 + 2 * 8.7)
+    label, amount = cost.items[0]
+    assert label == f"Container App: {seconds / 60:,.0f} min a month (new app)"
+    assert amount == pytest.approx(seconds * (1 * 0.01 + 2 * 0.001))
+    assert [item[0] for item in cost.items[1:]] == [
+        "Container Apps built-in authentication", "Container Registry (Basic, shared)"]
+
+
+def test_an_idle_instance_is_priced_at_the_idle_rate(site, monkeypatch):
+    monkeypatch.setattr(web_az, "web_prices", lambda region, currency: {
+        "idle vCPU": 0.002, "idle memory": 0.0005, "requests": 0.4})
+    prices = Future()
+    prices.set_result(({"vCPU": 0.01, "memory": 0.001, "registry": 0.1}, "USD", ""))
+    cost = web_az.web_cost(site_app(WEB_APP + "  resources: {min_instances: 1}\n"), SETTINGS,
+                           prices, None, 0)
+    label, amount = cost.items[1]
+    assert label == "1 idle instance(s) kept running"
+    assert amount == pytest.approx(730 * 3600 * (1 * 0.002 + 2 * 0.0005))
+
+
+@pytest.mark.parametrize("change, problem", (
+    (("provider: microsoft", "provider: google"),
+     "web.auth.provider: google sign-in is not yet available on the azure provider"),
+    (("  port: 8050", "  port: 8050\n  resources: {memory: 512MiB}"),
+     "web.resources.memory: on the azure provider 1 vCPU always gets 2GiB; remove the key"),
+    (("  port: 8050", "  port: 8050\n  resources: {cpu: 4}"),
+     "web.resources.cpu must be one of 1, 2 on the azure provider"),
+    (("  port: 8050", "  port: 8050\n  resources: {timeout: 600}"),
+     "web.resources.timeout: on the azure provider a request may take 240 seconds"),
+    (("app_profile: web", "app_profile: web\nstorage: {read: [other]}"),
+     "storage: read: a web app on the azure provider cannot read another app's files yet"),
+))
+def test_validate_names_what_azure_does_not_take(site, change, problem):
+    add_app(site, "other", "schedule: hourly\n")
+    site_app(WEB_APP.replace(*change))
+    assert any(problem in found for found in config.validate_app("site"))
+
+
+def test_a_web_app_with_microsoft_sign_in_is_valid_on_azure(site):
+    site_app(WEB_APP + "  resources: {cpu: 2, memory: 4GiB, timeout: 240}\n")
+    assert config.validate_app("site") == []
 
 
 def test_run_command_hands_a_web_app_to_the_web_module(site, monkeypatch):
     app = site_app()
     calls = []
-    monkeypatch.setattr(web_az, "command",
-                        lambda app, name, rest, yes, plan: calls.append((app["name"], name, plan)) or 0)
+    monkeypatch.setattr(web_az, "command", lambda app, name, rest, yes, plan: calls.append(
+        (app["name"], name, plan)) or 0)
     args = argparse.Namespace(command="deploy", app="site", rest=[], yes=False, plan=True)
     assert deploy_azure.run_command(app, args) == 0
     assert calls == [("site", "deploy", True)]
 
 
-def test_pause_disables_the_ingress_and_unpause_enables_it(site, monkeypatch, capsys):
-    app = site_app()
-    calls = []
-    monkeypatch.setattr(web_az, "run_quiet", lambda *args, **kw: calls.append(args) or "")
-    monkeypatch.setattr(web_az, "app_resource", lambda settings, name: {"name": name})
-    name = web_az.job_name(SETTINGS, "site")
-    assert web_az.pause(app, SETTINGS, True) == 0
-    assert calls[-1] == ("containerapp", "ingress", "disable", "--name", name,
-                         "--resource-group", "pdt")
-    assert "Paused site" in capsys.readouterr().out
-    assert web_az.pause(app, SETTINGS, False) == 0
-    assert calls[-1][:3] == ("containerapp", "ingress", "enable")
-    assert calls[-1][calls[-1].index("--target-port") + 1] == "80"
+def test_the_shared_environment_counts_web_apps_of_other_projects_as_users(monkeypatch):
+    environment = SETTINGS["environment"].resource_id("sub-1")
 
+    def listed(token, url, az_command, missing=(404,)):
+        kind = "containerApps" if "/containerApps" in url else "jobs"
+        return [{"id": f"/subscriptions/sub-1/resourceGroups/pdt-other/providers/Microsoft.App/"
+                       f"{kind}/one", "properties": {"environmentId": environment}},
+                {"id": f"/subscriptions/sub-1/resourceGroups/pdt/providers/Microsoft.App/"
+                       f"{kind}/own", "properties": {"environmentId": environment}}]
 
-def test_the_url_and_the_redirect_uri_come_from_the_environment_domain():
-    environment = {"properties": {"defaultDomain": "nicepond-1234.eastus.azurecontainerapps.io"}}
-    assert web_az.default_domain(environment) == "nicepond-1234.eastus.azurecontainerapps.io"
-    assert web_az.default_domain(None) == ""
-    url = web_az.site_url("pdt-site-1234567", web_az.default_domain(environment))
-    assert url == "https://pdt-site-1234567.nicepond-1234.eastus.azurecontainerapps.io/"
-    assert web_az.site_url("pdt-site-1234567", "") == ""
-    assert web_az.redirect_uri(url, "microsoft") == url + ".auth/login/aad/callback"
-    assert web_az.redirect_uri(url, "google") == url + ".auth/login/google/callback"
-
-
-def test_the_read_condition_names_every_folder():
-    condition = web_az.read_condition(["a", "b"])
-    assert "StringStartsWith 'a/'" in condition and "StringStartsWith 'b/'" in condition
-    assert "write" not in condition
-
-
-def test_revisions_are_the_runs_and_the_active_one_is_running():
-    active = {"name": "pdt-site--r2", "properties": {"createdTime": "2026-11-12T10:00:00+00:00",
-                                                     "active": True, "runningState": "Running"}}
-    old = {"name": "pdt-site--r1", "properties": {"createdTime": "2026-11-11T10:00:00+00:00",
-                                                  "active": False, "runningState": "Stopped"}}
-    bad = {"name": "pdt-site--r3", "properties": {"createdTime": "2026-11-12T11:00:00+00:00",
-                                                  "active": True, "runningState": "Failed"}}
-    assert web_az.revision_run(active).status == "running"
-    assert web_az.revision_run(active).ended is None
-    assert web_az.revision_run(old).status == "succeeded"
-    assert web_az.revision_run(old).ended == datetime.datetime.fromisoformat("2026-11-11T10:00:00+00:00")
-    assert web_az.revision_run(bad).status == "failed"
-
-
-def test_the_gate_env_is_required_for_google_sign_in_on_azure(site):
-    app = site_app(WEB_APP.replace("provider: microsoft", "provider: google"))
-    assert web.required_env(app) == ["PDT_AUTH_CLIENT_ID", "PDT_AUTH_CLIENT_SECRET"]
-    assert web.required_env(site_app()) == []
-    assert config.validate_app("site") == []
+    monkeypatch.setattr(deploy_azure_container_apps, "arm_list", listed)
+    assert deploy_azure_container_apps.environment_users(SETTINGS, "t") == {"pdt-other": 2}

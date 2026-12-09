@@ -20,11 +20,13 @@ An app's profile sets which services pdt picks for it on each cloud.
 
 ## Web Apps
 
-| | Google Cloud |
-| --- | --- |
-| **Compute** | Cloud Run services |
-| **Sign-in** | Identity-Aware Proxy |
-| **Secrets** | Secret Manager |
-| **Storage** (app files) | Cloud Storage |
-| **Logs** | Cloud Logging |
-| **Alerts** | Slack, Teams, email |
+| | Azure | Google Cloud |
+| --- | --- | --- |
+| **Compute** | Container Apps | Cloud Run services |
+| **Sign-in** | Container Apps built-in authentication (Microsoft accounts) | Identity-Aware Proxy (Google accounts) |
+| **Secrets** | Key Vault | Secret Manager |
+| **Storage** (app files) | Blob Storage | Cloud Storage |
+| **Logs** | Log Analytics | Cloud Logging |
+| **Alerts** | Slack, Teams, email | Slack, Teams, email |
+
+A web app on Azure cannot read another app's files yet (`storage.read`).
