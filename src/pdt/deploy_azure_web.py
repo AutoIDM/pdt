@@ -22,7 +22,9 @@ groups and answers 403 to every other account. `web.auth.allowed_groups` adds
 each group it names to that list. `web.auth.allowed_domains` must name domains
 of the tenant, and adds the group pdt-members: every member account of the
 tenant and no guest, by a membership rule, which needs a Microsoft Entra ID P1
-license. One such group serves every pdt app of the tenant, and destroy deletes
+license. A tenant with no such license gets no group check for `allowed_domains`:
+every account of the tenant enters, guests too, and the deploy warns with their
+number. One such group serves every pdt app of the tenant, and destroy deletes
 it with the last application pdt registered. The gate gives the app the visitor in
 X-MS-CLIENT-PRINCIPAL-NAME and removes that header from a request that
 carries it.
@@ -90,7 +92,8 @@ REGISTER_HINT = ("Your Azure account must be allowed to register applications in
 MEMBERS_GROUP = "pdt-members"
 MEMBERS_HINT = ("The sign-in can keep guest accounts out of allowed_domains only with a group "
                 "that holds every member account, and that group needs a Microsoft Entra ID P1 "
-                "license. Remove allowed_domains and list who may enter in allowed_groups.")
+                "license. To keep guests out with no such license, remove allowed_domains and "
+                "list who may enter in allowed_groups.")
 FREE_REQUESTS = 2_000_000
 
 
@@ -253,8 +256,24 @@ def audience_problems(app: dict, domains: set[str] | None) -> tuple[list[str], l
     if domains is None:
         return [], (["pdt may not read the domains of your Microsoft Entra tenant, so it cannot "
                      "check that the accounts in allowed_domains can sign in"] if wanted else [])
-    return [f"{other} is not a domain of your Microsoft Entra tenant, so its accounts cannot "
-            "sign in" for other in wanted if other.lower() not in domains], []
+    stops = [f"{other} is not a domain of your Microsoft Entra tenant, so its accounts cannot "
+             "sign in" for other in wanted if other.lower() not in domains]
+    cautions = []
+    others = sorted(domains - {name.lower() for name in wanted})
+    if wanted and others:
+        cautions.append("allowed_domains: the Azure sign-in cannot check a domain, so the accounts "
+                        f"of the other domains of your tenant can enter too: {', '.join(others)}")
+    if wanted and app["auth"].get("allowed_groups"):
+        cautions.append("allowed_domains and allowed_groups add to each other: a person who "
+                        "matches one of them can enter. A group does not limit the domains")
+    return stops, cautions
+
+
+def guest_count() -> int | None:
+    """The number of guest accounts in the tenant, or None when this sign-in may not count."""
+    answer = az_tsv("rest", "--method", "get", "--headers", "ConsistencyLevel=eventual",
+                    "--url", f"{GRAPH}/users/$count?$filter=userType eq 'Guest'")
+    return int(answer) if answer and answer.isdigit() else None
 
 
 def group_id(group: str) -> str:
@@ -341,13 +360,16 @@ def ensure_registration(name: str, url: str, existing: dict | None) -> str:
     return str(existing["appId"])
 
 
-def auth_body(settings: dict, client_id: str, groups: list[str]) -> dict:
+def auth_body(settings: dict, client_id: str, groups: list[str] | None) -> dict:
     """Built-in authentication for the app: Microsoft sign-in for every request, and entry
-    for a member of one of `groups` alone (their object IDs)."""
+    for a member of one of `groups` alone (their object IDs). With None, every account of
+    the tenant enters."""
     provider = {"enabled": True, "registration": {
         "clientId": client_id,
-        "openIdIssuer": f"https://login.microsoftonline.com/{settings['tenant']}/v2.0"},
-        "validation": {"defaultAuthorizationPolicy": {"allowedPrincipals": {"groups": groups}}}}
+        "openIdIssuer": f"https://login.microsoftonline.com/{settings['tenant']}/v2.0"}}
+    if groups is not None:
+        provider["validation"] = {
+            "defaultAuthorizationPolicy": {"allowedPrincipals": {"groups": groups}}}
     return {"properties": {
         "platform": {"enabled": True},
         "globalValidation": {"unauthenticatedClientAction": "RedirectToLoginPage",
@@ -447,10 +469,16 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             fail("web.auth: " + "; ".join(console.escape(problem) for problem in stops))
         groups = [group_id(group) for group in app["auth"].get("allowed_groups") or []]
         members = None
+        whole_tenant = False
         if app["auth"].get("allowed_domains"):
             members = members_group()
-            if members is None and has_premium() is False:
-                fail("web.auth.allowed_domains: " + MEMBERS_HINT)
+            whole_tenant = members is None and not has_premium()
+        if whole_tenant:
+            guests = guest_count()
+            if guests != 0:
+                cautions.append(
+                    f"allowed_domains: {'guest accounts' if guests is None else f'{guests} guest account(s)'}"
+                    " of your tenant can enter too. " + MEMBERS_HINT)
         registered = registration(resource_name)
     for caution in cautions:
         console.warn(f"web.auth: {console.escape(caution)}")
@@ -541,13 +569,16 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         "sign-in of accounts of that tenant"))
     actions.append(console.Markup(f"put {console.value(gate)} in front of "
                                   f"{console.value(shown_url)}"))
-    if app["auth"].get("allowed_domains"):
+    if whole_tenant:
+        actions.append("let every account of your Microsoft Entra tenant enter")
+    elif app["auth"].get("allowed_domains"):
         actions.append(console.Markup(
             ("use existing" if members else "create")
             + f" Microsoft Entra group {console.value(MEMBERS_GROUP)} (every member account of "
             "the tenant, no guest) and let its members enter"))
-    for group_name in app["auth"].get("allowed_groups") or []:
-        actions.append(console.Markup(f"let the members of {console.value(group_name)} enter"))
+    if not whole_tenant:
+        for group_name in app["auth"].get("allowed_groups") or []:
+            actions.append(console.Markup(f"let the members of {console.value(group_name)} enter"))
     cost = web_cost(app, settings, state["price_read"], usage, 1 if values else 0)
     if plan_only:
         return show_plan(actions, cost)
@@ -620,7 +651,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     fingerprint = ensure_image(app, image, "linux/amd64", "ACR Tasks" if cloud else "",
                                held_tags.get(BUILD_TAG), image_current, build)
     secret_uri = ensure_secret(settings, sid, values, payload, current_secret, name)
-    if app["auth"].get("allowed_domains"):
+    if whole_tenant:
+        groups = None
+    elif app["auth"].get("allowed_domains"):
         groups = [ensure_members_group(members)] + groups
     client_id = ensure_registration(resource_name, url, registered)
     console.step(f"deploying Container App {console.value(resource_name)}")
