@@ -631,7 +631,7 @@ def secret_scope(settings: dict[str, str], sid: str) -> str:
     return resource_id(settings, "Microsoft.KeyVault", "vaults", settings["vault"]) + f"/secrets/{sid}"
 
 
-def set_key_vault_secret(vault: str, name: str, payload: str, app_name: str) -> str:
+def set_key_vault_secret(vault: str, name: str, payload: str, app_name: str, *tags: str) -> str:
     fd, filename = tempfile.mkstemp(prefix="pdt-secret-")
     try:
         os.chmod(filename, 0o600)
@@ -640,7 +640,7 @@ def set_key_vault_secret(vault: str, name: str, payload: str, app_name: str) -> 
         return run_quiet(
             "keyvault", "secret", "set", "--vault-name", vault, "--name", name,
             "--file", filename, "--encoding", "utf-8", "--tags",
-            "managed-by=pdt", f"pdt-app={app_name}",
+            "managed-by=pdt", f"pdt-app={app_name}", *tags,
             "--query", "id", "--output", "tsv", retry_access=True).strip()
     finally:
         Path(filename).unlink(missing_ok=True)
