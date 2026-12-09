@@ -31,7 +31,9 @@ minute, the FUSE metadata cache's lifetime.
 The URL is known before the first deploy:
 https://pdt-<app>-<project number>.<region>.run.app. IAP signs each visitor in
 with Google through the Google-managed OAuth client, so nothing is made in the
-Cloud console by hand, and forwards the email in X-Goog-Authenticated-User-Email.
+Cloud console by hand, and forwards a JWT it signs in X-Goog-IAP-JWT-Assertion.
+PDT_IAP_AUDIENCE holds the audience that token names for this service, so
+`pdt.utils.auth.current_user` can check it.
 
 `pause` stops the service (manual scaling to 0 instances), and `unpause` sets
 automatic scaling again. A deploy keeps a paused app stopped.
@@ -67,6 +69,7 @@ from pdt.deploy_common import (
     fail, fetch_json, gather_secrets, image_action, secret_contents, skip_unchanged,
     store_kept_line, store_plan_lines, target_labels, warn_if_locked)
 from pdt import web_app
+from pdt.utils.auth import IAP_AUDIENCE_ENV
 
 IAP_API = "iap.googleapis.com"
 # `gcloud run deploy --iap` reads the project through Resource Manager, and asks to turn the API
@@ -269,7 +272,7 @@ def volume_name(other: str) -> str:
     return "read-" + re.sub(r"[^a-z0-9-]", "-", other.lower())[:50]
 
 
-def deploy_args(app: dict, project: str, region: str, sa: str, image: str, url: str,
+def deploy_args(app: dict, project: str, region: str, sa: str, image: str, number: str,
                 fingerprint: str, sid: str | None, store_url: str | None, bucket: str) -> list[str]:
     """The `gcloud run deploy` arguments for the service and its one container."""
     service = service_name(app["name"])
@@ -293,8 +296,9 @@ def deploy_args(app: dict, project: str, region: str, sa: str, image: str, url: 
         args += ["--add-volume", f"name={volume},type=cloud-storage,bucket={bucket},readonly=true,"
                                  f"mount-options=only-dir={other}",
                  "--add-volume-mount", f"volume={volume},mount-path={web_app.STORAGE_READ_DIR}/{other}"]
-    env = [(web_app.ENV_PORT, port), (web_app.ENV_URL, url),
-           (web_app.ENV_STORAGE_READ_DIR, web_app.STORAGE_READ_DIR)]
+    env = [(web_app.ENV_PORT, port), (web_app.ENV_URL, service_url(app["name"], number, region)),
+           (web_app.ENV_STORAGE_READ_DIR, web_app.STORAGE_READ_DIR),
+           (IAP_AUDIENCE_ENV, f"/projects/{number}/locations/{region}/services/{service}")]
     if app["storage_read"]:
         env.append(("PDT_STORAGE_READ_URLS", json.dumps(read_urls(app, bucket), sort_keys=True)))
     if sid:
@@ -729,7 +733,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if any(c.get("name") == "storage-sync" for c in containers):
         fail(f"Cloud Run service {console.value(service)} still has the storage sidecar of an "
              f"earlier pdt; run {console.value(f'pdt destroy {name}')}, then deploy again")
-    args = deploy_args(app, project, region, sa, pinned, url, fingerprint,
+    args = deploy_args(app, project, region, sa, pinned, number, fingerprint,
                        sid if values else None, store.url if store else None, bucket)
     gc.run_quiet(*args, slow=f"deploying: Cloud Run service {console.value(service)}",
                  transient=gc.TRANSIENT if sa_exists else gc.NEW_ACCOUNT_TRANSIENT)

@@ -6,8 +6,9 @@
 """Sample web app. Use as a template to create your own.
 
 It serves at the port in PDT_PORT. Identity-Aware Proxy signs each visitor in
-and sends their email in a header; `pdt.utils.auth.current_user` reads it. A
-local `pdt run` has no sign-in, so the greeting says "visitor".
+and sends a signed token with their email; `pdt.utils.auth.current_user` checks
+the token and returns the email. A local `pdt run` has no sign-in, so the
+greeting says "visitor".
 """
 
 from __future__ import annotations

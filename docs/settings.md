@@ -257,7 +257,7 @@ Every web app has a sign-in. `web.auth` needs `provider`, and `allowed_domains`,
 
 IAP signs visitors in with a Google-managed OAuth client, which serves only accounts of the Google Cloud project's own organization. A group member from outside the organization cannot sign in. A deploy stops before it changes anything when the project has no organization. It also stops when a domain in `allowed_domains` is not a domain of the organization. pdt can list the organization's domains only when the deployer is a Google Workspace admin and the token has the `admin.directory.domain.readonly` scope. Otherwise, pdt accepts the organization's primary domain and the deployer's own domain, and warns about each other domain.
 
-IAP sends the email of the visitor to the app in the header `X-Goog-Authenticated-User-Email`, as `accounts.google.com:<email>`.
+IAP sends the email of the visitor to the app in the header `X-Goog-Authenticated-User-Email`, as `accounts.google.com:<email>`, and a JWT it signs in `X-Goog-IAP-JWT-Assertion`. `pdt.utils.auth.current_user` takes the email from the JWT only after it checks the signature, the issuer, the expiry, and the audience in `PDT_IAP_AUDIENCE`.
 
 ### `web.resources:` keys
 
@@ -547,6 +547,7 @@ Do not set these env vars yourself.
 | `PDT_STORAGE_READ_DIR` | A web app: the folder that holds a read-only folder for each app in `storage.read`. `/pdt/storage` when deployed. |
 | `PDT_PORT` | A web app: the port to listen on, from `web.port`. |
 | `PDT_URL` | A deployed web app: its own URL, `https://pdt-<app>-<project number>.<region>.run.app/`. |
+| `PDT_IAP_AUDIENCE` | A deployed web app: the audience of the Identity-Aware Proxy token for this service, `/projects/<project number>/locations/<region>/services/pdt-<app>`. `pdt.utils.auth.current_user` checks it. |
 | `PDT_RUN_ID` | The ID of this run. |
 | `PDT_CONFIG_JSON` | The app's merged `config:` block as JSON, for a PowerShell script. |
 | `PDT_OUTPUT_DIR` | The folder for a PowerShell script's files. pdt keeps each file in the storage folder. |
