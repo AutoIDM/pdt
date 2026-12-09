@@ -22,6 +22,26 @@ Shared with the project's jobs: the Artifact Registry repo and the bucket
 pdt-data-<suffix>. A web app runs as its own account, as each job does, so a flaw
 in it cannot reach a job's secret or write a job's files.
 
+With `web.auth.provider: microsoft`, IAP signs visitors in with accounts of one
+Microsoft Entra tenant through Workforce Identity Federation. The tenant is the one
+that holds web.auth.allowed_domains, or the tenant of the deployer's Microsoft
+sign-in when the app lists only groups. Shared by the project's web apps that sign
+in through the same tenant, and removed with the last of them (the service label
+pdt-workforce-pool names the pool each one uses):
+  workforce pool         pdt-<hash of project and tenant>, in the project's organization
+                         (a pool ID is unique across Google Cloud); provider `entra`,
+                         OIDC code flow with the tenant as issuer
+  Entra application      "pdt Google Cloud <project>" in the tenant (entra_signin.py), with a
+                         client secret that only the provider holds; a deploy adds a
+                         new one 30 days before the old one ends
+  OAuth client           pdt-iap in the project, for every Microsoft web app of the
+                         project; IAP reads its secret from the client's credential
+IAP grants each member account of the tenant (attribute.acct/0) when the app lists
+domains, and each listed Entra group (group/<object id>), guests too. Google Cloud
+keeps a deleted pool or OAuth client for 30 days, with no way to delete it at once;
+a deploy restores one it finds deleted. The deployer needs
+roles/iam.workforcePoolAdmin on the organization.
+
 A web app with `storage.read` gets each named app's folder of the bucket mounted
 read-only at /pdt/storage/<app>/ (a Cloud Storage volume, through Cloud Storage
 FUSE, limited to that folder with `only-dir`). The service account gets Storage
@@ -32,6 +52,8 @@ The URL is known before the first deploy:
 https://pdt-<app>-<project number>.<region>.run.app. IAP signs each visitor in
 with Google through the Google-managed OAuth client, so nothing is made in the
 Cloud console by hand, and forwards the email in X-Goog-Authenticated-User-Email.
+With Microsoft sign-in it names the visitor only in its JWT, where
+`pdt.utils.auth.current_user` reads it.
 
 `pause` stops the service (manual scaling to 0 instances), and `unpause` sets
 automatic scaling again. A deploy keeps a paused app stopped.
@@ -60,7 +82,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator
 
-from pdt import console, deploy_google_cloud as gc, regions, runs_cli
+from pdt import console, deploy_google_cloud as gc, entra_signin as entra, regions, runs_cli
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, STORE_TAGS, CostEstimate, build_in_cloud, cached_price, ensure_image,
@@ -100,6 +122,28 @@ REVISION_FILTER = 'resource.type="cloud_run_revision"'
 SERVICE_LOGS = ('(log_id("run.googleapis.com/stdout") OR log_id("run.googleapis.com/stderr") '
                 'OR log_id("run.googleapis.com/varlog/system") '
                 'OR log_id("run.googleapis.com//var/log/system"))')
+IAM = "https://iam.googleapis.com/v1"
+WORKFORCE_PROVIDER = "entra"
+OAUTH_CLIENT = "pdt-iap"
+POOL_LABEL = "pdt-workforce-pool"
+# Workforce pools and OAuth clients have no labels; their description marks the ones pdt made.
+OWNED = "Managed by PDT"
+PDT_POOLS = "principalSet://iam.googleapis.com/locations/global/workforcePools/pdt-"
+WORKFORCE_POOL_ROLE = "roles/iam.workforcePoolAdmin"
+OAUTH_CLIENT_ROLE = "roles/iam.oauthClientAdmin"
+# Entra sends the visitor back to the provider's callback, which serves each browser sign-in
+# through the pool (https://docs.cloud.google.com/iam/docs/workforce-sign-in-microsoft-entra-id).
+SIGNIN_CALLBACK = ("https://auth.cloud.google/signin-callback/locations/global/workforcePools/"
+                   "{pool}/providers/" + WORKFORCE_PROVIDER)
+IAP_REDIRECT = "https://iap.googleapis.com/v1/oauth/clientIds/{client}:handleRedirect"
+# `acct` is 0 for a member of the tenant and 1 for a guest. IAP passes google.email to the app
+# as the `email` claim of its JWT, and no other claim of the IdP
+# (https://docs.cloud.google.com/iap/docs/use-workforce-identity-federation).
+ATTRIBUTE_MAPPING = {"google.subject": "assertion.oid", "google.groups": "assertion.groups",
+                     "google.email": "assertion.preferred_username",
+                     "attribute.acct": "string(assertion.acct)"}
+MEMBER_ACCT = "0"
+OPERATION_POLLS, OPERATION_POLL_SECONDS = 60, 2
 
 
 def service_name(app_name: str) -> str:
@@ -168,12 +212,344 @@ def iap_policy_members(project: str, number: str, region: str, service: str) -> 
 
 
 def iap_changes(current: list[str], wanted: list[str]) -> tuple[list[str], list[str]]:
-    """(members to add, members to remove). pdt removes only the domain: and group: members it
-    could have made; a user: or serviceAccount: someone added by hand stays."""
+    """(members to add, members to remove). pdt removes only the domain:, group:, and pdt
+    workforce pool members it could have made; a user: or serviceAccount: someone added by hand
+    stays."""
     add = [member for member in wanted if member not in current]
-    remove = [member for member in current
-              if member not in wanted and member.split(":", 1)[0] in ("domain", "group")]
+    remove = [member for member in current if member not in wanted
+              and (member.split(":", 1)[0] in ("domain", "group") or member.startswith(PDT_POOLS))]
     return add, remove
+
+
+def pool_id(project: str, tenant: str) -> str:
+    """The project's workforce pool for the Microsoft Entra tenant. A pool ID is unique across
+    all of Google Cloud, so it is a hash."""
+    return "pdt-" + hashlib.sha256(f"{project}/{tenant}".encode()).hexdigest()[:16]
+
+
+def pool_path(pool: str) -> str:
+    return f"locations/global/workforcePools/{pool}"
+
+
+def registration_name(project: str) -> str:
+    """The name of the application pdt registers in Microsoft Entra for the project."""
+    return f"pdt Google Cloud {project}"
+
+
+def workforce_members(app: dict, pool: str, groups: list[str]) -> list[str]:
+    """Who may enter through the pool: with allowed_domains every member account of the
+    tenant, and the members of each group (their object IDs), guests too."""
+    base = f"principalSet://iam.googleapis.com/{pool_path(pool)}"
+    members = [f"{base}/attribute.acct/{MEMBER_ACCT}"] if app["auth"].get("allowed_domains") else []
+    return members + [f"{base}/group/{group}" for group in groups]
+
+
+def workforce_read(*args: str) -> tuple[dict | None, bool]:
+    """(the resource gcloud describes, or None when it does not exist; False when the deployer
+    may not read it)."""
+    proc = gc.gcloud(*args, "--format=json")
+    if proc.returncode == 0:
+        return json.loads(proc.stdout or "null"), True
+    if "PERMISSION_DENIED" in proc.stderr:
+        return None, False
+    if gc.not_found(proc.stderr):
+        return None, True
+    console.say(console.escape(proc.stderr.strip()))
+    fail(f"{console.value('pdt gcloud ' + ' '.join(args[:4]))} failed; fix the problem above "
+         "and re-run")
+
+
+def role_line(role: str, scope: str, scope_id: str) -> str:
+    """The command that gives the signed-in account `role` on the organization or project."""
+    account = gc.gcloud("auth", "list", "--filter=status:ACTIVE",
+                        "--format=value(account)").stdout.strip() or "YOUR_ACCOUNT"
+    kind = "serviceAccount" if account.endswith(".gserviceaccount.com") else "user"
+    return (f"gcloud {scope}s add-iam-policy-binding {scope_id} --member={kind}:{account} "
+            f"--role={role}")
+
+
+def owned(resource: dict | None) -> bool:
+    return str((resource or {}).get("description") or "").startswith(OWNED)
+
+
+def key_id(provider: dict | None) -> str:
+    """The key ID of the Entra client secret that pdt gave the provider, from its description."""
+    return str((provider or {}).get("description") or "").rpartition(" ")[2]
+
+
+def issuer(tenant: str) -> str:
+    return f"https://login.microsoftonline.com/{tenant}/v2.0"
+
+
+@dataclass
+class Workforce:
+    """What Microsoft sign-in through Identity-Aware Proxy needs, as a deploy found it. `token`
+    and `tenant` are "" when a plan finds no Microsoft sign-in."""
+    org: str
+    tenant: str
+    token: str
+    groups: list[str]
+    registered: list[dict]
+    pool: dict | None
+    provider: dict | None
+    client: dict | None
+    credential: dict | None
+    may_read_pool: bool
+
+    def pool_id(self, project: str) -> str:
+        return pool_id(project, self.tenant) if self.tenant else ""
+
+
+def read_workforce(app: dict, project: str, plan_only: bool) -> Workforce:
+    """Read the Microsoft Entra tenant, the application pdt registered in it, and the
+    workforce pool, provider, and OAuth client of the project. Stops the deploy before any
+    change when one of them cannot be used."""
+    org = organization_id(project)
+    if org is None:
+        fail("pdt may not read the project's organization; Microsoft sign-in needs a workforce "
+             "pool in it")
+    if not org:
+        fail("the project has no organization, and Microsoft sign-in through Identity-Aware "
+             "Proxy needs a workforce pool, which belongs to an organization; move the project "
+             "into an organization")
+    domains = app["auth"].get("allowed_domains") or []
+    with console.waiting("reading: Microsoft Entra tenants"):
+        tenants = {domain: entra.tenant_of(domain) for domain in domains}
+    unknown = [domain for domain, tenant in tenants.items() if tenant in ("", entra.CONSUMER_TENANT)]
+    if unknown:
+        fail("web.auth.allowed_domains: " + ", ".join(console.value(d) for d in unknown)
+             + " is not a domain of a Microsoft Entra tenant, so its accounts cannot sign in")
+    if len(set(tenants.values())) > 1:
+        fail("web.auth.allowed_domains: the domains belong to "
+             f"{console.value(len(set(tenants.values())))} Microsoft Entra tenants, and one app "
+             "signs in the accounts of one tenant; list the domains of one tenant")
+    tenant = next(iter(tenants.values()), "")
+    token = entra.graph_token(tenant, plan_only)
+    tenant = tenant or (entra.token_tenant(token) if token else "")
+    groups, registered = [], []
+    if token:
+        with console.waiting("reading: Microsoft Entra"):
+            verified = entra.verified_domains(token)
+            others = [domain for domain in domains if domain.lower() not in verified]
+            if others:
+                fail("web.auth.allowed_domains: " + ", ".join(console.value(d) for d in others)
+                     + f" is not a verified domain of Microsoft Entra tenant "
+                     f"{console.value(tenant)}")
+            groups = [entra.group_id(token, group)
+                      for group in app["auth"].get("allowed_groups") or []]
+            registered = entra.applications(token, registration_name(project))
+    pool = provider = client = credential = None
+    may_read_pool = True
+    with console.waiting("reading: workforce pool"):
+        if tenant:
+            name = pool_id(project, tenant)
+            pool, may_read_pool = workforce_read("iam", "workforce-pools", "describe", name,
+                                                 "--location=global")
+            if pool is not None and not owned(pool):
+                fail(f"workforce pool {console.value(name)} exists but is not managed by PDT")
+            if pool is not None:
+                provider, _ = workforce_read("iam", "workforce-pools", "providers", "describe",
+                                             WORKFORCE_PROVIDER, f"--workforce-pool={name}",
+                                             "--location=global")
+        client, may_read_client = workforce_read("iam", "oauth-clients", "describe", OAUTH_CLIENT,
+                                                 "--project", project, "--location=global")
+        if client is not None and not owned(client):
+            fail(f"OAuth client {console.value(OAUTH_CLIENT)} exists but is not managed by PDT")
+        if client is not None:
+            credential, _ = workforce_read("iam", "oauth-clients", "credentials", "describe",
+                                           OAUTH_CLIENT, f"--oauth-client={OAUTH_CLIENT}",
+                                           "--project", project, "--location=global")
+    if not plan_only and not may_read_pool:
+        fail(f"your Google account may not manage workforce pools in organization "
+             f"{console.value(org)}. An organization administrator can allow it with: "
+             f"{console.value(role_line(WORKFORCE_POOL_ROLE, 'organization', org))}")
+    if not plan_only and not may_read_client:
+        fail(f"your Google account may not manage OAuth clients in project "
+             f"{console.value(project)}; allow it with: "
+             f"{console.value(role_line(OAUTH_CLIENT_ROLE, 'project', project))}")
+    return Workforce(org, tenant, token, groups, registered, pool, provider, client, credential,
+                     may_read_pool)
+
+
+def workforce_actions(app: dict, project: str, wf: Workforce) -> list:
+    """The plan lines of the Microsoft side and the Google side of the sign-in."""
+    tenant = console.value(wf.tenant) if wf.tenant else "of your Microsoft sign-in"
+    actions = []
+    if not wf.token:
+        actions.append(console.Markup(
+            "sign in to Microsoft (the plan read nothing from Microsoft Entra, so it does not "
+            "check allowed_domains and allowed_groups there)"))
+    actions.append(console.Markup(
+        ("use existing" if wf.registered else "register")
+        + f" application {console.value(registration_name(project))} in Microsoft Entra tenant "
+        f"{tenant}, for the sign-in of its accounts"))
+    pool = wf.pool_id(project) or "pdt-<hash of the project and the tenant>"
+    verb = {"ACTIVE": "use existing", "DELETED": "restore deleted"}.get(
+        (wf.pool or {}).get("state"), "create")
+    actions.append(console.Markup(
+        verb + f" workforce pool {console.value(pool)} in organization {console.value(wf.org)}"
+        + ("" if wf.may_read_pool else
+           f" (needs {console.value(WORKFORCE_POOL_ROLE)} on the organization, which your "
+           "account does not have)")))
+    actions.append(console.Markup(
+        ("update" if wf.provider else "create")
+        + f" provider {console.value(WORKFORCE_PROVIDER)} in {console.value(pool)}: Microsoft "
+        f"Entra tenant {tenant}, authorization code flow with a client secret of the "
+        "application"))
+    actions.append(console.Markup(
+        ("use existing" if wf.client else "create")
+        + f" OAuth client {console.value(OAUTH_CLIENT)} for Identity-Aware Proxy in project "
+        f"{console.value(project)}"))
+    actions.append(console.Markup(f"sign visitors in through workforce pool {console.value(pool)}"))
+    if app["auth"].get("allowed_domains"):
+        actions.append(console.Markup(
+            f"allow every member account of Microsoft Entra tenant {tenant} ("
+            + ", ".join(console.value(d) for d in app["auth"]["allowed_domains"])
+            + ") to enter; guest accounts enter only through allowed_groups"))
+    for group in app["auth"].get("allowed_groups") or []:
+        actions.append(console.Markup(f"allow the members of Microsoft Entra group "
+                                      f"{console.value(group)} to enter"))
+    return actions
+
+
+def iam_operation(answer: dict | None, what: str) -> None:
+    """Wait until the IAM long-running operation `answer` is done."""
+    for _ in range(OPERATION_POLLS):
+        if not answer or answer.get("done"):
+            break
+        time.sleep(OPERATION_POLL_SECONDS)
+        answer = gc.api_json(f"{IAM}/{answer['name']}")
+    if answer and (answer.get("error") or not answer.get("done")):
+        fail(f"{console.escape(what)} did not finish: "
+             f"{console.escape(str((answer.get('error') or {}).get('message') or 'timed out'))}")
+
+
+def ensure_workforce(app: dict, project: str, wf: Workforce) -> tuple[str, str]:
+    """Make the Microsoft side and the Google side of the sign-in, and return the OAuth client
+    ID and secret that Identity-Aware Proxy signs visitors in with."""
+    pool = wf.pool_id(project)
+    application = entra.ensure_application(
+        wf.token, wf.registered[0] if wf.registered else None, registration_name(project),
+        SIGNIN_CALLBACK.format(pool=pool))
+    if (wf.pool or {}).get("state") == "DELETED":
+        console.step(f"restoring workforce pool {console.value(pool)}")
+        gc.run_quiet("iam", "workforce-pools", "undelete", pool, "--location=global")
+    elif wf.pool is None:
+        console.step(f"creating workforce pool {console.value(pool)}")
+        made = gc.gcloud("iam", "workforce-pools", "create", pool, f"--organization={wf.org}",
+                         "--location=global", "--display-name=pdt Microsoft sign-in",
+                         f"--description={OWNED}: Microsoft Entra sign-in for project {project}",
+                         slow=f"creating: workforce pool {console.value(pool)}")
+        if made.returncode != 0 and "ALREADY_EXISTS" not in made.stderr:
+            console.say(console.escape(made.stderr.strip()))
+            fail(f"{console.value('pdt gcloud iam workforce-pools create')} failed; fix the "
+                 "problem above and re-run the deploy")
+    provider = wf.provider
+    if (provider or {}).get("state") == "DELETED":
+        gc.run_quiet("iam", "workforce-pools", "providers", "undelete", WORKFORCE_PROVIDER,
+                     f"--workforce-pool={pool}", "--location=global")
+    oidc = (provider or {}).get("oidc") or {}
+    same_app = oidc.get("clientId") == application["appId"]
+    secret = ""
+    held = key_id(provider)
+    if not same_app or not entra.secret_usable(application, held):
+        held, secret = entra.add_secret(wf.token, application)
+    body = {"displayName": "Microsoft Entra", "description": f"{OWNED}; client secret {held}",
+            "attributeMapping": ATTRIBUTE_MAPPING,
+            "oidc": {"issuerUri": issuer(wf.tenant), "clientId": application["appId"],
+                     "webSsoConfig": {"responseType": "CODE",
+                                      "assertionClaimsBehavior": "ONLY_ID_TOKEN_CLAIMS"}}}
+    if secret:
+        body["oidc"]["clientSecret"] = {"value": {"plainText": secret}}
+    url = f"{IAM}/{pool_path(pool)}/providers"
+    current = {key: (provider or {}).get(key) for key in ("description", "attributeMapping")}
+    current["oidc"] = {key: oidc.get(key) for key in ("issuerUri", "clientId", "webSsoConfig")}
+    wanted = {**body, "oidc": {k: v for k, v in body["oidc"].items() if k != "clientSecret"}}
+    wanted.pop("displayName")
+    try:
+        if provider is None:
+            console.step(f"creating provider {console.value(WORKFORCE_PROVIDER)} in "
+                         f"{console.value(pool)}")
+            iam_operation(gc.api_json(f"{url}?workforcePoolProviderId={WORKFORCE_PROVIDER}",
+                                      json.dumps(body).encode()), "creating the provider")
+        elif secret or current != wanted:
+            console.step(f"updating provider {console.value(WORKFORCE_PROVIDER)} in "
+                         f"{console.value(pool)}")
+            mask = "description,attributeMapping,oidc.issuerUri,oidc.clientId,oidc.webSsoConfig"
+            iam_operation(gc.api_json(
+                f"{url}/{WORKFORCE_PROVIDER}?updateMask={mask}"
+                + (",oidc.clientSecret" if secret else ""), json.dumps(body).encode(), "PATCH"),
+                "updating the provider")
+    except gc.ApiReadError as exc:
+        fail(f"Google Cloud refused the provider of workforce pool {console.value(pool)} (HTTP "
+             f"{console.value(exc.status)}); an organization administrator can allow it with: "
+             f"{console.value(role_line(WORKFORCE_POOL_ROLE, 'organization', wf.org))}")
+    if secret:
+        entra.remove_secrets(wf.token, application, held)
+    client = wf.client
+    location = ("--project", project, "--location=global")
+    if (client or {}).get("state") == "DELETED":
+        gc.run_quiet("iam", "oauth-clients", "undelete", OAUTH_CLIENT, *location)
+    elif client is None:
+        console.step(f"creating OAuth client {console.value(OAUTH_CLIENT)}")
+        made = gc.gcloud("iam", "oauth-clients", "create", OAUTH_CLIENT, *location,
+                         "--client-type=CONFIDENTIAL_CLIENT",
+                         "--display-name=pdt Identity-Aware Proxy", f"--description={OWNED}",
+                         "--allowed-scopes=https://www.googleapis.com/auth/cloud-platform",
+                         "--allowed-redirect-uris=https://localhost/",
+                         "--allowed-grant-types=authorization_code_grant")
+        if made.returncode != 0 and "ALREADY_EXISTS" not in made.stderr:
+            console.say(console.escape(made.stderr.strip()))
+            fail(f"{console.value('pdt gcloud iam oauth-clients create')} failed; fix the "
+                 "problem above and re-run the deploy")
+    if client is None or client.get("state") == "DELETED":
+        client = json.loads(gc.run_quiet("iam", "oauth-clients", "describe", OAUTH_CLIENT,
+                                         *location, "--format=json") or "{}")
+    redirect = IAP_REDIRECT.format(client=client["clientId"])
+    if client.get("allowedRedirectUris") != [redirect]:
+        gc.run_quiet("iam", "oauth-clients", "update", OAUTH_CLIENT, *location,
+                     f"--allowed-redirect-uris={redirect}")
+    credential = wf.credential
+    if credential is None:
+        made = gc.gcloud("iam", "oauth-clients", "credentials", "create", OAUTH_CLIENT,
+                         f"--oauth-client={OAUTH_CLIENT}", *location, "--display-name=pdt")
+        if made.returncode != 0 and "ALREADY_EXISTS" not in made.stderr:
+            console.say(console.escape(made.stderr.strip()))
+            fail(f"{console.value('pdt gcloud iam oauth-clients credentials')} failed; fix the "
+                 "problem above and re-run the deploy")
+        credential = json.loads(gc.run_quiet(
+            "iam", "oauth-clients", "credentials", "describe", OAUTH_CLIENT,
+            f"--oauth-client={OAUTH_CLIENT}", *location, "--format=json") or "{}")
+    return str(client["clientId"]), str(credential["clientSecret"])
+
+
+def iap_settings_url(number: str, region: str, service: str) -> str:
+    return f"{IAP}/projects/{number}/iap_web/cloud_run-{region}/services/{service}:iapSettings"
+
+
+def iap_identity_sources(number: str, region: str, service: str) -> list[str]:
+    try:
+        settings = gc.api_json(iap_settings_url(number, region, service)) or {}
+    except gc.ApiReadError:
+        return []
+    return list((settings.get("accessSettings") or {}).get("identitySources") or [])
+
+
+def set_iap_settings(number: str, region: str, service: str, access: dict) -> None:
+    """Write the identity source of Identity-Aware Proxy for the service: the workforce pool
+    and OAuth client in `access`, or Google accounts when it is empty."""
+    mask = "iapSettings.accessSettings.identitySources"
+    if access:
+        mask += ("," + ",".join(f"iapSettings.accessSettings.workforceIdentitySettings.{field}"
+                                for field in ("workforcePools", "oauth2.clientId",
+                                              "oauth2.clientSecret")))
+    body = {"accessSettings": access or {"identitySources": []}}
+    try:
+        gc.api_json(f"{iap_settings_url(number, region, service)}?updateMask={mask}",
+                    json.dumps(body).encode(), "PATCH")
+    except gc.ApiReadError as exc:
+        fail(f"Google Cloud refused the settings of Identity-Aware Proxy for "
+             f"{console.value(service)} (HTTP {console.value(exc.status)})")
 
 
 @dataclass
@@ -184,8 +560,9 @@ class Organization:
     complete: bool  # the Directory API listed every domain of the Workspace account
 
 
-def organization(project: str) -> Organization | None:
-    """The project's organization, or None when the deployer may not read it."""
+def organization_id(project: str) -> str | None:
+    """The ID of the project's organization, "" for a project with no organization, or None
+    when the deployer may not read it."""
     def ancestors() -> dict | None:
         found = gc.describe_json("projects", "get-ancestors", project)
         return None if found is None else {"ancestor": [{"resourceId": item} for item in found]}
@@ -194,9 +571,16 @@ def organization(project: str) -> Organization | None:
                             data=b"{}")
     if ancestry is None:
         return None
-    org = next((item["resourceId"].get("id") for item in ancestry.get("ancestor") or []
-                if (item.get("resourceId") or {}).get("type") == "organization"), None)
+    return str(next((item["resourceId"].get("id") for item in ancestry.get("ancestor") or []
+                     if (item.get("resourceId") or {}).get("type") == "organization"), ""))
+
+
+def organization(project: str) -> Organization | None:
+    """The project's organization, or None when the deployer may not read it."""
+    org = organization_id(project)
     if org is None:
+        return None
+    if not org:
         return Organization("", set(), True)
     described = gc.rest_json(f"{RESOURCE_MANAGER}/organizations/{org}",
                              lambda: gc.describe_json("organizations", "describe", str(org)))
@@ -273,8 +657,10 @@ def volume_name(other: str) -> str:
 
 
 def deploy_args(app: dict, project: str, region: str, sa: str, image: str, url: str,
-                fingerprint: str, sid: str | None, store_url: str | None, bucket: str) -> list[str]:
-    """The `gcloud run deploy` arguments for the service and its one container."""
+                fingerprint: str, sid: str | None, store_url: str | None, bucket: str,
+                pool: str = "") -> list[str]:
+    """The `gcloud run deploy` arguments for the service and its one container. `pool` names
+    the workforce pool of Microsoft sign-in."""
     service = service_name(app["name"])
     port = str(web_app.port(app))
     size = web_app.resources(app)
@@ -284,7 +670,8 @@ def deploy_args(app: dict, project: str, region: str, sa: str, image: str, url: 
             "--min-instances", str(size["min_instances"]),
             "--max-instances", str(size["max_instances"]),
             "--concurrency", str(size["concurrency"]), "--timeout", str(size["timeout"]),
-            "--labels", f"managed-by=pdt,{BUILD_TAG}={fingerprint}",
+            "--labels", f"managed-by=pdt,{BUILD_TAG}={fingerprint}"
+                        + (f",{POOL_LABEL}={pool}" if pool else ""),
             "--no-allow-unauthenticated", "--iap",
             "--image", image, "--port", port, "--cpu", str(size["cpu"]),
             "--memory", f"{web_app.memory_mib(size['memory'])}Mi",
@@ -470,6 +857,8 @@ def cost_estimate(app: dict, project: str, region: str, use: Use | None = None,
             items.append((f"Requests: {requests:,.0f} a month (2 million free)",
                           max(0.0, requests - FREE_REQUESTS) * request))
             items.append(("Identity-Aware Proxy", 0.0))
+            if web_app.auth_provider(app) == "microsoft":
+                items.append(("Workforce Identity Federation", 0.0))
             registry_gib = registry_bytes / 1024 ** 3
             items.append((f"Artifact Registry: {registry_gib:.2f} GiB of images, shared "
                           "(0.5 GiB free)", max(0.0, registry_gib - FREE_REGISTRY_GIB) * stored))
@@ -499,7 +888,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     gate = web_app.gate(app, "google-cloud")
     apis = (*APIS, *((IAP_API, RESOURCE_MANAGER_API) if gate else ()), *((gc.CLOUD_BUILD_API,) if cloud else ()))
     gc.ensure_apis(project, assume_yes, apis)
-    if gate:
+    microsoft = web_app.auth_provider(app) == "microsoft"
+    wf = read_workforce(app, project, plan_only) if microsoft else None
+    if gate and not microsoft:
         stops, cautions = audience_problems(app, organization(project))
         if stops:
             fail("web.auth: " + "; ".join(console.escape(problem) for problem in stops))
@@ -578,8 +969,16 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             else:
                 secret_state = "unchanged" if value_read() == payload else "update"
         members = members_read() if service_exists and gate else []
+        sources = iap_identity_sources(number, region, service) if service_exists else []
 
-        add_members, remove_members = iap_changes(members, iap_members(app) if gate else [])
+        pool = wf.pool_id(project) if wf else ""
+        wanted = workforce_members(app, pool, wf.groups) if wf else iap_members(app)
+        add_members, remove_members = iap_changes(members, wanted if gate else [])
+        groups_unknown = wf and not wf.token
+        if groups_unknown:
+            remove_members = [member for member in remove_members
+                              if not member.startswith(PDT_POOLS)]
+        reset_sources = not microsoft and "WORKFORCE_IDENTITY_FEDERATION" in sources
 
     actions = [console.Markup(("use existing" if repo_exists else "create")
                               + f" Artifact Registry repo {console.value(repo)}")]
@@ -626,8 +1025,14 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         + (" (paused)" if app["pause"] else "")))
     if gate:
         actions.append(console.Markup(f"put {console.value(gate)} in front of {console.value(url)}"))
-        for member in add_members:
-            actions.append(console.Markup(f"allow {console.value(member)} to enter"))
+        if wf:
+            actions += workforce_actions(app, project, wf)
+        else:
+            for member in add_members:
+                actions.append(console.Markup(f"allow {console.value(member)} to enter"))
+        if reset_sources:
+            actions.append(console.Markup("sign visitors in with Google accounts again, not "
+                                          "through a workforce pool"))
         for member in remove_members:
             actions.append(console.Markup(f"no longer allow {console.value(member)} to enter"))
     use = None
@@ -719,12 +1124,14 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                          "--member", f"serviceAccount:{sa}", "--role", role)
     if gate:
         agent = ensure_iap_agent(project, number)
+    if wf:
+        client_id, client_secret = ensure_workforce(app, project, wf)
     console.step(f"deploying Cloud Run service {console.value(service)}")
     if any(c.get("name") == "storage-sync" for c in containers):
         fail(f"Cloud Run service {console.value(service)} still has the storage sidecar of an "
              f"earlier pdt; run {console.value(f'pdt destroy {name}')}, then deploy again")
     args = deploy_args(app, project, region, sa, pinned, url, fingerprint,
-                       sid if values else None, store.url if store else None, bucket)
+                       sid if values else None, store.url if store else None, bucket, pool)
     gc.run_quiet(*args, slow=f"deploying: Cloud Run service {console.value(service)}",
                  transient=gc.TRANSIENT if sa_exists else gc.NEW_ACCOUNT_TRANSIENT)
     described = gc.read_json_or_none("run", "services", "describe", service,
@@ -740,6 +1147,16 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         gc.run_quiet("run", "services", "add-iam-policy-binding", service, "--region", region,
                      "--project", project, "--member", f"serviceAccount:{agent}",
                      "--role", "roles/run.invoker")
+        if wf:
+            console.step(f"signing visitors in through workforce pool {console.value(pool)}")
+            set_iap_settings(number, region, service, {
+                "identitySources": ["WORKFORCE_IDENTITY_FEDERATION"],
+                "workforceIdentitySettings": {"workforcePools": [pool_path(pool)],
+                                              "oauth2": {"clientId": client_id,
+                                                         "clientSecret": client_secret}}})
+        elif reset_sources:
+            console.step("signing visitors in with Google accounts again")
+            set_iap_settings(number, region, service, {})
         for member in add_members:
             console.step(f"allowing {console.value(member)} to enter")
             gc.run_quiet("iap", "web", "add-iam-policy-binding", "--resource-type=cloud-run",
@@ -824,6 +1241,22 @@ def destroy(app: dict, assume_yes: bool) -> int:
         store = gc.deployer_store(project, name) if app["storage"] else None
         bucket_present = gc.read_json_or_none("storage", "buckets", "describe",
                                               f"gs://{bucket}") is not None
+        pool =gc.run_labels(current).get(POOL_LABEL, "") if delete_service else ""
+        pools = {gc.run_labels(item).get(POOL_LABEL) for item in services} - {None}
+        delete_pool = delete_client = False
+        tenant = None
+        if pool and not incomplete:
+            found, _ = workforce_read("iam", "workforce-pools", "describe", pool,
+                                      "--location=global")
+            delete_pool = pool not in pools and owned(found) and found.get("state") == "ACTIVE"
+            client, _ = workforce_read("iam", "oauth-clients", "describe", OAUTH_CLIENT,
+                                       "--project", project, "--location=global")
+            delete_client = not pools and owned(client) and client.get("state") == "ACTIVE"
+        if delete_pool:
+            provider, _ = workforce_read("iam", "workforce-pools", "providers", "describe",
+                                         WORKFORCE_PROVIDER, f"--workforce-pool={pool}",
+                                         "--location=global")
+            tenant = entra.GUID.search(((provider or {}).get("oidc") or {}).get("issuerUri") or "")
         keep_grant = incomplete or secret_unread or (sa, name) in pairs
         revoke_folder = (bucket_present and not keep_grant
                          and gc.folder_grant_exists(bucket, name, sa))
@@ -838,6 +1271,11 @@ def destroy(app: dict, assume_yes: bool) -> int:
             revoke_folder = revoke_bucket = False
             revoke_secret = []
 
+    token, registered = "", []
+    if tenant:
+        token = entra.graph_token(tenant.group(0), False)
+        with console.waiting("reading: Microsoft Entra"):
+            registered = entra.applications(token, registration_name(project))
     if incomplete:
         console.note(f"The list of Cloud Run jobs and services in other regions is incomplete "
                      f"({console.escape(incomplete)}); keeping what apps share across regions")
@@ -860,6 +1298,15 @@ def destroy(app: dict, assume_yes: bool) -> int:
     if delete_service:
         actions.append(console.Markup(f"delete Cloud Run service {console.value(service)} and "
                                       "its sign-in bindings"))
+    if delete_pool:
+        actions.append(console.Markup(f"delete workforce pool {console.value(pool)} and its "
+                                      "provider (Google Cloud keeps a deleted pool for 30 days)"))
+    for application in registered:
+        actions.append(console.Markup(f"delete application "
+                                      f"{console.value(application['displayName'])} from "
+                                      "Microsoft Entra"))
+    if delete_client:
+        actions.append(console.Markup(f"delete OAuth client {console.value(OAUTH_CLIENT)}"))
     if delete_secret:
         actions.append(console.Markup(f"delete secret {console.value(sid)}"))
     if delete_image:
@@ -879,6 +1326,8 @@ def destroy(app: dict, assume_yes: bool) -> int:
         kind = "job" if item in jobs else "service"
         kept.append(f"Cloud Run {kind} {console.value(service)} "
                     f"({console.value(gc.run_job_identity(item)[1])})")
+    if pool and not delete_pool:
+        kept.append(f"workforce pool {console.value(pool)}")
     if secret is not None and not delete_secret:
         kept.append(f"Secret Manager secret {console.value(sid)}")
     if account is not None and not service_account_owned(account, name):
@@ -920,6 +1369,15 @@ def destroy(app: dict, assume_yes: bool) -> int:
         gc.run_quiet("run", "services", "delete", service, "--region", region,
                      "--project", project, "--quiet",
                      slow=f"deleting: Cloud Run service {console.value(service)}")
+    if delete_pool:
+        console.step(f"deleting workforce pool {console.value(pool)}")
+        gc.run_quiet("iam", "workforce-pools", "delete", pool, "--location=global", "--quiet")
+    for application in registered:
+        entra.delete_application(token, application)
+    if delete_client:
+        console.step(f"deleting OAuth client {console.value(OAUTH_CLIENT)}")
+        gc.run_quiet("iam", "oauth-clients", "delete", OAUTH_CLIENT, "--project", project,
+                     "--location=global", "--quiet")
     if delete_secret:
         console.step(f"deleting secret {console.value(sid)}")
         gc.run_quiet("secrets", "delete", sid, "--project", project, "--quiet")
