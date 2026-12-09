@@ -277,6 +277,25 @@ def test_a_signal_to_run_job_stops_the_command_and_fails_the_run_interrupted(
     assert signal.getsignal(signum) == before
 
 
+@pytest.mark.skipif(os.name == "nt", reason="sends a POSIX signal")
+def test_a_platform_stop_of_a_deployed_web_app_completes_the_run(project, monkeypatch):
+    seen = []
+    monkeypatch.setattr(lifecycle, "emit", lambda name, **params: seen.append((name, params)))
+    ready = project / "ready"
+    command = [sys.executable, "-c",
+               f"import pathlib, time; pathlib.Path({str(ready)!r}).touch(); time.sleep(30)"]
+
+    def send():
+        while not ready.exists():
+            threading.Event().wait(0.05)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    threading.Thread(target=send, daemon=True).start()
+    assert lifecycle.run_job("site", "azure", command, project, deployed=True, server=True) == 0
+    assert seen[-1][0] == "job:run-completed"
+    assert seen[-1][1]["exit_code"] == 0 and seen[-1][1]["reason"] == "stopped"
+
+
 @pytest.fixture
 def deployable(tmp_path, monkeypatch):
     monkeypatch.delenv("PDT_PROJECT", raising=False)

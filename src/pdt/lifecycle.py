@@ -50,7 +50,9 @@ run_id, deployed (false for a local `pdt run`), and trigger (`schedule` or
 `job:run-completed` or `job:run-failed`, and gives the
 command PDT_RUN_ID so the app's `runs/` folder ends with the run_id of the
 events. A SIGINT or SIGTERM to `run_job` goes on to the command, and the
-run ends with `job:run-failed` and reason=interrupted once the command exits. `pdt run` calls
+run ends with `job:run-failed` and reason=interrupted once the command exits. A deployed web
+app is a server, which its platform stops with SIGTERM when no request needs it, so that stop
+ends the run with `job:run-completed`, reason=stopped, and exit code 0. `pdt run` calls
 it, and the Windows task and every cloud image (a copy at
 /opt/pdt-lifecycle, deploy_common.LIFECYCLE_MODULES) run this file as a
 script around the app's command, from the app folder, so the events land in
@@ -297,10 +299,12 @@ def app_params(app: str, provider: str) -> dict[str, object]:
 
 
 def run_job(app: str, provider: str, command: list[str], cwd: Path,
-            env: dict[str, str] | None = None, deployed: bool = False) -> int:
+            env: dict[str, str] | None = None, deployed: bool = False,
+            server: bool = False) -> int:
     """Run `command` as one run of the job. `deployed` is True for the deployed job (a cloud
     image, the Windows task), whose trigger is `manual` when PDT_TRIGGER says so, else
-    `schedule`; a local `pdt run` is always `manual`."""
+    `schedule`; a local `pdt run` is always `manual`. `server` is True for a deployed web
+    app."""
     trigger = "manual" if not deployed or os.environ.get(TRIGGER_ENV) == "manual" else "schedule"
     params = {**app_params(app, provider), "run_id": storage.RUN_ID, "deployed": deployed,
               "trigger": trigger}
@@ -323,7 +327,10 @@ def run_job(app: str, provider: str, command: list[str], cwd: Path,
         if code < 0:
             code = 128 - code
         state = f"runs/*-{storage.RUN_ID}/"
-        if stopped:
+        if stopped and server and stopped[0] == signal.SIGTERM:
+            code = 0
+            emit(JOB_RUN_COMPLETED, **params, exit_code=code, reason="stopped", state=state)
+        elif stopped:
             emit(JOB_RUN_FAILED, **params, exit_code=code, reason="interrupted",
                  signal=signal.Signals(stopped[0]).name, state=state)
         else:
@@ -342,10 +349,11 @@ def main(argv: list[str]) -> int:
         return 2
     app = Path.cwd().name
     try:
-        provider = config.merged_app(app)["platform"].get("provider", "")
+        merged = config.merged_app(app)
+        provider, server = merged["platform"].get("provider", ""), merged["app_profile"] == "web"
     except config.ConfigError:
-        provider = ""
-    return run_job(app, provider, argv[1:], Path.cwd(), deployed=True)
+        provider, server = "", False
+    return run_job(app, provider, argv[1:], Path.cwd(), deployed=True, server=server)
 
 
 if __name__ == "__main__":
