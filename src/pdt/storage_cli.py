@@ -11,9 +11,11 @@ import tempfile
 from pathlib import Path
 
 from pdt import config, console, runs_cli
+from pdt.utils import storage
 
 USAGE = ("usage: pdt storage <app> ls [path] [--recursive] [--json] | get <path> [dest] [--open] "
          "| query <sql> | unlock [--yes] | destroy [--yes] | --open")
+READ_USAGE = "usage: pdt storage read <other app> ls [path] [--json] | get <path> [dest]"
 
 
 def ls(store, path, as_json: bool = False, recursive: bool = False) -> int:
@@ -119,6 +121,31 @@ def destroy(store, app, assume_yes) -> int:
         fs.rm(objects)
     console.done(f"deleted {len(objects)} object(s) under {console.value(f'{app}/')}")
     return 0
+
+
+def read(rest: list[str]) -> int:
+    """`pdt storage read OTHER ls|get`: the folder of an app that the app of the working
+    folder lists under `storage: read:`, read as the process itself, so a deployed app in
+    any language can start it."""
+    as_json = "--json" in rest
+    rest = [arg for arg in rest if arg != "--json"]
+    if len(rest) < 2 or rest[1] not in ("ls", "get") or (rest[1] == "get" and len(rest) < 3):
+        console.error(console.escape(READ_USAGE))
+        return 1
+    other, subcommand, *args = rest
+    if as_json and subcommand != "ls":
+        console.error("--json works only with ls")
+        return 1
+    try:
+        store = storage.read_only(other)
+    except (KeyError, ValueError) as e:
+        console.error(console.escape(str(e.args[0])))
+        return 1
+    if subcommand == "ls":
+        # Every file under the path: the access rule of a deployed Azure app permits a list
+        # by folder prefix, which is what a recursive list sends, and refuses a plain ls.
+        return ls(store, args[0] if args else "", as_json, recursive=True)
+    return get(store, args[0], Path(args[1] if len(args) > 1 else Path(args[0]).name))
 
 
 def run(store, app: dict, rest: list[str], assume_yes: bool, page: str = "",

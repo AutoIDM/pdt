@@ -857,6 +857,31 @@ def test_storage_ls_json_stdout_holds_only_json(project, monkeypatch, capsys, ca
         json.loads(out)
 
 
+@pytest.fixture
+def report(project, monkeypatch):
+    add_app(project, "warehouse", "schedule: hourly\n")
+    add_app(project, "report", "schedule: daily\nstorage:\n  read: [warehouse]\n")
+    folder = project / ".pdt" / "storage" / "warehouse"
+    folder.mkdir(parents=True)
+    (folder / "sales.csv").write_text("1,2")
+    monkeypatch.delenv("PDT_STORAGE_URL", raising=False)
+    monkeypatch.delenv("PDT_STORAGE_READ_URLS", raising=False)
+    monkeypatch.chdir(project / "report")
+    return project / "report"
+
+
+def test_storage_read_lists_and_copies_the_files_of_a_listed_app(report, monkeypatch, capsys):
+    assert run_cli(monkeypatch, "storage", "read", "warehouse", "ls", "--json") == 0
+    assert [entry["name"] for entry in json.loads(capsys.readouterr().out)] == ["sales.csv"]
+    assert run_cli(monkeypatch, "storage", "read", "warehouse", "get", "sales.csv", "copy.csv") == 0
+    assert (report / "copy.csv").read_text() == "1,2"
+
+
+def test_storage_read_refuses_an_app_that_is_not_listed(report, monkeypatch, capsys):
+    assert run_cli(monkeypatch, "storage", "read", "hello-world", "ls") == 1
+    assert "is not in the storage: read: list of report/pdt.yml" in capsys.readouterr().out
+
+
 def test_json_commands_are_found():
     assert {"list", "validate", "health", "runs", "logs"} <= set(JSON_COMMANDS)
 

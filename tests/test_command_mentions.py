@@ -16,7 +16,7 @@ SPAN = re.compile(r"`(pdt [^`]+)`")
 SAID = re.compile(r"(?i:\brun|\bwith:?|\bexample:?)\s+(pdt [^`;,)\n]+)")
 TEMPLATE = re.compile(r'data-copy="(pdt [^"]+)"|data-copy>(pdt [^<]+)<|<code>(pdt [^<]+)</code>')
 MARKUP = re.compile(r"\[/?[a-z ]*\]")
-ACTIONS = {"storage": config.STORAGE_COMMANDS, "secrets": config.SECRET_ACTIONS}
+ACTIONS = {"storage": (*config.STORAGE_COMMANDS, "read"), "secrets": config.SECRET_ACTIONS}
 
 
 def markdown_mentions(text: str) -> list[str]:

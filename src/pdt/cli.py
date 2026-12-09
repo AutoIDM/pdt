@@ -27,7 +27,7 @@ from pdt.config import ConfigError
 
 if not completion.COMPLETING:
     from pdt import (alerts_cli, console, deploy, gui_cli, lifecycle, powershell, pwsh,
-                     runs_cli, scaffold, upgrade)
+                     runs_cli, scaffold, storage_cli, upgrade)
     from pdt.utils.email_auth import can_prompt
     from pdt.utils.send_email import auth_env_file, email_problems, prepare_email_auth
 
@@ -509,6 +509,8 @@ def cmd_storage(args) -> int:
         if not config.find_apps():
             say_no_apps(as_json=True)
             return 0
+    if args.app == "read" and "read" not in config.find_apps():
+        return storage_cli.read(args.rest)
     use_app_folder(args)
     name = choose_app(args.app, "storage", quiet=as_json)
     if name is None:
@@ -766,7 +768,9 @@ def build_parser() -> argparse.ArgumentParser:
     app.completer = completion.apps
     rest = p.add_argument("rest", nargs=argparse.REMAINDER,
                           help="ls [PATH] [--recursive] [--json], get PATH [DEST], query SQL, "
-                               "unlock [--yes], destroy [--yes], or --open (after get: open the file)")
+                               "unlock [--yes], destroy [--yes], or --open (after get: open the file); "
+                               "in an app folder, read OTHER ls|get: the files of an app in "
+                               "that app's storage.read list")
     rest.completer = completion.storage_args
     p.set_defaults(func=cmd_storage)
     p = add_parser("runs", help="list a deployed app's recent runs")

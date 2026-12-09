@@ -74,16 +74,16 @@ import webbrowser
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
-from pdt import console, lifecycle, regions, runs_cli, web_app
+from pdt import config, console, lifecycle, regions, runs_cli, web_app
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_azure import (
     COMMON_PROVIDERS, JOBS_API_VERSION, MANAGEMENT_API, READ_ROLES, SECRET_ROLE, STORAGE_RESOURCE,
     STORE_ROLE, VAULT_RESOURCE, access_token, arm_get, arm_list, arm_url, assign_role, az, az_json,
-    azure_settings, check_shared_names, clean_name, cli_credential_store, cost_estimate,
-    deleted_vault, destroy_group, disable_secret_version, ensure_group_and_vault, ensure_secret,
-    ensure_store, exchange_rate, group_can_be_deleted, held_token_store, list_remaining,
-    managed_by_pdt, managed_secret, note_if_unreadable, other_pdt_apps, owned_by, portal_url,
-    preflight, purge_secret, purge_vault, report_shared_kept, refuse_profile_change,
+    azure_settings, check_condition_size, check_shared_names, clean_name, cli_credential_store,
+    cost_estimate, deleted_vault, destroy_group, disable_secret_version, ensure_group_and_vault,
+    ensure_secret, ensure_store, exchange_rate, group_can_be_deleted, held_token_store,
+    list_remaining, managed_by_pdt, managed_secret, note_if_unreadable, other_pdt_apps, owned_by,
+    portal_url, preflight, purge_secret, purge_vault, report_shared_kept, refuse_profile_change,
     require_managed, resource_id, retail_price, revoke_role, run_quiet, secret_actions,
     secret_name, secret_owned, secret_reads, secret_scope, secret_state, secret_versions,
     set_key_vault_secret, store_condition, store_description, store_exists, store_plan,
@@ -939,7 +939,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     actions.append("ensure scoped Key Vault secret permissions for the deployer "
                    "and managed identity")
     if store:
-        actions += store_plan(store, store_present, name, resource_name)
+        read_apps = config.storage_read(app)
+        check_condition_size(name, read_apps)
+        actions += store_plan(store, store_present, name, resource_name, read_apps)
     actions.append(image_action(
         app, console.Markup(f"build and push image {console.value(image)}"),
         "ACR Tasks" if cloud else ""))
@@ -1068,7 +1070,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             assign_role(secret_scope(settings, sid), app_principal, SECRET_ROLE)
         if store:
             assign_role(store["container_id"], app_principal, STORE_ROLE,
-                        condition=store_condition(name))
+                        condition=store_condition(name, config.storage_read(app)))
 
     fingerprint = ensure_image(app, image, "linux/amd64", "ACR Tasks" if cloud else "",
                                held_tags.get(BUILD_TAG), image_current, build)
