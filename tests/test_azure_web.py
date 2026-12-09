@@ -120,9 +120,33 @@ def test_a_domain_outside_the_tenant_stops_the_deploy(site):
     assert web_az.audience_problems(app, {"example.com"}) == ([], [])
     stops, cautions = web_az.audience_problems(app, {"other.com"})
     assert stops == ["example.com is not a domain of your Microsoft Entra tenant, so its "
-                     "accounts cannot sign in"] and cautions == []
+                     "accounts cannot sign in"]
     stops, cautions = web_az.audience_problems(app, None)
     assert stops == [] and "cannot check" in cautions[0]
+
+
+def test_the_deploy_warns_who_else_can_enter(site):
+    app = site_app()
+    _stops, cautions = web_az.audience_problems(app, {"example.com", "other.com"})
+    assert cautions == ["allowed_domains: the Azure sign-in cannot check a domain, so the "
+                        "accounts of the other domains of your tenant can enter too: other.com"]
+    app["auth"]["allowed_groups"] = ["sales"]
+    _stops, cautions = web_az.audience_problems(app, {"example.com"})
+    assert cautions == ["allowed_domains and allowed_groups add to each other: a person who "
+                        "matches one of them can enter. A group does not limit the domains"]
+
+
+def test_a_tenant_with_no_group_check_admits_every_account_of_the_tenant():
+    provider = web_az.auth_body(SETTINGS, "client-1", None)[
+        "properties"]["identityProviders"]["azureActiveDirectory"]
+    assert "validation" not in provider
+    assert provider["registration"]["openIdIssuer"].endswith("/tenant-1/v2.0")
+
+
+@pytest.mark.parametrize("answer, count", (("3", 3), ("0", 0), ("", None)))
+def test_the_guest_accounts_of_the_tenant_are_counted(monkeypatch, answer, count):
+    monkeypatch.setattr(web_az, "az_tsv", lambda *args: answer)
+    assert web_az.guest_count() == count
 
 
 def test_the_tenant_domains_come_from_microsoft_graph(monkeypatch):
