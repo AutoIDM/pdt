@@ -207,8 +207,9 @@ POLICY_SCOPES = [
      "Resource": ["arn:aws:codebuild:{region}:{account}:project/pdt"]},
     {"Action": ["ecr:BatchCheckLayerAvailability", "ecr:BatchDeleteImage",
                 "ecr:CompleteLayerUpload", "ecr:CreateRepository", "ecr:DeleteRepository",
-                "ecr:DescribeImages", "ecr:DescribeRepositories", "ecr:InitiateLayerUpload",
-                "ecr:ListImages", "ecr:PutImage", "ecr:TagResource", "ecr:UploadLayerPart"],
+                "ecr:DescribeImages", "ecr:DescribeRepositories", "ecr:GetLifecyclePolicy",
+                "ecr:InitiateLayerUpload", "ecr:ListImages", "ecr:PutImage",
+                "ecr:PutLifecyclePolicy", "ecr:TagResource", "ecr:UploadLayerPart"],
      "Resource": ["arn:aws:ecr:{region}:{account}:repository/pdt"]},
     {"Action": ["batch:CreateComputeEnvironment", "batch:DeleteComputeEnvironment",
                 "batch:UpdateComputeEnvironment"],
@@ -269,7 +270,7 @@ def not_found(exc: Exception) -> bool:
     if error_code(exc) in {
         "NoSuchEntity", "ResourceNotFoundException", "ResourceNotFound",
         "ClusterNotFoundException", "RepositoryNotFoundException", "ImageNotFoundException",
-        "InvalidGroup.NotFound",
+        "InvalidGroup.NotFound", "LifecyclePolicyNotFoundException",
     }:
         return True
     # ECS and Batch report a missing task definition family or job queue as a

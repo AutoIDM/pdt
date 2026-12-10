@@ -65,7 +65,8 @@ from typing import Callable, Iterator
 from pdt import config, console, lifecycle, regions, runs_cli
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_azure import (
-    COMMON_PROVIDERS, ENVIRONMENT_TYPE, JOBS_API_VERSION, MANAGEMENT_API, RECENT_RUNS, SECRET_ROLE,
+    COMMON_PROVIDERS, ENVIRONMENT_TYPE, JOBS_API_VERSION, MANAGEMENT_API, READ_OPENER, RECENT_RUNS,
+    SECRET_ROLE,
     STORAGE_RESOURCE, STORE_ROLE, VAULT_RESOURCE, access_token, arm_get, arm_list, arm_url,
     assign_role, az, az_json, az_tsv,
     azure_settings, check_condition_size, check_shared_names, clean_name, cli_credential_store, cost_estimate,
@@ -116,6 +117,9 @@ def build_image(stage: Path, settings: dict, image_name: str, cloud: bool) -> No
     run_build(["docker", "push", image])
 
 
+# A Basic registry has no policy that deletes an old image, so each deploy deletes the manifests
+# with no tag that are this old. A new build takes the tag `latest` from the image before it.
+IMAGE_KEEP = datetime.timedelta(days=1)
 # What a manifest read accepts: an index, as a Docker build pushes, or one image's manifest.
 MANIFEST_TYPES = ", ".join((
     "application/vnd.oci.image.index.v1+json",
@@ -135,6 +139,14 @@ def registry_reader(settings: dict, repository: str) -> Callable[[str], dict | N
     """
     server = f"{settings['registry']}.azurecr.io"
     command = ("acr", "manifest", "show", "--registry", settings["registry"])
+    access = registry_token(settings, repository, "pull,metadata_read")
+    return lambda path: read_json(urllib.request.Request(f"https://{server}{path}", headers={
+        "Authorization": f"Bearer {access}", "Accept": MANIFEST_TYPES}), command)
+
+
+def registry_token(settings: dict, repository: str, actions: str) -> str:
+    server = f"{settings['registry']}.azurecr.io"
+    command = ("acr", "manifest", "show", "--registry", settings["registry"])
 
     def token(endpoint: str, **fields: str) -> str:
         form = urllib.parse.urlencode({"service": server, **fields}).encode()
@@ -144,10 +156,52 @@ def registry_reader(settings: dict, repository: str) -> Callable[[str], dict | N
 
     refresh = token("exchange", grant_type="access_token", tenant=settings["tenant"],
                     access_token=settings["token"])
-    access = token("token", grant_type="refresh_token", refresh_token=refresh,
-                   scope=f"repository:{repository}:pull,metadata_read")
-    return lambda path: read_json(urllib.request.Request(f"https://{server}{path}", headers={
-        "Authorization": f"Bearer {access}", "Accept": MANIFEST_TYPES}), command)
+    return token("token", grant_type="refresh_token", refresh_token=refresh,
+                 scope=f"repository:{repository}:{actions}")
+
+
+def old_images(manifests: list[dict], kept: set[str], now: datetime.datetime) -> list[str]:
+    """The digests of the manifests with no tag that are IMAGE_KEEP old or more, but for `kept`."""
+    old = []
+    for manifest in manifests:
+        created = datetime.datetime.fromisoformat(
+            manifest["createdTime"][:19]).replace(tzinfo=datetime.UTC)
+        if (not manifest.get("tags") and manifest["digest"] not in kept
+                and now - created >= IMAGE_KEEP
+                and (manifest.get("changeableAttributes") or {}).get("deleteEnabled", True)):
+            old.append(manifest["digest"])
+    return old
+
+
+def delete_old_images(settings: dict, image_name: str, pinned: str) -> None:
+    """Delete the old images of the app from the ACR. The manifest of the tag `latest`, each
+    manifest that it names, and the image that the job runs stay.
+
+    A failed delete stops the clean-up and not the deploy: the job already runs the new image.
+    """
+    registry = settings["registry"]
+    read = registry_reader(settings, image_name)
+    latest = read(f"/v2/{image_name}/manifests/latest") or {}
+    kept = {entry["digest"] for entry in latest.get("manifests") or []}
+    kept.add(pinned.rpartition("@")[2])
+    listed = read(f"/acr/v1/{image_name}/_manifests?orderby=timeasc") or {}
+    old = old_images(listed.get("manifests") or [], kept, datetime.datetime.now(datetime.UTC))
+    if not old:
+        return
+    console.step(f"deleting {console.value(len(old))} old image manifest(s) of "
+                 f"{console.value(image_name)} from "
+                 f"ACR {console.value(registry)}")
+    access = registry_token(settings, image_name, "delete")
+    for digest in old:
+        request = urllib.request.Request(
+            f"https://{registry}.azurecr.io/v2/{image_name}/manifests/{digest}", method="DELETE",
+            headers={"Authorization": f"Bearer {access}"})
+        try:
+            READ_OPENER.open(request, timeout=30).close()
+        except OSError as exc:
+            console.note(f"ACR {console.value(registry)} kept the old images of "
+                         f"{console.value(image_name)}: {console.escape(str(exc))}")
+            return
 
 
 def pushed_image(settings: dict, image_name: str) -> str:
@@ -1403,6 +1457,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     except SystemExit:
         report_job_failure(settings, job)
         raise
+    delete_old_images(settings, name, pinned)
     set_job_paused(settings, job, app["pause"], resource)
     principal = ((resource or {}).get("identity") or {}).get("principalId") or job_principal_id(
         job, rg)

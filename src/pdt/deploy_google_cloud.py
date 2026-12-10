@@ -159,15 +159,15 @@ BUILD_PUSH_ROLE = "roles/artifactregistry.writer"
 # https://docs.cloud.google.com/build/docs/securing-builds/store-manage-build-logs
 BUILD_BUCKET_ROLE = "roles/storage.admin"
 BUILD_LIFECYCLE = {"rule": [{"action": {"type": "Delete"}, "condition": {"age": 1}}]}
-# The image repository deletes an image that has no tag once it is 30 days old, and keeps the
+# The image repository deletes an image that has no tag once it is 1 day old, and keeps the
 # 2 newest of each image whatever their age. Each deploy tags the image it deploys `latest`.
 CLEANUP_POLICIES = [
     {"name": "pdt-delete-untagged", "action": {"type": "Delete"},
-     "condition": {"tagState": "untagged", "olderThan": "30d"}},
+     "condition": {"tagState": "untagged", "olderThan": "1d"}},
     {"name": "pdt-keep-newest", "action": {"type": "Keep"},
      "mostRecentVersions": {"keepCount": 2}},
 ]
-CLEANUP_LINE = "delete untagged images after 30 days, keep the 2 newest of each image"
+CLEANUP_LINE = "delete untagged images after 1 day, keep the 2 newest of each image"
 # A refusal to let the signed-in account act as a service account.
 ACT_AS = re.compile(r"actAs|act as", re.I)
 # What the deployer needs to submit a build as the builder, keyed by what the
@@ -1483,7 +1483,7 @@ def secret_roles(project: str, sid: str, sa: str) -> list[str] | None:
 # CLEANUP_POLICIES as `gcloud artifacts repositories describe` shows them.
 CLEANUP_POLICIES_SET = {
     "pdt-delete-untagged": {"action": "DELETE",
-                            "condition": {"olderThan": "2592000s", "tagState": "UNTAGGED"}},
+                            "condition": {"olderThan": "86400s", "tagState": "UNTAGGED"}},
     "pdt-keep-newest": {"action": "KEEP", "mostRecentVersions": {"keepCount": 2}},
 }
 

@@ -269,3 +269,62 @@ def test_one_wait_line_shows_from_the_patch_through_the_poll(monkeypatch, capsys
     wait = [f"updating: Container Apps Job [bold not dim]{JOB}[/]"]
     assert seen == [("patch", wait, f"updating: Container Apps Job {JOB}\n"),
                     ("get", wait, ""), ("get", wait, "")]
+
+
+NOW = "2026-12-10T12:00:00.0000000Z"
+MANIFESTS = {"manifests": [
+    {"digest": "sha256:old-index", "tags": [], "createdTime": "2026-12-01T08:00:00.1234567Z"},
+    {"digest": "sha256:old-amd64", "createdTime": "2026-12-01T08:00:00.1234567Z"},
+    {"digest": "sha256:locked", "tags": [], "createdTime": "2026-12-01T08:00:00Z",
+     "changeableAttributes": {"deleteEnabled": False}},
+    {"digest": "sha256:amd64", "tags": [], "createdTime": "2026-12-02T08:00:00Z"},
+    {"digest": "sha256:attestation", "tags": [], "createdTime": "2026-12-02T08:00:00Z"},
+    {"digest": "sha256:job", "tags": [], "createdTime": "2026-12-02T08:00:00Z"},
+    {"digest": "sha256:new", "tags": [], "createdTime": "2026-12-10T08:00:00Z"},
+    {"digest": "sha256:index", "tags": ["latest"], "createdTime": "2026-12-02T08:00:00Z"}]}
+INDEX = {"manifests": [{"digest": "sha256:attestation"}, {"digest": "sha256:amd64"}]}
+
+
+def old_image_deletes(monkeypatch, fail_at: str = "") -> list[tuple[str, str, str]]:
+    """Run delete_old_images on MANIFESTS at NOW: each (scope, method, path) of a delete."""
+    registry(monkeypatch, {"/v2/report/manifests/latest": INDEX,
+                           "/acr/v1/report/_manifests?orderby=timeasc": MANIFESTS})
+    monkeypatch.setattr(azure, "registry_token",
+                        lambda settings, repository, actions: f"{repository}:{actions}")
+
+    class Clock(azure.datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromisoformat(NOW[:19]).replace(tzinfo=tz)
+
+    monkeypatch.setattr(azure.datetime, "datetime", Clock)
+    sent = []
+
+    def open_url(request, timeout):
+        path = request.full_url.removeprefix("https://pdtregistry.azurecr.io")
+        if path.endswith(fail_at or "never"):
+            raise urllib.error.HTTPError(request.full_url, 403, "Forbidden", {}, io.BytesIO(b""))
+        sent.append((request.get_header("Authorization"), request.get_method(), path))
+        return urllib.response.addinfourl(io.BytesIO(b""), {}, request.full_url, 202)
+
+    monkeypatch.setattr(deploy_azure.READ_OPENER, "open", open_url)
+    azure.delete_old_images(SETTINGS, "report", "pdtregistry.azurecr.io/report@sha256:job")
+    return sent
+
+
+def test_only_old_manifests_that_no_tag_and_no_job_uses_are_deleted(monkeypatch):
+    assert old_image_deletes(monkeypatch) == [
+        ("Bearer report:delete", "DELETE", "/v2/report/manifests/sha256:old-index"),
+        ("Bearer report:delete", "DELETE", "/v2/report/manifests/sha256:old-amd64")]
+
+
+def test_a_refused_delete_stops_the_clean_up_and_not_the_deploy(monkeypatch, capsys):
+    assert old_image_deletes(monkeypatch, fail_at="sha256:old-index") == []
+    assert "kept the old images of report" in capsys.readouterr().out
+
+
+def test_a_repository_with_no_old_manifest_asks_for_no_delete_token(monkeypatch):
+    monkeypatch.setitem(MANIFESTS, "manifests", MANIFESTS["manifests"][3:])
+    assert old_image_deletes(monkeypatch) == []
+    monkeypatch.setattr(azure, "registry_token", None)
+    azure.delete_old_images(SETTINGS, "report", "pdtregistry.azurecr.io/report@sha256:job")

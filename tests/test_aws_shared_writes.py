@@ -167,7 +167,46 @@ class FakeEcr:
 
 
 def test_a_repository_another_deploy_created_first_is_used():
-    assert batch_deploy.ensure_repository(FakeEcr()) == "registry/pdt"
+    assert batch_deploy.repository_uri(FakeEcr()) == "registry/pdt"
+
+
+class FakeLifecycle:
+    def __init__(self, policy):
+        self.policy = policy
+        self.writes = []
+
+    def get_lifecycle_policy(self, repositoryName):
+        if self.policy is None:
+            raise client_error("LifecyclePolicyNotFoundException")
+        return {"lifecyclePolicyText": json.dumps(self.policy)}
+
+    def put_lifecycle_policy(self, repositoryName, lifecyclePolicyText):
+        self.writes.append(json.loads(lifecyclePolicyText))
+
+
+OTHER_POLICY = {"rules": [{**batch_deploy.LIFECYCLE_POLICY["rules"][0],
+                           "selection": {"tagStatus": "untagged", "countType": "sinceImagePushed",
+                                         "countUnit": "days", "countNumber": 30}}]}
+
+
+@pytest.mark.parametrize("stored, written", [
+    (None, [batch_deploy.LIFECYCLE_POLICY]),
+    (OTHER_POLICY, [batch_deploy.LIFECYCLE_POLICY]),
+    (batch_deploy.LIFECYCLE_POLICY, []),
+])
+def test_the_repository_gets_the_lifecycle_policy_only_when_it_differs(stored, written):
+    ecr = FakeLifecycle(stored)
+    batch_deploy.ensure_lifecycle_policy(ecr)
+    assert ecr.writes == written
+
+
+def test_a_failed_read_of_the_lifecycle_policy_stops_the_deploy():
+    ecr = FakeLifecycle(None)
+    ecr.get_lifecycle_policy = lambda repositoryName: (_ for _ in ()).throw(
+        client_error("AccessDeniedException"))
+    with pytest.raises(ClientError):
+        batch_deploy.ensure_lifecycle_policy(ecr)
+    assert ecr.writes == []
 
 
 class FakeEc2:
