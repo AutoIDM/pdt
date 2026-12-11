@@ -107,7 +107,6 @@ FREE_REQUESTS = 2_000_000
 # The name the Azure portal gives the Container App secret that holds the client secret.
 SIGNIN_SECRET = "microsoft-provider-authentication-secret"
 SIGNIN_CREDENTIAL = "pdt-signin"
-# The end date of the client secret the Container App holds, or NO_SIGNIN_SECRET.
 SIGNIN_END_TAG = "pdt-signin-secret-ends"
 NO_SIGNIN_SECRET = "none"
 SIGNIN_DAYS, RENEW_DAYS = 365, 60
@@ -581,7 +580,6 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         current = app_resource(settings, resource_name)
     held_tags = (current or {}).get("tags") or {}
     secret_ends = held_tags.get(SIGNIN_END_TAG) or ""
-    # An unchanged app gets the full deploy when its client secret needs a new one.
     renew = current is not None and secret_ends != NO_SIGNIN_SECRET and secret_due(secret_ends)
     if not renew and skip_unchanged(app, held_tags, target, plan_only):
         return 0
