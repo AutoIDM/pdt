@@ -8,18 +8,44 @@
 It serves at the port in PDT_PORT. Identity-Aware Proxy signs each visitor in
 and sends their email in a header; `pdt.utils.auth.current_user` reads it. A
 local `pdt run` has no sign-in, so the greeting says "visitor".
+`with_account` adds the visitor's email and a Sign out link to the page.
 """
 
 from __future__ import annotations
 
+import html
 import os
 import signal
 import sys
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from pdt.utils.auth import current_user
+from pdt.utils.auth import current_user, with_account
 from pdt.utils.log import log
+
+
+# `with_account` replaces <!-- pdt:account --> with the visitor's email and a
+# Sign out link.
+PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hello</title>
+<style>
+body { margin: 0; font: 15px/1.5 system-ui, sans-serif; }
+header { display: flex; justify-content: space-between; align-items: center; gap: 16px;
+  padding: 12px 16px; border-bottom: 1px solid #8884; }
+h1 { font-size: 17px; margin: 0; }
+main { padding: 16px; }
+</style>
+</head>
+<body>
+<header><h1>Hello</h1><!-- pdt:account --></header>
+<main><p>Hello, <!-- who -->!</p></main>
+</body>
+</html>
+"""
 
 
 def stop(_signum, _frame) -> None:
@@ -32,12 +58,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply("ok")
         who = current_user(self.headers) or "visitor"
         log("info", "page served", path=self.path, user=who)
-        self.reply(f"Hello, {who}!")
+        page = with_account(PAGE, self.headers)
+        self.reply(page.replace(b"<!-- who -->", html.escape(who).encode()), "text/html")
 
-    def reply(self, text: str) -> None:
-        body = text.encode()
+    def reply(self, body: str | bytes, kind: str = "text/plain") -> None:
+        body = body.encode() if isinstance(body, str) else body
         self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Type", f"{kind}; charset=utf-8")
+        # The page names the visitor, so no shared cache may keep it.
+        self.send_header("Cache-Control", "private, no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
