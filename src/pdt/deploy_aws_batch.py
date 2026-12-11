@@ -68,6 +68,15 @@ from pdt.deploy_common import (
 )
 
 REPOSITORY = "pdt"
+# ECR deletes an image that has no tag 1 day after its push. A deploy moves the tag of the app to
+# the new image. Every app shares the repository, so ECR cannot keep a number of images for each app.
+LIFECYCLE_POLICY = {"rules": [{
+    "rulePriority": 1,
+    "description": "delete untagged images after 1 day",
+    "selection": {"tagStatus": "untagged", "countType": "sinceImagePushed",
+                  "countUnit": "days", "countNumber": 1},
+    "action": {"type": "expire"},
+}]}
 SECURITY_GROUP = "pdt"
 LEGACY_CLUSTER = "pdt"
 JOB_VCPU = "0.25"
@@ -113,9 +122,11 @@ BATCH_ACTIONS = [
     "ecr:DeleteRepository",
     "ecr:DescribeRepositories",
     "ecr:GetAuthorizationToken",
+    "ecr:GetLifecyclePolicy",
     "ecr:InitiateLayerUpload",
     "ecr:ListImages",
     "ecr:PutImage",
+    "ecr:PutLifecyclePolicy",
     "ecr:TagResource",
     "ecr:UploadLayerPart",
     "iam:CreateServiceLinkedRole",
@@ -284,7 +295,26 @@ def delete_security_group(ec2, group_id: str) -> bool:
                  BATCH_WAIT_DELAYS)
 
 
+def ensure_lifecycle_policy(ecr) -> None:
+    try:
+        current = json.loads(
+            ecr.get_lifecycle_policy(repositoryName=REPOSITORY)["lifecyclePolicyText"])
+    except Exception as exc:
+        if not not_found(exc):
+            raise
+        current = None
+    if current != LIFECYCLE_POLICY:
+        ecr.put_lifecycle_policy(repositoryName=REPOSITORY,
+                                 lifecyclePolicyText=json.dumps(LIFECYCLE_POLICY))
+
+
 def ensure_repository(ecr) -> str:
+    uri = repository_uri(ecr)
+    ensure_lifecycle_policy(ecr)
+    return uri
+
+
+def repository_uri(ecr) -> str:
     try:
         repos = ecr.describe_repositories(repositoryNames=[REPOSITORY])["repositories"]
         return repos[0]["repositoryUri"]
