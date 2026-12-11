@@ -25,7 +25,7 @@ from pdt.utils.log import log
 
 
 # `with_account` replaces <!-- pdt:account --> with the visitor's email and a
-# Sign out link. It runs on this template first; the data goes in after it.
+# Sign out link.
 PAGE = """<!doctype html>
 <html lang="en">
 <head>

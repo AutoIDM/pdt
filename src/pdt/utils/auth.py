@@ -15,16 +15,18 @@ in the page's header; a page with no mark gets the block as a bar at the top.
 
     self.send(with_account(PAGE, self.headers), "text/html; charset=utf-8")
 
-Call it on the page template, before the page holds any data from a visitor or
-a file. It looks for the mark and for <body> in the whole page, so data that
-holds either would move the block into the data, for example into a <script>.
-The page holds the visitor's email, so send it with `Cache-Control: private`.
+`with_account` reads the page as HTML and takes only a real comment and a real
+<body> tag: a copy of the mark or of <body> in a <script>, a <style>, or an
+attribute value, for example in data from a visitor, is not a place for the
+block. The page holds the visitor's email, so send it with
+`Cache-Control: private, no-store`.
 """
 
 from __future__ import annotations
 
 import html
-import re
+from functools import lru_cache
+from html.parser import HTMLParser
 
 # The value is "accounts.google.com:<email>".
 IAP_EMAIL_HEADER = "X-Goog-Authenticated-User-Email"
@@ -89,7 +91,50 @@ for (const type of ["click", "keydown"]) document.addEventListener(type, (event)
     if (type === "keydown" || !menu.contains(event.target)) menu.open = false;
 });
 </script>"""
-_BODY = re.compile(rb"<body\b[^>]*>", re.IGNORECASE)
+
+
+class _Places(HTMLParser):
+    """Finds the first ACCOUNT_MARK comment and the first <body> tag of a page.
+
+    HTMLParser reads the inside of <script> and <style> as text, as a browser
+    does, so a mark or a <body> there is not a comment or a tag.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.mark: tuple[int, int] | None = None
+        self.body: tuple[tuple[int, int], int] | None = None
+
+    def handle_comment(self, data: str) -> None:
+        if self.mark is None and f"<!--{data}-->" == ACCOUNT_MARK:
+            self.mark = self.getpos()
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag == "body" and self.body is None:
+            self.body = (self.getpos(), len(self.get_starttag_text() or ""))
+
+    handle_startendtag = handle_starttag
+
+
+@lru_cache(maxsize=8)
+def _place(text: str) -> tuple[int, int, bool]:
+    """Where the block goes: (start, end) of the text it replaces, and whether
+    it goes at the mark. (0, 0, False) when the page has neither."""
+    parser = _Places()
+    parser.feed(text)
+    parser.close()
+    starts = [0] + [i + 1 for i, ch in enumerate(text) if ch == "\n"]
+
+    def offset(pos: tuple[int, int]) -> int:
+        return starts[pos[0] - 1] + pos[1]
+
+    if parser.mark is not None:
+        start = offset(parser.mark)
+        return start, start + len(ACCOUNT_MARK), True
+    if parser.body is not None:
+        end = offset(parser.body[0]) + parser.body[1]
+        return end, end, False
+    return 0, 0, False
 
 
 def current_user(headers) -> str:
@@ -136,14 +181,11 @@ def account_html(headers, bar: bool = False) -> str:
 def with_account(page: bytes | str, headers) -> bytes:
     """`page` with the account block at ACCOUNT_MARK, or as a bar right after <body>.
 
-    `page` is the app's own template: put data into the result, never into `page`.
+    Only a real ACCOUNT_MARK comment and a real <body> tag count: the same text
+    inside a <script>, a <style>, or an attribute value does not. A page with
+    neither gets the bar first. `page` is UTF-8 when it is bytes.
     """
-    data = page.encode() if isinstance(page, str) else page
-    mark = ACCOUNT_MARK.encode()
-    if mark in data:
-        return data.replace(mark, account_html(headers).encode(), 1)
-    block = account_html(headers, bar=True).encode()
-    found = _BODY.search(data)
-    if not found:
-        return block + data
-    return data[:found.end()] + block + data[found.end():]
+    text = page.decode("utf-8", "surrogateescape") if isinstance(page, bytes) else page
+    start, end, at_mark = _place(text)
+    block = account_html(headers, bar=not at_mark)
+    return (text[:start] + block + text[end:]).encode("utf-8", "surrogateescape")

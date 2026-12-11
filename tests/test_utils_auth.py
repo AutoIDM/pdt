@@ -65,3 +65,20 @@ def test_a_fragment_with_no_body_gets_the_bar_first():
     out = with_account(b"<p>Hi</p>", SIGNED_IN)
     assert out.endswith(b"<p>Hi</p>") and b"bo@example.com" in out
 
+
+
+def test_a_mark_in_a_script_or_style_or_attribute_is_not_a_place():
+    for planted in (f'<script>const note = "{ACCOUNT_MARK}";</script>',
+                    f"<style>/* {ACCOUNT_MARK} */</style>",
+                    f'<div title="{ACCOUNT_MARK}"></div>'):
+        page = f"<html><body>{planted}<header>{ACCOUNT_MARK}</header></body></html>"
+        out = with_account(page, SIGNED_IN).decode()
+        assert planted in out
+        assert out.index(planted) < out.index('class="pdt-account"') < out.index("</header>")
+
+
+def test_a_body_tag_in_a_script_is_not_a_place():
+    page = '<html><head><script>const s = "<body>";</script></head><body><main>Hi</main></body></html>'
+    out = with_account(page, SIGNED_IN).decode()
+    assert '<script>const s = "<body>";</script>' in out
+    assert out.index("<body><style>") < out.index("<main>")
