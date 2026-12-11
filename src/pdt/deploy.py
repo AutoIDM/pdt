@@ -539,7 +539,7 @@ def deployed_next_steps(app_name: str, provider: str, started: bool = False,
     if cloud_name:
         console.note(cloud_name)
     if job_page:
-        console.link("Job page", job_page)
+        console.link("Deployed job", job_page)
     console.next_steps([
         *([] if started else [(f"pdt run {app_name} --deployed --follow", "start a run now and follow its log")]),
         (f"pdt logs {app_name}", "read the log of the newest run"),

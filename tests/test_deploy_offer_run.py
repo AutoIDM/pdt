@@ -123,7 +123,7 @@ def test_the_job_page_a_provider_reports_prints_as_a_link_above_the_next_steps(
     monkeypatch.setattr(deploy, "dispatch", dispatch)
     assert deploy.deploy(APP) == 0
     out = capsys.readouterr().out.splitlines()
-    assert out[out.index("Next steps:") - 1] == f"Job page: {page}"
+    assert out[out.index("Next steps:") - 1] == f"Deployed job: {page}"
 
 
 def test_a_failed_deploy_offers_nothing(project, monkeypatch):
