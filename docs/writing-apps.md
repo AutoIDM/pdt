@@ -66,7 +66,7 @@ storage:
 
 A web app folder holds either a `run.py` file or a `Dockerfile`, plus a `pdt.yml` file. Your server must listen on `0.0.0.0` at the port in the env var `PDT_PORT`. Your server must answer `health_path` with a 2xx or 3xx status within 90 seconds of startup.
 
-Your app needs no sign-in code. Read the signed-in visitor's name with `pdt.utils.auth.current_user(headers)`. On Google Cloud, `current_user` reads the header `X-Goog-Authenticated-User-Email`. On Azure, `current_user` reads the header `X-MS-CLIENT-PRINCIPAL-NAME`. During a local `pdt run`, `current_user` returns `""`.
+Your app needs no sign-in code. Read the signed-in visitor's email address with `pdt.utils.auth.current_user(headers)`. On Google Cloud, `current_user` reads the header `X-Goog-Authenticated-User-Email`. On Azure, `current_user` reads the email address from the visitor's claims in the header `X-MS-CLIENT-PRINCIPAL`. A claim is one fact about the visitor that Microsoft Entra states at sign-in, such as the email address. During a local `pdt run`, `current_user` returns `""`.
 
 `pdt run APP` serves the app on `http://127.0.0.1:<port>/` and opens it in your browser. Press `Ctrl+C` to stop it. `pdt run APP --deployed` opens the deployed URL in your browser.
 

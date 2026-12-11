@@ -16,18 +16,27 @@ unique across the shared environment), with external HTTPS ingress on
 Built-in authentication in front of the app sends every request with no
 sign-in to the Microsoft sign-in page. Deploy registers an application
 pdt-<app>-<hash> in the signed-in Microsoft Entra tenant for it, limited to
-accounts of that tenant, with no client secret: the sign-in returns an ID
-token straight to the gate. The gate admits a member of one of a list of
-groups and answers 403 to every other account. `web.auth.allowed_groups` adds
+accounts of that tenant. Deploy creates a client secret pdt-signin on that
+application, valid one year, and gives its value to the Container App as the
+secret microsoft-provider-authentication-secret and to no other place. With it
+the gate exchanges a code for the visitor's tokens and reads the visitor's
+groups from Microsoft Graph. A full deploy makes a new client secret when the
+newest ends in less than 60 days, and the tag pdt-signin-secret-ends on the
+Container App keeps that deploy from the skip of an unchanged app. Deploy also
+grants the sign-in's permissions for every account of the tenant, so no
+visitor gets a permissions question. A tenant whose policy allows no client
+secret gets none: there the sign-in returns an ID token straight to the gate,
+which then shows an error page (HTTP 500) to a person in no permitted group
+and to a person in more than six groups. The gate admits a member of one of a
+list of groups and answers 403 to every other account. `web.auth.allowed_groups` adds
 each group it names to that list. `web.auth.allowed_domains` must name domains
 of the tenant, and adds the group pdt-members: every member account of the
 tenant and no guest, by a membership rule, which needs a Microsoft Entra ID P1
 license. A tenant with no such license gets no group check for `allowed_domains`:
 every account of the tenant enters, guests too, and the deploy warns with their
 number. One such group serves every pdt app of the tenant, and destroy deletes
-it with the last application pdt registered. The gate gives the app the visitor in
-X-MS-CLIENT-PRINCIPAL-NAME and removes that header from a request that
-carries it.
+it with the last application pdt registered. The gate gives the app the
+visitor's claims in X-MS-CLIENT-PRINCIPAL.
 
 `pause` stops the app (the resource manager's stop action), and `unpause`
 starts it. A deploy keeps a paused app stopped. `runs` shows the deployed app
@@ -53,7 +62,7 @@ from pdt import console, regions, runs_cli, web_app
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_azure import (
     COMMON_PROVIDERS, JOBS_API_VERSION, MANAGEMENT_API, SECRET_ROLE, STORAGE_RESOURCE, STORE_ROLE,
-    VAULT_RESOURCE, access_token, arm_get, arm_list, arm_url, assign_role, az_json, az_tsv,
+    VAULT_RESOURCE, access_token, arm_get, arm_list, arm_url, assign_role, az, az_json, az_tsv,
     azure_settings, check_shared_names, cli_credential_store, cost_estimate, deleted_vault,
     destroy_group, disable_secret_version, ensure_group_and_vault, ensure_secret, ensure_store,
     exchange_rate, group_can_be_deleted, held_token_store, list_remaining, managed_by_pdt, note_if_unreadable,
@@ -95,6 +104,15 @@ MEMBERS_HINT = ("The sign-in can keep guest accounts out of allowed_domains only
                 "license. To keep guests out with no such license, remove allowed_domains and "
                 "list who may enter in allowed_groups.")
 FREE_REQUESTS = 2_000_000
+# The name the Azure portal gives the Container App secret that holds the client secret.
+SIGNIN_SECRET = "microsoft-provider-authentication-secret"
+SIGNIN_CREDENTIAL = "pdt-signin"
+# The end date of the client secret the Container App holds, or NO_SIGNIN_SECRET.
+SIGNIN_END_TAG = "pdt-signin-secret-ends"
+NO_SIGNIN_SECRET = "none"
+SIGNIN_DAYS, RENEW_DAYS = 365, 60
+SIGNIN_SCOPES = "openid profile email offline_access"
+MICROSOFT_GRAPH_APP = "00000003-0000-0000-c000-000000000000"
 
 
 def app_url(settings: dict, name: str, action: str = "") -> str:
@@ -125,8 +143,10 @@ def memory_gib(app: dict) -> int:
 
 
 def app_body(settings: dict, app: dict, image: str, identity_id: str, secret_uri: str | None,
-             storage_url: str | None, fingerprint: str, url: str) -> dict:
-    """The Container App as the resource manager API takes it."""
+             storage_url: str | None, fingerprint: str, url: str,
+             signin_secret: str | None = None) -> dict:
+    """The Container App as the resource manager API takes it. `signin_secret` is the value
+    of the sign-in's client secret."""
     size = web_app.resources(app)
     port = web_app.port(app)
     env = [{"name": web_app.ENV_PORT, "value": str(port)},
@@ -136,7 +156,11 @@ def app_body(settings: dict, app: dict, image: str, identity_id: str, secret_uri
         env.append({"name": "PDT_ENV_SECRET_RESOURCE", "value": secret_uri})
     if storage_url:
         env.append({"name": "PDT_STORAGE_URL", "value": storage_url})
-    secrets = [{"name": ENV_SECRET, "keyVaultUrl": secret_uri, "identity": identity_id}]
+    secrets = []
+    if secret_uri:
+        secrets.append({"name": ENV_SECRET, "keyVaultUrl": secret_uri, "identity": identity_id})
+    if signin_secret:
+        secrets.append({"name": SIGNIN_SECRET, "value": signin_secret})
     return {
         "location": settings["region"],
         "identity": {"type": "SystemAssigned,UserAssigned",
@@ -150,7 +174,7 @@ def app_body(settings: dict, app: dict, image: str, identity_id: str, secret_uri
                             "allowInsecure": False},
                 "registries": [{"server": f"{settings['registry']}.azurecr.io",
                                 "identity": identity_id}],
-                "secrets": secrets if secret_uri else [],
+                "secrets": secrets,
             },
             "template": {
                 "containers": [{
@@ -337,9 +361,9 @@ def registration(name: str) -> dict | None:
     return found[0] if found else None
 
 
-def ensure_registration(name: str, url: str, existing: dict | None) -> str:
+def ensure_registration(name: str, url: str, existing: dict | None) -> dict:
     """Register the application built-in authentication signs visitors in with, or update it.
-    Returns its client ID."""
+    Returns the application."""
     if existing is None:
         console.step(f"registering application {console.value(name)} in Microsoft Entra")
         existing = az_json("ad", "app", "create", "--display-name", name,
@@ -357,16 +381,125 @@ def ensure_registration(name: str, url: str, existing: dict | None) -> str:
               hints={"Authorization_RequestDenied": REGISTER_HINT})
     if az_json("ad", "sp", "show", "--id", existing["appId"]) is None:
         run_quiet("ad", "sp", "create", "--id", existing["appId"])
-    return str(existing["appId"])
+    return existing
 
 
-def auth_body(settings: dict, client_id: str, groups: list[str] | None) -> dict:
+def signin_credentials(registered: dict | None) -> list[dict]:
+    """The client secrets pdt created on the application, the one that ends last first.
+    Microsoft Entra gives their end dates and IDs, never their values."""
+    found = [credential for credential in (registered or {}).get("passwordCredentials") or []
+             if credential.get("displayName") == SIGNIN_CREDENTIAL]
+    return sorted(found, key=lambda credential: credential["endDateTime"], reverse=True)
+
+
+def secret_due(end: str) -> bool:
+    """Whether a client secret that ends at `end` needs a new one now."""
+    try:
+        last_day = datetime.date.fromisoformat(end[:10])
+    except ValueError:
+        return True
+    return last_day < datetime.datetime.now(datetime.UTC).date() + datetime.timedelta(
+        days=RENEW_DAYS)
+
+
+def kept_signin_secret(registered: dict | None, secret_ends: str) -> dict | None:
+    """The newest client secret pdt created, when the Container App holds it (its tag names
+    the end date `secret_ends`) and it needs no new one yet."""
+    credentials = signin_credentials(registered)
+    if not credentials or secret_ends != credentials[0]["endDateTime"][:10]:
+        return None
+    return None if secret_due(secret_ends) else credentials[0]
+
+
+def add_signin_secret(object_id: str, days: int):
+    end = datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=days)
+    return az("rest", "--method", "post", "--url", f"{GRAPH}/applications/{object_id}/addPassword",
+              "--headers", "Content-Type=application/json", "--body", json.dumps({
+                  "passwordCredential": {"displayName": SIGNIN_CREDENTIAL,
+                                         "endDateTime": f"{end:%Y-%m-%dT%H:%M:%SZ}"}}))
+
+
+def ensure_signin_secret(settings: dict, name: str, object_id: str,
+                         kept: dict | None) -> dict | None:
+    """The client secret of the sign-in, with its value in `secretText`. `kept` is the one the
+    Container App holds, when it needs no new one yet; with None, or when Azure does not give
+    its value, create one. None when a policy of the tenant allows no client secret."""
+    if kept:
+        held = az_json("rest", "--method", "post",
+                       "--url", app_url(settings, name, "/listSecrets")) or {}
+        for secret in held.get("value") or []:
+            if secret.get("name") == SIGNIN_SECRET and secret.get("value"):
+                return kept | {"secretText": secret["value"]}
+    console.step(f"creating a client secret for the sign-in on application {console.value(name)}")
+    answer = add_signin_secret(object_id, SIGNIN_DAYS)
+    if answer.returncode != 0:
+        permitted = re.search(r"P(\d+)D|(\d+) days", answer.stderr)
+        if permitted:
+            answer = add_signin_secret(object_id, int(permitted[1] or permitted[2]))
+    if answer.returncode != 0:
+        if "policy" not in answer.stderr.lower():
+            console.say(console.escape(answer.stderr.strip()))
+            fail(f"could not create a client secret on application {console.value(name)} in "
+                 "Microsoft Entra; fix the problem above and re-run")
+        console.warn("A policy of your Microsoft Entra tenant allows no client secret on "
+                     f"application {console.value(name)}, so the sign-in works without one. A "
+                     "person in no permitted group gets an error page (HTTP 500), and a person "
+                     "in more than six groups cannot enter.")
+        return None
+    return json.loads(answer.stdout)
+
+
+def remove_other_signin_secrets(registered: dict, signin: dict) -> None:
+    """Remove each client secret pdt created on the application before `signin`."""
+    for credential in signin_credentials(registered):
+        if credential["keyId"] != signin["keyId"]:
+            az_json("rest", "--method", "post",
+                    "--url", f"{GRAPH}/applications/{registered['id']}/removePassword",
+                    "--headers", "Content-Type=application/json",
+                    "--body", json.dumps({"keyId": credential["keyId"]}))
+
+
+def ensure_consent(client_id: str) -> bool:
+    """Grant the sign-in's Microsoft Graph permissions for every account of the tenant, so
+    no visitor gets a permissions question. False when Microsoft Entra refused."""
+    ids = []
+    for app_id in (client_id, MICROSOFT_GRAPH_APP):
+        principal = az_json("rest", "--method", "get", "--url",
+                            f"{GRAPH}/servicePrincipals(appId='{app_id}')?$select=id")
+        if not principal:
+            return False
+        ids.append(principal["id"])
+    client, resource = ids
+    grants = az_json("rest", "--method", "get", "--url",
+                     f"{GRAPH}/oauth2PermissionGrants?$filter=clientId eq '{client}'")
+    if grants is None:
+        return False
+    for grant in grants.get("value") or []:
+        if grant.get("resourceId") == resource and grant.get("consentType") == "AllPrincipals":
+            granted = (grant.get("scope") or "").split()
+            missing = [scope for scope in SIGNIN_SCOPES.split() if scope not in granted]
+            if not missing:
+                return True
+            return az("rest", "--method", "patch",
+                      "--url", f"{GRAPH}/oauth2PermissionGrants/{grant['id']}",
+                      "--headers", "Content-Type=application/json",
+                      "--body", json.dumps({"scope": " ".join(granted + missing)})).returncode == 0
+    return az("rest", "--method", "post", "--url", f"{GRAPH}/oauth2PermissionGrants",
+              "--headers", "Content-Type=application/json", "--body", json.dumps({
+                  "clientId": client, "consentType": "AllPrincipals", "resourceId": resource,
+                  "scope": SIGNIN_SCOPES})).returncode == 0
+
+
+def auth_body(settings: dict, client_id: str, groups: list[str] | None,
+              signin_secret: bool = False) -> dict:
     """Built-in authentication for the app: Microsoft sign-in for every request, and entry
     for a member of one of `groups` alone (their object IDs). With None, every account of
-    the tenant enters."""
+    the tenant enters. `signin_secret` says that the app holds the client secret."""
     provider = {"enabled": True, "registration": {
         "clientId": client_id,
         "openIdIssuer": f"https://login.microsoftonline.com/{settings['tenant']}/v2.0"}}
+    if signin_secret:
+        provider["registration"]["clientSecretSettingName"] = SIGNIN_SECRET
     if groups is not None:
         provider["validation"] = {
             "defaultAuthorizationPolicy": {"allowedPrincipals": {"groups": groups}}}
@@ -447,7 +580,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     with console.waiting(f"reading: Container App {console.value(resource_name)}"):
         current = app_resource(settings, resource_name)
     held_tags = (current or {}).get("tags") or {}
-    if skip_unchanged(app, held_tags, target, plan_only):
+    secret_ends = held_tags.get(SIGNIN_END_TAG) or ""
+    # An unchanged app gets the full deploy when its client secret needs a new one.
+    renew = current is not None and secret_ends != NO_SIGNIN_SECRET and secret_due(secret_ends)
+    if not renew and skip_unchanged(app, held_tags, target, plan_only):
         return 0
     cloud = build_in_cloud(app, "ACR Tasks", "linux/amd64")
     payload = json.dumps(values, sort_keys=True)
@@ -567,6 +703,15 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         ("use existing" if registered else "register")
         + f" application {console.value(resource_name)} in your Microsoft Entra tenant, for the "
         "sign-in of accounts of that tenant"))
+    kept = kept_signin_secret(registered, secret_ends)
+    if not kept:
+        actions.append(console.Markup(
+            ("renew" if signin_credentials(registered) else "create")
+            + f" the client secret of the sign-in on application {console.value(resource_name)}, "
+            f"valid {console.value(str(SIGNIN_DAYS))} days, and keep its value in the Container "
+            "App alone"))
+    actions.append("grant the sign-in's permissions for every account of your Microsoft Entra "
+                   "tenant, so no person gets a permissions question")
     actions.append(console.Markup(f"put {console.value(gate)} in front of "
                                   f"{console.value(shown_url)}"))
     if whole_tenant:
@@ -655,11 +800,14 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         groups = None
     elif app["auth"].get("allowed_domains"):
         groups = [ensure_members_group(members)] + groups
-    client_id = ensure_registration(resource_name, url, registered)
+    registered = ensure_registration(resource_name, url, registered)
+    client_id = str(registered["appId"])
+    signin = ensure_signin_secret(settings, resource_name, registered["id"], kept)
     console.step(f"deploying Container App {console.value(resource_name)}")
     body = app_body(settings, app, pinned, identity_id, secret_uri,
-                    store_url(store, name) if store else None, fingerprint, url)
-    gate_body = json.dumps(auth_body(settings, client_id, groups))
+                    store_url(store, name) if store else None, fingerprint, url,
+                    signin and signin["secretText"])
+    gate_body = json.dumps(auth_body(settings, client_id, groups, bool(signin)))
     ingress = body["properties"]["configuration"]["ingress"]
     if current is None:
         # A new app gets its public address only after the sign-in is in front of it.
@@ -677,9 +825,25 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     run_quiet("rest", "--method", "put",
               "--url", app_url(settings, resource_name, "/authConfigs/current"),
               "--body", gate_body)
+    if signin and not ensure_consent(client_id):
+        console.warn("Microsoft Entra did not let pdt grant the sign-in's permissions for every "
+                     "account of your tenant. Each person sees a permissions question at the "
+                     "first sign-in, and a tenant that restricts user consent blocks the person. "
+                     "An account with the role Cloud Application Administrator, Application "
+                     "Administrator, or Global Administrator can grant them: sign in with it and "
+                     f"run {console.value(f'pdt deploy {name} --force')}.")
+    renewed = signin is not None and signin["keyId"] != (kept or {}).get("keyId")
+    properties = resource.get("properties") or {}
+    if renewed and current and properties.get("runningStatus") != "Stopped":
+        # A running revision holds the client secret it started with.
+        run_quiet("containerapp", "revision", "restart", "--name", resource_name,
+                  "--resource-group", rg, "--revision", properties.get("latestRevisionName"),
+                  slow=f"restarting: Container App {console.value(resource_name)}")
     set_stopped(settings, resource_name, app["pause"], resource)
     if not app["pause"]:
         wait_for_gate(url, name)
+    if signin:
+        remove_other_signin_secrets(registered, signin)
     if secret_uri:
         if current_secret != payload:
             previous_secret = state["secret"][1] if state["secret"] else None
@@ -689,7 +853,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         assign_role(store["container_id"], principal, STORE_ROLE, condition=store_condition(name))
     for lock in locks:
         lock.remove()
-    if not write_tags(settings, resource_name, job_tags(name, fingerprint) | target):
+    secret_end = signin["endDateTime"][:10] if signin else NO_SIGNIN_SECRET
+    if not write_tags(settings, resource_name,
+                      job_tags(name, fingerprint) | target | {SIGNIN_END_TAG: secret_end}):
         console.warn(f"Writing tag {console.value(DEPLOY_TAG)} on Container App "
                      f"{console.value(resource_name)} failed, so the next deploy deploys every "
                      "resource again.")

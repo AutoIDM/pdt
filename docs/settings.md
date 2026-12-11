@@ -259,7 +259,7 @@ pdt runs no sign-in code. On Google Cloud, [Identity-Aware Proxy](https://cloud.
 
 On Google Cloud, Identity-Aware Proxy uses a Google-managed OAuth client that serves only accounts of the project's Google Cloud organization. A group member from outside that organization cannot sign in. `pdt deploy` stops before it changes anything when the project has no organization. It also stops when a domain in `allowed_domains` is not a domain of that organization. pdt lists every domain of the organization only when the deployer is a Google Workspace admin with the `admin.directory.domain.readonly` scope. Otherwise, pdt accepts the organization's primary domain and the deployer's own domain, and warns about each other domain. Identity-Aware Proxy sends the visitor's email to your app in the header `X-Goog-Authenticated-User-Email`, as `accounts.google.com:<email>`.
 
-On Azure, `pdt deploy` registers an application named `pdt-<app>-<hash>` in your Microsoft Entra tenant. Your Azure account needs a role that allows application registration, such as Application Developer. The Azure sign-in sends the visitor's sign-in name to your app in the header `X-MS-CLIENT-PRINCIPAL-NAME`. Azure removes that header from incoming requests before it sets the value.
+On Azure, `pdt deploy` registers an application named `pdt-<app>-<hash>` in your Microsoft Entra tenant. Your Azure account needs a role that allows application registration, such as Application Developer. The Azure sign-in sends the visitor's claims to your app in the header `X-MS-CLIENT-PRINCIPAL`, as base64 JSON. A claim is one fact about the visitor that Microsoft Entra states at sign-in, such as the email address. `pdt.utils.auth.current_user` returns the email address from those claims. The header `X-MS-CLIENT-PRINCIPAL-NAME` holds the visitor's display name, for example `Bo Lee`, not the email address. Azure removes both headers from incoming requests before it sets the values.
 
 ### Who can sign in
 
@@ -275,6 +275,18 @@ The Azure sign-in can check only group IDs and user IDs. It cannot check a domai
 
 - **Tenant with a Microsoft Entra ID P1 or P2 license.** pdt creates the group `pdt-members` with the membership rule `(user.userType -eq "Member")` and admits that group. Every member account of the tenant can enter, across all domains of the tenant. Guest accounts cannot enter through `allowed_domains`.
 - **Tenant with no P1 or P2 license.** Microsoft does not allow a group with a membership rule. Then `allowed_domains` admits every account of the tenant, including guest accounts, and `allowed_groups` admits nobody in addition. `pdt deploy` prints a warning with the number of guest accounts. To keep guests out with no P1 license, remove `allowed_domains` and list a group in `allowed_groups`.
+
+On Azure, `pdt deploy` also manages two items of the sign-in in Microsoft Entra. You do not create or renew either item.
+
+- **The client secret.** A client secret is a password that the Azure sign-in uses to prove to Microsoft Entra that it is your application. `pdt deploy` creates a client secret named `pdt-signin` on the application, valid for 365 days. pdt stores the value only in the Container App, as the secret `microsoft-provider-authentication-secret`. pdt does not print the value and does not write it to a file or a tag. With the client secret, the Azure sign-in reads the visitor's groups from Microsoft Entra, as [Microsoft's page on the Azure sign-in](https://learn.microsoft.com/en-us/azure/container-apps/authentication-entra) describes. A person in no permitted group gets HTTP 403. When the client secret ends in less than 60 days, the next `pdt deploy` creates a new client secret, restarts the app, and removes the old client secret. That deploy runs in full even when the app is unchanged. pdt renews the client secret only during `pdt deploy`, so deploy each web app at least one time in 10 months.
+- **The consent.** Consent is the permission that lets an application read a person's basic profile at sign-in. `pdt deploy` grants this consent one time for every account of the tenant ([tenant-wide admin consent](https://learn.microsoft.com/en-us/entra/identity-platform/consent-types-developer)). The consent covers the permissions `openid`, `profile`, `email`, and `offline_access`. Then no person gets a permissions question. When your Azure account cannot grant the consent, `pdt deploy` prints a warning and continues. Then each person gets a permissions question at the first sign-in, and a tenant that restricts user consent blocks the person. An account with the role Cloud Application Administrator, Application Administrator, or Global Administrator can grant the consent: sign in with that account and run `pdt deploy APP --force`.
+
+A policy of your tenant can forbid client secrets. Then `pdt deploy` prints a warning and deploys the sign-in with no client secret. With no client secret, the sign-in has two limits:
+
+- A person in no permitted group gets an error page (HTTP 500), not HTTP 403. The person still cannot enter.
+- A person in more than six groups cannot enter, because the sign-in then receives no more than six groups for each person.
+
+When the policy only limits the lifetime of a client secret and the answer from Microsoft Entra names the permitted lifetime, pdt creates the client secret with that lifetime.
 
 ### `web.resources:` keys
 
