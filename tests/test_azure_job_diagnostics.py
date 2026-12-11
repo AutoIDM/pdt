@@ -10,6 +10,7 @@ SETTINGS = {
     "subscription": "sub-1",
     "resource_group": "pdt",
     "suffix": "abc1234def",
+    "tenant": "t",
 }
 
 

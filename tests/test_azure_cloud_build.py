@@ -11,6 +11,7 @@ from test_azure_shared_locks import EXISTING, fake_deploy
 SETTINGS = {
     "subscription": "11111111-1111-1111-1111-111111111111", "resource_group": "pdt",
     "registry": "pdtregistry", "deployer_object_id": "d", "deployer_principal_type": "User",
+    "tenant": "t",
 }
 ACR_ID = ("/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/pdt"
           "/providers/Microsoft.ContainerRegistry/registries/pdtregistry")

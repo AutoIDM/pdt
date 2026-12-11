@@ -38,6 +38,7 @@ from rich.console import Console
 from rich.control import Control
 from rich.markup import escape
 from rich.segment import ControlType
+from rich.style import Style
 from rich.text import Text
 
 # Each line that a thread other than the main thread printed, in order, for the main
@@ -349,6 +350,11 @@ def wait_on(name: str, end: str, slow: str = "", result: bool = True) -> Iterato
 def field(label: str, value: str) -> None:
     """A label and the value pdt found for it: an account, a URL, a path."""
     _print(f"{escape(label)}: [{VALUE}]{escape(value)}[/]", len(label) + 2)
+
+
+def link(label: str, url: str) -> None:
+    """A label and a URL. The terminal opens the URL on a click, also after the URL wraps."""
+    _print(Text.assemble(f"{label}: ", (url, Style(bold=True, link=url))), len(label) + 2)
 
 
 def choice(number: int, label: str, detail: str = "") -> None:
