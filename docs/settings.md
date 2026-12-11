@@ -253,9 +253,9 @@ pdt runs no sign-in code. On Google Cloud, [Identity-Aware Proxy](https://cloud.
 
 | Key | Allowed values | Default | What it does |
 | --- | --- | --- | --- |
-| `provider` | `google` on Google Cloud. `microsoft` on Azure. | No default. `web.auth` requires this key. | Selects the cloud sign-in: Identity-Aware Proxy on Google Cloud, or Container Apps built-in authentication on Azure. |
+| `provider` | `google` on Google Cloud. `microsoft` or `google` on Azure. | No default. `web.auth` requires this key. | Selects the cloud sign-in: Identity-Aware Proxy on Google Cloud, or Container Apps built-in authentication on Azure. |
 | `allowed_domains` | A list of verified domains of your organization, for example `[example.com]`. | Empty. | Admits accounts by domain on Google Cloud, or tenant accounts on Azure. See [Who can sign in](#who-can-sign-in). |
-| `allowed_groups` | A list of group email addresses, for example `[sales@example.com]`. On Azure, a group name or object ID also works. | Empty. | Admits every member of each listed group. See [Who can sign in](#who-can-sign-in). |
+| `allowed_groups` | A list of group email addresses, for example `[sales@example.com]`. On Azure, a group name or object ID also works. Not with `provider: google` on Azure. | Empty. | Admits every member of each listed group. See [Who can sign in](#who-can-sign-in). |
 
 On Google Cloud, Identity-Aware Proxy uses a Google-managed OAuth client that serves only accounts of the project's Google Cloud organization. A group member from outside that organization cannot sign in. `pdt deploy` stops before it changes anything when the project has no organization. It also stops when a domain in `allowed_domains` is not a domain of that organization. pdt lists every domain of the organization only when the deployer is a Google Workspace admin with the `admin.directory.domain.readonly` scope. Otherwise, pdt accepts the organization's primary domain and the deployer's own domain, and warns about each other domain. Identity-Aware Proxy sends the visitor's email to your app in the header `X-Goog-Authenticated-User-Email`, as `accounts.google.com:<email>`.
 
@@ -263,18 +263,42 @@ On Azure, `pdt deploy` registers an application named `pdt-<app>-<hash>` in your
 
 ### Who can sign in
 
-On both clouds, `allowed_domains` and `allowed_groups` add to each other. A person who matches `allowed_domains` or belongs to a group in `allowed_groups` can enter. Listing a group in `allowed_groups` does not make `allowed_domains` smaller.
+`web.auth` has three working combinations of cloud and `provider`. Each combination uses a different sign-in service, and the services do not check the same things. This section states what each combination checks.
 
-| Setting | Google Cloud (Identity-Aware Proxy) | Azure (the Azure sign-in) |
-| --- | --- | --- |
-| Account scope | Accounts of the project's Google Cloud organization. | Accounts of one tenant: the Microsoft Entra tenant of the Azure account that deploys. |
-| `allowed_domains` | Admits each Google account of the listed domains. | Admits member accounts of the tenant across all domains of the tenant, including domains that the list does not name. Each listed domain must belong to the tenant, or `pdt deploy` stops. |
-| `allowed_groups` | Admits each member of the listed Google groups. | Admits each member of the listed Microsoft Entra groups, except when `allowed_domains` runs on a tenant with no P1 or P2 license. |
+| | Google Cloud, `provider: google` | Azure, `provider: microsoft` | Azure, `provider: google` |
+| --- | --- | --- | --- |
+| Sign-in service | Google's [Identity-Aware Proxy](https://cloud.google.com/iap/docs/concepts-overview) | Microsoft's [Container Apps built-in authentication](https://learn.microsoft.com/en-us/azure/container-apps/authentication) with [Microsoft Entra](https://learn.microsoft.com/en-us/azure/container-apps/authentication-entra) | Microsoft's Container Apps built-in authentication with [Google](https://learn.microsoft.com/en-us/azure/container-apps/authentication-google) |
+| Accounts that can sign in | Google accounts of the project's Google Cloud organization. | Accounts of one tenant: the Microsoft Entra tenant of the Azure account that deploys. | Google accounts of one Google organization: the organization of the Google sign-in client. |
+| `allowed_domains` | Admits each Google account of the listed domains. | Admits member accounts of the tenant across all domains of the tenant, including domains that the list does not name. Each listed domain must belong to the tenant, or `pdt deploy` stops. | Admits every account of the Google organization, across all its domains. pdt cannot check the list against the organization. |
+| `allowed_groups` | Admits each member of the listed Google groups. | Admits each member of the listed Microsoft Entra groups, except when `allowed_domains` runs on a tenant with no P1 or P2 license. | Not available. `pdt validate` refuses the key. |
+| `allowed_domains` and `allowed_groups` together | A person who matches one of the two can enter. | A person who matches one of the two can enter. | Not available. |
+| Setup that a person does by hand | None. | None. | One time for each project: create a Google sign-in client. For each app: add one redirect URI to that client. |
 
-The Azure sign-in can check only group IDs and user IDs. It cannot check a domain name. Because of that limit, `allowed_domains` on Azure behaves in one of two ways:
+On Google Cloud and with `provider: microsoft` on Azure, `allowed_domains` and `allowed_groups` add to each other. Listing a group in `allowed_groups` does not make `allowed_domains` smaller.
+
+#### Azure with `provider: microsoft`
+
+The Azure sign-in can check only group IDs and user IDs. It cannot check a domain name. Because of that limit, `allowed_domains` behaves in one of two ways:
 
 - **Tenant with a Microsoft Entra ID P1 or P2 license.** pdt creates the group `pdt-members` with the membership rule `(user.userType -eq "Member")` and admits that group. Every member account of the tenant can enter, across all domains of the tenant. Guest accounts cannot enter through `allowed_domains`.
 - **Tenant with no P1 or P2 license.** Microsoft does not allow a group with a membership rule. Then `allowed_domains` admits every account of the tenant, including guest accounts, and `allowed_groups` admits nobody in addition. `pdt deploy` prints a warning with the number of guest accounts. To keep guests out with no P1 license, remove `allowed_domains` and list a group in `allowed_groups`.
+
+#### Azure with `provider: google`
+
+Microsoft's sign-in code sends the visitor to Google and checks that Google's answer is for your Google sign-in client. It has no setting for a domain or a group of a Google account. So Google decides who can sign in, and it decides by the audience of the sign-in client.
+
+- **Set the audience of the client's Google Cloud project to Internal.** Google then signs in only accounts of the project's Google organization. This is the only limit on who can enter. pdt cannot read the audience, so it cannot warn you when the audience is External, which admits every Google account.
+- **`allowed_domains` admits the whole organization.** Every account of the organization can enter, of each of its domains, including domains that the list does not name. pdt cannot check that each listed domain belongs to the organization.
+- **`allowed_groups` is not available.** A check of Google group membership on Azure needs three things that pdt cannot give every user: a program that pdt runs between Microsoft's sign-in code and your app, a role that only a Google Workspace super administrator can grant, and, for a group inside a group, the Enterprise edition of Google Workspace or Cloud Identity Premium ([Google's edition requirement](https://cloud.google.com/identity/docs/how-to/query-memberships)). To let only the members of a group enter, use `provider: microsoft` with a Microsoft Entra group, or deploy the app to Google Cloud.
+
+The sign-in client is a manual step, because Google has no API that creates one:
+
+- The first deploy of such an app in a project prints the steps and the redirect URI to paste, then asks for the client ID and the client secret. It keeps both in the project's Key Vault as the secret `pdt-google-signin`, never in `pdt.yml` or `.env`. Every Google sign-in app of the project uses that client.
+- With `--yes` or no terminal, and no client in Key Vault, the deploy stops before it changes anything and says to run `pdt deploy APP` at a terminal.
+- Each new app needs its own redirect URI in the client, `https://<app host>/.auth/login/google/callback`. The deploy prints it and waits while you add it. Google can take from 5 minutes to a few hours to accept it.
+- `pdt destroy` deletes the Key Vault secret when no other app of the project uses it, and says what to remove by hand in the Google Cloud console.
+
+`pdt.utils.auth.current_user` returns the email of the visitor in each combination.
 
 ### `web.resources:` keys
 

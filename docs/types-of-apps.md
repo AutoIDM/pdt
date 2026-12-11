@@ -25,7 +25,7 @@ A web app runs an HTTP server in your cloud account. The cloud platform checks e
 | | Azure | Google Cloud |
 | --- | --- | --- |
 | **Compute** | Container Apps | Cloud Run services |
-| **Sign-in** | [Container Apps built-in authentication](https://learn.microsoft.com/en-us/azure/container-apps/authentication) (Microsoft accounts) | [Identity-Aware Proxy](https://cloud.google.com/iap/docs/concepts-overview) (Google accounts) |
+| **Sign-in** | [Container Apps built-in authentication](https://learn.microsoft.com/en-us/azure/container-apps/authentication) (Microsoft or Google accounts) | [Identity-Aware Proxy](https://cloud.google.com/iap/docs/concepts-overview) (Google accounts) |
 | **Secrets** | Key Vault | Secret Manager |
 | **Storage** (app files) | Blob Storage | Cloud Storage |
 | **Logs** | Log Analytics | Cloud Logging |
@@ -73,5 +73,30 @@ sequenceDiagram
     A-->>B: 302 to / with a session cookie
     B->>A: GET / with the cookie
     A->>S: GET / + X-MS-CLIENT-PRINCIPAL-NAME
+    S-->>B: 200, the page
+```
+
+### How a visitor signs in with Google on Azure
+
+Container Apps built-in authentication is Microsoft's code. Azure adds it as a second container to each instance of the app and runs it. With `web.auth.provider: google`, that container sends the visitor to Google. Google decides which accounts can sign in: the Google client has the audience "Internal", so Google refuses an account that is not in your Google organization. The sign-in container checks no domain and no group.
+
+```mermaid
+sequenceDiagram
+    participant B as Browser (the visitor)
+    participant A as Sign-in container (Microsoft's code)
+    participant G as Google sign-in (Google's service)
+    participant S as Your server (your container)
+    B->>A: GET / (no session)
+    A-->>B: 302 to the Google sign-in page (401 if not a browser)
+    B->>G: The visitor signs in
+    Note over G: Audience check: the account must be in your Google organization. If not: Google shows an error
+    G-->>B: 302 to /.auth/login/google/callback with a code
+    B->>A: GET /.auth/login/google/callback with the code
+    A->>G: Exchange the code, with the client secret from Key Vault
+    G-->>A: An ID token
+    Note over A: Token check: signature and client ID. No domain check, no group check
+    A-->>B: 302 to / with a session cookie
+    B->>A: GET / with the cookie
+    A->>S: GET / + X-MS-CLIENT-PRINCIPAL (the claims, with the email)
     S-->>B: 200, the page
 ```

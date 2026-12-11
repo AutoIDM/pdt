@@ -29,6 +29,17 @@ it with the last application pdt registered. The gate gives the app the visitor 
 X-MS-CLIENT-PRINCIPAL-NAME and removes that header from a request that
 carries it.
 
+With `web.auth.provider: google` the gate sends every request with no sign-in
+to the Google sign-in page instead, and admits every account that Google signs
+in. No API creates a Google sign-in client, so a person creates one in the
+Google Cloud console with the audience Internal, which limits the sign-in to
+accounts of the Google organization: that is how `allowed_domains` works here,
+and pdt can check neither the audience nor the domains. The deploy asks for the
+client's ID and secret once and keeps them in the project's Key Vault as secret
+pdt-google-signin, which every web app of the project reads. Each new app needs
+its own redirect URI in the client, which the person adds; the deploy prints it
+and waits. Destroy says what to remove in the Google Cloud console.
+
 `pause` stops the app (the resource manager's stop action), and `unpause`
 starts it. A deploy keeps a paused app stopped. `runs` shows the deployed app
 as one row, so `pdt health` reads it; `logs` reads what the app wrote since
@@ -52,15 +63,16 @@ from pathlib import Path
 from pdt import console, regions, runs_cli, web_app
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_azure import (
-    COMMON_PROVIDERS, JOBS_API_VERSION, MANAGEMENT_API, SECRET_ROLE, STORAGE_RESOURCE, STORE_ROLE,
-    VAULT_RESOURCE, access_token, arm_get, arm_list, arm_url, assign_role, az_json, az_tsv,
+    COMMON_PROVIDERS, JOBS_API_VERSION, MANAGEMENT_API, SECRET_MISSING_OR_NOT_GRANTED, SECRET_ROLE,
+    STORAGE_RESOURCE, STORE_ROLE, VAULT_API_VERSION, VAULT_RESOURCE, access_token, arm_get,
+    arm_list, arm_url, assign_role, az_json, az_tsv,
     azure_settings, check_shared_names, cli_credential_store, cost_estimate, deleted_vault,
     destroy_group, disable_secret_version, ensure_group_and_vault, ensure_secret, ensure_store,
     exchange_rate, group_can_be_deleted, held_token_store, list_remaining, managed_by_pdt, note_if_unreadable,
     other_pdt_apps, owned_by, portal_url, preflight, purge_secret, purge_vault, report_shared_kept,
     refuse_profile_change, require_managed, resource_id, retail_price, revoke_role, run_quiet, secret_actions,
-    secret_name, secret_owned, secret_reads, secret_scope, secret_state, store_condition,
-    store_description, store_exists, store_plan, store_reads, store_settings, store_url,
+    secret_name, secret_owned, secret_reads, secret_scope, secret_state, set_key_vault_secret,
+    store_condition, store_description, store_exists, store_plan, store_reads, store_settings, store_url,
 )
 from pdt.deploy_azure_container_apps import (
     PROVIDERS, READ_THREADS, acr_arm_auth_enabled, build_image, check_environment,
@@ -73,6 +85,7 @@ from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, CostEstimate, build_in_cloud, convert_from_usd, ensure_image, fail, gather_secrets,
     image_action, report_cloud_name, run_secrets, skip_unchanged, store_cost_label, target_labels,
     warn_if_locked)
+from pdt.utils.email_auth import can_prompt
 
 APP_CONTAINER = "app"
 ENV_SECRET = "pdt-env"
@@ -95,6 +108,13 @@ MEMBERS_HINT = ("The sign-in can keep guest accounts out of allowed_domains only
                 "license. To keep guests out with no such license, remove allowed_domains and "
                 "list who may enter in allowed_groups.")
 FREE_REQUESTS = 2_000_000
+GOOGLE_SECRET = "pdt-google-signin"
+GOOGLE_CLIENT_TAG = "google-client-id"
+GOOGLE_APP_SECRET = "google-provider-authentication-secret"
+GOOGLE_CLIENT_ID = re.compile(r"[0-9]+-[0-9a-z]+\.apps\.googleusercontent\.com")
+# https://support.google.com/cloud/answer/15549257, https://support.google.com/cloud/answer/15549945
+GOOGLE_CLIENTS = "https://console.cloud.google.com/auth/clients"
+GOOGLE_AUDIENCE = "https://console.cloud.google.com/auth/audience"
 
 
 def app_url(settings: dict, name: str, action: str = "") -> str:
@@ -116,8 +136,8 @@ def site_url(name: str, domain: str) -> str:
     return f"https://{name}.{domain}/" if domain else ""
 
 
-def redirect_uri(url: str) -> str:
-    return url + ".auth/login/aad/callback"
+def redirect_uri(url: str, provider: str = "aad") -> str:
+    return url + f".auth/login/{provider}/callback"
 
 
 def memory_gib(app: dict) -> int:
@@ -125,18 +145,23 @@ def memory_gib(app: dict) -> int:
 
 
 def app_body(settings: dict, app: dict, image: str, identity_id: str, secret_uri: str | None,
-             storage_url: str | None, fingerprint: str, url: str) -> dict:
+             storage_url: str | None, fingerprint: str, url: str,
+             google_uri: str | None = None) -> dict:
     """The Container App as the resource manager API takes it."""
     size = web_app.resources(app)
     port = web_app.port(app)
     env = [{"name": web_app.ENV_PORT, "value": str(port)},
            {"name": web_app.ENV_URL, "value": url}]
+    secrets = []
     if secret_uri:
         env.append({"name": "PDT_ENV_JSON", "secretRef": ENV_SECRET})
         env.append({"name": "PDT_ENV_SECRET_RESOURCE", "value": secret_uri})
+        secrets.append({"name": ENV_SECRET, "keyVaultUrl": secret_uri, "identity": identity_id})
+    if google_uri:
+        secrets.append({"name": GOOGLE_APP_SECRET, "keyVaultUrl": google_uri,
+                        "identity": identity_id})
     if storage_url:
         env.append({"name": "PDT_STORAGE_URL", "value": storage_url})
-    secrets = [{"name": ENV_SECRET, "keyVaultUrl": secret_uri, "identity": identity_id}]
     return {
         "location": settings["region"],
         "identity": {"type": "SystemAssigned,UserAssigned",
@@ -150,7 +175,7 @@ def app_body(settings: dict, app: dict, image: str, identity_id: str, secret_uri
                             "allowInsecure": False},
                 "registries": [{"server": f"{settings['registry']}.azurecr.io",
                                 "identity": identity_id}],
-                "secrets": secrets if secret_uri else [],
+                "secrets": secrets,
             },
             "template": {
                 "containers": [{
@@ -377,6 +402,89 @@ def auth_body(settings: dict, client_id: str, groups: list[str] | None) -> dict:
         "identityProviders": {"azureActiveDirectory": provider}}}
 
 
+def google_auth_body(client_id: str) -> dict:
+    """Built-in authentication for the app: Google sign-in for every request. The gate can
+    check no domain and no group of a Google account
+    (https://learn.microsoft.com/en-us/azure/templates/microsoft.app/containerapps/authconfigs),
+    so the client's audience Internal decides who signs in."""
+    return {"properties": {
+        "platform": {"enabled": True},
+        "globalValidation": {"unauthenticatedClientAction": "RedirectToLoginPage"},
+        "identityProviders": {"google": {
+            "enabled": True,
+            "registration": {"clientId": client_id, "clientSecretSettingName": GOOGLE_APP_SECRET},
+            "login": {"scopes": ["openid", "profile", "email"]}}}}}
+
+
+def google_secret(settings: dict) -> dict | None:
+    vault = arm_get(settings["token"], arm_url(resource_id(
+        settings, "Microsoft.KeyVault", "vaults", settings["vault"])),
+        ("keyvault", "show", "--name", settings["vault"]))
+    if vault is None:
+        return None
+    url = f"https://{settings['vault']}.vault.azure.net/secrets/{GOOGLE_SECRET}"
+    return arm_get(access_token(VAULT_RESOURCE), f"{url}?api-version={VAULT_API_VERSION}",
+                   ("keyvault", "secret", "show", "--vault-name", settings["vault"]),
+                   missing=SECRET_MISSING_OR_NOT_GRANTED)
+
+
+def google_client(held: dict | None) -> str:
+    return str(((held or {}).get("tags") or {}).get(GOOGLE_CLIENT_TAG) or "")
+
+
+def ask_google_client(callback: str) -> tuple[str, str]:
+    console.heading("Google sign-in client")
+    console.say("Google has no way for pdt to create the client that signs your visitors in, "
+                "so you create it once in the Google Cloud console. It takes about 3 minutes.")
+    console.bullet(f"1. Open {console.value(GOOGLE_AUDIENCE)} and choose a project of your "
+                   "Google organization. If Google asks you to get started, give the app a "
+                   "name such as pdt sign-in and your email address.")
+    console.bullet(f"2. Set the audience to {console.value('Internal')}, so that only accounts "
+                   "of your Google organization can sign in.")
+    console.bullet(f"3. Open {console.value(GOOGLE_CLIENTS)}, click "
+                   f"{console.value('Create client')}, and choose the application type "
+                   f"{console.value('Web application')}.")
+    console.bullet(f"4. Under {console.value('Authorized redirect URIs')}, add "
+                   f"{console.value(callback)}, then click {console.value('Create')}.")
+    console.bullet("5. Copy the client ID and the client secret. Google shows the whole secret "
+                   "only now.")
+    if not console.confirm("Is the audience of the project Internal?"):
+        fail("with another audience, Google signs in accounts outside your organization; set "
+             f"the audience to Internal at {console.value(GOOGLE_AUDIENCE)} and deploy again")
+    client_id = console.ask("Client ID")
+    while not GOOGLE_CLIENT_ID.fullmatch(client_id):
+        console.warn("A client ID looks like 1234-abcd.apps.googleusercontent.com.")
+        client_id = console.ask("Client ID")
+    client_secret = console.secret("Client secret: ")
+    if not client_secret:
+        fail("the Google sign-in needs the client secret; deploy again and paste it")
+    return client_id, client_secret
+
+
+def add_redirect(client_id: str, callback: str, can_ask: bool) -> None:
+    console.say(f"Add {console.value(callback)} to the {console.value('Authorized redirect URIs')} "
+                f"of Google client {console.value(client_id)}: open "
+                f"{console.value(GOOGLE_CLIENTS)}, click the client, add the URI, and click "
+                f"{console.value('Save')}. Google can take from 5 minutes to a few hours to "
+                "accept it, and the sign-in fails until then.")
+    if can_ask:
+        console.read("Press Enter when you saved it: ")
+
+
+def google_users(settings: dict, resources: list, own: str) -> list[str]:
+    """The other Container Apps of the group that read the Google client secret."""
+    users = []
+    for resource in resources:
+        name = str(resource.get("name"))
+        if str(resource.get("type")).lower() != "microsoft.app/containerapps" or name == own:
+            continue
+        held = app_resource(settings, name) or {}
+        secrets = ((held.get("properties") or {}).get("configuration") or {}).get("secrets") or []
+        if any(secret.get("name") == GOOGLE_APP_SECRET for secret in secrets):
+            users.append(name)
+    return users
+
+
 def web_prices(region: str, currency: str) -> dict[str, float]:
     """The prices `price_list` does not read, in the currency it shows."""
     meters = {"idle vCPU": "Standard vCPU Idle Usage", "idle memory": "Standard Memory Idle Usage",
@@ -421,10 +529,11 @@ def web_cost(app: dict, settings: dict, price_read: Future, usage: tuple[int, in
     except Exception as exc:
         fail(f"could not calculate the required monthly cost estimate: "
              f"{console.escape(str(exc))}")
-    items += [(web_app.GATES["azure", "microsoft"], 0.0),
+    items += [(web_app.gate(app, "azure"), 0.0),
               ("Container Registry (Basic, shared)", unit["registry"] * 30.44)]
     if num_secrets:
-        items.append(("Key Vault: 1 secret, read at each start", 0.0))
+        items.append((f"Key Vault: {num_secrets} secret{'s' if num_secrets > 1 else ''}, read "
+                      "at each start", 0.0))
     if usage is not None:
         count, size_bytes = usage
         items.append((store_cost_label(count, size_bytes),
@@ -454,6 +563,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     sid = secret_name(name)
     rg = settings["resource_group"]
     gate = web_app.gate(app, "azure")
+    google = web_app.auth_provider(app) == "google"
+    can_ask = not assume_yes and can_prompt(None)
 
     console.status("Checking current state in Azure subscription "
                    f"{console.value(settings['subscription'])} "
@@ -463,23 +574,23 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     state = read_state(settings, resource_name, resource_name, None, name, bool(values), locks,
                        store, held_token_store(settings, name, access_token(STORAGE_RESOURCE))
                        if store else None, regions.local_currency())
-    with console.waiting("reading: Microsoft Entra"):
-        stops, cautions = audience_problems(app, tenant_domains())
-        if stops:
-            fail("web.auth: " + "; ".join(console.escape(problem) for problem in stops))
-        groups = [group_id(group) for group in app["auth"].get("allowed_groups") or []]
-        members = None
-        whole_tenant = False
-        if app["auth"].get("allowed_domains"):
-            members = members_group()
-            whole_tenant = members is None and not has_premium()
-        if whole_tenant:
-            guests = guest_count()
-            if guests != 0:
-                cautions.append(
-                    f"allowed_domains: {'guest accounts' if guests is None else f'{guests} guest account(s)'}"
-                    " of your tenant can enter too. " + MEMBERS_HINT)
-        registered = registration(resource_name)
+    groups, members, registered, cautions, whole_tenant = [], None, None, [], False
+    if not google:
+        with console.waiting("reading: Microsoft Entra"):
+            stops, cautions = audience_problems(app, tenant_domains())
+            if stops:
+                fail("web.auth: " + "; ".join(console.escape(problem) for problem in stops))
+            groups = [group_id(group) for group in app["auth"].get("allowed_groups") or []]
+            if app["auth"].get("allowed_domains"):
+                members = members_group()
+                whole_tenant = members is None and not has_premium()
+            if whole_tenant:
+                guests = guest_count()
+                if guests != 0:
+                    cautions.append(
+                        f"allowed_domains: {'guest accounts' if guests is None else f'{guests} guest account(s)'}"
+                        " of your tenant can enter too. " + MEMBERS_HINT)
+            registered = registration(resource_name)
     for caution in cautions:
         console.warn(f"web.auth: {console.escape(caution)}")
     if registered is not None and REGISTRATION_TAG not in (registered.get("tags") or []):
@@ -513,6 +624,17 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
              f"PDT app {console.value(name)}; choose another resource group")
     missing_locks = state["missing_locks"]
     vault_exists, current_secret = secret_state(settings, sid, name, state["secret"])
+    client_id = ""
+    if google:
+        with console.waiting(f"reading: Key Vault secret {console.value(GOOGLE_SECRET)}"):
+            held_client = google_secret(settings)
+        require_managed(held_client, f"Key Vault secret {console.value(GOOGLE_SECRET)}")
+        client_id = google_client(held_client)
+        if not client_id and not plan_only and not can_ask:
+            fail(f"web.auth.provider: google: Key Vault {console.value(settings['vault'])} "
+                 "holds no Google sign-in client yet, and only a person can create one; run "
+                 f"{console.value(f'pdt deploy {name}')} at a terminal, without --yes, and it "
+                 "asks for the client")
     store_present = False
     usage = None
     if store:
@@ -563,13 +685,35 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         f"{console.value(str(web_app.port(app)))}, health check on "
         f"{console.value(web_app.health_path(app))}"
         + (" (paused)" if app["pause"] else "")))
-    actions.append(console.Markup(
-        ("use existing" if registered else "register")
-        + f" application {console.value(resource_name)} in your Microsoft Entra tenant, for the "
-        "sign-in of accounts of that tenant"))
+    if google:
+        callback = redirect_uri(shown_url, "google")
+        if client_id:
+            actions.append(console.Markup(f"use Google sign-in client {console.value(client_id)} "
+                                          f"from Key Vault secret {console.value(GOOGLE_SECRET)}"))
+            if current is None:
+                actions.append(console.Markup(
+                    f"ask you to add {console.value(callback)} to the redirect URIs of the "
+                    "client in the Google Cloud console"))
+        else:
+            actions.append(console.Markup(
+                "ask you to create a Google sign-in client in the Google Cloud console (audience "
+                f"Internal, redirect URI {console.value(callback)}) and to paste its ID and "
+                f"secret; keep them in Key Vault secret {console.value(GOOGLE_SECRET)}. Only a "
+                f"person can answer, so run {console.value(f'pdt deploy {name}')} at a "
+                "terminal, without --yes"))
+    else:
+        actions.append(console.Markup(
+            ("use existing" if registered else "register")
+            + f" application {console.value(resource_name)} in your Microsoft Entra tenant, for "
+            "the sign-in of accounts of that tenant"))
     actions.append(console.Markup(f"put {console.value(gate)} in front of "
                                   f"{console.value(shown_url)}"))
-    if whole_tenant:
+    if google:
+        for domain in app["auth"].get("allowed_domains") or []:
+            actions.append(console.Markup(
+                f"let every account of the Google organization of {console.value(domain)} "
+                "enter (the audience Internal of the client does that)"))
+    elif whole_tenant:
         actions.append("let every account of your Microsoft Entra tenant enter")
     elif app["auth"].get("allowed_domains"):
         actions.append(console.Markup(
@@ -579,7 +723,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if not whole_tenant:
         for group_name in app["auth"].get("allowed_groups") or []:
             actions.append(console.Markup(f"let the members of {console.value(group_name)} enter"))
-    cost = web_cost(app, settings, state["price_read"], usage, 1 if values else 0)
+    cost = web_cost(app, settings, state["price_read"], usage,
+                    (1 if values else 0) + (1 if google else 0))
     if plan_only:
         return show_plan(actions, cost)
     if not confirm(actions, assume_yes, cost):
@@ -633,6 +778,15 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         if not url:
             fail(f"could not read the default domain of Container Apps environment "
                  f"{console.value(settings['environment'])}")
+    if google:
+        callback = redirect_uri(url, "google")
+        if not client_id:
+            client_id, client_secret = ask_google_client(callback)
+            console.step(f"writing Key Vault secret {console.value(GOOGLE_SECRET)}")
+            set_key_vault_secret(settings["vault"], GOOGLE_SECRET, client_secret, name,
+                                 f"{GOOGLE_CLIENT_TAG}={client_id}")
+        elif current is None:
+            add_redirect(client_id, callback, can_ask)
 
     containers = (((current or {}).get("properties") or {}).get("template") or {}).get(
         "containers") or [{}]
@@ -651,15 +805,20 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     fingerprint = ensure_image(app, image, "linux/amd64", "ACR Tasks" if cloud else "",
                                held_tags.get(BUILD_TAG), image_current, build)
     secret_uri = ensure_secret(settings, sid, values, payload, current_secret, name)
-    if whole_tenant:
-        groups = None
-    elif app["auth"].get("allowed_domains"):
-        groups = [ensure_members_group(members)] + groups
-    client_id = ensure_registration(resource_name, url, registered)
+    google_uri = None
+    if google:
+        google_uri = f"https://{settings['vault']}.vault.azure.net/secrets/{GOOGLE_SECRET}"
+        gate_body = json.dumps(google_auth_body(client_id))
+    else:
+        if whole_tenant:
+            groups = None
+        elif app["auth"].get("allowed_domains"):
+            groups = [ensure_members_group(members)] + groups
+        client_id = ensure_registration(resource_name, url, registered)
+        gate_body = json.dumps(auth_body(settings, client_id, groups))
     console.step(f"deploying Container App {console.value(resource_name)}")
     body = app_body(settings, app, pinned, identity_id, secret_uri,
-                    store_url(store, name) if store else None, fingerprint, url)
-    gate_body = json.dumps(auth_body(settings, client_id, groups))
+                    store_url(store, name) if store else None, fingerprint, url, google_uri)
     ingress = body["properties"]["configuration"]["ingress"]
     if current is None:
         # A new app gets its public address only after the sign-in is in front of it.
@@ -856,7 +1015,12 @@ def destroy(app: dict, assume_yes: bool) -> int:
         else:
             # The Azure CLI runs in this process, so its reads here stay on this thread.
             image_exists = has_image(settings, name, registry_read.result())
-        registered = registration(resource_name)
+        google = web_app.auth_provider(app) == "google"
+        registered = None if google else registration(resource_name)
+        held_client = google_secret(settings) if google else None
+        drop_client = (held_client is not None and managed_by_pdt(held_client) and not deletable
+                       and not google_users(settings, resources_read.result() or [],
+                                            resource_name))
         current = app_read.result()
         managed = owned_by(current, name)
         owned_secret = secret_owned_read.result()
@@ -920,6 +1084,10 @@ def destroy(app: dict, assume_yes: bool) -> int:
         if owned_secret:
             actions.append(console.Markup(f"delete and purge Key Vault secret "
                                           f"{console.value(sid)}"))
+        if drop_client:
+            actions.append(console.Markup(f"delete and purge Key Vault secret "
+                                          f"{console.value(GOOGLE_SECRET)} (no other app of the "
+                                          "project signs in with Google)"))
     if not actions:
         console.done(f"Nothing owned by {console.value(name)} to remove.")
         return 0
@@ -956,12 +1124,24 @@ def destroy(app: dict, assume_yes: bool) -> int:
                       slow=f"deleting: ACR repository {console.value(name)}")
         if owned_secret:
             purge_secret(settings, sid)
+        if drop_client:
+            purge_secret(settings, GOOGLE_SECRET)
         if deletable:
             list_remaining(rg)
         else:
             report_shared_kept(rg, others)
     if deployer:
         console.say(kept_line(store, deployer, name))
+    if google:
+        host = ((((current or {}).get("properties") or {}).get("configuration") or {}).get(
+            "ingress") or {}).get("fqdn")
+        callback = redirect_uri(f"https://{host}/", "google") if host else "this app's URI"
+        client = google_client(held_client)
+        console.note(f"Google has no API to change a sign-in client, so do this by hand: open "
+                     f"{console.value(GOOGLE_CLIENTS)}, click "
+                     + (f"client {console.value(client)}" if client else "the client")
+                     + f", and remove {console.value(callback)} from its Authorized redirect "
+                     "URIs. Delete the client there when no other app signs in with it.")
     return 0
 
 

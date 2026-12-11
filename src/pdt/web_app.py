@@ -4,7 +4,7 @@ The app is any container that listens on the port in `web.port` (PDT_PORT), or a
 `run.py` that does. It needs no sign-in code. The platform's own gate stands in
 front of it and lets no request through until the visitor signed in: Identity-Aware
 Proxy on Cloud Run, built-in authentication on Azure Container Apps. `web.auth.provider`
-names where visitors sign in (`google` on Google Cloud, `microsoft` on Azure). A
+names where visitors sign in (`google` on Google Cloud, `microsoft` or `google` on Azure). A
 web app is never open to everyone: `pdt validate` requires a provider and at least
 one of `web.auth.allowed_domains` and `web.auth.allowed_groups`. The gate sets a
 header with the visitor's email, and the
@@ -57,6 +57,7 @@ PROVIDERS = ("google-cloud", "azure")
 GATES = {
     ("google-cloud", "google"): "Identity-Aware Proxy",
     ("azure", "microsoft"): "Container Apps built-in authentication",
+    ("azure", "google"): "Container Apps built-in authentication with Google sign-in",
 }
 
 # A new app has no use to measure yet. These defaults come from the first web app pdt ran:
@@ -202,7 +203,15 @@ def problems(app: dict, provider: str) -> list[str]:
                         + ", ".join(sorted(p for (prov, p) in GATES if prov == provider)))
     problems.extend(_names(auth.get("allowed_domains"), "allowed_domains", f"{where}: web.auth"))
     problems.extend(_names(auth.get("allowed_groups"), "allowed_groups", f"{where}: web.auth"))
-    if not auth.get("allowed_domains") and not auth.get("allowed_groups"):
+    # https://learn.microsoft.com/en-us/azure/templates/microsoft.app/containerapps/authconfigs
+    if (provider, chosen) == ("azure", "google") and auth.get("allowed_groups"):
+        problems.append(f"{where}: web.auth.allowed_groups: Container Apps built-in "
+                        "authentication on the azure provider cannot check the groups of a "
+                        "Google account; remove the key and list your organization's domain "
+                        "in allowed_domains. To let only the members of a group enter, set "
+                        "provider: microsoft and list a Microsoft Entra group, or deploy the "
+                        "app to google-cloud")
+    elif not auth.get("allowed_domains") and not auth.get("allowed_groups"):
         problems.append(f"{where}: web.auth: list who may enter in allowed_domains, "
                         "allowed_groups, or both")
     problems.extend(resource_problems(web.get("resources"), where, provider))
