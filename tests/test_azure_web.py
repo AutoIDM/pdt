@@ -299,7 +299,9 @@ def test_an_idle_instance_is_priced_at_the_idle_rate(site, monkeypatch):
 @pytest.mark.parametrize("change, problem", (
     (("provider: microsoft", "provider: google\n    allowed_groups: [sales@example.com]"),
      "site/pdt.yml: web.auth.allowed_groups: Container Apps built-in authentication on the "
-     "azure provider cannot check the groups of a Google account"),
+     "azure provider cannot check the groups of a Google account; remove the key and list "
+     "your organization's domain in allowed_domains. To let only the members of a group enter, "
+     "set provider: microsoft and list a Microsoft Entra group, or deploy the app to google-cloud"),
     (("  port: 8050", "  port: 8050\n  resources: {memory: 512MiB}"),
      "web.resources.memory: on the azure provider 1 vCPU always gets 2GiB; remove the key"),
     (("  port: 8050", "  port: 8050\n  resources: {cpu: 4}"),

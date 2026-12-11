@@ -208,7 +208,9 @@ def problems(app: dict, provider: str) -> list[str]:
         problems.append(f"{where}: web.auth.allowed_groups: Container Apps built-in "
                         "authentication on the azure provider cannot check the groups of a "
                         "Google account; remove the key and list your organization's domain "
-                        "in allowed_domains")
+                        "in allowed_domains. To let only the members of a group enter, set "
+                        "provider: microsoft and list a Microsoft Entra group, or deploy the "
+                        "app to google-cloud")
     elif not auth.get("allowed_domains") and not auth.get("allowed_groups"):
         problems.append(f"{where}: web.auth: list who may enter in allowed_domains, "
                         "allowed_groups, or both")
