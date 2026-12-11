@@ -47,9 +47,16 @@ PROVIDERS = {
 }
 
 
-def _load(app_name: str):
+def _load(app_name: str, ask: bool = True):
+    if ask:
+        from pdt import scaffold
+        scaffold.fix_provider(app_name)
     app = config.merged_app(app_name)
     provider = app["platform"].get("provider")
+    if provider is None:
+        raise ConfigError(f"platform.provider is not set in {config.PROJECT_FILE}. Run "
+                          "`pdt init` to choose where your jobs run, or set provider under "
+                          f"platform: in {config.PROJECT_FILE}.")
     if provider not in PROVIDERS:
         raise ConfigError(
             f"platform.provider must be one of: {', '.join(PROVIDERS)}. "
@@ -173,7 +180,7 @@ def deploy(app_name: str, assume_yes: bool = False, run: bool | None = None,
 def _deploy(app_name: str, assume_yes: bool, run: bool | None, rebuild: bool,
             plan_only: bool, force: bool) -> int:
     try:
-        app, provider = _load(app_name)
+        app, provider = _load(app_name, not assume_yes)
     except ConfigError as e:
         console.error(console.escape(str(e)))
         return 1
@@ -563,7 +570,7 @@ def web_next_steps(app: dict) -> None:
 def secrets(app_name: str, action: str, assume_yes: bool = False,
             name: str | None = None) -> int:
     try:
-        app, provider = _load(app_name)
+        app, provider = _load(app_name, not assume_yes)
     except ConfigError as e:
         console.error(console.escape(str(e)))
         return 1
@@ -809,7 +816,7 @@ def deploy_each(app_names: list[str], assume_yes: bool, rebuild: bool, force: bo
 
 def destroy(app_name: str, assume_yes: bool = False) -> int:
     try:
-        app, provider = _load(app_name)
+        app, provider = _load(app_name, False)
     except ConfigError as e:
         console.error(console.escape(str(e)))
         return 1

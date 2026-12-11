@@ -1269,7 +1269,11 @@ def validate_app(name: str) -> list[str]:
             problems.append(str(e))
         return problems
     provider = app["platform"].get("provider")
-    if provider not in PROVIDERS:
+    if provider is None:
+        problems.append(f"{name}: platform.provider is not set in {PROJECT_FILE}. Run `pdt init` "
+                        f"to choose where your jobs run, or set provider under platform: in "
+                        f"{PROJECT_FILE}.")
+    elif provider not in PROVIDERS:
         problems.append(
             f"{name}: platform.provider must be one of: {', '.join(PROVIDERS)}. "
             f"Set it under platform: in the project's {PROJECT_FILE}, or in {where}.")

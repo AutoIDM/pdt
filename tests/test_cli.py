@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import add_app, started
-from pdt import cli, config, console, deploy, lifecycle, powershell, watch
+from pdt import cli, config, console, deploy, lifecycle, powershell, scaffold, watch
 from pdt.deploy_common import FORCE_ENV, REBUILD_ENV
 
 
@@ -1164,3 +1164,59 @@ def test_a_parallel_deploy_at_a_colour_terminal_keeps_the_colour_of_each_app(pro
     assert run_cli(monkeypatch, "deploy", "--all", "--yes") == 0
     assert colours == ["truecolor"]
     assert "\x1b[1;31merror:\x1b[0m word word word word\n" in out.getvalue()
+
+
+def at_terminal(monkeypatch, replies, confirms=()):
+    replies, confirms = iter(replies), iter(confirms)
+    monkeypatch.setattr(scaffold, "can_prompt", lambda interactive: True)
+    monkeypatch.setattr(console, "ask", lambda question, default="": next(replies))
+    monkeypatch.setattr(console, "confirm", lambda *a, **k: next(confirms))
+
+
+def test_validate_asks_where_jobs_run_when_no_provider_is_set(project, monkeypatch, capsys):
+    (project / "pdt.yml").write_text("apps: []\n")
+    add_app(project, "report")
+    at_terminal(monkeypatch, ["2", "us-east-2", "America/Chicago"])
+    assert run_cli(monkeypatch, "validate") == 0
+    assert config.load_yaml(project / "pdt.yml")["platform"] == {
+        "provider": "aws", "region": "us-east-2", "timezone": "America/Chicago"}
+    assert "Configuration is valid." in capsys.readouterr().out
+
+
+def test_a_provider_typo_gets_the_close_match_and_the_command_goes_on(project, monkeypatch):
+    add_app(project, "report", "platform:\n  provider: gogle-cloud\n")
+    at_terminal(monkeypatch, [], [True])
+    calls = []
+    monkeypatch.setattr(deploy, "dispatch", lambda provider, *args, **kwargs: calls.append(provider) or 0)
+    assert run_cli(monkeypatch, "runs", "report") == 0
+    assert calls == ["google-cloud"]
+    assert config.load_yaml(project / "report" / "pdt.yml")["platform"] == {"provider": "google-cloud"}
+
+
+def test_a_provider_with_no_close_match_gets_the_menu(project, monkeypatch):
+    add_app(project, "report", "platform:\n  provider: foo\n")
+    at_terminal(monkeypatch, ["4"])
+    monkeypatch.setattr(deploy, "dispatch", lambda provider, *args, **kwargs: 0)
+    assert run_cli(monkeypatch, "runs", "report") == 0
+    assert config.load_yaml(project / "report" / "pdt.yml")["platform"] == {"provider": "windows"}
+
+
+def test_decide_later_asks_once_and_changes_nothing(project, monkeypatch, capsys):
+    (project / "pdt.yml").write_text("apps: []\n")
+    for name in ("app-a", "app-b"):
+        add_app(project, name)
+    monkeypatch.setattr(scaffold, "_decided_later", False)
+    at_terminal(monkeypatch, ["5"])
+    assert run_cli(monkeypatch, "health", "--all") == 1
+    assert (project / "pdt.yml").read_text() == "apps: []\n"
+    out = capsys.readouterr().out
+    assert out.count("Where should your jobs run?") == 1
+    assert out.count("Run `pdt init` to choose") == 2
+
+
+def test_deploy_yes_asks_nothing_and_names_pdt_init(project, monkeypatch, capsys):
+    (project / "pdt.yml").write_text("apps: []\n")
+    add_app(project, "report")
+    at_terminal(monkeypatch, [])
+    assert run_cli(monkeypatch, "deploy", "report", "--yes") == 1
+    assert "Run `pdt init` to choose" in capsys.readouterr().out

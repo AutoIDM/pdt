@@ -189,6 +189,11 @@ def to_stderr() -> None:
     _console.stderr = True
 
 
+def on_stderr() -> bool:
+    """True after `to_stderr`: the command prints JSON on stdout and asks no question."""
+    return _console.stderr
+
+
 def json_output() -> None:
     """In a provider script started for --json output, point stdout at stderr.
 
