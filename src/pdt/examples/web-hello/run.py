@@ -25,7 +25,7 @@ from pdt.utils.log import log
 
 
 # `with_account` replaces <!-- pdt:account --> with the visitor's email and a
-# Sign out link.
+# Sign out link. It runs on this template first; the data goes in after it.
 PAGE = """<!doctype html>
 <html lang="en">
 <head>
@@ -42,7 +42,7 @@ main { padding: 16px; }
 </head>
 <body>
 <header><h1>Hello</h1><!-- pdt:account --></header>
-<main><p>Hello, NAME!</p></main>
+<main><p>Hello, <!-- who -->!</p></main>
 </body>
 </html>
 """
@@ -58,13 +58,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply("ok")
         who = current_user(self.headers) or "visitor"
         log("info", "page served", path=self.path, user=who)
-        self.reply(PAGE.replace("NAME", html.escape(who)), html_page=True)
+        page = with_account(PAGE, self.headers)
+        self.reply(page.replace(b"<!-- who -->", html.escape(who).encode()), "text/html")
 
-    def reply(self, text: str, html_page: bool = False) -> None:
-        body = with_account(text, self.headers) if html_page else text.encode()
+    def reply(self, body: str | bytes, kind: str = "text/plain") -> None:
+        body = body.encode() if isinstance(body, str) else body
         self.send_response(HTTPStatus.OK)
-        kind = "text/html" if html_page else "text/plain"
         self.send_header("Content-Type", f"{kind}; charset=utf-8")
+        # The page names the visitor, so no shared cache may keep it.
+        self.send_header("Cache-Control", "private, no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)

@@ -64,3 +64,4 @@ def test_a_page_with_no_mark_gets_a_bar_after_body():
 def test_a_fragment_with_no_body_gets_the_bar_first():
     out = with_account(b"<p>Hi</p>", SIGNED_IN)
     assert out.endswith(b"<p>Hi</p>") and b"bo@example.com" in out
+

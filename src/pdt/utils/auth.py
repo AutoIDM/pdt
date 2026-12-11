@@ -14,6 +14,11 @@ a Sign out link. Put ACCOUNT_MARK in the page where the block goes, for example
 in the page's header; a page with no mark gets the block as a bar at the top.
 
     self.send(with_account(PAGE, self.headers), "text/html; charset=utf-8")
+
+Call it on the page template, before the page holds any data from a visitor or
+a file. It looks for the mark and for <body> in the whole page, so data that
+holds either would move the block into the data, for example into a <script>.
+The page holds the visitor's email, so send it with `Cache-Control: private`.
 """
 
 from __future__ import annotations
@@ -70,7 +75,8 @@ ACCOUNT_SCRIPT = """<script>
 try {
   const back = sessionStorage.getItem("pdt-account-return");
   sessionStorage.removeItem("pdt-account-return");
-  if (back && back.startsWith("/")) history.replaceState(null, "", back);
+  const url = back && new URL(back, location.href);
+  if (url && url.origin === location.origin) history.replaceState(null, "", url.pathname + url.search + url.hash);
 } catch {}
 for (const type of ["click", "keydown"]) document.addEventListener(type, (event) => {
   if (type === "keydown" && event.key !== "Escape") return;
@@ -128,7 +134,10 @@ def account_html(headers, bar: bool = False) -> str:
 
 
 def with_account(page: bytes | str, headers) -> bytes:
-    """`page` with the account block at ACCOUNT_MARK, or as a bar right after <body>."""
+    """`page` with the account block at ACCOUNT_MARK, or as a bar right after <body>.
+
+    `page` is the app's own template: put data into the result, never into `page`.
+    """
     data = page.encode() if isinstance(page, str) else page
     mark = ACCOUNT_MARK.encode()
     if mark in data:
