@@ -113,6 +113,16 @@ from pdt.utils.auth import current_user
 email = current_user(self.headers)  # returns email behind IAP, or "" locally
 ```
 
+Show who is signed in, with a Sign out link, on each HTML page the app sends:
+
+```python
+from pdt.utils.auth import with_account
+
+body = with_account(page, self.headers)  # page is str or bytes; returns bytes
+```
+
+`with_account` puts the account block where the page has `<!-- pdt:account -->`, for example in its header, or as a bar at the top of a page with no mark. The block is a round button with the visitor's initial; a click opens a menu with their email and Sign out. It takes its color and font from the page. Sign out ends the IAP session (`/?gcp-iap-mode=CLEAR_LOGIN_COOKIE`) and sends the visitor to Google's account chooser, where they sign in again as the same person or another. IAP then opens the app at `/`, so the block brings the visitor back to the address they left, including its query and `#` part, when it comes before the app's own scripts in the page. A local `pdt run` has no sign-in, so the block says so. An app that does not use Python can link to the same Sign out URL and read the email from `X-Goog-Authenticated-User-Email`. The `web-hello` example uses it.
+
 ### Microsoft Graph app-only auth (`pdt.utils.entra`)
 
 ```python
