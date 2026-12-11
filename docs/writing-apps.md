@@ -64,7 +64,7 @@ storage:
 
 A web app is either a `run.py` or a folder with a `Dockerfile` and `pdt.yml`. It must listen on `0.0.0.0` at the port given in `PDT_PORT` and respond `2xx` or `3xx` on `health_path` within 90 seconds of startup.
 
-Visitors sign in at IAP before any request reaches your server, so the app needs no login code. Read the signed-in visitor's email with `pdt.utils.auth.current_user(headers)` (from `X-Goog-Authenticated-User-Email`; returns `""` during local `pdt run`).
+Visitors sign in at IAP before any request reaches your server, so the app needs no login code. Read the signed-in visitor's email with `pdt.utils.auth.current_user(headers)`. It returns the email only when the request carries a JWT that IAP signed for this service (`X-Goog-IAP-JWT-Assertion`), and `""` for any other request and during local `pdt run`. It never trusts the plain `X-Goog-Authenticated-User-Email` header. This check is in the Python helper only: a web app built from its own `Dockerfile` in another language must check the token itself, as [Google describes](https://cloud.google.com/iap/docs/signed-headers-howto), with the audience in `PDT_IAP_AUDIENCE`.
 
 `pdt run APP` serves the app on `http://127.0.0.1:<port>/` and opens it in your browser (`Ctrl+C` stops it). `pdt run APP --deployed` opens the deployed URL.
 
@@ -110,7 +110,7 @@ Uses whichever transport env vars are configured (SMTP, Microsoft Graph, SES, or
 ```python
 from pdt.utils.auth import current_user
 
-email = current_user(self.headers)  # returns email behind IAP, or "" locally
+email = current_user(self.headers)  # the email in a valid IAP token, or ""
 ```
 
 ### Microsoft Graph app-only auth (`pdt.utils.entra`)
