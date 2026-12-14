@@ -9,6 +9,7 @@ port is published on 127.0.0.1 only. Ctrl+C stops the container.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import signal
@@ -53,6 +54,10 @@ def run(app: dict, local_url: str, started: Callable[[], object] = lambda: None)
                "-p", f"127.0.0.1:{port}:{port}",
                "-e", f"{web_app.ENV_PORT}={port}", "-e", f"{web_app.ENV_URL}={local_url}",
                "-e", f"{web_app.ENV_STORAGE_READ_DIR}={web_app.STORAGE_READ_DIR}"]
+    if app["storage_read"]:
+        read_urls = {other: Path(web_app.STORAGE_READ_DIR, other).as_uri() + "/"
+                     for other in app["storage_read"]}
+        command += ["-e", f"PDT_STORAGE_READ_URLS={json.dumps(read_urls, sort_keys=True)}"]
     for other in app["storage_read"]:
         folder = read_root() / other
         folder.mkdir(parents=True, exist_ok=True)

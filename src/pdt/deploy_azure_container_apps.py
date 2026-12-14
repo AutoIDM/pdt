@@ -1073,6 +1073,8 @@ def job_reads(settings: dict, job: str, legacy: str, current: dict | None) -> Jo
 
 
 def store_state(token: str, store: dict, deployer) -> tuple[tuple, tuple[int, int] | None]:
+    if deployer is None:
+        return store_reads(token, store), None
     with ThreadPoolExecutor(2) as pool:
         reads_fut = pool.submit(store_reads, token, store)
         usage_fut = pool.submit(store_usage, deployer)

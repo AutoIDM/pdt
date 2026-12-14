@@ -1213,30 +1213,33 @@ def store_exists(store: dict[str, str],
     return bool(metadata)
 
 
-def store_condition(app_name: str, read_apps: list[str] | tuple[str, ...] = ()) -> str:
+def store_condition(app_name: str, read_apps: list[str] | tuple[str, ...] = (),
+                    write: bool = True) -> str:
     """The grammar and the action names come from "Example Azure role assignment
     conditions for Blob Storage":
     https://learn.microsoft.com/en-us/azure/storage/blobs/storage-auth-abac-examples
     """
     read = f"ActionMatches{{'{BLOB_ACTION}/read'}}"
-    folders = [f"{name}/" for name in [app_name, *read_apps]]
+    folders = [f"{name}/" for name in ([app_name, *read_apps] if write else read_apps)]
     paths = " OR ".join(f"@Resource[{BLOB_ACTION}:path] StringStartsWith '{folder}'"
                         for folder in folders)
     prefixes = " OR ".join(f"@Request[{BLOB_ACTION}:prefix] StringStartsWith '{folder}'"
                            for folder in folders)
+    writes = (f"!(ActionMatches{{'{BLOB_ACTION}/write'}})"
+              f" AND !(ActionMatches{{'{BLOB_ACTION}/add/action'}})"
+              f" AND !(ActionMatches{{'{BLOB_ACTION}/delete'}})")
+    write_clause = (f"(({writes}) OR (@Resource[{BLOB_ACTION}:path] StringStartsWith "
+                    f"'{app_name}/'))" if write else f"({writes})")
     return (
-        f"((!(ActionMatches{{'{BLOB_ACTION}/write'}})"
-        f" AND !(ActionMatches{{'{BLOB_ACTION}/add/action'}})"
-        f" AND !(ActionMatches{{'{BLOB_ACTION}/delete'}}))"
-        f" OR (@Resource[{BLOB_ACTION}:path] StringStartsWith '{app_name}/'))"
+        f"{write_clause}"
         f" AND ((!({read} AND NOT SubOperationMatches{{'Blob.List'}}))"
         f" OR ({paths}))"
         f" AND ((!({read} AND SubOperationMatches{{'Blob.List'}}))"
         f" OR ({prefixes}))")
 
 
-def check_condition_size(app_name: str, read_apps: list[str]) -> None:
-    condition = store_condition(app_name, read_apps).encode()
+def check_condition_size(app_name: str, read_apps: list[str], write: bool = True) -> None:
+    condition = store_condition(app_name, read_apps, write=write).encode()
     if len(condition) > CONDITION_LIMIT:
         fail(f"storage.read in {console.value(f'{app_name}/{config.APP_FILE}')} names "
              f"{len(read_apps)} apps. The access rule that names them is {len(condition)} "
@@ -1245,8 +1248,12 @@ def check_condition_size(app_name: str, read_apps: list[str]) -> None:
 
 def store_plan(store: dict[str, str], exists: bool, app_name: str,
                identity: str,
-               read_apps: list[str] | tuple[str, ...] = ()) -> list[console.Markup]:
-    return store_plan_lines(store_description(store), exists, identity, app_name) + [
+               read_apps: list[str] | tuple[str, ...] = (),
+               write: bool = True) -> list[console.Markup]:
+    base = store_plan_lines(store_description(store), exists, identity, app_name)
+    if not write:
+        base = base[:1]
+    return base + [
         console.Markup(f"grant {console.value(identity)} read access to "
                        f"{console.value(f'{name}/')} in {store_description(store)}")
         for name in read_apps

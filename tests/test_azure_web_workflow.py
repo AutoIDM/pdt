@@ -326,6 +326,27 @@ def test_storage_and_secret_roles_are_granted_before_the_app_is_public(cloud):
     assert all(cloud.events.index(grant) < public for grant in grants)
 
 
+def test_a_read_only_storage_read_web_app_gets_read_urls_and_read_only_condition(
+        cloud, project, monkeypatch):
+    add_app(project, "warehouse", "schedule: hourly\n")
+    conditions = []
+    monkeypatch.setattr(web_az, "assign_role", lambda scope, principal, role, *args, **kw: (
+        conditions.append((role, principal, kw.get("condition")))
+        or cloud.record("grant", role, principal)))
+    app = site(WEB_APP.replace("storage: false", "storage: {enabled: false, read: [warehouse]}"))
+    assert web_az.deploy(app, True) == 0
+    put = [event for event in cloud.events if event[0] == "put"][-1][3]
+    env = {var["name"]: var["value"]
+           for var in put["properties"]["template"]["containers"][0]["env"]}
+    assert "PDT_STORAGE_URL" not in env
+    assert json.loads(env["PDT_STORAGE_READ_URLS"])["warehouse"].endswith("/warehouse/")
+    cond = next(c for role, p, c in conditions
+                if role == deploy_azure.STORE_ROLE and p == "app-principal")
+    assert cond == deploy_azure.store_condition("site", ["warehouse"], write=False)
+    assert any("read access to warehouse/" in line for line in plain(cloud.plan))
+    assert not any("write access to site/" in line for line in plain(cloud.plan))
+
+
 def test_an_existing_app_gets_its_roles_before_its_new_revision(cloud):
     cloud.values = {"TOKEN": "a"}
     cloud.app = deployed_app()

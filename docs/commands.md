@@ -75,8 +75,8 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
   - `get` copies deployed values into a `.env.<provider>` file in the app folder (never read automatically by pdt).
   - `set NAME` reads a single value from stdin and updates `NAME` in the deployed app's secrets.
 - **`pdt storage APP ls\|get\|query\|unlock\|destroy`** — Inspect and manage the app's persistent data store (see [Keeping files between runs](storage.md)):
-  - `ls [PATH] [--recursive] [--json]` — List folders and files with counts and sizes.
-  - `get PATH [DEST] [--open]` — Download a file or folder (with `--open`, opens the saved file; on Windows, Tab completes paths after `ls` and `get`).
+  - `ls [PATH] [--recursive] [--json]` — List folders and files with counts and sizes. Inside a running app (`pdt run` or deployed), `pdt storage OTHER ls` reads an app listed under `storage: read:` using the app's own identity.
+  - `get PATH [DEST] [--open]` — Download a file or folder (with `--open`, opens the saved file; on Windows, Tab completes paths after `ls` and `get`). Inside a running app, `pdt storage OTHER get PATH [DEST]` downloads a file from an app listed under `storage: read:`.
   - `query SQL` — Run a DuckDB SQL query against stored CSV/Parquet/JSON files referenced in single quotes.
   - `unlock [--yes]` — Release a stale state lock left behind by a crashed run.
   - `destroy [--yes]` — Delete all stored files for `APP` (the only command that deletes storage data).

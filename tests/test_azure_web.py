@@ -657,8 +657,6 @@ def test_an_instance_kept_running_bills_the_idle_rate_only_when_it_serves_no_req
      "web.resources.cpu must be one of 1, 2 on the azure provider"),
     (("  port: 8050", "  port: 8050\n  resources: {timeout: 600}"),
      "web.resources.timeout: on the azure provider a request may take 240 seconds"),
-    (("app_profile: web", "app_profile: web\nstorage: {read: [other]}"),
-     "storage: read: a web app on the azure provider cannot read another app's files yet"),
 ))
 def test_validate_names_what_azure_does_not_take(site, change, problem):
     add_app(site, "other", "schedule: hourly\n")
@@ -669,6 +667,22 @@ def test_validate_names_what_azure_does_not_take(site, change, problem):
 def test_a_web_app_with_microsoft_sign_in_is_valid_on_azure(site):
     site_app(WEB_APP + "  resources: {cpu: 2, memory: 4GiB, timeout: 240}\n")
     assert config.validate_app("site") == []
+
+
+@pytest.mark.parametrize("storage", ("{read: [other]}", "{enabled: false, read: [other]}"))
+def test_a_web_app_that_reads_another_app_s_files_is_valid_on_azure(site, storage):
+    add_app(site, "other", "schedule: hourly\n")
+    site_app(WEB_APP.replace("app_profile: web", f"app_profile: web\nstorage: {storage}"))
+    assert config.validate_app("site") == []
+
+
+def test_app_body_sets_storage_read_urls_also_without_own_storage(site):
+    body = web_az.app_body(SETTINGS, site_app(), "image", IDENTITY, None, None, "f" * 32, URL,
+                           read_urls={"other": "abfs://c@a.dfs.core.windows.net/other/"})
+    env = {var["name"]: var["value"] for var in body["properties"]["template"]["containers"][0]["env"]}
+    assert "PDT_STORAGE_URL" not in env
+    assert json.loads(env["PDT_STORAGE_READ_URLS"]) == {
+        "other": "abfs://c@a.dfs.core.windows.net/other/"}
 
 
 def test_run_command_hands_a_web_app_to_the_web_module(site, monkeypatch):
