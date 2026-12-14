@@ -119,7 +119,7 @@ platform:
 | --- | --- | --- | --- |
 | `subscription` | An Azure subscription ID. | The active subscription of the Azure CLI (`az account show`). A deploy at a terminal saves it; a deploy with no one to ask (CI) uses it and does not save it. pdt asks nothing. When you are not logged in, pdt asks at a terminal to open the browser login, and a deploy with no one to ask stops. | Selects the subscription. When the Azure CLI uses another subscription, the deploy switches the Azure CLI to this one. |
 | `resource_group` | A resource group name. | `pdt` | Names the resource group that holds the project's resources. |
-| `environment` | An environment you already own, written as `<resource-group>/<name>`. | The shared environment `pdt-<region>` in the resource group `pdt-shared`. | Selects the Container Apps environment. pdt never creates, changes, or deletes an environment that you name here. |
+| `environment` | An environment you already own, written as `<resource-group>/<name>`. | The shared environment `pdt-<region>` in the resource group `pdt-shared`. | Selects the Container Apps environment. pdt never creates, changes, or deletes an environment that you name here. See [Azure environment trust boundary](platforms.md#azure-environment-trust-boundary). |
 
 ```yaml
 # pdt.yml
@@ -236,59 +236,66 @@ storage:
 
 ### `web:` keys
 
-These keys apply only to an app with `app_profile: web`. A web app runs an HTTP server in your cloud account.
+These keys apply only to an app with `app_profile: web`.
 
 | Key | Allowed values | Default | What it does |
 | --- | --- | --- | --- |
-| `port` | A whole number from 1 to 65535. | `8080` | Sets the port that the app listens on. pdt gives this number to your app in the env var `PDT_PORT`. Your app must listen on `0.0.0.0`. |
-| `health_path` | A URL path that starts with `/`. | `/` | Sets the path that the platform requests when an instance starts. Your app must answer with a 2xx or 3xx status within 90 seconds, or the deploy fails. |
-| `auth` | A block of [`web.auth:` keys](#webauth-keys). | No default. `pdt validate` reports a web app with no `auth`. | Sets which cloud sign-in checks visitors and who can enter. |
-| `resources` | A block of [`web.resources:` keys](#webresources-keys). | The default of each key. | Sets the CPU, memory, timeout, and instance limits of the deployed app. |
+| `port` | A whole number from 1 to 65535. | `8080` | Sets the port your app listens on. pdt passes this number in `PDT_PORT`, and your app must listen on `0.0.0.0`. |
+| `health_path` | A URL path starting with `/`. | `/` | Sets the startup probe path. Your app must return a 2xx or 3xx status within 90 seconds of starting, or the deploy fails. |
+| `auth` | A block of [`web.auth:` keys](#webauth-keys). | No default. Required. | Controls who can sign in to the app. |
+| `resources` | A block of [`web.resources:` keys](#webresources-keys). | Each key's default. | Sets CPU, memory, request timeout, and instance limits. |
 
 ### `web.auth:` keys
 
-Every web app requires a sign-in. Set `provider`, and set `allowed_domains`, `allowed_groups`, or both.
-
-pdt runs no sign-in code. On Google Cloud, [Identity-Aware Proxy](https://cloud.google.com/iap/docs/concepts-overview) is a Google service that checks each visitor's Google account before Google Cloud forwards the request to your app. On Azure, [Container Apps built-in authentication](https://learn.microsoft.com/en-us/azure/container-apps/authentication) is a feature of Microsoft Azure, not a part of pdt. Microsoft's code does the Azure sign-in. Azure adds it as a second container to each instance of your app and runs it. That container is not in your image. `pdt deploy` only sends sign-in settings to Google Cloud, or to Azure and [Microsoft Entra](https://learn.microsoft.com/en-us/azure/container-apps/authentication-entra), one time.
+Every web app requires a sign-in. Set `provider`, and set `allowed_domains`, `allowed_groups`, or both. To see how each cloud handles sign-in behind the scenes, see [How sign-in works](types-of-apps.md#how-sign-in-works).
 
 | Key | Allowed values | Default | What it does |
 | --- | --- | --- | --- |
-| `provider` | `google` on Google Cloud. `microsoft` on Azure. | No default. `web.auth` requires this key. | Selects the cloud sign-in: Identity-Aware Proxy on Google Cloud, or Container Apps built-in authentication on Azure. |
-| `allowed_domains` | A list of verified domains of your organization, for example `[example.com]`. | Empty. | Admits accounts by domain on Google Cloud, or tenant accounts on Azure. See [Who can sign in](#who-can-sign-in). |
-| `allowed_groups` | A list of group email addresses, for example `[sales@example.com]`. On Azure, a group name or object ID also works. | Empty. | Admits every member of each listed group. See [Who can sign in](#who-can-sign-in). |
+| `provider` | `google` on Google Cloud. `microsoft` on Azure. | No default. Required. | Chooses the platform sign-in: Identity-Aware Proxy on Google Cloud, or Container Apps built-in authentication on Azure. |
+| `allowed_domains` | Verified domains for your organization, for example `[example.com]`. | Empty. | Lets accounts from those domains enter on Google Cloud, or tenant accounts on Azure. See [Who can sign in](#who-can-sign-in). |
+| `allowed_groups` | Group email addresses, for example `[sales@example.com]`. Azure also accepts a group display name or object ID. | Empty. | Lets every member of each listed group enter. See [Who can sign in](#who-can-sign-in). |
 
-On Google Cloud, Identity-Aware Proxy uses a Google-managed OAuth client that serves only accounts of the project's Google Cloud organization. A group member from outside that organization cannot sign in. `pdt deploy` stops before it changes anything when the project has no organization. It also stops when a domain in `allowed_domains` is not a domain of that organization. pdt lists every domain of the organization only when the deployer is a Google Workspace admin with the `admin.directory.domain.readonly` scope. Otherwise, pdt accepts the organization's primary domain and the deployer's own domain, and warns about each other domain. Identity-Aware Proxy sends the visitor's email to your app in the header `X-Goog-Authenticated-User-Email`, as `accounts.google.com:<email>`.
+**Google Cloud.** Identity-Aware Proxy uses a Google-managed OAuth client tied to your project's Google Cloud organization, so accounts outside that organization cannot sign in. `pdt deploy` stops before changing anything if the project has no organization or if a domain in `allowed_domains` does not belong to it. To list every domain in the organization, the deploying account needs Google Workspace admin access with the `admin.directory.domain.readonly` scope. Otherwise, pdt accepts the organization's primary domain and your own domain, and warns about any other domain you list. After sign-in, Identity-Aware Proxy sends the visitor's email in `X-Goog-Authenticated-User-Email` as `accounts.google.com:<email>`.
 
-On Azure, `pdt deploy` registers an application named `pdt-<app>-<hash>` in your Microsoft Entra tenant. Your Azure account needs a role that allows application registration, such as Application Developer. The Azure sign-in sends the visitor's claims to your app in the header `X-MS-CLIENT-PRINCIPAL`, as base64 JSON. A claim is one fact about the visitor that Microsoft Entra states at sign-in, such as the sign-in name. `pdt.utils.auth.current_user` returns the sign-in name from those claims (the claim `preferred_username`, else `upn`), which has the form of an email address, and `""` when the claims hold none. The header `X-MS-CLIENT-PRINCIPAL-NAME` can hold the visitor's display name, for example `Bo Lee`. Do not use that header or the `email` claim to decide what a visitor may do: a display name is not unique, and Microsoft Entra does not verify the `email` claim. Azure removes both headers from incoming requests before it sets the values.
+**Azure.** `pdt deploy` registers a Microsoft Entra application named `pdt-<app>-<hash>` in your tenant, so your Azure account needs a role that can register apps, such as Application Developer. Built-in authentication strips incoming `X-MS-CLIENT-PRINCIPAL*` headers on external requests and passes the signed-in visitor's claims in `X-MS-CLIENT-PRINCIPAL` as base64 JSON. `pdt.utils.auth.current_user` returns the visitor's sign-in name (`preferred_username`, else `upn`), or `""` if neither claim is present. Never rely on `X-MS-CLIENT-PRINCIPAL-NAME` or the `email` claim for access decisions: display names are not unique, and Microsoft Entra does not verify the `email` claim. If you run other workloads in `pdt-shared`, read [Azure environment trust boundary](platforms.md#azure-environment-trust-boundary).
 
 ### Who can sign in
 
-On both clouds, `allowed_domains` and `allowed_groups` add to each other. A person who matches `allowed_domains` or belongs to a group in `allowed_groups` can enter. Listing a group in `allowed_groups` does not make `allowed_domains` smaller.
+On both clouds, `allowed_domains` and `allowed_groups` add to each other. Anyone who matches a listed domain or belongs to a listed group can enter. Listing a group does not narrow `allowed_domains`.
 
-| Setting | Google Cloud (Identity-Aware Proxy) | Azure (the Azure sign-in) |
+| Setting | Google Cloud (Identity-Aware Proxy) | Azure (built-in authentication) |
 | --- | --- | --- |
-| Account scope | Accounts of the project's Google Cloud organization. | Accounts of one tenant: the Microsoft Entra tenant of the Azure account that deploys. |
-| `allowed_domains` | Admits each Google account of the listed domains. | Admits member accounts of the tenant across all domains of the tenant, including domains that the list does not name. Each listed domain must belong to the tenant, or `pdt deploy` stops. |
-| `allowed_groups` | Admits each member of the listed Google groups. | Admits each member of the listed Microsoft Entra groups, except when `allowed_domains` runs on a tenant with no P1 or P2 license. |
+| Account scope | Accounts in your project's Google Cloud organization. | Accounts in your deploying Azure account's Microsoft Entra tenant. |
+| `allowed_domains` | Lets Google accounts in the listed domains enter. | Lets tenant member accounts enter across every domain in the tenant, not just the listed ones. Every listed domain must belong to the tenant, or `pdt deploy` stops. |
+| `allowed_groups` | Lets members of the listed Google groups enter. | Lets members of the listed Entra security groups enter, except when `allowed_domains` runs without a P1 or P2 license. Non-security-enabled Microsoft 365 groups and distribution lists never appear in the sign-in token, so `pdt deploy` rejects them. |
 
-The Azure sign-in can check only group IDs and user IDs. It cannot check a domain name. Because of that limit, `allowed_domains` on Azure behaves in one of two ways:
+#### How `allowed_domains` works on Azure
 
-- **Tenant with a Microsoft Entra ID P1 or P2 license.** pdt creates the group `pdt-members` with the membership rule `(user.userType -eq "Member")` and admits that group. Every member account of the tenant can enter, across all domains of the tenant. Guest accounts cannot enter through `allowed_domains`. pdt uses only a group that has this membership rule. When a group named `pdt-members` exists with no such rule, `pdt deploy` stops, because each account of a tenant can create a group with that name and choose its members.
-- **Tenant with no P1 or P2 license.** Microsoft does not allow a group with a membership rule. Then `allowed_domains` admits every account of the tenant, including guest accounts, and `allowed_groups` admits nobody in addition. `pdt deploy` prints a warning with the number of guest accounts. To keep guests out with no P1 license, remove `allowed_domains` and list a group in `allowed_groups`.
-- **Tenant whose licenses your Azure account cannot read.** `pdt deploy` stops, because it cannot tell which of the two cases applies. Sign in with an account that can read the licenses (the role Directory Readers allows it), or remove `allowed_domains` and list a group in `allowed_groups`.
+Azure's built-in authentication checks group IDs and user IDs, not domain names. Because of that limit, `allowed_domains` behaves differently depending on your Entra license:
 
-On Azure, `pdt deploy` also manages two items of the sign-in in Microsoft Entra. You do not create or renew either item.
+| Tenant license state | What happens | What to do |
+| --- | --- | --- |
+| Active Entra ID P1 or P2 | pdt creates one shared dynamic security group named `pdt-members` with rule `(user.userType -eq "Member")` and admits it. All tenant member accounts can enter across all tenant domains, and external guests cannot. `pdt destroy` removes `pdt-members` with your last pdt web app. | Nothing extra. Because any user in a tenant can create a group named `pdt-members`, pdt refuses to use one that does not match its exact rule, active state, description, and uniqueness. |
+| No P1 or P2 license | Dynamic groups are unavailable, so `allowed_domains` admits every account in the tenant, including external guests, and `allowed_groups` adds no restriction. Every deploy warns with the guest count, even when it is 0, because guests invited later can also enter. | To keep guests out without P1, remove `allowed_domains` and list specific security groups in `allowed_groups`. |
+| Deployer cannot read licenses | `pdt deploy` stops before making changes because pdt cannot tell whether guests would be blocked. | Sign in with an account that has Directory Readers, or replace `allowed_domains` with `allowed_groups`. |
 
-- **The client secret.** A client secret is a password that the Azure sign-in uses to prove to Microsoft Entra that it is your application. `pdt deploy` creates a client secret named `pdt-signin` on the application, valid for 365 days. pdt stores the value only in the Container App, as the secret `microsoft-provider-authentication-secret`. pdt does not print the value and does not write it to a file or a tag. With the client secret, the Azure sign-in reads the visitor's groups from Microsoft Entra, as [Microsoft's page on the Azure sign-in](https://learn.microsoft.com/en-us/azure/container-apps/authentication-entra) describes. A person in no permitted group gets HTTP 403. When the client secret ends in less than 60 days, the next `pdt deploy` creates a new client secret, restarts the app, and removes the old client secret. That deploy runs in full even when the app is unchanged. pdt replaces the client secret only during `pdt deploy`, so deploy each web app at least one time in 10 months. `pdt deploy APP --force` replaces the client secret at once: use it when a person who must not know the value read it. Each account with the Contributor role on the resource group can read the value.
-- **The end of the client secret.** From 14 days before the client secret ends, the app sends the event `job:run-failed` each time it starts, and then one time each day, with the end date as the reason. The app continues to serve. An entry of [`alerts:`](#alerts-entries) that receives `job:run-failed` reports it. After the end date, Microsoft Entra refuses the client secret, so no person can sign in, and `pdt health` and `pdt runs` show the app as `failed`. `pdt deploy APP` creates a new client secret and ends the events.
-- **The consent.** Consent is the permission that lets an application read a person's basic profile at sign-in. `pdt deploy` grants this consent one time for every account of the tenant ([tenant-wide admin consent](https://learn.microsoft.com/en-us/entra/identity-platform/consent-types-developer)). The consent covers the permissions `openid`, `profile`, and `email`. Then no person gets a permissions question. When your Azure account cannot grant the consent, `pdt deploy` prints a warning and continues. Then each person gets a permissions question at the first sign-in, and a tenant that restricts user consent blocks the person. An account with the role Cloud Application Administrator, Application Administrator, or Global Administrator can grant the consent: sign in with that account and run `pdt deploy APP --force`.
+#### Azure client secrets and consent
 
-A policy of your tenant can forbid client secrets. Then `pdt deploy` prints a warning and deploys the sign-in with no client secret. With no client secret, the sign-in has two limits:
+You do not need to create or rotate Entra credentials by hand. During `pdt deploy`, pdt creates a 365-day client secret (`pdt-signin`), saves its value only in your project's Key Vault (`pdt-<app>-signin`), and wires the Container App to read it via managed identity (`microsoft-provider-authentication-secret`). That secret lets Azure read group memberships and return a clean HTTP 403 to unauthorized users. pdt never prints the secret or writes it to a file, tag, or command line, and `pdt destroy` purges it.
 
-- A person in no permitted group gets an error page (HTTP 500), not HTTP 403. The person still cannot enter.
-- A person in more than six groups cannot enter, because the sign-in then receives no more than six groups for each person.
+pdt also grants [tenant-wide admin consent](https://learn.microsoft.com/en-us/entra/identity-platform/consent-types-developer) for `openid`, `profile`, and `email` so visitors do not get a consent prompt on their first visit.
 
-When the policy only limits the lifetime of a client secret and the answer from Microsoft Entra names the permitted lifetime, pdt creates the client secret with that lifetime. A client secret with a lifetime of less than 180 days gets its replacement from one third of its lifetime before its end. When the policy forbids a new client secret and the app still holds one, the sign-in keeps that client secret until it ends.
+Because client secrets rotate only during a deploy, redeploy each Azure web app at least once every 10 months. When pdt replaces a secret, the previous secret stays valid until it expires so running instances do not drop active logins mid-restart, and the following renewal removes it.
+
+| Scenario | What happens | What to do |
+| --- | --- | --- |
+| Fewer than 60 days left (or 1/3 of a shorter tenant cap) | `pdt runs APP` and `pdt health` print a warning. The next `pdt deploy` runs in full, creates a fresh secret, updates Key Vault, and restarts the app. | Run `pdt deploy APP`. |
+| 14 days before expiry | The running app emits `job:run-failed` on startup and once a day while staying online, firing any matching [`alerts:`](#alerts-entries) entry. | Run `pdt deploy APP` to rotate the secret and clear the alerts. |
+| Past expiry | Entra rejects the secret, sign-in stops working, and `pdt health` and `pdt runs` report the app as `failed`. | Run `pdt deploy APP`. |
+| Secret needs early rotation | The current secret stays active until replaced. | Run `pdt deploy APP --force` to rotate it immediately. |
+| Tenant policy limits secret lifetime | If Entra's error names the allowed limit (days, months, or years), pdt retries with that limit minus one day to avoid clock-skew errors. | Nothing extra. For caps under 180 days, pdt starts the renewal window at one third of the lifetime before expiry. |
+| Tenant policy forbids client secrets | `pdt deploy` warns and keeps an unexpired secret if one exists, or deploys without one. Without a secret, unauthorized users see HTTP 500 instead of HTTP 403, and users in more than 6 groups cannot sign in. | Allow client secrets for the app in Entra, or keep visitors in 6 or fewer groups. |
+| Deployer cannot grant tenant-wide consent | `pdt deploy` warns and continues. Visitors see a consent prompt on first sign-in, or get blocked if the tenant restricts user consent. | Sign in as a Cloud Application Administrator, Application Administrator, or Global Administrator and run `pdt deploy APP --force`. |
 
 ### `web.resources:` keys
 
@@ -297,13 +304,13 @@ These keys set the compute size and instance limits of a web app.
 | Key | Allowed values | Default | What it does |
 | --- | --- | --- | --- |
 | `cpu` | `1`, `2`, `4`, `6`, or `8` on Google Cloud. `1` or `2` on Azure. | `1` | Sets the vCPU count of each instance. |
-| `memory` | A size in `MiB` or `GiB`. On Google Cloud, minimum `512MiB` (`2GiB` for 4 vCPU, `4GiB` for 6 or 8 vCPU) and maximum `4GiB` per vCPU. On Azure, `2GiB` for 1 vCPU or `4GiB` for 2 vCPU. | `512MiB` on Google Cloud. `2GiB` per vCPU on Azure. | Sets the memory of each instance. |
+| `memory` | A size in `MiB` or `GiB`. Google Cloud: at least `512MiB` (`2GiB` for 4 vCPU, `4GiB` for 6 or 8 vCPU) and at most `4GiB` per vCPU. Azure: `2GiB` for 1 vCPU or `4GiB` for 2 vCPU. | `512MiB` on Google Cloud. `2GiB` per vCPU on Azure. | Sets the memory of each instance. |
 | `timeout` | A whole number of seconds from 1 to 3600 on Google Cloud. `240` on Azure. | `300` on Google Cloud. `240` on Azure. | Sets the maximum duration of one HTTP request. |
-| `min_instances` | A whole number from 0 to `max_instances`. | `0` | Sets the minimum number of running instances. Each running instance costs money at all times. With `0`, the first request after an idle period waits for an instance to start. |
-| `max_instances` | A whole number from 1 to 1000. | `3` | Sets the maximum number of instances that run at the same time. |
-| `concurrency` | A whole number from 1 to 1000. | `80` | Sets the maximum number of requests that one instance serves at the same time. |
+| `min_instances` | A whole number from 0 to `max_instances`. | `0` | Sets the minimum running instances. Running instances bill continuously. Setting `0` scales to zero when idle and cold-starts on the next request. |
+| `max_instances` | A whole number from 1 to 1000 on Google Cloud. 1 to 300 on Azure. | `3` | Sets the maximum concurrent instances. |
+| `concurrency` | A whole number from 1 to 1000. | `80` | Sets the maximum concurrent requests per instance. |
 
-On Azure, each vCPU always gets `2GiB` of memory, and each HTTP request has a fixed limit of 240 seconds. Omit `memory` and `timeout` on Azure, or set them to those exact values.
+On Azure, each vCPU always comes with `2GiB` of memory and HTTP requests time out at 240 seconds. Leave `memory` and `timeout` out on Azure, or set them to those exact values.
 
 ```yaml
 # dashboard/pdt.yml

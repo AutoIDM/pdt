@@ -2,7 +2,7 @@
 
 Set `platform:` in the project's `pdt.yml` for every app, or in an app's own `pdt.yml` for one app. An app's own file wins. `timezone` may live under `platform:` as the default for every scheduled job, and a job's own `timezone` overrides it.
 
-Scheduled jobs (`app_profile: job`, the default) run on AWS, Azure, Google Cloud, or Windows Task Scheduler. Web apps (`app_profile: web`) run on Google Cloud Run with [Identity-Aware Proxy](https://cloud.google.com/iap/docs/concepts-overview) or on Azure Container Apps with [Container Apps built-in authentication](https://learn.microsoft.com/en-us/azure/container-apps/authentication). Identity-Aware Proxy is a Google service. Container Apps built-in authentication is a Microsoft Azure feature that uses Microsoft's code. Azure adds it as a second container to each instance of your app and runs it. Your image holds no sign-in code, and pdt runs no sign-in code. `pdt deploy` only sends sign-in settings to Google Cloud, or to Azure and [Microsoft Entra](https://learn.microsoft.com/en-us/azure/container-apps/authentication-entra), one time. See [Types of apps](types-of-apps.md) and [Who can sign in](settings.md#who-can-sign-in).
+Scheduled jobs (`app_profile: job`, the default) run on AWS, Azure, Google Cloud, or Windows Task Scheduler. Web apps (`app_profile: web`) run on Google Cloud Run or Azure Container Apps. See [Web apps](types-of-apps.md#web-apps) and [Who can sign in](settings.md#who-can-sign-in).
 
 A deploy to AWS, Azure, or Google Cloud builds each app's image in one of two places, and it says which place and why:
 
@@ -33,7 +33,15 @@ platform:
 
 `subscription` is optional. When it is missing or wrong, the deploy asks you to choose one.
 
-Every pdt project in a subscription runs its jobs in one shared Container Apps environment per region, `pdt-<region>` in the resource group `pdt-shared`, because a subscription allows only a few environments. Destroying the last app that uses the environment removes it, and removes `pdt-shared` once it holds no environment. Set `environment` to use an environment you already have; pdt then never creates, changes, or deletes it.
+By default, every pdt project in a subscription shares one Container Apps environment per region, `pdt-<region>` in the resource group `pdt-shared`, because Azure caps the number of environments per subscription. Destroying the last job or web app in that environment removes it, and removes `pdt-shared` once no environments remain. Set `platform.environment` to use an environment you already own. pdt never creates, changes, or deletes it.
+
+### Azure environment trust boundary
+
+Microsoft treats the [Container Apps environment](https://learn.microsoft.com/en-us/azure/container-apps/environment) as the security boundary, not the individual app. As Microsoft explains in [Considerations for using Azure Container Apps in a multitenant solution](https://learn.microsoft.com/en-us/azure/architecture/guide/multitenant/service/container-apps), every app and job in the same environment shares one virtual network with no network isolation between containers.
+
+In practice, that means any container running inside `pdt-shared` can connect directly to a web app's container port on its pod IP, skipping [built-in authentication](https://learn.microsoft.com/en-us/azure/container-apps/authentication) and sending forged `X-MS-CLIENT-PRINCIPAL` headers. External visitors on the internet cannot reach pod IPs.
+
+Sharing `pdt-shared` is fine when you trust every pdt job and web app in the subscription. If you run untrusted workloads or need hard network isolation for a web app, create a separate Container Apps environment and point the app at it with `platform.environment: <resource-group>/<name>`.
 
 ## AWS
 

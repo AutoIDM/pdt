@@ -20,7 +20,7 @@ An app's profile sets which services pdt picks for it on each cloud.
 
 ## Web Apps
 
-A web app runs an HTTP server in your cloud account. The cloud platform checks each visitor's account before the platform forwards a request to your server.
+A web app runs an HTTP server in your cloud account behind the platform's own sign-in gate. Neither pdt nor your container image runs sign-in code.
 
 | | Azure | Google Cloud |
 | --- | --- | --- |
@@ -31,13 +31,13 @@ A web app runs an HTTP server in your cloud account. The cloud platform checks e
 | **Logs** | Log Analytics | Cloud Logging |
 | **Alerts** | Slack, Teams, email | Slack, Teams, email |
 
-A web app on Azure cannot use `storage.read` to read another app's files yet.
+Azure web apps do not support `storage.read` yet.
 
-### How a visitor signs in
+### How sign-in works
 
-pdt runs no sign-in code and handles no visitor requests. `pdt deploy` sends the sign-in settings to Google Cloud, or to Azure and [Microsoft Entra](https://learn.microsoft.com/en-us/azure/container-apps/authentication-entra), one time. After deploy, the cloud platform checks each visitor before it forwards the request to your server. Your server image holds no sign-in code. Your server reads the signed-in visitor's email address with `pdt.utils.auth.current_user`. For who can enter on each cloud, see [Who can sign in](settings.md#who-can-sign-in).
+`pdt deploy` sets up the cloud platform's sign-in for you, and pdt never sits in the request path. When someone visits your app, the cloud platform signs them in and checks their access before forwarding the request to your server. Your code reads who signed in with `pdt.utils.auth.current_user`. For access rules, client secrets, and consent, see [Who can sign in](settings.md#who-can-sign-in).
 
-**Google Cloud.** [Identity-Aware Proxy](https://cloud.google.com/iap/docs/concepts-overview) is a Google service, not a part of pdt. Google's network runs Identity-Aware Proxy. Identity-Aware Proxy checks each request and forwards it to your container only after the visitor signs in and passes the IAM check.
+**Google Cloud.** [Identity-Aware Proxy](https://cloud.google.com/iap/docs/concepts-overview) runs inside Google's network in front of Cloud Run. It signs visitors in with Google, checks IAM access by domain or group, and forwards approved requests to your container with the visitor's email header.
 
 ```mermaid
 sequenceDiagram
@@ -56,7 +56,9 @@ sequenceDiagram
     S-->>B: 200, the page
 ```
 
-**Azure.** [Container Apps built-in authentication](https://learn.microsoft.com/en-us/azure/container-apps/authentication) is a feature of Microsoft Azure, not a part of pdt. Microsoft's code does the Azure sign-in. Azure adds it as a second container to each instance of your app and runs it. That container is not in your image, and pdt runs no sign-in code. `pdt deploy` only sends settings to Azure and [Microsoft Entra](https://learn.microsoft.com/en-us/azure/container-apps/authentication-entra) one time. The Azure sign-in checks each request before Azure forwards it to your container. `pdt deploy` creates a client secret for the sign-in container: a password that proves to Microsoft Entra that the sign-in container is your application. After the visitor signs in, Microsoft Entra returns a code and an ID token. An ID token is a signed statement of who the visitor is. The sign-in container sends the code and the client secret to Microsoft Entra and gets the visitor's tokens, and it reads the visitor's groups. A person in no permitted group gets HTTP 403. For the client secret and for a tenant that forbids one, see [Who can sign in](settings.md#who-can-sign-in).
+**Azure.** [Container Apps built-in authentication](https://learn.microsoft.com/en-us/azure/container-apps/authentication) runs Microsoft's sign-in code as a sidecar container alongside each instance of your app, outside your image. During deploy, pdt registers an application in [Microsoft Entra](https://learn.microsoft.com/en-us/azure/container-apps/authentication-entra) and saves a client secret for it in Key Vault. When a visitor signs in, the sidecar exchanges the authorization code with Entra, checks group membership, returns HTTP 403 to unauthorized accounts, and forwards approved requests to your container with the `X-MS-CLIENT-PRINCIPAL` claims header.
+
+All apps and jobs in the same Container Apps environment share one network. If you run untrusted workloads in the same subscription, see [Azure environment trust boundary](platforms.md#azure-environment-trust-boundary).
 
 ```mermaid
 sequenceDiagram
