@@ -77,7 +77,7 @@ def test_destroy_of_the_last_app_reads_the_shared_environment_and_no_image(monke
         ("containerapp", "job", "list"): [],
     })
     assert seen["az_threads"] == set()
-    assert "delete Container Apps environment pdt-shared/pdt-eastus2 (no other job uses it)" in (
+    assert "delete Container Apps environment pdt-shared/pdt-eastus2 (no other app uses it)" in (
         seen["plans"][0])
 
 

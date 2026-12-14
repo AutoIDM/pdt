@@ -73,7 +73,8 @@ from pdt.deploy_azure import (
     destroy_group, disable_secret_version, exchange_rate, ensure_group, ensure_group_and_vault,
     ensure_secret, ensure_store, ensure_workspace, group_can_be_deleted, held_token_store, list_remaining,
     managed_by_pdt, note_if_unreadable, other_pdt_apps, owned_by, preflight,
-    portal_url, purge_secret, purge_vault, report_shared_kept, require_managed, resource_id, retail_price,
+    portal_url, purge_secret, purge_vault, report_shared_kept, refuse_profile_change, require_managed,
+    resource_id, retail_price,
     read_json, read_roles, revoke_role, run_basis, run_quiet, secret_actions, secret_name,
     secret_owned, secret_reads, secret_scope, secret_state, set_key_vault_secret,
     store_condition, store_description, store_exists, store_plan, store_reads, store_settings,
@@ -1084,9 +1085,12 @@ def store_state(token: str, store: dict, deployer) -> tuple[tuple, tuple[int, in
 READ_THREADS = 16
 
 
-def read_state(settings: dict, job: str, legacy: str, current: dict | None, name: str,
-               wanted_secret: bool, locks: list[Lock], store: dict | None, deployer,
-               currency: str) -> dict:
+def read_state(settings: dict, name: str, wanted_secret: bool, vault_token: str,
+               locks: list[Lock], store: dict | None, deployer, currency: str,
+               job: tuple[str, str, dict | None] | None = None) -> dict:
+    """The reads a deploy plans from, at the same time. `vault_token` reads the app's Key Vault
+    secret; the caller gets it on the main thread, because `az` runs in this process. `job` is
+    (job name, legacy name, the job as read) for a job, and None for a web app."""
     token = settings["token"]
     rg = settings["resource_group"]
     environment = settings["environment"]
@@ -1108,11 +1112,10 @@ def read_state(settings: dict, job: str, legacy: str, current: dict | None, name
             reads["shared_group"] = pool.submit(arm_get, token, arm_url(shared_group_id(settings)), (
                 "group", "show", "--name", environment.resource_group))
             reads["workspace"] = pool.submit(workspace_resource, settings)
-        reads["job"] = pool.submit(job_reads, settings, job, legacy, current)
+        if job:
+            reads["job"] = pool.submit(job_reads, settings, *job)
         lock_reads = [(lock, pool.submit(lock.exists, token)) for lock in locks]
-        reads["secret"] = pool.submit(
-            lambda: secret_reads(settings, access_token(VAULT_RESOURCE) if wanted_secret else "",
-                                 name, wanted_secret))
+        reads["secret"] = pool.submit(secret_reads, settings, vault_token, name, wanted_secret)
         if store:
             reads["store"] = pool.submit(store_state, token, store, deployer)
         missing_locks = [lock for lock, fut in lock_reads if not fut.result()]
@@ -1122,7 +1125,7 @@ def read_state(settings: dict, job: str, legacy: str, current: dict | None, name
 
 def read_held_roles(settings: dict, sid: str, values: dict, store: dict | None,
                     store_present: bool, vault_exists: bool, identity: dict | None,
-                    job: dict | None) -> None:
+                    job: dict | None, extra: list[tuple[str, str, str]] = ()) -> None:
     """Read at the same time each role assignment that the deploy checks and whose scope and
     principal exist before it writes (`read_roles`), so each check reads nothing."""
     vault_id = resource_id(settings, "Microsoft.KeyVault", "vaults", settings["vault"])
@@ -1140,7 +1143,7 @@ def read_held_roles(settings: dict, sid: str, values: dict, store: dict | None,
         held.append((secret_scope(settings, sid), principal, SECRET_ROLE))
     if principal and store and store_present:
         held.append((store["container_id"], principal, STORE_ROLE))
-    read_roles(settings["token"], held)
+    read_roles(settings["token"], held + list(extra))
 
 
 def retire_job(settings: dict[str, str], job: str, current: dict, store: dict | None,
@@ -1240,10 +1243,12 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     locks = shared_locks(settings, lock_owner(name))
     legacy = legacy_job_name(name)
     store = store_settings(settings) if app["storage"] else None
-    state = read_state(settings, job, legacy, current_job, name, bool(values), locks, store,
+    state = read_state(settings, name, bool(values),
+                       access_token(VAULT_RESOURCE) if values else "", locks, store,
                        held_token_store(settings, name, access_token(STORAGE_RESOURCE))
-                       if store else None, regions.local_currency())
+                       if store else None, regions.local_currency(), (job, legacy, current_job))
     check_shared_names(settings, state["resources"])
+    refuse_profile_change(state["resources"], name, "job")
     group = state["group"]
     require_managed(group, f"resource group {console.value(rg)}")
     group_exists = group is not None
@@ -1427,18 +1432,21 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
 
 
 def environment_users(settings: dict, token: str) -> dict[str, int]:
-    """Jobs outside this project's group that run in the environment, by group."""
+    """Jobs and web apps outside this project's group that run in the environment, by group."""
     wanted = settings["environment"].resource_id(settings["subscription"]).lower()
     users: dict[str, int] = {}
-    for job in arm_list(token, arm_url(
-            f"/subscriptions/{settings['subscription']}/providers/Microsoft.App/jobs"),
-            ("containerapp", "job", "list")) or []:
-        match = re.search(r"/resourceGroups/([^/]+)/", str(job.get("id") or ""), re.IGNORECASE)
-        group = match.group(1) if match else ""
-        if group.lower() == settings["resource_group"].lower():
-            continue
-        if str((job.get("properties") or {}).get("environmentId") or "").lower() == wanted:
-            users[group] = users.get(group, 0) + 1
+    for kind, az_command in (("jobs", ("containerapp", "job", "list")),
+                             ("containerApps", ("containerapp", "list"))):
+        for item in arm_list(token, arm_url(
+                f"/subscriptions/{settings['subscription']}/providers/Microsoft.App/{kind}"),
+                az_command) or []:
+            match = re.search(r"/resourceGroups/([^/]+)/", str(item.get("id") or ""),
+                              re.IGNORECASE)
+            group = match.group(1) if match else ""
+            if group.lower() == settings["resource_group"].lower():
+                continue
+            if str((item.get("properties") or {}).get("environmentId") or "").lower() == wanted:
+                users[group] = users.get(group, 0) + 1
     return users
 
 
@@ -1482,7 +1490,7 @@ def environment_release(settings: dict) -> Release:
 def users_note(settings: dict, users: dict[str, int]) -> str:
     count = sum(users.values())
     return (f"Container Apps environment {console.value(settings['environment'])} still runs "
-            f"{count} job{'s' if count != 1 else ''} in resource group"
+            f"{count} app{'s' if count != 1 else ''} in resource group"
             f"{'s' if len(users) != 1 else ''} "
             f"{', '.join(console.value(group) for group in sorted(users))}; keeping it")
 
@@ -1492,7 +1500,7 @@ def release_actions(settings: dict, release: Release) -> list[console.Markup]:
     actions = []
     if release.environment:
         actions.append(console.Markup(f"delete Container Apps environment "
-                                      f"{console.value(environment)} (no other job uses it)"))
+                                      f"{console.value(environment)} (no other app uses it)"))
     if release.group:
         actions.append(console.Markup(
             f"delete resource group {console.value(environment.resource_group)} and the Log "
@@ -1551,6 +1559,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
                    f"({console.value(settings['region'])})...")
     release_read = vault_read = None
     image_exists = False
+    vault_token = access_token(VAULT_RESOURCE)
     with console.waiting("reading: resources"), ThreadPoolExecutor(READ_THREADS) as pool:
         job_read = pool.submit(find_job, settings, name)
         group_read = pool.submit(arm_get, token, arm_url(group_id), ("group", "show", "--name", rg))
@@ -1559,9 +1568,9 @@ def destroy(app: dict, assume_yes: bool) -> int:
         registry_read = pool.submit(registry_resource, settings)
         held_read = pool.submit(lambda: [lock for lock in locks if lock.exists(token)])
         store_read = pool.submit(store_reads, token, store) if store else None
-        secret_owned_read = pool.submit(
-            lambda: secret_owned(settings, access_token(VAULT_RESOURCE), sid, name))
+        secret_owned_read = pool.submit(secret_owned, settings, vault_token, sid, name)
         group_exists = group_read.result() is not None
+        refuse_profile_change(resources_read.result(), name, "job")
         others = other_pdt_apps(resources_read.result() or [], name)
         # A run that stopped after the project group went may still owe the
         # environment, so a missing group takes the same path as a deletable one.
