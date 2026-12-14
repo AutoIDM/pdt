@@ -20,21 +20,28 @@ accounts of that tenant. Deploy creates a client secret pdt-signin on that
 application, valid one year, and gives its value to the Container App as the
 secret microsoft-provider-authentication-secret and to no other place. With it
 the gate exchanges a code for the visitor's tokens and reads the visitor's
-groups from Microsoft Graph. A full deploy makes a new client secret when the
-newest ends in less than 60 days, and the tag pdt-signin-secret-ends on the
-Container App keeps that deploy from the skip of an unchanged app. Deploy also
+groups from Microsoft Graph. A full deploy makes a new client secret from the
+date in the tag pdt-signin-secret-renews on the Container App (60 days before
+the end, or a third of a shorter lifetime), and that tag keeps the deploy from
+the skip of an unchanged app. `pdt deploy --force` always makes a new one. The
+container gets the end date in PDT_SIGNIN_ENDS, so lifecycle.run_job reports
+a client secret that ends soon, and `runs` shows the app as failed after the
+date in the tag pdt-signin-secret-ends. Deploy also
 grants the sign-in's permissions for every account of the tenant, so no
-visitor gets a permissions question. A tenant whose policy allows no client
-secret gets none: there the sign-in returns an ID token straight to the gate,
+visitor gets a permissions question. A tenant whose policy allows no new client
+secret keeps the one the app holds until it ends, and then has
+none: there the sign-in returns an ID token straight to the gate,
 which then shows an error page (HTTP 500) to a person in no permitted group
 and to a person in more than six groups. The gate admits a member of one of a
 list of groups and answers 403 to every other account. `web.auth.allowed_groups` adds
 each group it names to that list. `web.auth.allowed_domains` must name domains
 of the tenant, and adds the group pdt-members: every member account of the
 tenant and no guest, by a membership rule, which needs a Microsoft Entra ID P1
-license. A tenant with no such license gets no group check for `allowed_domains`:
+license. Deploy uses only a group with that rule, and stops when another group has
+the name, because each account of a tenant can make such a group. A tenant with no
+such license gets no group check for `allowed_domains`:
 every account of the tenant enters, guests too, and the deploy warns with their
-number. One such group serves every pdt app of the tenant, and destroy deletes
+number. A deploy that may not read the licenses stops. One such group serves every pdt app of the tenant, and destroy deletes
 it with the last application pdt registered. The gate gives the app the
 visitor's claims in X-MS-CLIENT-PRINCIPAL.
 
@@ -49,6 +56,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import re
 import time
 import urllib.error
@@ -58,7 +66,7 @@ import webbrowser
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
-from pdt import console, regions, runs_cli, web_app
+from pdt import console, lifecycle, regions, runs_cli, web_app
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_azure import (
     COMMON_PROVIDERS, JOBS_API_VERSION, MANAGEMENT_API, SECRET_ROLE, STORAGE_RESOURCE, STORE_ROLE,
@@ -79,7 +87,7 @@ from pdt.deploy_azure_container_apps import (
     release_environment, shared_locks, without_target,
 )
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, CostEstimate, build_in_cloud, convert_from_usd, ensure_image, fail, gather_secrets,
+    BUILD_TAG, DEPLOY_TAG, FORCE_ENV, CostEstimate, build_in_cloud, convert_from_usd, ensure_image, fail, gather_secrets,
     image_action, report_cloud_name, run_secrets, skip_unchanged, store_cost_label, target_labels,
     warn_if_locked)
 
@@ -99,6 +107,7 @@ REGISTER_HINT = ("Your Azure account must be allowed to register applications in
 # checks group IDs and user IDs and no other claim
 # (https://learn.microsoft.com/en-us/azure/container-apps/authentication).
 MEMBERS_GROUP = "pdt-members"
+MEMBERS_RULE = '(user.userType -eq "Member")'
 MEMBERS_HINT = ("The sign-in can keep guest accounts out of allowed_domains only with a group "
                 "that holds every member account, and that group needs a Microsoft Entra ID P1 "
                 "license. To keep guests out with no such license, remove allowed_domains and "
@@ -108,9 +117,10 @@ FREE_REQUESTS = 2_000_000
 SIGNIN_SECRET = "microsoft-provider-authentication-secret"
 SIGNIN_CREDENTIAL = "pdt-signin"
 SIGNIN_END_TAG = "pdt-signin-secret-ends"
+SIGNIN_RENEW_TAG = "pdt-signin-secret-renews"
 NO_SIGNIN_SECRET = "none"
 SIGNIN_DAYS, RENEW_DAYS = 365, 60
-SIGNIN_SCOPES = "openid profile email offline_access"
+SIGNIN_SCOPES = "openid profile email"
 MICROSOFT_GRAPH_APP = "00000003-0000-0000-c000-000000000000"
 
 
@@ -143,9 +153,9 @@ def memory_gib(app: dict) -> int:
 
 def app_body(settings: dict, app: dict, image: str, identity_id: str, secret_uri: str | None,
              storage_url: str | None, fingerprint: str, url: str,
-             signin_secret: str | None = None) -> dict:
+             signin_secret: str | None = None, signin_ends: str = "") -> dict:
     """The Container App as the resource manager API takes it. `signin_secret` is the value
-    of the sign-in's client secret."""
+    of the sign-in's client secret, and `signin_ends` the date it ends."""
     size = web_app.resources(app)
     port = web_app.port(app)
     env = [{"name": web_app.ENV_PORT, "value": str(port)},
@@ -155,6 +165,8 @@ def app_body(settings: dict, app: dict, image: str, identity_id: str, secret_uri
         env.append({"name": "PDT_ENV_SECRET_RESOURCE", "value": secret_uri})
     if storage_url:
         env.append({"name": "PDT_STORAGE_URL", "value": storage_url})
+    if signin_ends:
+        env.append({"name": lifecycle.SIGNIN_ENDS_ENV, "value": signin_ends})
     secrets = []
     if secret_uri:
         secrets.append({"name": ENV_SECRET, "keyVaultUrl": secret_uri, "identity": identity_id})
@@ -318,12 +330,27 @@ def group_id(group: str) -> str:
     return str(found[0]["id"])
 
 
-def members_group() -> dict | None:
-    """The group that holds every member account of the tenant and no guest, or None."""
+def members_group(refuse_other: bool = False) -> dict | None:
+    """The group that holds every member account of the tenant and no guest, or None. Only a
+    group with pdt's membership rule counts, because each account of a tenant can make a
+    group with this name and choose its members. With `refuse_other`, such a group stops
+    the command."""
     answer = az_json("rest", "--method", "get", "--url",
-                     f"{GRAPH}/groups?$filter=displayName eq '{MEMBERS_GROUP}'&$select=id") or {}
+                     f"{GRAPH}/groups?$filter=displayName eq '{MEMBERS_GROUP}'"
+                     "&$select=id,groupTypes,membershipRule,membershipRuleProcessingState") or {}
     found = answer.get("value") or []
-    return found[0] if found else None
+    for group in found:
+        if ("DynamicMembership" in (group.get("groupTypes") or [])
+                and group.get("membershipRule") == MEMBERS_RULE
+                and group.get("membershipRuleProcessingState") == "On"):
+            return group
+    if found and refuse_other:
+        fail(f"web.auth.allowed_domains: a group named {console.value(MEMBERS_GROUP)} exists in "
+             "your Microsoft Entra tenant, and pdt did not make it: it does not hold every "
+             f"member account by the rule {console.value(MEMBERS_RULE)}. Rename or delete that "
+             "group and deploy again, or remove allowed_domains and list who may enter in "
+             "allowed_groups")
+    return None
 
 
 def has_premium() -> bool | None:
@@ -345,7 +372,7 @@ def ensure_members_group(existing: dict | None) -> str:
     created = az_json("rest", "--method", "post", "--url", f"{GRAPH}/groups", "--body", json.dumps({
         "displayName": MEMBERS_GROUP, "mailNickname": MEMBERS_GROUP, "mailEnabled": False,
         "securityEnabled": True, "groupTypes": ["DynamicMembership"],
-        "membershipRule": '(user.userType -eq "Member")',
+        "membershipRule": MEMBERS_RULE,
         "membershipRuleProcessingState": "On",
         "description": "Every member account of the tenant, no guest. Managed by PDT."}))
     if not created:
@@ -391,23 +418,31 @@ def signin_credentials(registered: dict | None) -> list[dict]:
     return sorted(found, key=lambda credential: credential["endDateTime"], reverse=True)
 
 
-def secret_due(end: str) -> bool:
-    """Whether a client secret that ends at `end` needs a new one now."""
+def day_reached(day: str) -> bool:
+    """Whether today is the date `day` (YYYY-MM-DD) or later. True when `day` is no date."""
     try:
-        last_day = datetime.date.fromisoformat(end[:10])
+        return datetime.date.fromisoformat(day[:10]) <= datetime.datetime.now(datetime.UTC).date()
     except ValueError:
         return True
-    return last_day < datetime.datetime.now(datetime.UTC).date() + datetime.timedelta(
-        days=RENEW_DAYS)
 
 
-def kept_signin_secret(registered: dict | None, secret_ends: str) -> dict | None:
-    """The newest client secret pdt created, when the Container App holds it (its tag names
-    the end date `secret_ends`) and it needs no new one yet."""
+def renew_day(credential: dict) -> str:
+    """The date from which a deploy replaces this client secret: RENEW_DAYS before its end,
+    or a third of its lifetime before its end when a policy of the tenant made it short."""
+    start = datetime.date.fromisoformat(str(credential.get("startDateTime") or "")[:10]
+                                        or credential["endDateTime"][:10])
+    last_day = datetime.date.fromisoformat(credential["endDateTime"][:10])
+    early = min(RENEW_DAYS, (last_day - start).days // 3)
+    return (last_day - datetime.timedelta(days=early)).isoformat()
+
+
+def held_signin_secret(registered: dict | None, secret_ends: str) -> dict | None:
+    """The newest client secret pdt created, when the Container App holds it: its tag names
+    the end date `secret_ends`."""
     credentials = signin_credentials(registered)
     if not credentials or secret_ends != credentials[0]["endDateTime"][:10]:
         return None
-    return None if secret_due(secret_ends) else credentials[0]
+    return credentials[0]
 
 
 def add_signin_secret(object_id: str, days: int):
@@ -418,17 +453,21 @@ def add_signin_secret(object_id: str, days: int):
                                          "endDateTime": f"{end:%Y-%m-%dT%H:%M:%SZ}"}}))
 
 
-def ensure_signin_secret(settings: dict, name: str, object_id: str,
-                         kept: dict | None) -> dict | None:
-    """The client secret of the sign-in, with its value in `secretText`. `kept` is the one the
-    Container App holds, when it needs no new one yet; with None, or when Azure does not give
-    its value, create one. None when a policy of the tenant allows no client secret."""
-    if kept:
-        held = az_json("rest", "--method", "post",
-                       "--url", app_url(settings, name, "/listSecrets")) or {}
-        for secret in held.get("value") or []:
-            if secret.get("name") == SIGNIN_SECRET and secret.get("value"):
-                return kept | {"secretText": secret["value"]}
+def ensure_signin_secret(settings: dict, name: str, object_id: str, held: dict | None,
+                         keep: bool) -> dict | None:
+    """The client secret of the sign-in, with its value in `secretText`. `held` is the one the
+    Container App holds. With `keep`, return it; without, or when Azure does not give its
+    value, create one. When a policy of the tenant allows no new client secret, return
+    `held` until its end, and None after that."""
+    value = None
+    if held:
+        listed = az_json("rest", "--method", "post",
+                         "--url", app_url(settings, name, "/listSecrets")) or {}
+        for secret in listed.get("value") or []:
+            if secret.get("name") == SIGNIN_SECRET:
+                value = secret.get("value")
+    if keep and value:
+        return held | {"secretText": value}
     console.step(f"creating a client secret for the sign-in on application {console.value(name)}")
     answer = add_signin_secret(object_id, SIGNIN_DAYS)
     if answer.returncode != 0:
@@ -440,6 +479,14 @@ def ensure_signin_secret(settings: dict, name: str, object_id: str,
             console.say(console.escape(answer.stderr.strip()))
             fail(f"could not create a client secret on application {console.value(name)} in "
                  "Microsoft Entra; fix the problem above and re-run")
+        last_day = held["endDateTime"][:10] if held else ""
+        if value and not day_reached(last_day):
+            console.warn("A policy of your Microsoft Entra tenant allows no new client secret on "
+                         f"application {console.value(name)}, so the sign-in keeps the one it "
+                         f"has, which ends on {console.value(last_day)}. After that day a person "
+                         "in no permitted group gets an error page (HTTP 500), and a person in "
+                         "more than six groups cannot enter.")
+            return held | {"secretText": value}
         console.warn("A policy of your Microsoft Entra tenant allows no client secret on "
                      f"application {console.value(name)}, so the sign-in works without one. A "
                      "person in no permitted group gets an error page (HTTP 500), and a person "
@@ -580,7 +627,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         current = app_resource(settings, resource_name)
     held_tags = (current or {}).get("tags") or {}
     secret_ends = held_tags.get(SIGNIN_END_TAG) or ""
-    renew = current is not None and secret_ends != NO_SIGNIN_SECRET and secret_due(secret_ends)
+    renew = (current is not None and secret_ends != NO_SIGNIN_SECRET
+             and day_reached(held_tags.get(SIGNIN_RENEW_TAG) or ""))
     if not renew and skip_unchanged(app, held_tags, target, plan_only):
         return 0
     cloud = build_in_cloud(app, "ACR Tasks", "linux/amd64")
@@ -605,8 +653,15 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         members = None
         whole_tenant = False
         if app["auth"].get("allowed_domains"):
-            members = members_group()
-            whole_tenant = members is None and not has_premium()
+            members = members_group(refuse_other=True)
+            premium = members is not None or has_premium()
+            if premium is None:
+                fail("web.auth.allowed_domains: pdt may not read the licenses of your Microsoft "
+                     "Entra tenant, so it cannot tell if the sign-in can keep guest accounts "
+                     "out. Sign in with an account that may read them (the role Directory "
+                     "Readers allows it), or remove allowed_domains and list who may enter in "
+                     "allowed_groups")
+            whole_tenant = not premium
         if whole_tenant:
             guests = guest_count()
             if guests != 0:
@@ -701,10 +756,12 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         ("use existing" if registered else "register")
         + f" application {console.value(resource_name)} in your Microsoft Entra tenant, for the "
         "sign-in of accounts of that tenant"))
-    kept = kept_signin_secret(registered, secret_ends)
-    if not kept:
+    held = held_signin_secret(registered, secret_ends)
+    keep = (held is not None and not day_reached(renew_day(held))
+            and not os.environ.get(FORCE_ENV))
+    if not keep:
         actions.append(console.Markup(
-            ("renew" if signin_credentials(registered) else "create")
+            ("replace" if signin_credentials(registered) else "create")
             + f" the client secret of the sign-in on application {console.value(resource_name)}, "
             f"valid {console.value(str(SIGNIN_DAYS))} days, and keep its value in the Container "
             "App alone"))
@@ -800,11 +857,12 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         groups = [ensure_members_group(members)] + groups
     registered = ensure_registration(resource_name, url, registered)
     client_id = str(registered["appId"])
-    signin = ensure_signin_secret(settings, resource_name, registered["id"], kept)
+    signin = ensure_signin_secret(settings, resource_name, registered["id"], held, keep)
     console.step(f"deploying Container App {console.value(resource_name)}")
     body = app_body(settings, app, pinned, identity_id, secret_uri,
                     store_url(store, name) if store else None, fingerprint, url,
-                    signin and signin["secretText"])
+                    signin and signin["secretText"],
+                    signin["endDateTime"][:10] if signin else "")
     gate_body = json.dumps(auth_body(settings, client_id, groups, bool(signin)))
     ingress = body["properties"]["configuration"]["ingress"]
     if current is None:
@@ -830,7 +888,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                      "An account with the role Cloud Application Administrator, Application "
                      "Administrator, or Global Administrator can grant them: sign in with it and "
                      f"run {console.value(f'pdt deploy {name} --force')}.")
-    renewed = signin is not None and signin["keyId"] != (kept or {}).get("keyId")
+    renewed = signin is not None and signin["keyId"] != (held or {}).get("keyId")
     properties = resource.get("properties") or {}
     if renewed and current and properties.get("runningStatus") != "Stopped":
         # A running revision holds the client secret it started with.
@@ -851,9 +909,11 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         assign_role(store["container_id"], principal, STORE_ROLE, condition=store_condition(name))
     for lock in locks:
         lock.remove()
-    secret_end = signin["endDateTime"][:10] if signin else NO_SIGNIN_SECRET
-    if not write_tags(settings, resource_name,
-                      job_tags(name, fingerprint) | target | {SIGNIN_END_TAG: secret_end}):
+    signin_tags = {SIGNIN_END_TAG: NO_SIGNIN_SECRET}
+    if signin:
+        signin_tags = {SIGNIN_END_TAG: signin["endDateTime"][:10],
+                       SIGNIN_RENEW_TAG: renew_day(signin)}
+    if not write_tags(settings, resource_name, job_tags(name, fingerprint) | target | signin_tags):
         console.warn(f"Writing tag {console.value(DEPLOY_TAG)} on Container App "
                      f"{console.value(resource_name)} failed, so the next deploy deploys every "
                      "resource again.")
@@ -879,6 +939,9 @@ def deployed_runs(settings: dict, name: str) -> list[runs_cli.Run]:
     status = "running"
     if (props.get("provisioningState") == "Failed" or latest.get("healthState") == "Unhealthy"
             or latest.get("runningState") in ("Failed", "Degraded")):
+        status = "failed"
+    ends = (current.get("tags") or {}).get(SIGNIN_END_TAG) or NO_SIGNIN_SECRET
+    if ends != NO_SIGNIN_SECRET and day_reached(ends):
         status = "failed"
     if props.get("runningStatus") == "Stopped":
         status = "stopped"

@@ -52,7 +52,10 @@ command PDT_RUN_ID so the app's `runs/` folder ends with the run_id of the
 events. A SIGINT or SIGTERM to `run_job` goes on to the command, and the
 run ends with `job:run-failed` and reason=interrupted once the command exits. A deployed web
 app is a server, which its platform stops with SIGTERM when no request needs it, so that stop
-ends the run with `job:run-completed`, reason=stopped, and exit code 0. `pdt run` calls
+ends the run with `job:run-completed`, reason=stopped, and exit code 0. A web app whose
+sign-in holds a credential with an end date gets that date in PDT_SIGNIN_ENDS. From
+SIGNIN_WARN_DAYS before it, `run_job` emits `job:run-failed` with the date as reason at
+each start of the app and then once a day, while the app serves on. `pdt run` calls
 it, and the Windows task and every cloud image (a copy at
 /opt/pdt-lifecycle, deploy_common.LIFECYCLE_MODULES) run this file as a
 script around the app's command, from the app folder, so the events land in
@@ -71,7 +74,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Callable
@@ -102,6 +105,9 @@ EVENTS = (APP_DEPLOY_STARTED, APP_DEPLOY_COMPLETED, APP_DEPLOY_FAILED, JOB_RUN_S
           APP_DESTROY_COMPLETED, APP_DESTROY_FAILED, APP_SECRETS_UPDATED)
 # Set to `manual` for one execution by the pdt command that starts a deployed run.
 TRIGGER_ENV = "PDT_TRIGGER"
+SIGNIN_ENDS_ENV = "PDT_SIGNIN_ENDS"
+SIGNIN_WARN_DAYS = 14
+DAY_SECONDS = 24 * 3600
 
 
 @dataclass(frozen=True)
@@ -298,6 +304,19 @@ def app_params(app: str, provider: str) -> dict[str, object]:
     return {"project": config.find_project().name, "app": app, "provider": provider}
 
 
+def signin_problem(app: str) -> str:
+    """Why the sign-in of this web app stops soon, or "" when it does not."""
+    ends = os.environ.get(SIGNIN_ENDS_ENV) or ""
+    try:
+        days = (date.fromisoformat(ends) - datetime.now(timezone.utc).date()).days
+    except ValueError:
+        return ""
+    if days > SIGNIN_WARN_DAYS:
+        return ""
+    return (f"the client secret of the sign-in {'ended' if days < 0 else 'ends'} on {ends}; "
+            f"run pdt deploy {app}")
+
+
 def run_job(app: str, provider: str, command: list[str], cwd: Path,
             env: dict[str, str] | None = None, deployed: bool = False,
             server: bool = False) -> int:
@@ -323,7 +342,15 @@ def run_job(app: str, provider: str, command: list[str], cwd: Path,
     try:
         child = subprocess.Popen(command, cwd=cwd, env={**(env or os.environ),
                                                         "PDT_RUN_ID": storage.RUN_ID})
-        code = child.wait()
+        while True:
+            problem = signin_problem(app) if server else ""
+            if problem:
+                emit(JOB_RUN_FAILED, **params, reason=problem)
+            try:
+                code = child.wait(DAY_SECONDS) if server else child.wait()
+                break
+            except subprocess.TimeoutExpired:
+                continue
         if code < 0:
             code = 128 - code
         state = f"runs/*-{storage.RUN_ID}/"

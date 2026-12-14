@@ -106,6 +106,26 @@ def test_a_tenant_that_cannot_make_the_members_group_stops_the_deploy(monkeypatc
         web_az.ensure_members_group(None)
 
 
+RULE_GROUP = {"id": "members-0", "groupTypes": ["DynamicMembership"],
+              "membershipRule": '(user.userType -eq "Member")',
+              "membershipRuleProcessingState": "On"}
+
+
+@pytest.mark.parametrize("change", ({"groupTypes": []}, {"membershipRuleProcessingState": "Paused"},
+                                    {"membershipRule": '(user.userType -eq "Guest")'}))
+def test_a_group_with_the_members_name_and_another_rule_is_not_the_members_group(monkeypatch,
+                                                                              change):
+    other = RULE_GROUP | {"id": "made-by-a-person"} | change
+    monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": [other, RULE_GROUP]})
+    assert web_az.members_group(refuse_other=True) == RULE_GROUP
+    monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": [other]})
+    assert web_az.members_group() is None
+    with pytest.raises(SystemExit):
+        web_az.members_group(refuse_other=True)
+    monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": []})
+    assert web_az.members_group(refuse_other=True) is None
+
+
 @pytest.mark.parametrize("plans, premium", ((["AAD_PREMIUM"], True), (["AAD_PREMIUM_P2"], True),
                                             (["FLOW_P2_VIRAL"], False)))
 def test_the_license_read_finds_entra_id_p1_or_p2(monkeypatch, plans, premium):
@@ -217,8 +237,9 @@ def ends_in(days):
     return f"{end:%Y-%m-%dT%H:%M:%S}.1234567Z"
 
 
-def credential(key, days, name="pdt-signin"):
-    return {"keyId": key, "displayName": name, "endDateTime": ends_in(days)}
+def credential(key, days, name="pdt-signin", lifetime=365):
+    return {"keyId": key, "displayName": name, "endDateTime": ends_in(days),
+            "startDateTime": ends_in(days - lifetime)}
 
 
 def body_of(call):
@@ -231,11 +252,13 @@ def url_of(call):
 
 def test_the_container_app_holds_the_client_secret_and_the_gate_names_it(site):
     body = web_az.app_body(SETTINGS, site_app(), "image", IDENTITY, "https://vault/secrets/env",
-                           None, "f" * 32, URL, "s3cret")
+                           None, "f" * 32, URL, "s3cret", "2027-12-11")
     assert body["properties"]["configuration"]["secrets"] == [
         {"name": "pdt-env", "keyVaultUrl": "https://vault/secrets/env", "identity": IDENTITY},
         {"name": "microsoft-provider-authentication-secret", "value": "s3cret"}]
     assert "s3cret" not in json.dumps([body["tags"], body["properties"]["template"]])
+    assert {"name": "PDT_SIGNIN_ENDS", "value": "2027-12-11"} in body["properties"]["template"][
+        "containers"][0]["env"]
     with_secret = web_az.auth_body(SETTINGS, "client-1", [GROUP], True)
     assert with_secret["properties"]["identityProviders"]["azureActiveDirectory"][
         "registration"]["clientSecretSettingName"] == "microsoft-provider-authentication-secret"
@@ -249,7 +272,7 @@ def test_an_application_with_no_client_secret_gets_one_for_a_year(monkeypatch):
     created = {"keyId": "key-1", "secretText": "s3cret", "endDateTime": ends_in(365)}
     monkeypatch.setattr(web_az, "az", lambda *args: calls.append(args) or Answer(
         stdout=json.dumps(created)))
-    assert web_az.ensure_signin_secret(SETTINGS, NAME, "object-1", None) == created
+    assert web_az.ensure_signin_secret(SETTINGS, NAME, "object-1", None, False) == created
     add, = calls
     assert url_of(add) == "https://graph.microsoft.com/v1.0/applications/object-1/addPassword"
     wanted = body_of(add)["passwordCredential"]
@@ -264,10 +287,19 @@ def test_a_client_secret_the_app_holds_is_used_again_and_none_is_created(monkeyp
         {"name": "pdt-env", "value": "other"},
         {"name": "microsoft-provider-authentication-secret", "value": "s3cret"}]})
     kept = credential("key-1", 200)
-    assert web_az.ensure_signin_secret(SETTINGS, NAME, "object-1", kept) == kept | {
+    assert web_az.ensure_signin_secret(SETTINGS, NAME, "object-1", kept, True) == kept | {
         "secretText": "s3cret"}
     read, = calls
     assert url_of(read).split("?")[0].endswith(f"/containerApps/{NAME}/listSecrets")
+
+
+def test_a_client_secret_that_is_not_kept_is_replaced(monkeypatch):
+    created = {"keyId": "key-2", "secretText": "new", "endDateTime": ends_in(365)}
+    monkeypatch.setattr(web_az, "az", lambda *args: Answer(stdout=json.dumps(created)))
+    monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": [
+        {"name": "microsoft-provider-authentication-secret", "value": "s3cret"}]})
+    assert web_az.ensure_signin_secret(SETTINGS, NAME, "object-1", credential("key-1", 200),
+                                       False) == created
 
 
 def test_a_client_secret_the_app_lost_is_created_again(monkeypatch):
@@ -275,24 +307,30 @@ def test_a_client_secret_the_app_lost_is_created_again(monkeypatch):
     monkeypatch.setattr(web_az, "az", lambda *args: Answer(stdout=json.dumps(created)))
     monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": [
         {"name": "pdt-env", "value": "other"}]})
-    assert web_az.ensure_signin_secret(SETTINGS, NAME, "object-1",
-                                       credential("key-1", 200)) == created
+    assert web_az.ensure_signin_secret(SETTINGS, NAME, "object-1", credential("key-1", 200),
+                                       True) == created
 
 
-@pytest.mark.parametrize("days, tag_days, kept", ((61, 61, True), (59, 59, False),
-                                                  (200, 100, False)))
-def test_a_client_secret_is_kept_until_60_days_before_its_end(days, tag_days, kept):
-    newest = credential("key-2", days)
+def test_the_container_app_holds_the_newest_pdt_client_secret_when_its_tag_names_the_end():
+    newest = credential("key-2", 200)
     registered = {"passwordCredentials": [
         credential("key-1", 10), newest, credential("key-3", 900, "made by a person")]}
-    assert web_az.kept_signin_secret(registered, ends_in(tag_days)[:10]) == (
-        newest if kept else None)
+    assert web_az.held_signin_secret(registered, ends_in(200)[:10]) == newest
+    assert web_az.held_signin_secret(registered, ends_in(10)[:10]) is None
+    assert web_az.held_signin_secret(registered, ends_in(900)[:10]) is None
+    assert web_az.held_signin_secret(None, "") is None
 
 
-def test_an_application_with_no_pdt_client_secret_keeps_none():
-    registered = {"passwordCredentials": [credential("key-3", 900, "made by a person")]}
-    assert web_az.kept_signin_secret(registered, ends_in(900)[:10]) is None
-    assert web_az.kept_signin_secret(None, "") is None
+@pytest.mark.parametrize("days, lifetime, due", ((61, 365, False), (60, 365, True),
+                                                 (11, 30, False), (10, 30, True)))
+def test_a_client_secret_is_replaced_from_60_days_or_a_third_of_its_life_before_its_end(
+        days, lifetime, due):
+    renews = web_az.renew_day(credential("key-1", days, lifetime=lifetime))
+    assert web_az.day_reached(renews) is due
+
+
+def test_a_tag_that_is_no_date_counts_as_reached():
+    assert web_az.day_reached("") is True
 
 
 def test_a_new_client_secret_replaces_the_older_ones_pdt_created(monkeypatch):
@@ -313,9 +351,24 @@ def test_a_tenant_policy_against_client_secrets_leaves_the_sign_in_without_one(m
     monkeypatch.setattr(web_az.console, "warn", warnings.append)
     monkeypatch.setattr(web_az, "az", lambda *args: Answer(
         1, stderr="Credential type not allowed as per assigned policy 'Default policy'."))
-    assert web_az.ensure_signin_secret(SETTINGS, NAME, "object-1", None) is None
+    assert web_az.ensure_signin_secret(SETTINGS, NAME, "object-1", None, False) is None
     warning, = warnings
     assert "error page (HTTP 500)" in warning and "more than six groups" in warning
+
+
+@pytest.mark.parametrize("days, kept", ((30, True), (-1, False)))
+def test_a_refused_new_client_secret_leaves_the_held_one_until_its_end(monkeypatch, days, kept):
+    warnings = []
+    monkeypatch.setattr(web_az.console, "warn", warnings.append)
+    monkeypatch.setattr(web_az, "az", lambda *args: Answer(
+        1, stderr="Credential type not allowed as per assigned policy 'Default policy'."))
+    monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": [
+        {"name": "microsoft-provider-authentication-secret", "value": "s3cret"}]})
+    held = credential("key-1", days)
+    assert web_az.ensure_signin_secret(SETTINGS, NAME, "object-1", held, False) == (
+        held | {"secretText": "s3cret"} if kept else None)
+    warning, = warnings
+    assert ("keeps the one it has" in warning) is kept
 
 
 def test_a_policy_that_limits_the_lifetime_gets_a_client_secret_of_that_lifetime(monkeypatch):
@@ -325,14 +378,14 @@ def test_a_policy_that_limits_the_lifetime_gets_a_client_secret_of_that_lifetime
                                 "assigned policy. Max allowed duration: P90D."),
                Answer(stdout=json.dumps(created))]
     monkeypatch.setattr(web_az, "az", lambda *args: calls.append(args) or answers.pop(0))
-    assert web_az.ensure_signin_secret(SETTINGS, NAME, "object-1", None) == created
+    assert web_az.ensure_signin_secret(SETTINGS, NAME, "object-1", None, False) == created
     assert body_of(calls[1])["passwordCredential"]["endDateTime"][:10] == ends_in(90)[:10]
 
 
 def test_another_refusal_of_the_client_secret_stops_the_deploy(monkeypatch):
     monkeypatch.setattr(web_az, "az", lambda *args: Answer(1, stderr="Request_ResourceNotFound"))
     with pytest.raises(SystemExit):
-        web_az.ensure_signin_secret(SETTINGS, NAME, "object-1", None)
+        web_az.ensure_signin_secret(SETTINGS, NAME, "object-1", None, False)
 
 
 def consent_calls(monkeypatch, grants, code=0):
@@ -364,7 +417,7 @@ def test_the_sign_in_permissions_are_granted_for_every_account_of_the_tenant(mon
     assert url_of(create) == "https://graph.microsoft.com/v1.0/oauth2PermissionGrants"
     assert body_of(create) == {"clientId": "sp-client", "consentType": "AllPrincipals",
                                "resourceId": "sp-graph",
-                               "scope": "openid profile email offline_access"}
+                               "scope": "openid profile email"}
 
 
 def test_a_grant_that_misses_a_permission_gets_it_and_a_complete_one_is_left(monkeypatch):
@@ -375,8 +428,8 @@ def test_a_grant_that_misses_a_permission_gets_it_and_a_complete_one_is_left(mon
     update, = calls
     assert update[update.index("--method") + 1] == "patch"
     assert url_of(update) == "https://graph.microsoft.com/v1.0/oauth2PermissionGrants/grant-1"
-    assert body_of(update) == {"scope": "User.Read openid profile email offline_access"}
-    grant["scope"] = "offline_access email profile openid"
+    assert body_of(update) == {"scope": "User.Read openid profile email"}
+    grant["scope"] = "email profile openid"
     calls = consent_calls(monkeypatch, [grant])
     assert web_az.ensure_consent("client-1") is True and calls == []
 
@@ -425,13 +478,18 @@ def test_pause_stops_a_running_app_and_leaves_a_stopped_one(monkeypatch):
     ({"runningStatus": "Running"}, {"runningState": "Failed"}, "failed"),
     ({"runningStatus": "Running"}, {"healthState": "Unhealthy"}, "failed"),
     ({"runningStatus": "Stopped"}, {"runningState": "Stopped"}, "stopped"),
+    ({"runningStatus": "Running", "tags": {"pdt-signin-secret-ends": "2026-01-01"}}, {}, "failed"),
+    ({"runningStatus": "Running", "tags": {"pdt-signin-secret-ends": "none"}}, {}, "running"),
+    ({"runningStatus": "Running", "tags": {"pdt-signin-secret-ends": "2999-01-01"}}, {},
+     "running"),
 ))
 def test_the_deployed_app_is_one_run_since_its_last_deploy(monkeypatch, app_props,
                                                            revision_props, status):
     def get(token, url, az_command, missing=(404,)):
         if "/revisions/site--abc" in url:
             return {"properties": {"createdTime": "2026-12-09T10:00:00+00:00", **revision_props}}
-        return {"properties": {"latestRevisionName": "site--abc", **app_props}}
+        return {"tags": app_props.pop("tags", {}),
+                "properties": {"latestRevisionName": "site--abc", **app_props}}
 
     monkeypatch.setattr(web_az, "arm_get", get)
     run, = web_az.deployed_runs(SETTINGS, NAME)

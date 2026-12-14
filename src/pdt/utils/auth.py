@@ -8,10 +8,11 @@ gate is Container Apps built-in authentication, which sets
 X-MS-CLIENT-PRINCIPAL to the base64 JSON of the visitor's claims and
 X-MS-CLIENT-PRINCIPAL-NAME to the visitor's name, and removes those headers
 from a request that carries them. `current_user` returns the first of the
-claims in EMAIL_CLAIMS that the visitor has, and the name header when the
-claims have none of them: that header holds the display name ("Bo Lee"), not
-the email, when the sign-in uses a client secret. `current_user` reads those
-headers only on Azure Container Apps, which sets CONTAINER_APP_NAME in each
+claims in SIGNIN_NAME_CLAIMS that the visitor has, and "" when the claims have
+none of them. It never returns the name header, which can hold the display
+name ("Bo Lee"): a display name is not unique. It never returns the `email`
+claim, which Microsoft Entra does not verify. `current_user` reads the claims
+header only on Azure Container Apps, which sets CONTAINER_APP_NAME in each
 app, because Identity-Aware Proxy lets a visitor send them. A local `pdt run`
 has no gate, so `current_user` returns "" there.
 
@@ -27,12 +28,10 @@ import os
 
 # The value is "accounts.google.com:<email>".
 IAP_EMAIL_HEADER = "X-Goog-Authenticated-User-Email"
-ENTRA_NAME_HEADER = "X-MS-CLIENT-PRINCIPAL-NAME"
 AZURE_APP_ENV = "CONTAINER_APP_NAME"
 AZURE_CLAIMS_HEADER = "X-MS-CLIENT-PRINCIPAL"
-EMAIL_CLAIMS = ("preferred_username", "email",
-                "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress", "upn",
-                "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn")
+SIGNIN_NAME_CLAIMS = ("preferred_username", "upn",
+                      "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn")
 
 
 def current_user(headers) -> str:
@@ -49,11 +48,10 @@ def current_user(headers) -> str:
             claims = {claim.get("typ"): claim.get("val") for claim in principal.get("claims") or []}
         except (TypeError, ValueError, AttributeError):
             claims = {}
-        for name in EMAIL_CLAIMS:
+        for name in SIGNIN_NAME_CLAIMS:
             if claims.get(name):
                 return str(claims[name]).strip()
-        return str(headers.get(ENTRA_NAME_HEADER) or headers.get(ENTRA_NAME_HEADER.lower())
-                   or "").strip()
+        return ""
     value = headers.get(IAP_EMAIL_HEADER) or headers.get(IAP_EMAIL_HEADER.lower())
     if not value:
         return ""

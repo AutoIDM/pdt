@@ -4,6 +4,7 @@ import signal
 import sys
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -294,6 +295,35 @@ def test_a_platform_stop_of_a_deployed_web_app_completes_the_run(project, monkey
     assert lifecycle.run_job("site", "azure", command, project, deployed=True, server=True) == 0
     assert seen[-1][0] == "job:run-completed"
     assert seen[-1][1]["exit_code"] == 0 and seen[-1][1]["reason"] == "stopped"
+
+
+@pytest.mark.parametrize("days, reason", (
+    (15, None), (14, "the client secret of the sign-in ends on {day}; run pdt deploy site"),
+    (-1, "the client secret of the sign-in ended on {day}; run pdt deploy site")))
+def test_a_web_app_whose_sign_in_ends_soon_emits_a_failed_run_and_serves_on(
+        project, monkeypatch, days, reason):
+    seen = []
+    monkeypatch.setattr(lifecycle, "emit", lambda name, **params: seen.append((name, params)))
+    day = (datetime.now(timezone.utc).date() + timedelta(days=days)).isoformat()
+    monkeypatch.setenv("PDT_SIGNIN_ENDS", day)
+    command = [sys.executable, "-c", "pass"]
+    assert lifecycle.run_job("site", "azure", command, project, deployed=True, server=True) == 0
+    failed = [params["reason"] for name, params in seen if name == "job:run-failed"]
+    assert failed == ([reason.format(day=day)] if reason else [])
+    assert seen[-1][0] == "job:run-completed"
+    seen.clear()
+    assert lifecycle.run_job("site", "azure", command, project, deployed=True) == 0
+    assert [name for name, _ in seen] == ["job:run-started", "job:run-completed"]
+
+
+def test_a_web_app_checks_the_end_of_its_sign_in_again_each_day(project, monkeypatch):
+    seen = []
+    monkeypatch.setattr(lifecycle, "emit", lambda name, **params: seen.append(name))
+    monkeypatch.setattr(lifecycle, "DAY_SECONDS", 0.2)
+    monkeypatch.setenv("PDT_SIGNIN_ENDS", datetime.now(timezone.utc).date().isoformat())
+    command = [sys.executable, "-c", "import time; time.sleep(0.5)"]
+    assert lifecycle.run_job("site", "azure", command, project, deployed=True, server=True) == 0
+    assert seen.count("job:run-failed") >= 2
 
 
 @pytest.fixture
