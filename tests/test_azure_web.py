@@ -791,16 +791,16 @@ def google_deploy(site, monkeypatch):
     for function, result in (("preflight", dict(SETTINGS)), ("azure_settings", {}),
                              ("gather_secrets", {}), ("target_labels", {}), ("app_resource", None),
                              ("skip_unchanged", False), ("build_in_cloud", False),
-                             ("shared_locks", []), ("read_state", state),
-                             ("check_shared_names", None), ("refuse_profile_change", None),
+                             ("shared_locks", []), ("access_token", "t"), ("read_state", state),
+                             ("read_held_roles", None), ("check_shared_names", None),
+                             ("refuse_profile_change", None),
                              ("check_environment", None), ("acr_arm_auth_enabled", True),
                              ("secret_state", (True, None)), ("job_name", NAME),
-                             ("report_cloud_name", None), ("google_secret", None),
-                             ("store_settings", None)):
+                             ("report_cloud_name", None), ("google_secret", None)):
         monkeypatch.setattr(web_az, function, lambda *args, result=result, **kw: result)
     plan = []
     monkeypatch.setattr(web_az, "show_plan", lambda actions, cost: plan.extend(actions) or 0)
-    site_app(GOOGLE_APP)
+    site_app(GOOGLE_APP + "storage: false\n")
     return plan
 
 
