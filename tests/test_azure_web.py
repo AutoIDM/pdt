@@ -351,10 +351,11 @@ def new_secret(monkeypatch, answers, created=None):
     return calls, stored
 
 
-def test_an_application_with_no_client_secret_gets_one_for_a_year_kept_in_key_vault(monkeypatch):
+@pytest.mark.parametrize("held", (None, credential("key-0", 200)))
+def test_a_new_or_replaced_client_secret_is_kept_in_key_vault(monkeypatch, held):
     calls, stored = new_secret(monkeypatch, [])
     signin = web_az.ensure_signin_secret(SETTINGS, NAME, "pdt-site-signin", "site", "object-1",
-                                         None, False)
+                                         held, False)
     assert signin["keyId"] == "key-1" and "secretText" not in signin
     add, = calls
     assert url_of(add) == "https://graph.microsoft.com/v1.0/applications/object-1/addPassword"
@@ -372,32 +373,16 @@ def test_a_client_secret_the_app_holds_is_kept_and_none_is_created(monkeypatch):
     assert calls == [] and stored == []
 
 
-def test_a_client_secret_that_is_not_kept_is_replaced(monkeypatch):
-    created = {"keyId": "key-2", "secretText": "new", "endDateTime": ends_in(365)}
-    calls, stored = new_secret(monkeypatch, [Answer(stdout=json.dumps(created))])
-    signin = web_az.ensure_signin_secret(SETTINGS, NAME, "pdt-site-signin", "site", "object-1",
-                                         credential("key-1", 200), False)
-    assert signin["keyId"] == "key-2" and "secretText" not in signin
-    assert stored == [("pdt-abc1234def", "pdt-site-signin", "new", "site")]
-
-
-@pytest.mark.parametrize("days, tag_days, held", ((61, 61, True), (200, 100, False)))
-def test_the_app_holds_the_newest_client_secret_its_tag_names(days, tag_days, held):
-    newest = credential("key-2", days)
+def test_the_app_holds_the_newest_client_secret_its_tag_names():
+    newest = credential("key-2", 200)
     registered = {"passwordCredentials": [
         credential("key-1", 10), newest, credential("key-3", 900, "made by a person")]}
-    assert web_az.held_signin_secret(registered, ends_in(tag_days)[:10]) == (
-        newest if held else None)
-
-
-def test_an_application_with_no_pdt_client_secret_holds_none():
-    registered = {"passwordCredentials": [credential("key-3", 900, "made by a person")]}
-    assert web_az.held_signin_secret(registered, ends_in(900)[:10]) is None
+    assert web_az.held_signin_secret(registered, ends_in(200)[:10]) == newest
+    assert web_az.held_signin_secret(registered, ends_in(100)[:10]) is None
+    assert web_az.held_signin_secret(
+        {"passwordCredentials": [credential("key-3", 900, "made by a person")]},
+        ends_in(900)[:10]) is None
     assert web_az.held_signin_secret(None, "") is None
-
-
-def test_a_tag_that_is_no_date_counts_as_reached():
-    assert web_az.day_reached("") is True
 
 
 @pytest.mark.parametrize("lifetime, early", ((365, 60), (90, 30), (30, 10), (1, 0)))
@@ -408,6 +393,7 @@ def test_a_client_secret_is_replaced_60_days_or_a_third_of_its_lifetime_before_i
     renew = web_az.renew_day({"startDateTime": f"{start}T10:00:00Z",
                               "endDateTime": f"{end}T10:00:00Z"})
     assert renew == str(end - datetime.timedelta(days=early))
+    assert web_az.day_reached("") is True
 
 
 def test_a_new_client_secret_removes_all_but_the_one_the_app_held_before(monkeypatch):

@@ -3,6 +3,7 @@ replaced by a fake that records it. No test needs Azure or the network."""
 
 import datetime
 import json
+import threading
 from concurrent.futures import Future
 
 import pytest
@@ -488,14 +489,20 @@ def test_destroy_of_an_app_still_deployed_as_a_job_stops(cloud, ruin):
     assert deleted(cloud) == []
 
 
-def test_destroy_gets_the_vault_token_before_its_parallel_reads(cloud, ruin, monkeypatch):
-    asked = []
-    monkeypatch.setattr(web_az, "access_token", lambda resource="": asked.append(
-        resource) or "vault-token")
+def test_destroy_gets_the_vault_token_on_the_main_thread_before_parallel_reads(
+        cloud, ruin, monkeypatch):
+    main_threads = []
+    tokens = []
+
+    def access_token(resource=""):
+        main_threads.append(threading.current_thread() is threading.main_thread())
+        return "vault-token"
+
+    monkeypatch.setattr(web_az, "access_token", access_token)
     monkeypatch.setattr(web_az, "secret_owned", lambda settings, token, sid, name: (
-        asked.append(token) or True))
+        tokens.append(token) or True))
     web_az.destroy(site(), True)
-    assert asked[0] == deploy_azure.VAULT_RESOURCE and asked[1:3] == ["vault-token"] * 2
+    assert main_threads == [True] and tokens == ["vault-token", "vault-token"]
 
 
 def secret_command(cloud, monkeypatch, current, values, app=None):

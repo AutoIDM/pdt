@@ -103,15 +103,12 @@ from pdt.deploy_common import (
 
 APP_CONTAINER = "app"
 ENV_SECRET = "pdt-env"
-# The app has this long to answer web.health_path after a start: 18 tries, 5 s apart.
 PROBE_PERIOD, PROBE_FAILURES = 5, 18
 UPDATE_POLLS, UPDATE_POLL_SECONDS = 150, 2
 READY_POLLS, READY_POLL_SECONDS = 60, 3
-# The gate answers a request with no sign-in with 401, or with a redirect to the sign-in.
 REDIRECTS = (301, 302, 303, 307, 308)
 GATE_OPENER = urllib.request.build_opener(NoRedirect)
 GRAPH = "https://graph.microsoft.com/v1.0"
-# Marks the Microsoft Entra application that pdt registered, so destroy deletes no other one.
 REGISTRATION_TAG = "managed-by-pdt"
 GUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 REGISTER_HINT = ("Your Azure account must be allowed to register applications in Microsoft "
@@ -1286,7 +1283,6 @@ def secrets(app: dict, settings: dict, action: str, assume_yes: bool,
             mounted = any(secret.get("name") == ENV_SECRET for secret in listed)
             principal = (current_app.get("identity") or {}).get("principalId")
             if bool(values) != mounted:
-                # The app reads the secret only when its configuration names it.
                 containers = json.loads(json.dumps((props.get("template") or {}).get(
                     "containers") or []))
                 for container in containers:
