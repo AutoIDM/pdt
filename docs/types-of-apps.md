@@ -56,7 +56,7 @@ sequenceDiagram
     S-->>B: 200, the page
 ```
 
-**Azure.** [Container Apps built-in authentication](https://learn.microsoft.com/en-us/azure/container-apps/authentication) runs Microsoft's sign-in code as a sidecar container alongside each instance of your app, outside your image. During deploy, pdt registers an application in [Microsoft Entra](https://learn.microsoft.com/en-us/azure/container-apps/authentication-entra) and saves a client secret for it in Key Vault. When a visitor signs in, the sidecar exchanges the authorization code with Entra, checks group membership, returns HTTP 403 to unauthorized accounts, and forwards approved requests to your container with the `X-MS-CLIENT-PRINCIPAL` claims header.
+**Azure (`provider: microsoft`).** [Container Apps built-in authentication](https://learn.microsoft.com/en-us/azure/container-apps/authentication) runs Microsoft's sign-in code as a sidecar container alongside each instance of your app, outside your image. During deploy, pdt registers an application in [Microsoft Entra](https://learn.microsoft.com/en-us/azure/container-apps/authentication-entra) and saves a client secret for it in Key Vault. When a visitor signs in, the sidecar exchanges the authorization code with Entra, checks group membership, returns HTTP 403 to unauthorized accounts, and forwards approved requests to your container with the `X-MS-CLIENT-PRINCIPAL` claims header.
 
 All apps and jobs in the same Container Apps environment share one network. If you run untrusted workloads in the same subscription, see [Azure environment trust boundary](platforms.md#azure-environment-trust-boundary).
 
@@ -80,9 +80,7 @@ sequenceDiagram
     S-->>B: 200, the page
 ```
 
-### How a visitor signs in with Google on Azure
-
-Container Apps built-in authentication is Microsoft's code. Azure adds it as a second container to each instance of the app and runs it. With `web.auth.provider: google`, that container sends the visitor to Google. Google decides which accounts can sign in: the Google client has the audience "Internal", so Google refuses an account that is not in your Google organization. The sign-in container checks no domain and no group.
+**Azure (`provider: google`).** Built-in authentication uses the same sidecar container, but sends visitors to Google instead of Microsoft Entra. Because the sidecar checks neither domains nor groups for Google sign-in, Google's Internal audience setting on your Google OAuth client controls who can enter. The sidecar verifies the ID token with the client secret stored in Key Vault and forwards approved requests to your container with `X-MS-CLIENT-PRINCIPAL`.
 
 ```mermaid
 sequenceDiagram

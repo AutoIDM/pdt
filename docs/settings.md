@@ -309,20 +309,20 @@ Because client secrets rotate only during a deploy, redeploy each Azure web app 
 
 #### Azure with `provider: google`
 
-Microsoft's sign-in code sends the visitor to Google and checks that Google's answer is for your Google sign-in client. It has no setting for a domain or a group of a Google account. So Google decides who can sign in, and it decides by the audience of the sign-in client.
+Azure Container Apps built-in authentication with Google sends visitors to Google and verifies the returned ID token against your Google sign-in client. Built-in authentication does not check Google domains or Google groups, so Google's audience setting on that client is the only boundary on who can enter.
 
-- **Set the audience of the client's Google Cloud project to Internal.** Google then signs in only accounts of the project's Google organization. This is the only limit on who can enter. pdt cannot read the audience, so it cannot warn you when the audience is External, which admits every Google account.
-- **`allowed_domains` admits the whole organization.** Every account of the organization can enter, of each of its domains, including domains that the list does not name. pdt cannot check that each listed domain belongs to the organization.
-- **`allowed_groups` is not available.** A check of Google group membership on Azure needs three things that pdt cannot give every user: a program that pdt runs between Microsoft's sign-in code and your app, a role that only a Google Workspace super administrator can grant, and, for a group inside a group, the Enterprise edition of Google Workspace or Cloud Identity Premium ([Google's edition requirement](https://cloud.google.com/identity/docs/how-to/query-memberships)). To let only the members of a group enter, use `provider: microsoft` with a Microsoft Entra group, or deploy the app to Google Cloud.
+- **Set the client's audience to Internal.** That restricts sign-in to accounts in the client's Google Cloud organization. pdt cannot read the audience setting and cannot warn you if the client is set to External, which allows any Google account to sign in.
+- **`allowed_domains` admits the whole Google organization.** Every account in that organization can enter across all of its domains, even domains not listed in `allowed_domains`. pdt cannot verify your listed domains against Google.
+- **`allowed_groups` is not supported.** Checking Google group membership on Azure would require a custom proxy, a Google Workspace super-admin role, and Google Workspace Enterprise or Cloud Identity Premium for nested groups ([Google's edition requirement](https://cloud.google.com/identity/docs/how-to/query-memberships)). To restrict access by group, use `provider: microsoft` with an Entra security group, or deploy the app to Google Cloud.
 
-The sign-in client is a manual step, because Google has no API that creates one:
+Because Google has no API to create an OAuth sign-in client, the first deploy in a project guides you through creating one manually and saves its client ID and secret in the project's Key Vault as `pdt-google-signin` (never in `pdt.yml` or `.env`). Every `provider: google` app in the project shares that client, and pdt creates no Microsoft Entra app registration or consent for it.
 
-- The first deploy of such an app in a project prints the steps and the redirect URI to paste, then asks for the client ID and the client secret. It keeps both in the project's Key Vault as the secret `pdt-google-signin`, never in `pdt.yml` or `.env`. Every Google sign-in app of the project uses that client.
-- With `--yes` or no terminal, and no client in Key Vault, the deploy stops before it changes anything and says to run `pdt deploy APP` at a terminal.
-- Each new app needs its own redirect URI in the client, `https://<app host>/.auth/login/google/callback`. The deploy prints it and waits while you add it. Google can take from 5 minutes to a few hours to accept it.
-- `pdt destroy` deletes the Key Vault secret when no other app of the project uses it, and says what to remove by hand in the Google Cloud console.
-
-With this combination, `pdt deploy` registers no application in Microsoft Entra, and it creates no client secret and no consent there. `pdt.utils.auth.current_user` returns the email address of the visitor's Google account.
+| Scenario | What happens | What to do |
+| --- | --- | --- |
+| First deploy in a project (interactive terminal) | `pdt deploy` prints the Google Cloud console steps and callback URL, then prompts for the client ID and secret and stores them in Key Vault. | Create an Internal OAuth client in Google Cloud console and paste the ID and secret. |
+| First deploy with `--yes` or no terminal | `pdt deploy` stops before changing anything if `pdt-google-signin` is not yet in Key Vault. | Run `pdt deploy APP` once at an interactive terminal without `--yes`. |
+| Deploying a new app with an existing client | `pdt deploy` prints the app's callback URL (`https://<app host>/.auth/login/google/callback`) and waits while you add it to the Google client. | Add the redirect URI in Google Cloud console. Google can take 5 minutes to a few hours to accept new redirect URIs. |
+| Running `pdt destroy` on the last Google-auth app | pdt deletes `pdt-google-signin` from Key Vault and prints what to remove in Google Cloud console. | Remove the redirect URI or OAuth client in Google Cloud console if you no longer need it. |
 
 ### `web.resources:` keys
 
