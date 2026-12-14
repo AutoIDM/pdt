@@ -1,6 +1,6 @@
 # Writing your own app
 
-An app is a folder inside your project holding its own `pdt.yml` and the code to run. pdt supports Python apps, PowerShell apps, and web apps (Python or custom `Dockerfile`).
+An app is a folder inside your project holding its own `pdt.yml` and the code to run. pdt supports Python apps, PowerShell apps, and web apps (Python or a custom `Dockerfile`).
 
 ## Python apps
 
@@ -24,26 +24,28 @@ def main() -> int:
     return 0
 ```
 
-`pdt new` pins the currently installed `pdt-cli` version automatically. The pinned version is what the app runs with on your computer and when deployed; run `pdt upgrade` to raise every app's pin to the latest release, then run `pdt deploy APP` so the deployed app uses it too.
+`pdt new` pins the currently installed `pdt-cli` version automatically so the app runs the same version locally and in the cloud. Run `pdt upgrade` to raise every app's pin to the latest release, then run `pdt deploy APP` to ship the update.
 
-pdt parses `run.py` and other `.py` files in the app folder automatically to discover env vars: `os.environ["NAME"]` is treated as required, and `os.environ.get("NAME")` or `os.getenv("NAME")` as optional. Names starting with `PDT_` are skipped by the scan, so list any `PDT_` env vars your app needs under `env:` in `pdt.yml`.
+pdt automatically scans `run.py` and other `.py` files in the app folder to find required (`os.environ["NAME"]`) and optional (`os.environ.get("NAME")` / `os.getenv("NAME")`) env vars. Because the scanner skips names starting with `PDT_`, list any `PDT_` env vars your app needs under `env:` in `pdt.yml`. See [`env:` keys](settings.md#env-keys) for the full scanning and `_PATH`/`_B64` rules.
 
 ## PowerShell apps
 
-A folder of `.ps1` files with no `run.py` is a PowerShell job: pdt scans the scripts to find required modules and `$env:NAME` reads, then runs the entry scripts in name order through `pwsh`. Before `pdt run` starts the scripts on your computer, pdt installs any missing or mismatched module versions into its own folder (`~/.local/share/pdt/powershell-modules`, or `%LOCALAPPDATA%\pdt\powershell-modules` on Windows), so local runs match deployed runs without altering other PowerShell sessions.
+A folder of `.ps1` files with no `run.py` is a PowerShell job. pdt scans the scripts to find required modules and `$env:NAME` reads, then runs the entry scripts in alphabetical order through `pwsh`. Before `pdt run` runs your scripts locally, pdt installs any missing or mismatched module versions into its own folder (`~/.local/share/pdt/powershell-modules`, or `%LOCALAPPDATA%\pdt\powershell-modules` on Windows) so local runs match deployed runs without altering other PowerShell sessions.
 
-- **Config:** Read the app's `config:` section with `$env:PDT_CONFIG_JSON | ConvertFrom-Json`.
-- **Output files:** Write files you want to keep (such as CSV or Excel reports) to `$env:PDT_OUTPUT_DIR`; pdt uploads them to `runs/<time>-<id>/` in the app's data store.
-- **Saved state:** When a script reads `$env:PDT_STATE_DIR`, pdt pulls `state/` under a lock before the first script and pushes it back when every script succeeds. After a failure, saved state stays as the last good run left it. If a crashed run leaves a lock behind, release it with `pdt storage APP unlock`.
-- **Entry scripts:** If `run.ps1` exists, it is the only entry script. Otherwise, set `run_scripts` in `pdt.yml` to pick entry scripts and their order (do not use `run.ps1` and `run_scripts` together), or let pdt run every `.ps1` that no other script loads in alphabetical order. Set `continue_on_error: true` to run remaining entry scripts after a failure (the job still exits with the first failing script's code).
+| Feature | How it works in PowerShell |
+| --- | --- |
+| **Config** | Read the app's merged `config:` section with `$env:PDT_CONFIG_JSON \| ConvertFrom-Json`. |
+| **Output files** | Write files you want to keep (such as CSV or Excel reports) to `$env:PDT_OUTPUT_DIR`. pdt uploads them to `runs/<time>-<id>/` in app storage. |
+| **Saved state** | When any script reads `$env:PDT_STATE_DIR`, pdt pulls `state/` under a lock before the first script and pushes it back only if every script succeeds. After a failure, saved state remains as the last good run left it. Release a stale lock with `pdt storage APP unlock`. |
+| **Entry scripts** | If `run.ps1` exists, it is the only entry script. Otherwise set `run_scripts` in `pdt.yml` to pick scripts and order (do not use `run.ps1` and `run_scripts` together), or let pdt run every `.ps1` not loaded by another script in alphabetical order. Set `continue_on_error: true` to run remaining entry scripts after a failure (the job still exits with the first failing script's code). |
 
-To pin module versions explicitly or customize execution, run:
+To pin module versions explicitly or customize how scripts run:
 
-```
+```bash
 pdt new my-report --from-scripts
 ```
 
-This writes `requirements.psd1` (which replaces module auto-detection; `pdt validate` warns if a script needs a module omitted from it) and `run.py` (which replaces the built-in PowerShell runner).
+That writes `requirements.psd1` (which replaces module auto-detection, with `pdt validate` warning if a script needs a module left out of it) and `run.py` (which replaces the built-in PowerShell runner).
 
 ## Web apps
 
@@ -85,9 +87,9 @@ Levels are `debug`, `info`, `warning`, and `error`. Output is human-readable tex
 
 ### Storage (`pdt.utils.storage`)
 
-- `storage.store()` — Open this app's persistent store (`open()`, `fs()`, `run_folder()`, `pull()`, `push()`, `abort()`).
-- `storage.sync(push_state_on_error=False)` — Context manager yielding `run.state` and `run.output` with locked state sync.
-- `storage.store(app="other-app")` / `storage.read_only("other-app").fetch(remote_path, local_path)` — Read another app's files declared in `storage.read`. See [Keeping files between runs](storage.md).
+- `storage.store()`: Opens this app's persistent store (`open()`, `fs()`, `run_folder()`, `pull()`, `push()`, `abort()`).
+- `storage.sync(push_state_on_error=False)`: Context manager yielding `run.state` and `run.output` with locked state sync.
+- `storage.store(app="other-app")` and `storage.read_only("other-app").fetch(remote_path, local_path)`: Reads another app's files declared in `storage.read`. See [Keeping files between runs](storage.md).
 
 ### Sending email (`pdt.utils.send_email`)
 
@@ -123,7 +125,7 @@ for rows in graph_pages(token, "https://graph.microsoft.com/v1.0/users", exit_co
     ...
 ```
 
-Reads `PDT_AZURE_TENANT_ID`, `PDT_AZURE_CLIENT_ID`, and either `PDT_AZURE_CLIENT_SECRET` or a PFX certificate (`PDT_AZURE_PRIVATE_KEY_B64` / `PDT_AZURE_PRIVATE_KEY_PATH` + optional `PDT_AZURE_PRIVATE_KEY_PASSWORD`). See [Settings](settings.md#microsoft-graph-sign-in-env-vars).
+Reads `PDT_AZURE_TENANT_ID`, `PDT_AZURE_CLIENT_ID`, and either `PDT_AZURE_CLIENT_SECRET` or a PFX certificate (`PDT_AZURE_PRIVATE_KEY_B64` / `PDT_AZURE_PRIVATE_KEY_PATH` plus optional `PDT_AZURE_PRIVATE_KEY_PASSWORD`). See [Settings: Microsoft Graph sign-in env vars](settings.md#microsoft-graph-sign-in-env-vars).
 
 ### JSON HTTP requests (`pdt.utils.web`)
 
@@ -133,4 +135,4 @@ from pdt.utils.web import http_json
 data = http_json("https://api.example.com/items", exit_code=2, headers={"Authorization": f"Bearer {token}"})
 ```
 
-Performs an HTTP request (60-second timeout) and returns decoded JSON, calling `die(exit_code, ...)` on network, HTTP, or JSON errors.
+Performs an HTTP request with a 60-second timeout and returns decoded JSON, calling `die(exit_code, ...)` on network, HTTP, or JSON errors.

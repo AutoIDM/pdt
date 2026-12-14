@@ -7,18 +7,18 @@ An app's profile sets which services pdt picks for it on each cloud.
 | `job` | A script that runs on a schedule and exits. The default. | AWS, Azure, Google Cloud, Windows |
 | `web` | An HTTP server that checks each visitor's sign-in. | Azure, Google Cloud |
 
-## Scheduled Jobs
+## Scheduled jobs
 
 | | AWS | Azure | Google Cloud | Windows |
 | --- | --- | --- | --- | --- |
 | **Compute** | AWS Batch (Fargate) | Container Apps Jobs | Cloud Run Jobs | Task Scheduler |
 | **Schedule** | EventBridge Scheduler | Container Apps Jobs | Cloud Scheduler | Task Scheduler |
 | **Secrets** | Secrets Manager | Key Vault | Secret Manager | `.env` file, read at each run |
-| **Storage** (job files and state) | S3 | Blob Storage | Cloud Storage | `%ProgramData%\pdt` |
+| **Storage** (app files and state) | S3 | Blob Storage | Cloud Storage | `%ProgramData%\pdt` |
 | **Logs** | CloudWatch Logs | Log Analytics | Cloud Logging | Log files |
 | **Alerts** | Slack, Teams, email | Slack, Teams, email | Slack, Teams, email | Slack, Teams, email |
 
-## Web Apps
+## Web apps
 
 A web app runs an HTTP server in your cloud account behind the platform's own sign-in gate. Neither pdt nor your container image runs sign-in code.
 
