@@ -29,6 +29,14 @@ def test_a_header_the_visitor_can_send_names_no_one():
     assert current_user({"X-Forwarded-Email": "admin@example.com"}) == ""
 
 
+def test_a_plain_dict_finds_a_header_in_any_case(monkeypatch):
+    assert current_user({"X-Goog-Authenticated-User-EMAIL": "accounts.google.com:bo@example.com"}) \
+        == "bo@example.com"
+    monkeypatch.setenv(AZURE_APP_ENV, "pdt-site-0a1b2c3")
+    assert current_user({"X-Ms-Client-Principal": principal(("preferred_username", "cy@example.com"))}) \
+        == "cy@example.com"
+
+
 def principal(*claims):
     return base64.b64encode(json.dumps({"claims": [
         {"typ": typ, "val": val} for typ, val in claims]}).encode()).decode()
@@ -70,6 +78,14 @@ def test_a_display_name_or_an_email_claim_names_no_one(monkeypatch):
     for value in (principal(("name", "admin@example.com"), ("email", "admin@example.com"),
                             (EMAIL, "admin@example.com")),
                   readable[:-6], "not base64!", base64.b64encode(b"[1]").decode(),
-                  base64.b64encode(b'{"claims": ["x"]}').decode()):
+                  base64.b64encode(b'{"claims": ["x"]}').decode(),
+                  base64.b64encode(b"\xff").decode()):
         assert current_user({AZURE_CLAIMS_HEADER: value, NAME_HEADER: "admin@example.com"}) == ""
     assert current_user({NAME_HEADER: "admin@example.com"}) == ""
+
+
+def test_a_claim_that_cannot_be_read_leaves_the_others(monkeypatch):
+    monkeypatch.setenv(AZURE_APP_ENV, "pdt-site-0a1b2c3")
+    value = base64.b64encode(json.dumps({"claims": [
+        "x", None, {"typ": "email"}, {"typ": "upn", "val": "bo@example.com"}]}).encode()).decode()
+    assert current_user({AZURE_CLAIMS_HEADER: value}) == "bo@example.com"

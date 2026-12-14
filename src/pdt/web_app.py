@@ -44,6 +44,10 @@ CONCURRENCY_MAX = 1000
 AZURE_CPUS = (1, 2)
 AZURE_MIB_A_CPU = 2048
 AZURE_TIMEOUT = 240
+# An app has at most 300 replicas
+# (https://learn.microsoft.com/en-us/azure/container-apps/scale-app).
+AZURE_INSTANCES_MAX = 300
+INSTANCES_MAX = 1000
 # Azure removes the last instance 300 seconds after the last request, and bills them
 # (https://learn.microsoft.com/en-us/azure/container-apps/scale-app).
 AZURE_COOL_DOWN = 300
@@ -96,9 +100,14 @@ def memory_mib(text: str) -> int | None:
     return None
 
 
-def resources(app: dict) -> dict:
-    """web.resources with RESOURCE_DEFAULTS filled in."""
-    return {**RESOURCE_DEFAULTS, **(app["web"].get("resources") or {})}
+def resources(app: dict, provider: str = "") -> dict:
+    """web.resources with RESOURCE_DEFAULTS filled in. On Azure, `memory` and `timeout` are
+    the values Azure gives the cpu count."""
+    merged = {**RESOURCE_DEFAULTS, **(app["web"].get("resources") or {})}
+    if provider == "azure":
+        merged |= {"memory": f"{merged['cpu'] * AZURE_MIB_A_CPU // 1024}GiB",
+                   "timeout": AZURE_TIMEOUT}
+    return merged
 
 
 def resource_problems(value, where: str, provider: str = "") -> list[str]:
@@ -147,7 +156,8 @@ def resource_problems(value, where: str, provider: str = "") -> list[str]:
                             f"to {high // 1024}GiB")
         whole("timeout", 1, TIMEOUT_MAX)
     whole("concurrency", 1, CONCURRENCY_MAX)
-    if whole("max_instances", 1, 1000) & whole("min_instances", 0, 1000):
+    most = AZURE_INSTANCES_MAX if provider == "azure" else INSTANCES_MAX
+    if whole("max_instances", 1, most) & whole("min_instances", 0, most):
         if merged["min_instances"] > merged["max_instances"]:
             problems.append(f"{where}: web.resources.min_instances must not be more than "
                             "max_instances")

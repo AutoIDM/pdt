@@ -34,26 +34,34 @@ SIGNIN_NAME_CLAIMS = ("preferred_username", "upn",
                       "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn")
 
 
+def header(headers, name: str) -> str:
+    """The value of header `name` in `headers`, with the case of the name ignored, or ""."""
+    value = headers.get(name)
+    if value is None and hasattr(headers, "items"):
+        value = next((item for key, item in headers.items()
+                      if str(key).lower() == name.lower()), None)
+    return str(value or "").strip()
+
+
 def current_user(headers) -> str:
     """The signed-in person's email, or "".
 
-    `headers` is any mapping with a case-insensitive `get`, such as
-    `http.server.BaseHTTPRequestHandler.headers`, or a plain dict whose
-    keys match the header name as written here.
+    `headers` is any mapping with a `get`, such as
+    `http.server.BaseHTTPRequestHandler.headers` or a plain dict.
     """
     if os.environ.get(AZURE_APP_ENV):
+        encoded = header(headers, AZURE_CLAIMS_HEADER)
+        if not encoded:
+            return ""
         try:
-            principal = json.loads(base64.b64decode(
-                headers.get(AZURE_CLAIMS_HEADER) or headers.get(AZURE_CLAIMS_HEADER.lower())))
-            claims = {claim.get("typ"): claim.get("val") for claim in principal.get("claims") or []}
-        except (TypeError, ValueError, AttributeError):
-            claims = {}
-        for name in SIGNIN_NAME_CLAIMS:
-            if claims.get(name):
-                return str(claims[name]).strip()
-        return ""
-    value = headers.get(IAP_EMAIL_HEADER) or headers.get(IAP_EMAIL_HEADER.lower())
-    if not value:
-        return ""
-    text = str(value).strip()
+            principal = json.loads(base64.b64decode(encoded))
+            listed = principal.get("claims") if isinstance(principal, dict) else None
+        except ValueError:
+            listed = None
+        claims = {}
+        for claim in listed if isinstance(listed, list) else []:
+            if isinstance(claim, dict) and claim.get("val"):
+                claims.setdefault(claim.get("typ"), str(claim["val"]).strip())
+        return next((claims[name] for name in SIGNIN_NAME_CLAIMS if claims.get(name)), "")
+    text = header(headers, IAP_EMAIL_HEADER)
     return text.split(":", 1)[1] if text.startswith("accounts.google.com:") else text

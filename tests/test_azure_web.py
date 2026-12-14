@@ -33,6 +33,28 @@ web:
 """
 
 
+class Answer:
+    def __init__(self, returncode=0, stdout="", stderr=""):
+        self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
+
+
+def ends_in(days):
+    end = datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=days)
+    return f"{end:%Y-%m-%dT%H:%M:%S}.1234567Z"
+
+
+def credential(key, days, name="pdt-signin"):
+    return {"keyId": key, "displayName": name, "endDateTime": ends_in(days)}
+
+
+def body_of(call):
+    return json.loads(call[call.index("--body") + 1])
+
+
+def url_of(call):
+    return call[call.index("--url") + 1]
+
+
 @pytest.fixture
 def site(project):
     add_app(project, "site", WEB_APP)
@@ -90,14 +112,42 @@ def test_the_gate_sends_each_visitor_to_the_microsoft_sign_in_of_the_tenant():
         "validation": {"defaultAuthorizationPolicy": {"allowedPrincipals": {"groups": [GROUP]}}}}
 
 
+MEMBERS = {"id": "members-0", "createdDateTime": "2026-01-01T00:00:00Z",
+           "description": web_az.MEMBERS_DESCRIPTION, "groupTypes": ["DynamicMembership"],
+           "membershipRule": '(user.userType -eq "Member")', "membershipRuleProcessingState": "On",
+           "securityEnabled": True}
+
+
 def test_the_members_group_holds_member_accounts_by_rule(monkeypatch):
     calls = []
-    monkeypatch.setattr(web_az, "az_json", lambda *args: calls.append(args) or {"id": "members-1"})
-    assert web_az.ensure_members_group({"id": "members-0"}) == "members-0" and calls == []
+    made = MEMBERS | {"id": "members-1"}
+
+    def az_json(*args):
+        calls.append(args)
+        return made if args[2] == "post" else {"value": [made]}
+
+    monkeypatch.setattr(web_az, "az_json", az_json)
+    assert web_az.ensure_members_group(MEMBERS) == "members-0" and calls == []
     assert web_az.ensure_members_group(None) == "members-1"
-    body = json.loads(calls[0][calls[0].index("--body") + 1])
+    body = body_of(calls[0])
     assert body["membershipRule"] == '(user.userType -eq "Member")'
     assert body["groupTypes"] == ["DynamicMembership"] and body["securityEnabled"] is True
+
+
+def test_two_deploys_that_create_the_members_group_at_once_keep_the_older_one(monkeypatch):
+    deleted = []
+    newer = MEMBERS | {"id": "members-1", "createdDateTime": "2026-01-02T00:00:00Z"}
+    monkeypatch.setattr(web_az, "az_json", lambda *args: newer if args[2] == "post" else {
+        "value": [newer, MEMBERS]})
+    monkeypatch.setattr(web_az, "az", lambda *args: deleted.append(url_of(args)) or Answer())
+    assert web_az.ensure_members_group(None) == "members-0"
+    assert deleted == ["https://graph.microsoft.com/v1.0/groups/members-1"]
+
+
+def test_a_refused_create_uses_the_members_group_another_deploy_made(monkeypatch):
+    monkeypatch.setattr(web_az, "az_json", lambda *args: None if args[2] == "post" else {
+        "value": [MEMBERS]})
+    assert web_az.ensure_members_group(None) == "members-0"
 
 
 def test_a_tenant_that_cannot_make_the_members_group_stops_the_deploy(monkeypatch):
@@ -106,31 +156,42 @@ def test_a_tenant_that_cannot_make_the_members_group_stops_the_deploy(monkeypatc
         web_az.ensure_members_group(None)
 
 
-RULE_GROUP = {"id": "members-0", "groupTypes": ["DynamicMembership"],
-              "membershipRule": '(user.userType -eq "Member")',
-              "membershipRuleProcessingState": "On"}
-
-
-@pytest.mark.parametrize("change", ({"groupTypes": []}, {"membershipRuleProcessingState": "Paused"},
-                                    {"membershipRule": '(user.userType -eq "Guest")'}))
-def test_a_group_with_the_members_name_and_another_rule_is_not_the_members_group(monkeypatch,
-                                                                              change):
-    other = RULE_GROUP | {"id": "made-by-a-person"} | change
-    monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": [other, RULE_GROUP]})
-    assert web_az.members_group(refuse_other=True) == RULE_GROUP
-    monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": [other]})
-    assert web_az.members_group() is None
+@pytest.mark.parametrize("found", (
+    [MEMBERS | {"membershipRule": '(user.userType -eq "Guest")'}],
+    [MEMBERS | {"membershipRuleProcessingState": "Paused"}],
+    [MEMBERS | {"groupTypes": []}],
+    [MEMBERS | {"description": "made by a person"}],
+    [MEMBERS, MEMBERS | {"id": "members-1"}],
+))
+def test_a_members_group_that_pdt_did_not_make_stops_the_deploy(monkeypatch, found):
+    monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": found})
     with pytest.raises(SystemExit):
-        web_az.members_group(refuse_other=True)
+        web_az.members_group()
+
+
+def test_the_members_group_is_read_or_the_deploy_stops(monkeypatch):
+    monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": [MEMBERS]})
+    assert web_az.members_group() == MEMBERS
     monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": []})
-    assert web_az.members_group(refuse_other=True) is None
+    assert web_az.members_group() is None
+    monkeypatch.setattr(web_az, "az_json", lambda *args: None)
+    with pytest.raises(SystemExit):
+        web_az.members_group()
 
 
-@pytest.mark.parametrize("plans, premium", ((["AAD_PREMIUM"], True), (["AAD_PREMIUM_P2"], True),
-                                            (["FLOW_P2_VIRAL"], False)))
-def test_the_license_read_finds_entra_id_p1_or_p2(monkeypatch, plans, premium):
-    monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": [{"servicePlans": [
-        {"servicePlanName": plan} for plan in plans]}]})
+def sku(plan="AAD_PREMIUM", status="Enabled", units=None, provisioning="Success"):
+    found = {"capabilityStatus": status,
+             "servicePlans": [{"servicePlanName": plan, "provisioningStatus": provisioning}]}
+    return found if units is None else found | {"prepaidUnits": {"enabled": units}}
+
+
+@pytest.mark.parametrize("skus, premium", (
+    ([sku()], True), ([sku("AAD_PREMIUM_P2", units=5)], True), ([sku("FLOW_P2_VIRAL")], False),
+    ([sku(status="Suspended")], False), ([sku(units=0)], False),
+    ([sku(provisioning="Disabled")], False), ([sku(status="Warning"), sku("AAD_PREMIUM_P2")], True),
+))
+def test_the_license_read_finds_an_active_entra_id_p1_or_p2(monkeypatch, skus, premium):
+    monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": skus})
     assert web_az.has_premium() is premium
     monkeypatch.setattr(web_az, "az_json", lambda *args: None)
     assert web_az.has_premium() is None
@@ -164,9 +225,11 @@ def test_a_tenant_with_no_group_check_admits_every_account_of_the_tenant():
     assert provider["registration"]["openIdIssuer"].endswith("/tenant-1/v2.0")
 
 
-@pytest.mark.parametrize("answer, count", (("3", 3), ("0", 0), ("", None)))
+@pytest.mark.parametrize("answer, count", (
+    (Answer(stdout="3\n"), 3), (Answer(stdout="0"), 0), (Answer(stdout=""), None),
+    (Answer(1, stderr="ERROR: Forbidden"), None)))
 def test_the_guest_accounts_of_the_tenant_are_counted(monkeypatch, answer, count):
-    monkeypatch.setattr(web_az, "az_tsv", lambda *args: answer)
+    monkeypatch.setattr(web_az, "az", lambda *args: answer)
     assert web_az.guest_count() == count
 
 
@@ -183,13 +246,24 @@ def test_a_group_is_found_by_its_email_name_or_object_id(monkeypatch):
 
     def az_json(*args):
         calls.append(args)
-        return {"value": [{"id": GROUP}]}
+        return {"id": GROUP} if "/groups/" in url_of(args) else {"value": [{"id": GROUP}]}
 
     monkeypatch.setattr(web_az, "az_json", az_json)
-    assert web_az.group_id(GROUP.upper()) == GROUP and calls == []
+    assert web_az.group_id(GROUP.upper()) == GROUP
     assert web_az.group_id("sales team") == GROUP
     assert "mail%20eq%20%27sales%20team%27%20or%20displayName%20eq%20%27sales%20team%27" in \
-        calls[0][calls[0].index("--url") + 1]
+        url_of(calls[1])
+    monkeypatch.setattr(web_az, "az_json", lambda *args: None)
+    assert web_az.group_id(GROUP) == GROUP
+
+
+@pytest.mark.parametrize("name", ("sales@example.com", GROUP))
+def test_a_group_that_is_not_a_security_group_stops_the_deploy(monkeypatch, name):
+    group = {"id": GROUP, "securityEnabled": False}
+    monkeypatch.setattr(web_az, "az_json", lambda *args: group if "/groups/" in url_of(args)
+                        else {"value": [group]})
+    with pytest.raises(SystemExit):
+        web_az.group_id(name)
 
 
 @pytest.mark.parametrize("found", ([], [{"id": "a"}, {"id": "b"}]))
@@ -199,21 +273,22 @@ def test_a_group_name_that_is_not_one_group_stops_the_deploy(monkeypatch, found)
         web_az.group_id("sales")
 
 
-def test_a_new_app_is_registered_for_tenant_accounts_and_marked_as_pdt_s(monkeypatch):
+WANTED_REGISTRATION = {
+    "signInAudience": "AzureADMyOrg", "tags": ["managed-by-pdt"],
+    "groupMembershipClaims": "SecurityGroup",
+    "web": {"redirectUris": [URL + ".auth/login/aad/callback"],
+            "implicitGrantSettings": {"enableIdTokenIssuance": True}}}
+
+
+def test_a_new_app_is_registered_with_pdt_s_tag_in_one_call(monkeypatch):
     calls = []
     monkeypatch.setattr(web_az, "run_quiet", lambda *args, **kw: calls.append(args) or "")
-    answers = {("ad", "app", "create"): {"id": "object-1", "appId": "client-1"},
-               ("ad", "sp", "show"): None}
-    monkeypatch.setattr(web_az, "az_json", lambda *args: calls.append(args) or answers[args[:3]])
+    monkeypatch.setattr(web_az, "az_json", lambda *args: calls.append(args) or (
+        None if args[:3] == ("ad", "sp", "show") else {"id": "object-1", "appId": "client-1"}))
     assert web_az.ensure_registration(NAME, URL, None) == {"id": "object-1", "appId": "client-1"}
-    create, patch, _show, service_principal = calls
-    assert create[:4] == ("ad", "app", "create", "--display-name")
-    assert create[create.index("--sign-in-audience") + 1] == "AzureADMyOrg"
-    assert patch[patch.index("--url") + 1] == "https://graph.microsoft.com/v1.0/applications/object-1"
-    assert json.loads(patch[patch.index("--body") + 1]) == {
-        "tags": ["managed-by-pdt"], "groupMembershipClaims": "SecurityGroup",
-        "web": {"redirectUris": [URL + ".auth/login/aad/callback"],
-                "implicitGrantSettings": {"enableIdTokenIssuance": True}}}
+    create, _show, service_principal = calls
+    assert url_of(create) == "https://graph.microsoft.com/v1.0/applications"
+    assert body_of(create) == {"displayName": NAME, **WANTED_REGISTRATION}
     assert service_principal == ("ad", "sp", "create", "--id", "client-1")
 
 
@@ -224,39 +299,25 @@ def test_an_existing_registration_is_updated_and_not_created_again(monkeypatch):
     existing = {"id": "object-9", "appId": "client-9"}
     assert web_az.ensure_registration(NAME, URL, existing) is existing
     patch, = calls
-    assert json.loads(patch[patch.index("--body") + 1])["groupMembershipClaims"] == "SecurityGroup"
+    assert url_of(patch) == "https://graph.microsoft.com/v1.0/applications/object-9"
+    assert body_of(patch) == WANTED_REGISTRATION
 
 
-class Answer:
-    def __init__(self, returncode=0, stdout="", stderr=""):
-        self.returncode, self.stdout, self.stderr = returncode, stdout, stderr
+def test_an_unreadable_application_list_stops_and_registers_nothing(monkeypatch):
+    monkeypatch.setattr(web_az, "az_json", lambda *args: None)
+    with pytest.raises(SystemExit):
+        web_az.registration(NAME)
 
 
-def ends_in(days):
-    end = datetime.datetime.now(datetime.UTC) + datetime.timedelta(days=days)
-    return f"{end:%Y-%m-%dT%H:%M:%S}.1234567Z"
-
-
-def credential(key, days, name="pdt-signin", lifetime=365):
-    return {"keyId": key, "displayName": name, "endDateTime": ends_in(days),
-            "startDateTime": ends_in(days - lifetime)}
-
-
-def body_of(call):
-    return json.loads(call[call.index("--body") + 1])
-
-
-def url_of(call):
-    return call[call.index("--url") + 1]
-
-
-def test_the_container_app_holds_the_client_secret_and_the_gate_names_it(site):
+def test_the_container_app_reads_the_client_secret_from_key_vault(site):
     body = web_az.app_body(SETTINGS, site_app(), "image", IDENTITY, "https://vault/secrets/env",
-                           None, "f" * 32, URL, "s3cret", "2027-12-11")
+                           None, "f" * 32, URL, "https://vault/secrets/pdt-site-signin",
+                           "2027-12-11")
     assert body["properties"]["configuration"]["secrets"] == [
         {"name": "pdt-env", "keyVaultUrl": "https://vault/secrets/env", "identity": IDENTITY},
-        {"name": "microsoft-provider-authentication-secret", "value": "s3cret"}]
-    assert "s3cret" not in json.dumps([body["tags"], body["properties"]["template"]])
+        {"name": "microsoft-provider-authentication-secret",
+         "keyVaultUrl": "https://vault/secrets/pdt-site-signin", "identity": IDENTITY}]
+    assert "value" not in json.dumps(body["properties"]["configuration"]["secrets"])
     assert {"name": "PDT_SIGNIN_ENDS", "value": "2027-12-11"} in body["properties"]["template"][
         "containers"][0]["env"]
     with_secret = web_az.auth_body(SETTINGS, "client-1", [GROUP], True)
@@ -267,125 +328,135 @@ def test_the_container_app_holds_the_client_secret_and_the_gate_names_it(site):
         "azureActiveDirectory"]["registration"]
 
 
-def test_an_application_with_no_client_secret_gets_one_for_a_year(monkeypatch):
-    calls = []
-    created = {"keyId": "key-1", "secretText": "s3cret", "endDateTime": ends_in(365)}
-    monkeypatch.setattr(web_az, "az", lambda *args: calls.append(args) or Answer(
-        stdout=json.dumps(created)))
-    assert web_az.ensure_signin_secret(SETTINGS, NAME, "object-1", None, False) == created
+def new_secret(monkeypatch, answers, created=None):
+    calls, stored = [], []
+    created = created or {"keyId": "key-1", "secretText": "s3cret", "endDateTime": ends_in(365)}
+    answers = answers or [Answer(stdout=json.dumps(created))]
+    monkeypatch.setattr(web_az, "az", lambda *args: calls.append(args) or answers.pop(0))
+    monkeypatch.setattr(web_az, "set_key_vault_secret",
+                        lambda vault, name, payload, app: stored.append((vault, name, payload, app)))
+    return calls, stored
+
+
+def test_an_application_with_no_client_secret_gets_one_for_a_year_kept_in_key_vault(monkeypatch):
+    calls, stored = new_secret(monkeypatch, [])
+    signin = web_az.ensure_signin_secret(SETTINGS, NAME, "pdt-site-signin", "site", "object-1",
+                                         None, False)
+    assert signin["keyId"] == "key-1" and "secretText" not in signin
     add, = calls
     assert url_of(add) == "https://graph.microsoft.com/v1.0/applications/object-1/addPassword"
     wanted = body_of(add)["passwordCredential"]
     assert wanted["displayName"] == "pdt-signin"
     assert wanted["endDateTime"][:10] == ends_in(365)[:10]
+    assert stored == [("pdt-abc1234def", "pdt-site-signin", "s3cret", "site")]
 
 
-def test_a_client_secret_the_app_holds_is_used_again_and_none_is_created(monkeypatch):
-    calls = []
-    monkeypatch.setattr(web_az, "az", lambda *args: calls.append(args) or Answer(1))
-    monkeypatch.setattr(web_az, "az_json", lambda *args: calls.append(args) or {"value": [
-        {"name": "pdt-env", "value": "other"},
-        {"name": "microsoft-provider-authentication-secret", "value": "s3cret"}]})
-    kept = credential("key-1", 200)
-    assert web_az.ensure_signin_secret(SETTINGS, NAME, "object-1", kept, True) == kept | {
-        "secretText": "s3cret"}
-    read, = calls
-    assert url_of(read).split("?")[0].endswith(f"/containerApps/{NAME}/listSecrets")
+def test_a_client_secret_the_app_holds_is_kept_and_none_is_created(monkeypatch):
+    calls, stored = new_secret(monkeypatch, [])
+    held = credential("key-1", 200)
+    assert web_az.ensure_signin_secret(SETTINGS, NAME, "pdt-site-signin", "site", "object-1",
+                                       held, True) is held
+    assert calls == [] and stored == []
 
 
 def test_a_client_secret_that_is_not_kept_is_replaced(monkeypatch):
     created = {"keyId": "key-2", "secretText": "new", "endDateTime": ends_in(365)}
-    monkeypatch.setattr(web_az, "az", lambda *args: Answer(stdout=json.dumps(created)))
-    monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": [
-        {"name": "microsoft-provider-authentication-secret", "value": "s3cret"}]})
-    assert web_az.ensure_signin_secret(SETTINGS, NAME, "object-1", credential("key-1", 200),
-                                       False) == created
+    calls, stored = new_secret(monkeypatch, [Answer(stdout=json.dumps(created))])
+    signin = web_az.ensure_signin_secret(SETTINGS, NAME, "pdt-site-signin", "site", "object-1",
+                                         credential("key-1", 200), False)
+    assert signin["keyId"] == "key-2" and "secretText" not in signin
+    assert stored == [("pdt-abc1234def", "pdt-site-signin", "new", "site")]
 
 
-def test_a_client_secret_the_app_lost_is_created_again(monkeypatch):
-    created = {"keyId": "key-2", "secretText": "new", "endDateTime": ends_in(365)}
-    monkeypatch.setattr(web_az, "az", lambda *args: Answer(stdout=json.dumps(created)))
-    monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": [
-        {"name": "pdt-env", "value": "other"}]})
-    assert web_az.ensure_signin_secret(SETTINGS, NAME, "object-1", credential("key-1", 200),
-                                       True) == created
-
-
-def test_the_container_app_holds_the_newest_pdt_client_secret_when_its_tag_names_the_end():
-    newest = credential("key-2", 200)
+@pytest.mark.parametrize("days, tag_days, held", ((61, 61, True), (200, 100, False)))
+def test_the_app_holds_the_newest_client_secret_its_tag_names(days, tag_days, held):
+    newest = credential("key-2", days)
     registered = {"passwordCredentials": [
         credential("key-1", 10), newest, credential("key-3", 900, "made by a person")]}
-    assert web_az.held_signin_secret(registered, ends_in(200)[:10]) == newest
-    assert web_az.held_signin_secret(registered, ends_in(10)[:10]) is None
+    assert web_az.held_signin_secret(registered, ends_in(tag_days)[:10]) == (
+        newest if held else None)
+
+
+def test_an_application_with_no_pdt_client_secret_holds_none():
+    registered = {"passwordCredentials": [credential("key-3", 900, "made by a person")]}
     assert web_az.held_signin_secret(registered, ends_in(900)[:10]) is None
     assert web_az.held_signin_secret(None, "") is None
-
-
-@pytest.mark.parametrize("days, lifetime, due", ((61, 365, False), (60, 365, True),
-                                                 (11, 30, False), (10, 30, True)))
-def test_a_client_secret_is_replaced_from_60_days_or_a_third_of_its_life_before_its_end(
-        days, lifetime, due):
-    renews = web_az.renew_day(credential("key-1", days, lifetime=lifetime))
-    assert web_az.day_reached(renews) is due
 
 
 def test_a_tag_that_is_no_date_counts_as_reached():
     assert web_az.day_reached("") is True
 
 
-def test_a_new_client_secret_replaces_the_older_ones_pdt_created(monkeypatch):
+@pytest.mark.parametrize("lifetime, early", ((365, 60), (90, 30), (30, 10), (1, 0)))
+def test_a_client_secret_is_replaced_60_days_or_a_third_of_its_lifetime_before_its_end(
+        lifetime, early):
+    end = datetime.date(2027, 6, 30)
+    start = end - datetime.timedelta(days=lifetime)
+    renew = web_az.renew_day({"startDateTime": f"{start}T10:00:00Z",
+                              "endDateTime": f"{end}T10:00:00Z"})
+    assert renew == str(end - datetime.timedelta(days=early))
+
+
+def test_a_new_client_secret_removes_all_but_the_one_the_app_held_before(monkeypatch):
     calls = []
     monkeypatch.setattr(web_az, "az_json", lambda *args: calls.append(args))
     registered = {"id": "object-1", "passwordCredentials": [
-        credential("key-1", 30), credential("key-2", 365),
+        credential("key-1", 30), credential("key-2", 55), credential("key-4", -1),
         credential("key-3", 30, "made by a person")]}
-    web_az.remove_other_signin_secrets(registered, {"keyId": "key-2"})
-    remove, = calls
-    assert url_of(remove) == \
-        "https://graph.microsoft.com/v1.0/applications/object-1/removePassword"
-    assert body_of(remove) == {"keyId": "key-1"}
+    web_az.remove_old_signin_secrets(registered, {"keyId": "key-5"}, credential("key-2", 55))
+    assert [url_of(call) for call in calls] == [
+        "https://graph.microsoft.com/v1.0/applications/object-1/removePassword"] * 2
+    assert [body_of(call) for call in calls] == [{"keyId": "key-1"}, {"keyId": "key-4"}]
 
 
 def test_a_tenant_policy_against_client_secrets_leaves_the_sign_in_without_one(monkeypatch):
     warnings = []
     monkeypatch.setattr(web_az.console, "warn", warnings.append)
-    monkeypatch.setattr(web_az, "az", lambda *args: Answer(
-        1, stderr="Credential type not allowed as per assigned policy 'Default policy'."))
-    assert web_az.ensure_signin_secret(SETTINGS, NAME, "object-1", None, False) is None
+    new_secret(monkeypatch, [Answer(
+        1, stderr="Credential type not allowed as per assigned policy 'Default policy'.")])
+    assert web_az.ensure_signin_secret(SETTINGS, NAME, "sid", "site", "object-1", None,
+                                       False) is None
     warning, = warnings
     assert "error page (HTTP 500)" in warning and "more than six groups" in warning
 
 
-@pytest.mark.parametrize("days, kept", ((30, True), (-1, False)))
-def test_a_refused_new_client_secret_leaves_the_held_one_until_its_end(monkeypatch, days, kept):
+@pytest.mark.parametrize("days, kept", ((20, True), (-1, False)))
+def test_a_policy_that_allows_no_new_client_secret_keeps_the_one_the_app_holds(
+        monkeypatch, days, kept):
     warnings = []
     monkeypatch.setattr(web_az.console, "warn", warnings.append)
-    monkeypatch.setattr(web_az, "az", lambda *args: Answer(
-        1, stderr="Credential type not allowed as per assigned policy 'Default policy'."))
-    monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": [
-        {"name": "microsoft-provider-authentication-secret", "value": "s3cret"}]})
+    _calls, stored = new_secret(monkeypatch, [Answer(1, stderr="not allowed as per policy")])
     held = credential("key-1", days)
-    assert web_az.ensure_signin_secret(SETTINGS, NAME, "object-1", held, False) == (
-        held | {"secretText": "s3cret"} if kept else None)
-    warning, = warnings
-    assert ("keeps the one it has" in warning) is kept
+    assert web_az.ensure_signin_secret(SETTINGS, NAME, "sid", "site", "object-1", held,
+                                       False) is (held if kept else None)
+    assert stored == [] and ("keeps the one it has" in warnings[0]) is kept
 
 
-def test_a_policy_that_limits_the_lifetime_gets_a_client_secret_of_that_lifetime(monkeypatch):
-    calls = []
-    created = {"keyId": "key-1", "secretText": "s3cret", "endDateTime": ends_in(90)}
-    answers = [Answer(1, stderr="Credential lifetime exceeds the max value allowed as per "
-                                "assigned policy. Max allowed duration: P90D."),
-               Answer(stdout=json.dumps(created))]
-    monkeypatch.setattr(web_az, "az", lambda *args: calls.append(args) or answers.pop(0))
-    assert web_az.ensure_signin_secret(SETTINGS, NAME, "object-1", None, False) == created
-    assert body_of(calls[1])["passwordCredential"]["endDateTime"][:10] == ends_in(90)[:10]
+@pytest.mark.parametrize("refusal, days", (
+    ("Max allowed duration: P90D.", 89), ("Max allowed duration: P6M.", 179),
+    ("Max allowed duration: P1Y.", 364), ("lifetime of at most 30 days", 29),
+    ("Max allowed duration: P1D.", 1)))
+def test_a_policy_that_limits_the_lifetime_gets_a_client_secret_a_day_shorter(
+        monkeypatch, refusal, days):
+    calls, _stored = new_secret(monkeypatch, [
+        Answer(1, stderr="Credential lifetime exceeds the max value allowed as per assigned "
+                         f"policy. {refusal}"),
+        Answer(stdout=json.dumps({"keyId": "key-1", "secretText": "s", "endDateTime": "x"}))])
+    web_az.ensure_signin_secret(SETTINGS, NAME, "sid", "site", "object-1", None, False)
+    assert body_of(calls[1])["passwordCredential"]["endDateTime"][:10] == ends_in(days)[:10]
+
+
+def test_a_policy_that_names_no_lifetime_is_not_asked_again(monkeypatch):
+    calls, _stored = new_secret(monkeypatch, [Answer(1, stderr="as per policy: P0D")])
+    assert web_az.ensure_signin_secret(SETTINGS, NAME, "sid", "site", "object-1", None,
+                                       False) is None
+    assert len(calls) == 1
 
 
 def test_another_refusal_of_the_client_secret_stops_the_deploy(monkeypatch):
-    monkeypatch.setattr(web_az, "az", lambda *args: Answer(1, stderr="Request_ResourceNotFound"))
+    new_secret(monkeypatch, [Answer(1, stderr="Request_ResourceNotFound")])
     with pytest.raises(SystemExit):
-        web_az.ensure_signin_secret(SETTINGS, NAME, "object-1", None, False)
+        web_az.ensure_signin_secret(SETTINGS, NAME, "sid", "site", "object-1", None, False)
 
 
 def consent_calls(monkeypatch, grants, code=0):
@@ -402,6 +473,7 @@ def consent_calls(monkeypatch, grants, code=0):
 
     monkeypatch.setattr(web_az, "az_json", az_json)
     monkeypatch.setattr(web_az, "az", lambda *args: calls.append(args) or Answer(code))
+    monkeypatch.setattr(web_az.time, "sleep", lambda seconds: None)
     return calls
 
 
@@ -434,6 +506,16 @@ def test_a_grant_that_misses_a_permission_gets_it_and_a_complete_one_is_left(mon
     assert web_az.ensure_consent("client-1") is True and calls == []
 
 
+def test_consent_waits_for_the_service_principal_of_a_new_application(monkeypatch):
+    calls = consent_calls(monkeypatch, [])
+    answer = web_az.az_json
+    lags = [None, None]
+    monkeypatch.setattr(web_az, "az_json", lambda *args: lags.pop(0) if lags and (
+        "appId='client-1'" in url_of(args)) else answer(*args))
+    assert web_az.ensure_consent("client-1") is True
+    assert lags == [] and len(calls) == 1
+
+
 def test_a_refused_grant_is_reported_and_does_not_stop_the_deploy(monkeypatch):
     consent_calls(monkeypatch, [], code=1)
     assert web_az.ensure_consent("client-1") is False
@@ -443,19 +525,42 @@ def test_a_refused_grant_is_reported_and_does_not_stop_the_deploy(monkeypatch):
 
 
 def test_the_deploy_waits_until_the_gate_answers(monkeypatch):
-    statuses = [503, 0, 401]
+    statuses = [(503, ""), (0, ""), (401, "")]
     monkeypatch.setattr(web_az, "gate_status", lambda url: statuses.pop(0))
     monkeypatch.setattr(web_az.time, "sleep", lambda seconds: None)
     web_az.wait_for_gate(URL, "site")
     assert statuses == []
 
 
-@pytest.mark.parametrize("status", [200, 302, 503])
-def test_an_open_app_or_an_app_that_never_answers_fails_the_deploy(monkeypatch, status):
-    monkeypatch.setattr(web_az, "gate_status", lambda url: status)
+@pytest.mark.parametrize("location", (
+    "https://login.microsoftonline.com/tenant-1/oauth2/v2.0/authorize?client_id=x",
+    URL + ".auth/login/aad?post_login_redirect_uri=/"))
+def test_a_redirect_to_the_sign_in_is_the_gate(monkeypatch, location):
+    monkeypatch.setattr(web_az, "gate_status", lambda url: (302, location))
+    web_az.wait_for_gate(URL, "site")
+
+
+@pytest.mark.parametrize("status, location", (
+    (200, ""), (302, URL + "login"), (302, "https://login.microsoftonline.com.evil.example/"),
+    (503, "")))
+def test_an_open_app_or_an_app_that_never_answers_fails_the_deploy(monkeypatch, status, location):
+    monkeypatch.setattr(web_az, "gate_status", lambda url: (status, location))
     monkeypatch.setattr(web_az.time, "sleep", lambda seconds: None)
     with pytest.raises(SystemExit):
         web_az.wait_for_gate(URL, "site")
+
+
+def test_the_gate_check_follows_no_redirect(monkeypatch):
+    def refuse(request, timeout):
+        handler = web_az.NoRedirect()
+        assert handler.redirect_request(request, None, 302, "Found", {}, "https://elsewhere/") \
+            is None
+        raise web_az.urllib.error.HTTPError(request.full_url, 302, "Found",
+                                            {"Location": "https://elsewhere/"}, None)
+
+    monkeypatch.setattr(web_az.GATE_OPENER, "open", refuse)
+    assert web_az.gate_status(URL) == (302, "https://elsewhere/")
+    assert any(isinstance(handler, web_az.NoRedirect) for handler in web_az.GATE_OPENER.handlers)
 
 
 def test_pause_stops_a_running_app_and_leaves_a_stopped_one(monkeypatch):
@@ -522,19 +627,26 @@ def test_a_new_app_costs_what_its_assumed_visits_run(site):
                      "runs 300 s more after its last request)")
     assert amount == pytest.approx(seconds * (1 * 0.01 + 2 * 0.001))
     assert [item[0] for item in cost.items[1:]] == [
-        "Container Apps built-in authentication", "Container Registry (Basic, shared)"]
+        "Container Apps built-in authentication", "Container Registry (Basic, shared)",
+        "Key Vault: 1 secret(s), read at each start"]
 
 
-def test_an_idle_instance_is_priced_at_the_idle_rate(site, monkeypatch):
-    monkeypatch.setattr(web_az, "web_prices", lambda region, currency: {
+def test_an_instance_kept_running_bills_the_idle_rate_only_when_it_serves_no_request(
+        site, monkeypatch):
+    asked = []
+    monkeypatch.setattr(web_az, "web_prices", lambda region, currency: asked.append(currency) or {
         "idle vCPU": 0.002, "idle memory": 0.0005, "requests": 0.4})
     prices = Future()
-    prices.set_result(({"vCPU": 0.01, "memory": 0.001, "registry": 0.1}, "USD", ""))
+    prices.set_result(({"vCPU": 0.01, "memory": 0.001, "registry": 0.1}, "EUR", "converted"))
     cost = web_az.web_cost(site_app(WEB_APP + "  resources: {min_instances: 1}\n"), SETTINGS,
                            prices, None, 0)
+    active = 7 * (20 * 21.7 + 2 * 8.7)
+    assert cost.items[0][1] == pytest.approx(active * (1 * 0.01 + 2 * 0.001))
     label, amount = cost.items[1]
     assert label == "1 idle instance(s) kept running"
-    assert amount == pytest.approx(730 * 3600 * (1 * 0.002 + 2 * 0.0005))
+    assert amount == pytest.approx((730 * 3600 - active) * (1 * 0.002 + 2 * 0.0005))
+    assert not any(item[0].startswith("Requests") for item in cost.items)
+    assert asked == ["EUR"]
 
 
 @pytest.mark.parametrize("change, problem", (

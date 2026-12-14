@@ -326,6 +326,27 @@ def test_a_web_app_checks_the_end_of_its_sign_in_again_each_day(project, monkeyp
     assert seen.count("job:run-failed") >= 2
 
 
+@pytest.mark.skipif(os.name == "nt", reason="sends a POSIX signal")
+def test_a_web_app_whose_shutdown_fails_after_the_platform_stop_fails_the_run(project, monkeypatch):
+    seen = []
+    monkeypatch.setattr(lifecycle, "emit", lambda name, **params: seen.append((name, params)))
+    ready = project / "ready"
+    command = [sys.executable, "-c",
+               "import pathlib, signal, sys, time\n"
+               "signal.signal(signal.SIGTERM, lambda *args: sys.exit(1))\n"
+               f"pathlib.Path({str(ready)!r}).touch()\ntime.sleep(30)"]
+
+    def send():
+        while not ready.exists():
+            threading.Event().wait(0.05)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    threading.Thread(target=send, daemon=True).start()
+    assert lifecycle.run_job("site", "azure", command, project, deployed=True, server=True) == 1
+    assert seen[-1][0] == "job:run-failed"
+    assert seen[-1][1]["exit_code"] == 1 and seen[-1][1]["reason"] == "interrupted"
+
+
 @pytest.fixture
 def deployable(tmp_path, monkeypatch):
     monkeypatch.delenv("PDT_PROJECT", raising=False)

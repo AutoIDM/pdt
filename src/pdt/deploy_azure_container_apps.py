@@ -1085,9 +1085,12 @@ def store_state(token: str, store: dict, deployer) -> tuple[tuple, tuple[int, in
 READ_THREADS = 16
 
 
-def read_state(settings: dict, job: str, legacy: str, current: dict | None, name: str,
-               wanted_secret: bool, locks: list[Lock], store: dict | None, deployer,
-               currency: str) -> dict:
+def read_state(settings: dict, name: str, wanted_secret: bool, vault_token: str,
+               locks: list[Lock], store: dict | None, deployer, currency: str,
+               job: tuple[str, str, dict | None] | None = None) -> dict:
+    """The reads a deploy plans from, at the same time. `vault_token` reads the app's Key Vault
+    secret; the caller gets it on the main thread, because `az` runs in this process. `job` is
+    (job name, legacy name, the job as read) for a job, and None for a web app."""
     token = settings["token"]
     rg = settings["resource_group"]
     environment = settings["environment"]
@@ -1109,11 +1112,10 @@ def read_state(settings: dict, job: str, legacy: str, current: dict | None, name
             reads["shared_group"] = pool.submit(arm_get, token, arm_url(shared_group_id(settings)), (
                 "group", "show", "--name", environment.resource_group))
             reads["workspace"] = pool.submit(workspace_resource, settings)
-        reads["job"] = pool.submit(job_reads, settings, job, legacy, current)
+        if job:
+            reads["job"] = pool.submit(job_reads, settings, *job)
         lock_reads = [(lock, pool.submit(lock.exists, token)) for lock in locks]
-        reads["secret"] = pool.submit(
-            lambda: secret_reads(settings, access_token(VAULT_RESOURCE) if wanted_secret else "",
-                                 name, wanted_secret))
+        reads["secret"] = pool.submit(secret_reads, settings, vault_token, name, wanted_secret)
         if store:
             reads["store"] = pool.submit(store_state, token, store, deployer)
         missing_locks = [lock for lock, fut in lock_reads if not fut.result()]
@@ -1123,7 +1125,7 @@ def read_state(settings: dict, job: str, legacy: str, current: dict | None, name
 
 def read_held_roles(settings: dict, sid: str, values: dict, store: dict | None,
                     store_present: bool, vault_exists: bool, identity: dict | None,
-                    job: dict | None) -> None:
+                    job: dict | None, extra: list[tuple[str, str, str]] = ()) -> None:
     """Read at the same time each role assignment that the deploy checks and whose scope and
     principal exist before it writes (`read_roles`), so each check reads nothing."""
     vault_id = resource_id(settings, "Microsoft.KeyVault", "vaults", settings["vault"])
@@ -1141,7 +1143,7 @@ def read_held_roles(settings: dict, sid: str, values: dict, store: dict | None,
         held.append((secret_scope(settings, sid), principal, SECRET_ROLE))
     if principal and store and store_present:
         held.append((store["container_id"], principal, STORE_ROLE))
-    read_roles(settings["token"], held)
+    read_roles(settings["token"], held + list(extra))
 
 
 def retire_job(settings: dict[str, str], job: str, current: dict, store: dict | None,
@@ -1241,9 +1243,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     locks = shared_locks(settings, lock_owner(name))
     legacy = legacy_job_name(name)
     store = store_settings(settings) if app["storage"] else None
-    state = read_state(settings, job, legacy, current_job, name, bool(values), locks, store,
+    state = read_state(settings, name, bool(values),
+                       access_token(VAULT_RESOURCE) if values else "", locks, store,
                        held_token_store(settings, name, access_token(STORAGE_RESOURCE))
-                       if store else None, regions.local_currency())
+                       if store else None, regions.local_currency(), (job, legacy, current_job))
     check_shared_names(settings, state["resources"])
     refuse_profile_change(state["resources"], name, "job")
     group = state["group"]
@@ -1556,6 +1559,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
                    f"({console.value(settings['region'])})...")
     release_read = vault_read = None
     image_exists = False
+    vault_token = access_token(VAULT_RESOURCE)
     with console.waiting("reading: resources"), ThreadPoolExecutor(READ_THREADS) as pool:
         job_read = pool.submit(find_job, settings, name)
         group_read = pool.submit(arm_get, token, arm_url(group_id), ("group", "show", "--name", rg))
@@ -1564,9 +1568,9 @@ def destroy(app: dict, assume_yes: bool) -> int:
         registry_read = pool.submit(registry_resource, settings)
         held_read = pool.submit(lambda: [lock for lock in locks if lock.exists(token)])
         store_read = pool.submit(store_reads, token, store) if store else None
-        secret_owned_read = pool.submit(
-            lambda: secret_owned(settings, access_token(VAULT_RESOURCE), sid, name))
+        secret_owned_read = pool.submit(secret_owned, settings, vault_token, sid, name)
         group_exists = group_read.result() is not None
+        refuse_profile_change(resources_read.result(), name, "job")
         others = other_pdt_apps(resources_read.result() or [], name)
         # A run that stopped after the project group went may still owe the
         # environment, so a missing group takes the same path as a deletable one.

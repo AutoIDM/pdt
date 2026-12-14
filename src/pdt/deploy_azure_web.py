@@ -11,39 +11,45 @@ unique across the shared environment), with external HTTPS ingress on
 `web.health_path`. `web.resources` sets the size and the scale: each vCPU gets
 2 GiB, `min_instances` and `max_instances` are the replica limits, and
 `concurrency` is the HTTP scale rule. With `min_instances: 0` the app stops
-300 seconds after its last request and starts on the next one.
+300 seconds after its last request and starts on the next one. The app gets
+its public address only after its sign-in is in place, also when a deploy
+that failed before that step runs again.
 
 Built-in authentication in front of the app sends every request with no
 sign-in to the Microsoft sign-in page. Deploy registers an application
 pdt-<app>-<hash> in the signed-in Microsoft Entra tenant for it, limited to
 accounts of that tenant. Deploy creates a client secret pdt-signin on that
-application, valid one year, and gives its value to the Container App as the
-secret microsoft-provider-authentication-secret and to no other place. With it
-the gate exchanges a code for the visitor's tokens and reads the visitor's
-groups from Microsoft Graph. A full deploy makes a new client secret from the
-date in the tag pdt-signin-secret-renews on the Container App (60 days before
-the end, or a third of a shorter lifetime), and that tag keeps the deploy from
-the skip of an unchanged app. `pdt deploy --force` always makes a new one. The
-container gets the end date in PDT_SIGNIN_ENDS, so lifecycle.run_job reports
-a client secret that ends soon, and `runs` shows the app as failed after the
-date in the tag pdt-signin-secret-ends. Deploy also
+application, valid one year, and writes its value to the Key Vault secret
+pdt-<app>-signin and to no other place; the Container App reads it from there
+with its user-assigned identity, as the secret
+microsoft-provider-authentication-secret. With it the gate exchanges a code
+for the visitor's tokens and reads the visitor's groups from Microsoft Graph.
+The tag pdt-signin-secret-renews on the Container App names the day from which
+a deploy replaces the client secret: 60 days before its end, or a third of its
+lifetime before its end when a policy of the tenant makes it short. From that
+day the deploy does not skip an unchanged app, and `pdt runs` and `pdt health`
+warn. `pdt deploy --force` always makes a new one. The container gets the end
+date in PDT_SIGNIN_ENDS, so lifecycle.run_job reports a client secret that
+ends soon, and `runs` shows the app as failed after the date in the tag
+pdt-signin-secret-ends. The client secret before the new one stays until it
+ends, because a replica that started before may still use it. Deploy also
 grants the sign-in's permissions for every account of the tenant, so no
-visitor gets a permissions question. A tenant whose policy allows no new client
-secret keeps the one the app holds until it ends, and then has
-none: there the sign-in returns an ID token straight to the gate,
-which then shows an error page (HTTP 500) to a person in no permitted group
-and to a person in more than six groups. The gate admits a member of one of a
-list of groups and answers 403 to every other account. `web.auth.allowed_groups` adds
+visitor gets a permissions question. A tenant whose policy allows no new
+client secret keeps the one the app holds until it ends, and then has none:
+there the sign-in returns an ID token straight to the gate, which then shows
+an error page (HTTP 500) to a person in no permitted group and to a person in
+more than six groups. The gate admits a member of one of a list of security
+groups and answers 403 to every other account. `web.auth.allowed_groups` adds
 each group it names to that list. `web.auth.allowed_domains` must name domains
 of the tenant, and adds the group pdt-members: every member account of the
 tenant and no guest, by a membership rule, which needs a Microsoft Entra ID P1
-license. Deploy uses only a group with that rule, and stops when another group has
-the name, because each account of a tenant can make such a group. A tenant with no
-such license gets no group check for `allowed_domains`:
-every account of the tenant enters, guests too, and the deploy warns with their
-number. A deploy that may not read the licenses stops. One such group serves every pdt app of the tenant, and destroy deletes
-it with the last application pdt registered. The gate gives the app the
-visitor's claims in X-MS-CLIENT-PRINCIPAL.
+license. A tenant with no such license gets no group check for
+`allowed_domains`: every account of the tenant enters, guests too, and each
+deploy warns. A deploy that cannot read the licenses stops. One such group
+serves every pdt app of the tenant; a deploy and a destroy use it only when it
+is the one pdt makes (its rule, its description, and the only group of that
+name), and destroy deletes it when no application that pdt registered is
+left. The gate gives the app the visitor's claims in X-MS-CLIENT-PRINCIPAL.
 
 `pause` stops the app (the resource manager's stop action), and `unpause`
 starts it. A deploy keeps a paused app stopped. `runs` shows the deployed app
@@ -69,22 +75,24 @@ from pathlib import Path
 from pdt import console, lifecycle, regions, runs_cli, web_app
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_azure import (
-    COMMON_PROVIDERS, JOBS_API_VERSION, MANAGEMENT_API, SECRET_ROLE, STORAGE_RESOURCE, STORE_ROLE,
-    VAULT_RESOURCE, access_token, arm_get, arm_list, arm_url, assign_role, az, az_json, az_tsv,
-    azure_settings, check_shared_names, cli_credential_store, cost_estimate, deleted_vault,
-    destroy_group, disable_secret_version, ensure_group_and_vault, ensure_secret, ensure_store,
-    exchange_rate, group_can_be_deleted, held_token_store, list_remaining, managed_by_pdt, note_if_unreadable,
-    other_pdt_apps, owned_by, portal_url, preflight, purge_secret, purge_vault, report_shared_kept,
-    refuse_profile_change, require_managed, resource_id, retail_price, revoke_role, run_quiet, secret_actions,
-    secret_name, secret_owned, secret_reads, secret_scope, secret_state, store_condition,
-    store_description, store_exists, store_plan, store_reads, store_settings, store_url,
+    COMMON_PROVIDERS, JOBS_API_VERSION, MANAGEMENT_API, READ_ROLES, SECRET_ROLE, STORAGE_RESOURCE,
+    STORE_ROLE, VAULT_RESOURCE, access_token, arm_get, arm_list, arm_url, assign_role, az, az_json,
+    azure_settings, check_shared_names, clean_name, cli_credential_store, cost_estimate,
+    deleted_vault, destroy_group, disable_secret_version, ensure_group_and_vault, ensure_secret,
+    ensure_store, exchange_rate, group_can_be_deleted, held_token_store, list_remaining,
+    managed_by_pdt, managed_secret, note_if_unreadable, other_pdt_apps, owned_by, portal_url,
+    preflight, purge_secret, purge_vault, report_shared_kept, refuse_profile_change,
+    require_managed, resource_id, retail_price, revoke_role, run_quiet, secret_actions,
+    secret_name, secret_owned, secret_reads, secret_scope, secret_state, secret_versions,
+    set_key_vault_secret, store_condition, store_description, store_exists, store_plan,
+    store_reads, store_settings, store_url,
 )
 from pdt.deploy_azure_container_apps import (
-    PROVIDERS, READ_THREADS, acr_arm_auth_enabled, build_image, check_environment,
+    PROVIDERS, READ_THREADS, NoRedirect, acr_arm_auth_enabled, build_image, check_environment,
     enable_acr_arm_auth, ensure_environment, environment_actions, environment_release,
     environment_resource, has_image, job_name, job_tags, kept_line, lock_owner, log_query,
-    place_values, pushed_image, read_state, registry_reader, registry_resource, release_actions,
-    release_environment, shared_locks, without_target,
+    place_values, pushed_image, read_held_roles, read_state, registry_reader, registry_resource,
+    release_actions, release_environment, shared_locks, without_target,
 )
 from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, FORCE_ENV, CostEstimate, build_in_cloud, convert_from_usd, ensure_image, fail, gather_secrets,
@@ -97,6 +105,9 @@ ENV_SECRET = "pdt-env"
 PROBE_PERIOD, PROBE_FAILURES = 5, 18
 UPDATE_POLLS, UPDATE_POLL_SECONDS = 150, 2
 READY_POLLS, READY_POLL_SECONDS = 60, 3
+# The gate answers a request with no sign-in with 401, or with a redirect to the sign-in.
+REDIRECTS = (301, 302, 303, 307, 308)
+GATE_OPENER = urllib.request.build_opener(NoRedirect)
 GRAPH = "https://graph.microsoft.com/v1.0"
 # Marks the Microsoft Entra application that pdt registered, so destroy deletes no other one.
 REGISTRATION_TAG = "managed-by-pdt"
@@ -108,6 +119,7 @@ REGISTER_HINT = ("Your Azure account must be allowed to register applications in
 # (https://learn.microsoft.com/en-us/azure/container-apps/authentication).
 MEMBERS_GROUP = "pdt-members"
 MEMBERS_RULE = '(user.userType -eq "Member")'
+MEMBERS_DESCRIPTION = "Every member account of the tenant, no guest. Managed by PDT."
 MEMBERS_HINT = ("The sign-in can keep guest accounts out of allowed_domains only with a group "
                 "that holds every member account, and that group needs a Microsoft Entra ID P1 "
                 "license. To keep guests out with no such license, remove allowed_domains and "
@@ -122,6 +134,10 @@ NO_SIGNIN_SECRET = "none"
 SIGNIN_DAYS, RENEW_DAYS = 365, 60
 SIGNIN_SCOPES = "openid profile email"
 MICROSOFT_GRAPH_APP = "00000003-0000-0000-c000-000000000000"
+# Microsoft Entra may need some seconds before a new application's service principal answers.
+CONSENT_WAITS = (5, 10, 20)
+POLICY_LIFETIME = re.compile(r"P(\d+)([DMY])|(\d+) days")
+LIFETIME_DAYS = {"D": 1, "M": 30, "Y": 365}
 
 
 def app_url(settings: dict, name: str, action: str = "") -> str:
@@ -148,15 +164,26 @@ def redirect_uri(url: str) -> str:
 
 
 def memory_gib(app: dict) -> int:
-    return web_app.resources(app)["cpu"] * web_app.AZURE_MIB_A_CPU // 1024
+    return web_app.resources(app, "azure")["cpu"] * web_app.AZURE_MIB_A_CPU // 1024
+
+
+def signin_secret_name(app_name: str) -> str:
+    """The Key Vault secret that holds the value of the sign-in's client secret."""
+    return clean_name(f"pdt-{app_name}-signin", 127)
+
+
+def vault_secret_url(settings: dict, sid: str) -> str:
+    """The URL of the Key Vault secret with no version, so the app reads its newest one."""
+    return f"https://{settings['vault']}.vault.azure.net/secrets/{sid}"
 
 
 def app_body(settings: dict, app: dict, image: str, identity_id: str, secret_uri: str | None,
              storage_url: str | None, fingerprint: str, url: str,
-             signin_secret: str | None = None, signin_ends: str = "") -> dict:
-    """The Container App as the resource manager API takes it. `signin_secret` is the value
-    of the sign-in's client secret, and `signin_ends` the date it ends."""
-    size = web_app.resources(app)
+             signin_uri: str | None = None, signin_ends: str = "") -> dict:
+    """The Container App as the resource manager API takes it. `signin_uri` is the Key Vault
+    secret that holds the value of the sign-in's client secret (the body holds no secret
+    value), and `signin_ends` the date it ends."""
+    size = web_app.resources(app, "azure")
     port = web_app.port(app)
     env = [{"name": web_app.ENV_PORT, "value": str(port)},
            {"name": web_app.ENV_URL, "value": url}]
@@ -170,8 +197,8 @@ def app_body(settings: dict, app: dict, image: str, identity_id: str, secret_uri
     secrets = []
     if secret_uri:
         secrets.append({"name": ENV_SECRET, "keyVaultUrl": secret_uri, "identity": identity_id})
-    if signin_secret:
-        secrets.append({"name": SIGNIN_SECRET, "value": signin_secret})
+    if signin_uri:
+        secrets.append({"name": SIGNIN_SECRET, "keyVaultUrl": signin_uri, "identity": identity_id})
     return {
         "location": settings["region"],
         "identity": {"type": "SystemAssigned,UserAssigned",
@@ -204,11 +231,13 @@ def app_body(settings: dict, app: dict, image: str, identity_id: str, secret_uri
     }
 
 
-def put_app(settings: dict, name: str, body: dict, exists: bool) -> dict:
-    """Create or update the Container App with one PUT. Return it as Azure now holds it."""
+def put_app(settings: dict, name: str, app_name: str, body: dict, exists: bool,
+            method: str = "put") -> dict:
+    """Create or update the Container App with one PUT, or change part of it with a PATCH.
+    Return it as Azure now holds it."""
     verb = "update" if exists else "create"
     with console.waiting(f"{console.escape(verb[:-1])}ing: Container App {console.value(name)}"):
-        run_quiet("rest", "--method", "put", "--url", app_url(settings, name),
+        run_quiet("rest", "--method", method, "--url", app_url(settings, name),
                   "--body", json.dumps(body), retry_access=True, retry_internal=True)
         for _ in range(UPDATE_POLLS):
             resource = json.loads(run_quiet("rest", "--method", "get",
@@ -217,8 +246,7 @@ def put_app(settings: dict, name: str, body: dict, exists: bool) -> dict:
             if state in ("Failed", "Canceled"):
                 fail(f"Azure could not {console.escape(verb)} Container App {console.value(name)} "
                      f"(provisioning state {console.value(state)}); "
-                     f"{console.value(f'pdt logs {body['tags']['pdt-app']}')} shows what the app "
-                     "wrote")
+                     f"{console.value(f'pdt logs {app_name}')} shows what the app wrote")
             if state == "Succeeded":
                 return resource
             time.sleep(UPDATE_POLL_SECONDS)
@@ -243,25 +271,46 @@ def set_stopped(settings: dict, name: str, stopped: bool, resource: dict) -> Non
               slow=f"{'stopping' if stopped else 'starting'}: Container App {console.value(name)}")
 
 
-def gate_status(url: str) -> int:
-    """The HTTP status of a request with no sign-in, or 0 when no answer came."""
+def restart(settings: dict, name: str, resource: dict | None) -> None:
+    """Restart the app's running revision, so it reads its secrets again. A stopped app reads
+    them when it starts."""
+    properties = (resource or {}).get("properties") or {}
+    revision = properties.get("latestRevisionName")
+    if revision and properties.get("runningStatus") != "Stopped":
+        run_quiet("containerapp", "revision", "restart", "--name", name,
+                  "--resource-group", settings["resource_group"], "--revision", revision,
+                  slow=f"restarting: Container App {console.value(name)}")
+
+
+def is_public(resource: dict | None) -> bool:
+    """Whether the app has its public address."""
+    configuration = ((resource or {}).get("properties") or {}).get("configuration") or {}
+    return bool((configuration.get("ingress") or {}).get("external"))
+
+
+def gate_status(url: str) -> tuple[int, str]:
+    """The HTTP status of a request with no sign-in, or 0 when no answer came, and the
+    address a redirect names. A redirect is not followed."""
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": "application/json"}),
-                                    timeout=READY_POLL_SECONDS) as answer:
-            return answer.status
+        with GATE_OPENER.open(urllib.request.Request(url, headers={"Accept": "application/json"}),
+                              timeout=READY_POLL_SECONDS) as answer:
+            return answer.status, ""
     except urllib.error.HTTPError as error:
-        return error.code
+        return error.code, str(error.headers.get("Location") or "")
     except OSError:
-        return 0
+        return 0, ""
 
 
 def wait_for_gate(url: str, name: str) -> None:
     """Wait until the deployed app answers at `url`. A request with no sign-in must get the
-    gate's 401: a 5xx answer means no replica passed its startup check yet."""
+    gate's 401 or its redirect to the sign-in: a 5xx answer means no replica passed its
+    startup check yet."""
     with console.waiting(f"waiting: {console.value(url)} to answer"):
         for _ in range(READY_POLLS):
-            status = gate_status(url)
-            if status == 401:
+            status, location = gate_status(url)
+            if status == 401 or status in REDIRECTS and (
+                    urllib.parse.urlsplit(location).netloc == "login.microsoftonline.com"
+                    or "/.auth/login/" in location):
                 return
             if 200 <= status < 400:
                 fail(f"{console.value(url)} answers a request that has no sign-in (HTTP "
@@ -306,105 +355,162 @@ def audience_problems(app: dict, domains: set[str] | None) -> tuple[list[str], l
 
 def guest_count() -> int | None:
     """The number of guest accounts in the tenant, or None when this sign-in may not count."""
-    answer = az_tsv("rest", "--method", "get", "--headers", "ConsistencyLevel=eventual",
-                    "--url", f"{GRAPH}/users/$count?$filter=userType eq 'Guest'")
-    return int(answer) if answer and answer.isdigit() else None
+    answer = az("rest", "--method", "get", "--headers", "ConsistencyLevel=eventual",
+                "--url", f"{GRAPH}/users/$count?$filter=userType eq 'Guest'", "--output", "tsv")
+    count = answer.stdout.strip()
+    return int(count) if answer.returncode == 0 and count.isdigit() else None
 
 
 def group_id(group: str) -> str:
-    """The object ID of the Microsoft Entra group with this email address, name, or object ID."""
+    """The object ID of the Microsoft Entra security group with this email address, name, or
+    object ID. The sign-in sees only security groups in a person's token."""
     if GUID.fullmatch(group):
-        return group.lower()
-    quoted = group.replace("'", "''")
-    query = urllib.parse.quote(f"mail eq '{quoted}' or displayName eq '{quoted}'")
-    answer = az_json("rest", "--method", "get",
-                     "--url", f"{GRAPH}/groups?$filter={query}&$select=id")
-    if answer is None:
-        fail(f"web.auth.allowed_groups: pdt could not read group {console.value(group)} from "
-             "your Microsoft Entra tenant; write the group's object ID in its place")
-    found = answer.get("value") or []
+        read = az_json("rest", "--method", "get",
+                       "--url", f"{GRAPH}/groups/{group}?$select=id,securityEnabled")
+        found = [read] if read else [{"id": group}]
+    else:
+        quoted = group.replace("'", "''")
+        query = urllib.parse.quote(f"mail eq '{quoted}' or displayName eq '{quoted}'")
+        answer = az_json("rest", "--method", "get",
+                         "--url", f"{GRAPH}/groups?$filter={query}&$select=id,securityEnabled")
+        if answer is None:
+            fail(f"web.auth.allowed_groups: pdt could not read group {console.value(group)} from "
+                 "your Microsoft Entra tenant; write the group's object ID in its place")
+        found = answer.get("value") or []
     if len(found) != 1:
         fail(f"web.auth.allowed_groups: {console.value(group)} names "
              f"{'no group' if not found else f'{console.value(len(found))} groups'} in your Microsoft Entra "
              "tenant; write the email address, the name, or the object ID of one group")
-    return str(found[0]["id"])
+    if found[0].get("securityEnabled") is False:
+        fail(f"web.auth.allowed_groups: {console.value(group)} is not a security group, so the "
+             "Azure sign-in never sees that a person is in it and keeps every member out; list "
+             "a security group of your Microsoft Entra tenant instead")
+    return str(found[0]["id"]).lower()
 
 
-def members_group(refuse_other: bool = False) -> dict | None:
-    """The group that holds every member account of the tenant and no guest, or None. Only a
-    group with pdt's membership rule counts, because each account of a tenant can make a
-    group with this name and choose its members. With `refuse_other`, such a group stops
-    the command."""
+def members_groups() -> list[dict] | None:
+    """Each group of the tenant named pdt-members, oldest first, or None when this sign-in may
+    not read them."""
     answer = az_json("rest", "--method", "get", "--url",
-                     f"{GRAPH}/groups?$filter=displayName eq '{MEMBERS_GROUP}'"
-                     "&$select=id,groupTypes,membershipRule,membershipRuleProcessingState") or {}
-    found = answer.get("value") or []
-    for group in found:
-        if ("DynamicMembership" in (group.get("groupTypes") or [])
-                and group.get("membershipRule") == MEMBERS_RULE
-                and group.get("membershipRuleProcessingState") == "On"):
-            return group
-    if found and refuse_other:
-        fail(f"web.auth.allowed_domains: a group named {console.value(MEMBERS_GROUP)} exists in "
-             "your Microsoft Entra tenant, and pdt did not make it: it does not hold every "
-             f"member account by the rule {console.value(MEMBERS_RULE)}. Rename or delete that "
-             "group and deploy again, or remove allowed_domains and list who may enter in "
-             "allowed_groups")
-    return None
+                     f"{GRAPH}/groups?$filter=displayName eq '{MEMBERS_GROUP}'&$select=id,"
+                     "createdDateTime,description,groupTypes,membershipRule,"
+                     "membershipRuleProcessingState,securityEnabled")
+    if answer is None:
+        return None
+    return sorted(answer.get("value") or [], key=lambda group: str(group.get("createdDateTime")))
+
+
+def made_by_pdt(group: dict) -> bool:
+    """Whether `group` is the members group as pdt makes it: each account of a tenant can make
+    a group with that name and choose its members."""
+    return ("DynamicMembership" in (group.get("groupTypes") or [])
+            and group.get("securityEnabled") is True
+            and group.get("membershipRule") == MEMBERS_RULE
+            and group.get("membershipRuleProcessingState") == "On"
+            and group.get("description") == MEMBERS_DESCRIPTION)
+
+
+def members_group() -> dict | None:
+    """The group pdt made that holds every member account of the tenant and no guest, or None
+    when no group has its name. Stops when the groups cannot be read, or when a group with its
+    name is not the one pdt makes or is not the only one."""
+    found = members_groups()
+    if found is None:
+        fail(f"web.auth.allowed_domains: pdt could not read group {console.value(MEMBERS_GROUP)} "
+             "from your Microsoft Entra tenant; fix the access of your Azure account, or remove "
+             "allowed_domains and list who may enter in allowed_groups")
+    if len(found) > 1 or found and not made_by_pdt(found[0]):
+        fail(f"web.auth.allowed_domains: your Microsoft Entra tenant holds "
+             f"{console.value(len(found))} group(s) named {console.value(MEMBERS_GROUP)}, and pdt "
+             f"needs exactly one, with the membership rule {console.value(MEMBERS_RULE)} and the "
+             f"description {console.value(MEMBERS_DESCRIPTION)}. Each account of the tenant can "
+             "make a group with this name and choose its members, so pdt does not admit one it "
+             "did not make. Rename or delete the other groups and deploy again, or remove "
+             "allowed_domains and list who may enter in allowed_groups")
+    return found[0] if found else None
 
 
 def has_premium() -> bool | None:
-    """Whether the tenant has a Microsoft Entra ID P1 or P2 license, which a group with a
-    membership rule needs. None when this sign-in may not read the licenses."""
-    answer = az_json("rest", "--method", "get",
-                     "--url", f"{GRAPH}/subscribedSkus?$select=servicePlans")
+    """Whether the tenant has an active Microsoft Entra ID P1 or P2 license, which a group with
+    a membership rule needs. None when this sign-in may not read the licenses."""
+    answer = az_json("rest", "--method", "get", "--url",
+                     f"{GRAPH}/subscribedSkus?$select=capabilityStatus,prepaidUnits,servicePlans")
     if answer is None:
         return None
-    return any(str(plan.get("servicePlanName")).startswith("AAD_PREMIUM")
-               for sku in answer.get("value") or [] for plan in sku.get("servicePlans") or [])
+    for sku in answer.get("value") or []:
+        units = sku.get("prepaidUnits")
+        if sku.get("capabilityStatus") != "Enabled" or units is not None and not (
+                units.get("enabled") or 0) > 0:
+            continue
+        if any(str(plan.get("servicePlanName")).startswith("AAD_PREMIUM")
+               and plan.get("provisioningStatus") == "Success"
+               for plan in sku.get("servicePlans") or []):
+            return True
+    return False
 
 
 def ensure_members_group(existing: dict | None) -> str:
-    """Create the members group when it is missing. Returns its object ID."""
+    """Create the members group when it is missing. Returns its object ID. Another deploy can
+    create it at the same time, so the oldest group pdt made is the one every deploy uses, and
+    a deploy deletes the one it made when that is not the oldest."""
     if existing:
         return existing["id"]
     console.step(f"creating group {console.value(MEMBERS_GROUP)} in Microsoft Entra")
     created = az_json("rest", "--method", "post", "--url", f"{GRAPH}/groups", "--body", json.dumps({
         "displayName": MEMBERS_GROUP, "mailNickname": MEMBERS_GROUP, "mailEnabled": False,
         "securityEnabled": True, "groupTypes": ["DynamicMembership"],
-        "membershipRule": MEMBERS_RULE,
-        "membershipRuleProcessingState": "On",
-        "description": "Every member account of the tenant, no guest. Managed by PDT."}))
-    if not created:
+        "membershipRule": MEMBERS_RULE, "membershipRuleProcessingState": "On",
+        "description": MEMBERS_DESCRIPTION}))
+    found = members_groups() or []
+    if created and not any(group.get("id") == created["id"] for group in found):
+        found.append(created)
+    made = [group for group in found if made_by_pdt(group)]
+    if len(made) != len(found) or not made:
         fail(f"could not create group {console.value(MEMBERS_GROUP)} in Microsoft Entra. "
              + MEMBERS_HINT)
-    return created["id"]
+    if created and created["id"] != made[0]["id"]:
+        az("rest", "--method", "delete", "--url", f"{GRAPH}/groups/{created['id']}")
+    return made[0]["id"]
 
 
 def registration(name: str) -> dict | None:
-    """The Microsoft Entra application named `name`, or None."""
-    found = az_json("ad", "app", "list", "--display-name", name) or []
+    """The Microsoft Entra application named `name`, or None. Stops when the applications
+    cannot be read, so a read error never registers a second application."""
+    found = az_json("ad", "app", "list", "--display-name", name)
+    if found is None:
+        fail(f"pdt could not read application {console.value(name)} from Microsoft Entra. "
+             + REGISTER_HINT)
     return found[0] if found else None
+
+
+def pdt_applications() -> list[str] | None:
+    """The object IDs of every application pdt registered in the tenant, or None when this
+    sign-in may not read them."""
+    return az_json("ad", "app", "list", "--all", "--filter",
+                   f"tags/any(tag: tag eq '{REGISTRATION_TAG}')", "--query", "[].id")
 
 
 def ensure_registration(name: str, url: str, existing: dict | None) -> dict:
     """Register the application built-in authentication signs visitors in with, or update it.
-    Returns the application."""
+    Returns the application. A new one carries pdt's tag from its first moment, so a deploy
+    that stops after it leaves no application that the next deploy refuses."""
+    wanted = {"signInAudience": "AzureADMyOrg", "tags": [REGISTRATION_TAG],
+              # The token names the visitor's groups only when the application asks for them.
+              "groupMembershipClaims": "SecurityGroup",
+              "web": {"redirectUris": [redirect_uri(url)],
+                      "implicitGrantSettings": {"enableIdTokenIssuance": True}}}
     if existing is None:
         console.step(f"registering application {console.value(name)} in Microsoft Entra")
-        existing = az_json("ad", "app", "create", "--display-name", name,
-                           "--sign-in-audience", "AzureADMyOrg")
+        existing = az_json("rest", "--method", "post", "--url", f"{GRAPH}/applications",
+                           "--headers", "Content-Type=application/json",
+                           "--body", json.dumps({"displayName": name, **wanted}))
         if not existing:
             fail(f"could not register application {console.value(name)} in Microsoft Entra. "
                  + REGISTER_HINT)
-    # The token names the visitor's groups only when the application asks for them.
-    run_quiet("rest", "--method", "patch", "--url", f"{GRAPH}/applications/{existing['id']}",
-              "--headers", "Content-Type=application/json", "--body", json.dumps({
-                  "tags": [REGISTRATION_TAG],
-                  "groupMembershipClaims": "SecurityGroup",
-                  "web": {"redirectUris": [redirect_uri(url)],
-                          "implicitGrantSettings": {"enableIdTokenIssuance": True}}}),
-              hints={"Authorization_RequestDenied": REGISTER_HINT})
+    else:
+        run_quiet("rest", "--method", "patch", "--url", f"{GRAPH}/applications/{existing['id']}",
+                  "--headers", "Content-Type=application/json", "--body", json.dumps(wanted),
+                  hints={"Authorization_RequestDenied": REGISTER_HINT})
     if az_json("ad", "sp", "show", "--id", existing["appId"]) is None:
         run_quiet("ad", "sp", "create", "--id", existing["appId"])
     return existing
@@ -419,7 +525,8 @@ def signin_credentials(registered: dict | None) -> list[dict]:
 
 
 def day_reached(day: str) -> bool:
-    """Whether today is the date `day` (YYYY-MM-DD) or later. True when `day` is no date."""
+    """Whether today (UTC) is the date `day` (YYYY-MM-DD...) or later. True when `day` is no
+    date."""
     try:
         return datetime.date.fromisoformat(day[:10]) <= datetime.datetime.now(datetime.UTC).date()
     except ValueError:
@@ -429,10 +536,12 @@ def day_reached(day: str) -> bool:
 def renew_day(credential: dict) -> str:
     """The date from which a deploy replaces this client secret: RENEW_DAYS before its end,
     or a third of its lifetime before its end when a policy of the tenant made it short."""
-    start = datetime.date.fromisoformat(str(credential.get("startDateTime") or "")[:10]
-                                        or credential["endDateTime"][:10])
     last_day = datetime.date.fromisoformat(credential["endDateTime"][:10])
-    early = min(RENEW_DAYS, (last_day - start).days // 3)
+    try:
+        start = datetime.date.fromisoformat(str(credential.get("startDateTime"))[:10])
+    except ValueError:
+        start = last_day - datetime.timedelta(days=SIGNIN_DAYS)
+    early = min(RENEW_DAYS, max(0, (last_day - start).days // 3))
     return (last_day - datetime.timedelta(days=early)).isoformat()
 
 
@@ -453,52 +562,60 @@ def add_signin_secret(object_id: str, days: int):
                                          "endDateTime": f"{end:%Y-%m-%dT%H:%M:%SZ}"}}))
 
 
-def ensure_signin_secret(settings: dict, name: str, object_id: str, held: dict | None,
-                         keep: bool) -> dict | None:
-    """The client secret of the sign-in, with its value in `secretText`. `held` is the one the
-    Container App holds. With `keep`, return it; without, or when Azure does not give its
-    value, create one. When a policy of the tenant allows no new client secret, return
-    `held` until its end, and None after that."""
-    value = None
-    if held:
-        listed = az_json("rest", "--method", "post",
-                         "--url", app_url(settings, name, "/listSecrets")) or {}
-        for secret in listed.get("value") or []:
-            if secret.get("name") == SIGNIN_SECRET:
-                value = secret.get("value")
-    if keep and value:
-        return held | {"secretText": value}
+def permitted_days(refusal: str) -> int:
+    """The lifetime in days that a refusal of Microsoft Entra permits, one day less so that the
+    clocks of this computer and Microsoft Entra may differ, or 0 when it names none."""
+    found = POLICY_LIFETIME.search(refusal)
+    if not found:
+        return 0
+    days = int(found[3]) if found[3] else int(found[1]) * LIFETIME_DAYS[found[2]]
+    return days - 1 if days >= 2 else days
+
+
+def ensure_signin_secret(settings: dict, name: str, sid: str, app_name: str, object_id: str,
+                         held: dict | None, keep: bool) -> dict | None:
+    """The client secret of the sign-in. `held` is the one the Container App holds, with its
+    value in Key Vault secret `sid`. With `keep`, return it. Otherwise create one and write its
+    value to `sid` alone. When a policy of the tenant allows no new client secret, return
+    `held` until its end, and None when there is none."""
+    if keep:
+        return held
     console.step(f"creating a client secret for the sign-in on application {console.value(name)}")
     answer = add_signin_secret(object_id, SIGNIN_DAYS)
-    if answer.returncode != 0:
-        permitted = re.search(r"P(\d+)D|(\d+) days", answer.stderr)
-        if permitted:
-            answer = add_signin_secret(object_id, int(permitted[1] or permitted[2]))
+    if answer.returncode != 0 and permitted_days(answer.stderr):
+        answer = add_signin_secret(object_id, permitted_days(answer.stderr))
     if answer.returncode != 0:
         if "policy" not in answer.stderr.lower():
             console.say(console.escape(answer.stderr.strip()))
             fail(f"could not create a client secret on application {console.value(name)} in "
                  "Microsoft Entra; fix the problem above and re-run")
-        last_day = held["endDateTime"][:10] if held else ""
-        if value and not day_reached(last_day):
+        if held and not day_reached(held["endDateTime"]):
             console.warn("A policy of your Microsoft Entra tenant allows no new client secret on "
                          f"application {console.value(name)}, so the sign-in keeps the one it "
-                         f"has, which ends on {console.value(last_day)}. After that day a person "
-                         "in no permitted group gets an error page (HTTP 500), and a person in "
-                         "more than six groups cannot enter.")
-            return held | {"secretText": value}
+                         f"has, which ends on {console.value(held['endDateTime'][:10])}. After "
+                         "that day a person in no permitted group gets an error page (HTTP 500), "
+                         "and a person in more than six groups cannot enter.")
+            return held
         console.warn("A policy of your Microsoft Entra tenant allows no client secret on "
                      f"application {console.value(name)}, so the sign-in works without one. A "
                      "person in no permitted group gets an error page (HTTP 500), and a person "
                      "in more than six groups cannot enter.")
         return None
-    return json.loads(answer.stdout)
+    created = json.loads(answer.stdout)
+    console.step(f"writing Key Vault secret {console.value(sid)}")
+    set_key_vault_secret(settings["vault"], sid, created.pop("secretText"), app_name)
+    return created
 
 
-def remove_other_signin_secrets(registered: dict, signin: dict) -> None:
-    """Remove each client secret pdt created on the application before `signin`."""
+def remove_old_signin_secrets(registered: dict, signin: dict, previous: dict | None) -> None:
+    """Remove each client secret pdt created on the application, except `signin` and
+    `previous`, the one the app held before this deploy: a replica that started before it
+    may still use that one until it ends."""
+    keep = {signin["keyId"]}
+    if previous and not day_reached(previous["endDateTime"]):
+        keep.add(previous["keyId"])
     for credential in signin_credentials(registered):
-        if credential["keyId"] != signin["keyId"]:
+        if credential["keyId"] not in keep:
             az_json("rest", "--method", "post",
                     "--url", f"{GRAPH}/applications/{registered['id']}/removePassword",
                     "--headers", "Content-Type=application/json",
@@ -510,8 +627,13 @@ def ensure_consent(client_id: str) -> bool:
     no visitor gets a permissions question. False when Microsoft Entra refused."""
     ids = []
     for app_id in (client_id, MICROSOFT_GRAPH_APP):
-        principal = az_json("rest", "--method", "get", "--url",
-                            f"{GRAPH}/servicePrincipals(appId='{app_id}')?$select=id")
+        principal = None
+        for seconds in (0, *CONSENT_WAITS):
+            time.sleep(seconds)
+            principal = az_json("rest", "--method", "get", "--url",
+                                f"{GRAPH}/servicePrincipals(appId='{app_id}')?$select=id")
+            if principal:
+                break
         if not principal:
             return False
         ids.append(principal["id"])
@@ -577,33 +699,41 @@ def web_prices(region: str, currency: str) -> dict[str, float]:
 
 def web_cost(app: dict, settings: dict, price_read: Future, usage: tuple[int, int] | None,
              num_secrets: int) -> CostEstimate:
-    """Monthly cost at the use a new web app gets on every provider (web_app.VISITS_A_WEEKDAY)."""
-    size = web_app.resources(app)
+    """Monthly cost at the use a new web app gets on every provider (web_app.VISITS_A_WEEKDAY).
+    An instance that `min_instances` keeps running bills the active rate while it serves and
+    the idle rate the rest of the month; any other instance bills only while it runs."""
+    size = web_app.resources(app, "azure")
     cpu, gib = size["cpu"], memory_gib(app)
     visits = (web_app.VISITS_A_WEEKDAY * web_app.WEEKDAYS_A_MONTH
               + web_app.VISITS_A_WEEKEND_DAY * web_app.WEEKEND_DAYS_A_MONTH)
-    seconds = visits * (web_app.SECONDS_A_VISIT + web_app.AZURE_COOL_DOWN)
+    kept = size["min_instances"]
     requests = visits * web_app.REQUESTS_A_VISIT
     try:
         unit, shown, converted = price_read.result()
-        items = [(f"Container App: {seconds / 3600:,.0f} h a month (new app; an instance runs "
-                  f"{web_app.AZURE_COOL_DOWN} s more after its last request)",
-                  seconds * (cpu * unit["vCPU"] + gib * unit["memory"]))]
-        if size["min_instances"] or requests > FREE_REQUESTS:
-            extra = web_prices(settings["region"], regions.local_currency())
-            if size["min_instances"]:
-                items.append((f"{size['min_instances']} idle instance(s) kept running",
-                              size["min_instances"] * web_app.MONTH_SECONDS
+        if kept:
+            seconds = visits * web_app.SECONDS_A_VISIT
+            label = (f"Container App: {seconds / 3600:,.0f} h a month of requests (new app; at "
+                     "the active rate)")
+        else:
+            seconds = visits * (web_app.SECONDS_A_VISIT + web_app.AZURE_COOL_DOWN)
+            label = (f"Container App: {seconds / 3600:,.0f} h a month (new app; an instance runs "
+                     f"{web_app.AZURE_COOL_DOWN} s more after its last request)")
+        items = [(label, seconds * (cpu * unit["vCPU"] + gib * unit["memory"]))]
+        if kept or requests > FREE_REQUESTS:
+            extra = web_prices(settings["region"], shown)
+            if kept:
+                items.append((f"{kept} idle instance(s) kept running",
+                              max(0.0, kept * web_app.MONTH_SECONDS - seconds)
                               * (cpu * extra["idle vCPU"] + gib * extra["idle memory"])))
-            items.append((f"Requests: {requests:,.0f} a month (2 million free)",
-                          max(0.0, requests - FREE_REQUESTS) / 1_000_000 * extra["requests"]))
+            if requests > FREE_REQUESTS:
+                items.append((f"Requests: {requests:,.0f} a month (2 million free)",
+                              (requests - FREE_REQUESTS) / 1_000_000 * extra["requests"]))
     except Exception as exc:
         fail(f"could not calculate the required monthly cost estimate: "
              f"{console.escape(str(exc))}")
     items += [(web_app.GATES["azure", "microsoft"], 0.0),
               ("Container Registry (Basic, shared)", unit["registry"] * 30.44)]
-    if num_secrets:
-        items.append(("Key Vault: 1 secret, read at each start", 0.0))
+    items.append((f"Key Vault: {num_secrets + 1} secret(s), read at each start", 0.0))
     if usage is not None:
         count, size_bytes = usage
         items.append((store_cost_label(count, size_bytes),
@@ -613,6 +743,16 @@ def web_cost(app: dict, settings: dict, price_read: Future, usage: tuple[int, in
                              shown, converted)
     estimate.prices += f", {cpu:g} vCPU / {gib:g} GiB billed per second while a replica runs"
     return estimate
+
+
+def signin_stored(settings: dict, vault_token: str, sid: str, app_name: str) -> bool:
+    """Whether Key Vault secret `sid` exists and belongs to `app_name`. Reads the tags of its
+    versions, not its value. Stops when another owner has it."""
+    versions = secret_versions(settings, vault_token, sid)
+    if versions and not managed_secret(versions, app_name):
+        fail(f"Key Vault secret {console.value(sid)} already exists but is not owned by PDT app "
+             f"{console.value(app_name)}; choose another Key Vault")
+    return bool(versions)
 
 
 def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
@@ -634,6 +774,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     cloud = build_in_cloud(app, "ACR Tasks", "linux/amd64")
     payload = json.dumps(values, sort_keys=True)
     sid = secret_name(name)
+    signin_sid = signin_secret_name(name)
     rg = settings["resource_group"]
     gate = web_app.gate(app, "azure")
 
@@ -642,8 +783,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                    f"({console.value(settings['region'])})...")
     locks = shared_locks(settings, lock_owner(name))
     store = store_settings(settings) if app["storage"] else None
-    state = read_state(settings, resource_name, resource_name, None, name, bool(values), locks,
-                       store, held_token_store(settings, name, access_token(STORAGE_RESOURCE))
+    vault_token = access_token(VAULT_RESOURCE)
+    state = read_state(settings, name, bool(values), vault_token, locks, store,
+                       held_token_store(settings, name, access_token(STORAGE_RESOURCE))
                        if store else None, regions.local_currency())
     with console.waiting("reading: Microsoft Entra"):
         stops, cautions = audience_problems(app, tenant_domains())
@@ -653,21 +795,22 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         members = None
         whole_tenant = False
         if app["auth"].get("allowed_domains"):
-            members = members_group(refuse_other=True)
-            premium = members is not None or has_premium()
+            members = members_group()
+            premium = True if members is not None else has_premium()
             if premium is None:
                 fail("web.auth.allowed_domains: pdt may not read the licenses of your Microsoft "
-                     "Entra tenant, so it cannot tell if the sign-in can keep guest accounts "
-                     "out. Sign in with an account that may read them (the role Directory "
-                     "Readers allows it), or remove allowed_domains and list who may enter in "
-                     "allowed_groups")
+                     "Entra tenant, so it cannot tell whether the sign-in can keep guest "
+                     "accounts out. Sign in with an account that may read them (the role "
+                     "Directory Readers allows it), or remove allowed_domains and list who may "
+                     "enter in allowed_groups")
             whole_tenant = not premium
         if whole_tenant:
             guests = guest_count()
-            if guests != 0:
-                cautions.append(
-                    f"allowed_domains: {'guest accounts' if guests is None else f'{guests} guest account(s)'}"
-                    " of your tenant can enter too. " + MEMBERS_HINT)
+            counted = ("an unknown number of guest accounts" if guests is None
+                       else f"{guests} guest account(s)")
+            cautions.append(f"allowed_domains: every account of your tenant can enter, guest "
+                            f"accounts too: the tenant has {counted} today, and each guest "
+                            "account added later can enter as well. " + MEMBERS_HINT)
         registered = registration(resource_name)
     for caution in cautions:
         console.warn(f"web.auth: {console.escape(caution)}")
@@ -709,6 +852,21 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         store_present = store_exists(store, store_found)
         usage = store_used if store_present else (0, 0)
         note_if_unreadable(usage)
+    previous = held_signin_secret(registered, secret_ends)
+    held = previous if vault_exists and signin_stored(settings, vault_token, signin_sid,
+                                                      name) else None
+    keep = (held is not None and not day_reached(renew_day(held))
+            and not os.environ.get(FORCE_ENV))
+    principal = ((current or {}).get("identity") or {}).get("principalId")
+    old_store = store_settings(settings)
+    stale = []
+    if principal and not values and vault_exists:
+        stale.append((secret_scope(settings, sid), principal, SECRET_ROLE))
+    if principal and not store:
+        stale.append((old_store["container_id"], principal, STORE_ROLE))
+    read_held_roles(settings, sid, values, store, store_present, vault_exists, identity, current,
+                    stale)
+    stale = [key for key in stale if READ_ROLES.get(key)]
     url = site_url(resource_name, default_domain(environment))
     shown_url = url or f"https://{resource_name}.<environment domain>/"
 
@@ -741,14 +899,21 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if values:
         actions.append(console.Markup(f"allow {console.value(resource_name)} to update its own "
                                       f"Key Vault secret {console.value(sid)}"))
-    size = web_app.resources(app)
+    if (secret_scope(settings, sid), principal, SECRET_ROLE) in stale:
+        actions.append(console.Markup(f"revoke {console.value(resource_name)}'s access to Key "
+                                      f"Vault secret {console.value(sid)} (the app has no env "
+                                      "values now)"))
+    if (old_store["container_id"], principal, STORE_ROLE) in stale:
+        actions.append(console.Markup(f"revoke {console.value(resource_name)}'s write access to "
+                                      f"{store_description(old_store)} (storage is off now)"))
+    size = web_app.resources(app, "azure")
     actions.append(console.Markup(
         ("update" if current else "create")
         + f" Container App {console.value(resource_name)}: {console.value(str(size['cpu']))} vCPU, "
-        f"{console.value(f'{memory_gib(app)}GiB')}, {console.value(str(size['min_instances']))} to "
+        f"{console.value(size['memory'])}, {console.value(str(size['min_instances']))} to "
         f"{console.value(str(size['max_instances']))} instances, "
         f"{console.value(str(size['concurrency']))} requests each, "
-        f"{console.value(str(web_app.AZURE_TIMEOUT))} s timeout, port "
+        f"{console.value(str(size['timeout']))} s timeout, port "
         f"{console.value(str(web_app.port(app)))}, health check on "
         f"{console.value(web_app.health_path(app))}"
         + (" (paused)" if app["pause"] else "")))
@@ -756,21 +921,21 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         ("use existing" if registered else "register")
         + f" application {console.value(resource_name)} in your Microsoft Entra tenant, for the "
         "sign-in of accounts of that tenant"))
-    held = held_signin_secret(registered, secret_ends)
-    keep = (held is not None and not day_reached(renew_day(held))
-            and not os.environ.get(FORCE_ENV))
     if not keep:
         actions.append(console.Markup(
-            ("replace" if signin_credentials(registered) else "create")
+            ("replace" if previous else "create")
             + f" the client secret of the sign-in on application {console.value(resource_name)}, "
-            f"valid {console.value(str(SIGNIN_DAYS))} days, and keep its value in the Container "
-            "App alone"))
+            f"valid {console.value(str(SIGNIN_DAYS))} days or as long as a policy of your tenant "
+            f"allows, and keep its value in Key Vault secret {console.value(signin_sid)} alone"
+            + (" (the old one stays until it ends)" if previous else "")))
     actions.append("grant the sign-in's permissions for every account of your Microsoft Entra "
                    "tenant, so no person gets a permissions question")
     actions.append(console.Markup(f"put {console.value(gate)} in front of "
-                                  f"{console.value(shown_url)}"))
+                                  f"{console.value(shown_url)}"
+                                  + ("" if is_public(current) else ", then make it public")))
     if whole_tenant:
-        actions.append("let every account of your Microsoft Entra tenant enter")
+        actions.append("let every account of your Microsoft Entra tenant enter, guest accounts "
+                       "too")
     elif app["auth"].get("allowed_domains"):
         actions.append(console.Markup(
             ("use existing" if members else "create")
@@ -848,6 +1013,14 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         build_image(stage, settings, name, cloud)
         pinned = pushed_image(settings, name)
 
+    def grant_roles(app_principal: str) -> None:
+        # Before the app's new revision starts, so it can reach its secret and its storage.
+        if secret_uri:
+            assign_role(secret_scope(settings, sid), app_principal, SECRET_ROLE)
+        if store:
+            assign_role(store["container_id"], app_principal, STORE_ROLE,
+                        condition=store_condition(name))
+
     fingerprint = ensure_image(app, image, "linux/amd64", "ACR Tasks" if cloud else "",
                                held_tags.get(BUILD_TAG), image_current, build)
     secret_uri = ensure_secret(settings, sid, values, payload, current_secret, name)
@@ -857,56 +1030,54 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         groups = [ensure_members_group(members)] + groups
     registered = ensure_registration(resource_name, url, registered)
     client_id = str(registered["appId"])
-    signin = ensure_signin_secret(settings, resource_name, registered["id"], held, keep)
+    signin = ensure_signin_secret(settings, resource_name, signin_sid, name, registered["id"],
+                                  held, keep)
     console.step(f"deploying Container App {console.value(resource_name)}")
     body = app_body(settings, app, pinned, identity_id, secret_uri,
                     store_url(store, name) if store else None, fingerprint, url,
-                    signin and signin["secretText"],
+                    vault_secret_url(settings, signin_sid) if signin else None,
                     signin["endDateTime"][:10] if signin else "")
     gate_body = json.dumps(auth_body(settings, client_id, groups, bool(signin)))
     ingress = body["properties"]["configuration"]["ingress"]
-    if current is None:
-        # A new app gets its public address only after the sign-in is in front of it.
-        ingress["external"] = False
-        put_app(settings, resource_name, body, False)
-        run_quiet("rest", "--method", "put",
-                  "--url", app_url(settings, resource_name, "/authConfigs/current"),
-                  "--body", gate_body)
-        ingress["external"] = True
-    resource = put_app(settings, resource_name, body, True)
-    principal = (resource.get("identity") or {}).get("principalId")
+    public = is_public(current)
+    if principal:
+        grant_roles(principal)
+    # An app gets its public address only after the sign-in is in front of it, also when an
+    # earlier deploy stopped between the two.
+    ingress["external"] = public
+    resource = put_app(settings, resource_name, name, body, current is not None)
     if not principal:
-        fail(f"could not read the identity of Container App {console.value(resource_name)}")
+        principal = (resource.get("identity") or {}).get("principalId")
+        if not principal:
+            fail(f"could not read the identity of Container App {console.value(resource_name)}")
+        grant_roles(principal)
+    set_stopped(settings, resource_name, app["pause"], resource)
     console.step(f"putting {console.value(gate)} in front of {console.value(url)}")
     run_quiet("rest", "--method", "put",
               "--url", app_url(settings, resource_name, "/authConfigs/current"),
               "--body", gate_body)
-    if signin and not ensure_consent(client_id):
+    if not public:
+        ingress["external"] = True
+        resource = put_app(settings, resource_name, name, body, True)
+        set_stopped(settings, resource_name, app["pause"], resource)
+    if not ensure_consent(client_id):
         console.warn("Microsoft Entra did not let pdt grant the sign-in's permissions for every "
                      "account of your tenant. Each person sees a permissions question at the "
                      "first sign-in, and a tenant that restricts user consent blocks the person. "
                      "An account with the role Cloud Application Administrator, Application "
                      "Administrator, or Global Administrator can grant them: sign in with it and "
                      f"run {console.value(f'pdt deploy {name} --force')}.")
-    renewed = signin is not None and signin["keyId"] != (held or {}).get("keyId")
-    properties = resource.get("properties") or {}
-    if renewed and current and properties.get("runningStatus") != "Stopped":
-        # A running revision holds the client secret it started with.
-        run_quiet("containerapp", "revision", "restart", "--name", resource_name,
-                  "--resource-group", rg, "--revision", properties.get("latestRevisionName"),
-                  slow=f"restarting: Container App {console.value(resource_name)}")
-    set_stopped(settings, resource_name, app["pause"], resource)
+    if current and signin is not None and signin["keyId"] != (held or {}).get("keyId"):
+        restart(settings, resource_name, resource)
     if not app["pause"]:
         wait_for_gate(url, name)
     if signin:
-        remove_other_signin_secrets(registered, signin)
-    if secret_uri:
-        if current_secret != payload:
-            previous_secret = state["secret"][1] if state["secret"] else None
-            disable_secret_version((previous_secret or {}).get("id"))
-        assign_role(secret_scope(settings, sid), principal, SECRET_ROLE)
-    if store:
-        assign_role(store["container_id"], principal, STORE_ROLE, condition=store_condition(name))
+        remove_old_signin_secrets(registered, signin, previous)
+    if secret_uri and current_secret != payload:
+        previous_secret = state["secret"][1] if state["secret"] else None
+        disable_secret_version((previous_secret or {}).get("id"))
+    for scope, stale_principal, role in stale:
+        revoke_role(scope, stale_principal, role)
     for lock in locks:
         lock.remove()
     signin_tags = {SIGNIN_END_TAG: NO_SIGNIN_SECRET}
@@ -924,28 +1095,41 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     return 0
 
 
-def deployed_runs(settings: dict, name: str) -> list[runs_cli.Run]:
+def deployed_runs(settings: dict, name: str, app_name: str = "") -> list[runs_cli.Run]:
     """The deployed app as one run: started at its last deploy, running while it serves. []
-    when nothing is deployed."""
+    when nothing is deployed. A client secret of the sign-in that ended makes the run failed;
+    with `app_name`, one that ends soon or ended is a warning too."""
     current = app_resource(settings, name)
     if current is None:
         return []
     props = current.get("properties") or {}
-    revision = arm_get(settings["token"],
-                       app_url(settings, name, f"/revisions/{props.get('latestRevisionName')}"),
-                       ("containerapp", "revision", "show", "--name", name)) or {}
-    latest = revision.get("properties") or {}
+    revision_name = props.get("latestRevisionName")
+    revision = arm_get(settings["token"], app_url(settings, name, f"/revisions/{revision_name}"),
+                       ("containerapp", "revision", "show", "--name", name)
+                       ) if revision_name else None
+    latest = (revision or {}).get("properties") or {}
     when = latest.get("createdTime") or (current.get("systemData") or {}).get("createdAt")
+    started = (datetime.datetime.fromisoformat(when) if when
+               else datetime.datetime.now(datetime.UTC))
     status = "running"
     if (props.get("provisioningState") == "Failed" or latest.get("healthState") == "Unhealthy"
             or latest.get("runningState") in ("Failed", "Degraded")):
         status = "failed"
-    ends = (current.get("tags") or {}).get(SIGNIN_END_TAG) or NO_SIGNIN_SECRET
+    tags = current.get("tags") or {}
+    ends = tags.get(SIGNIN_END_TAG) or NO_SIGNIN_SECRET
     if ends != NO_SIGNIN_SECRET and day_reached(ends):
         status = "failed"
+        if app_name:
+            console.warn(f"The client secret of the sign-in of {console.value(app_name)} ended on "
+                         f"{console.value(ends)}, so no person can sign in; run "
+                         f"{console.value(f'pdt deploy {app_name}')} to replace it.")
+    elif ends != NO_SIGNIN_SECRET and app_name and day_reached(tags.get(SIGNIN_RENEW_TAG) or ends):
+        console.warn(f"The client secret of the sign-in of {console.value(app_name)} ends on "
+                     f"{console.value(ends)}; run {console.value(f'pdt deploy {app_name}')} "
+                     "before that day to replace it.")
     if props.get("runningStatus") == "Stopped":
         status = "stopped"
-    return [runs_cli.Run(name, datetime.datetime.fromisoformat(when), None, status)]
+    return [runs_cli.Run(name, started, None, status)]
 
 
 def read_lines(settings: dict, name: str,
@@ -971,7 +1155,7 @@ def app_page(settings: dict, name: str, tab: str = "") -> str:
 
 def runs(app: dict, settings: dict, rest: list[str]) -> int:
     name = job_name(settings, app["name"])
-    return runs_cli.runs(lambda: deployed_runs(settings, name), app["name"], rest,
+    return runs_cli.runs(lambda: deployed_runs(settings, name, app["name"]), app["name"], rest,
                          page=app_page(settings, name),
                          note="The deployed app; it started at its last deploy.")
 
@@ -1010,10 +1194,19 @@ def pause(app: dict, settings: dict, paused: bool) -> int:
 def start(app: dict, settings: dict) -> int:
     """`pdt run APP --deployed` opens the deployed app in the browser."""
     name = job_name(settings, app["name"])
-    url = site_url(name, default_domain(environment_resource(settings)))
-    if not url:
-        fail(f"Container Apps environment {console.value(settings['environment'])} does not "
-             f"exist; run {console.value(f'pdt deploy {app['name']}')} first")
+    current = app_resource(settings, name)
+    if current is None:
+        fail(f"Container App {console.value(name)} does not exist; run "
+             f"{console.value(f'pdt deploy {app['name']}')} first")
+    props = current.get("properties") or {}
+    if props.get("runningStatus") == "Stopped":
+        fail(f"{console.value(app['name'])} is paused; run "
+             f"{console.value(f'pdt unpause {app['name']}')} first")
+    fqdn = ((props.get("configuration") or {}).get("ingress") or {}).get("fqdn")
+    if not is_public(current) or not fqdn:
+        fail(f"Container App {console.value(name)} has no public address yet; run "
+             f"{console.value(f'pdt deploy {app['name']}')} again")
+    url = f"https://{fqdn}/"
     console.done(f"Opening {console.value(url)}")
     webbrowser.open(url)
     return 0
@@ -1024,23 +1217,50 @@ def secrets(app: dict, settings: dict, action: str, assume_yes: bool,
     app_name = app["name"]
     sid = secret_name(app_name)
     resource_name = job_name(settings, app_name)
+    vault_token = access_token(VAULT_RESOURCE)
     with console.waiting("reading: resources"):
         current_app = app_resource(settings, resource_name)
-        secret_result = secret_reads(settings, access_token(VAULT_RESOURCE), app_name, True)
+        secret_result = secret_reads(settings, vault_token, app_name, True)
     previous_secret_id = (secret_result[1] or {}).get("id") if secret_result else None
     _vault_exists, current = secret_state(settings, sid, app_name, secret_result)
 
     def write(values: dict[str, str]) -> None:
         payload = json.dumps(values, sort_keys=True)
-        ensure_secret(settings, sid, values, payload, current, app_name)
+        secret_uri = ensure_secret(settings, sid, values, payload, current, app_name)
+        if current_app is not None:
+            props = current_app.get("properties") or {}
+            listed = (props.get("configuration") or {}).get("secrets") or []
+            mounted = any(secret.get("name") == ENV_SECRET for secret in listed)
+            principal = (current_app.get("identity") or {}).get("principalId")
+            if bool(values) != mounted:
+                # The app reads the secret only when its configuration names it.
+                containers = json.loads(json.dumps((props.get("template") or {}).get(
+                    "containers") or []))
+                for container in containers:
+                    env = [var for var in container.get("env") or [] if var.get("name") not in (
+                        "PDT_ENV_JSON", "PDT_ENV_SECRET_RESOURCE")]
+                    if values and container.get("name") == APP_CONTAINER:
+                        env += [{"name": "PDT_ENV_JSON", "secretRef": ENV_SECRET},
+                                {"name": "PDT_ENV_SECRET_RESOURCE", "value": secret_uri}]
+                    container["env"] = env
+                listed = [secret for secret in listed if secret.get("name") != ENV_SECRET]
+                if values:
+                    identity_id = next(iter((current_app.get("identity") or {}).get(
+                        "userAssignedIdentities") or {}))
+                    listed.append({"name": ENV_SECRET, "keyVaultUrl": secret_uri,
+                                   "identity": identity_id})
+                    if principal:
+                        assign_role(secret_scope(settings, sid), principal, SECRET_ROLE)
+                put_app(settings, resource_name, app_name, {"properties": {
+                    "configuration": {"secrets": listed},
+                    "template": {"containers": containers}}}, True, method="patch")
+                if not values and principal:
+                    revoke_role(secret_scope(settings, sid), principal, SECRET_ROLE)
+            elif values:
+                # A running server holds the values it started with.
+                restart(settings, resource_name, current_app)
         if current != payload:
             disable_secret_version(previous_secret_id)
-        # A running server holds the values it started with.
-        revision = ((current_app or {}).get("properties") or {}).get("latestRevisionName")
-        if revision:
-            run_quiet("containerapp", "revision", "restart", "--name", resource_name,
-                      "--resource-group", settings["resource_group"], "--revision", revision,
-                      slow=f"restarting: Container App {console.value(resource_name)}")
 
     return run_secrets(action, app, current, write, assume_yes, name)
 
@@ -1051,6 +1271,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
     name = app["name"]
     resource_name = job_name(settings, name)
     sid = secret_name(name)
+    signin_sid = signin_secret_name(name)
     rg = settings["resource_group"]
     token = settings["token"]
     group_id_path = f"/subscriptions/{settings['subscription']}/resourceGroups/{rg}"
@@ -1061,6 +1282,8 @@ def destroy(app: dict, assume_yes: bool) -> int:
                    f"({console.value(settings['region'])})...")
     release_read = vault_read = None
     image_exists = False
+    # The Azure CLI runs in this process, so each `az` call stays on this thread.
+    vault_token = access_token(VAULT_RESOURCE)
     with console.waiting("reading: resources"), ThreadPoolExecutor(READ_THREADS) as pool:
         app_read = pool.submit(app_resource, settings, resource_name)
         group_read = pool.submit(arm_get, token, arm_url(group_id_path),
@@ -1070,9 +1293,10 @@ def destroy(app: dict, assume_yes: bool) -> int:
         registry_read = pool.submit(registry_resource, settings)
         held_read = pool.submit(lambda: [lock for lock in locks if lock.exists(token)])
         store_read = pool.submit(store_reads, token, store) if store else None
-        secret_owned_read = pool.submit(
-            lambda: secret_owned(settings, access_token(VAULT_RESOURCE), sid, name))
+        secret_owned_read = pool.submit(secret_owned, settings, vault_token, sid, name)
+        signin_owned_read = pool.submit(secret_owned, settings, vault_token, signin_sid, name)
         group_exists = group_read.result() is not None
+        refuse_profile_change(resources_read.result(), name, "web")
         others = other_pdt_apps(resources_read.result() or [], name)
         deletable = not group_exists or group_can_be_deleted(
             group_read.result(), resources_read.result(), others)
@@ -1081,12 +1305,13 @@ def destroy(app: dict, assume_yes: bool) -> int:
             if not group_exists:
                 vault_read = pool.submit(deleted_vault, settings)
         else:
-            # The Azure CLI runs in this process, so its reads here stay on this thread.
             image_exists = has_image(settings, name, registry_read.result())
         registered = registration(resource_name)
+        registrations = pdt_applications()
         current = app_read.result()
         managed = owned_by(current, name)
         owned_secret = secret_owned_read.result()
+        owned_signin = signin_owned_read.result()
         if current and not managed:
             console.note(f"Container App {console.value(resource_name)} is not owned by this "
                          "app; keeping it")
@@ -1102,19 +1327,29 @@ def destroy(app: dict, assume_yes: bool) -> int:
         console.note(f"Microsoft Entra application {console.value(resource_name)} is not "
                      "managed by PDT; keeping it")
         registered = None
+    own_id = (registered or {}).get("id")
+    members = None
+    if registrations is None:
+        console.note(f"pdt could not read the applications of your Microsoft Entra tenant, so "
+                     f"it keeps group {console.value(MEMBERS_GROUP)}")
+    elif not [other for other in registrations if other != own_id]:
+        found = members_groups()
+        if found is None:
+            console.note(f"pdt could not read group {console.value(MEMBERS_GROUP)} from "
+                         "Microsoft Entra, so it keeps it")
+        elif len(found) == 1 and made_by_pdt(found[0]):
+            members = found[0]
+        elif found:
+            console.note(f"group {console.value(MEMBERS_GROUP)} in Microsoft Entra is not the one "
+                         "pdt makes; keeping it")
     held = held_read.result()
     actions = [console.Markup(f"remove lock {console.value(lock.name)} from {lock.label}")
                for lock in held]
     if grant:
         actions.append(grant)
-    members = None
     if registered:
         actions.append(console.Markup(f"delete Microsoft Entra application "
                                       f"{console.value(resource_name)}"))
-        others = az_json("ad", "app", "list", "--filter",
-                         f"tags/any(tag: tag eq '{REGISTRATION_TAG}')", "--query", "[].id")
-        if others == [registered["id"]]:
-            members = members_group()
     if members:
         actions.append(console.Markup(f"delete Microsoft Entra group {console.value(MEMBERS_GROUP)}"
                                       " (no other pdt app uses it)"))
@@ -1144,9 +1379,10 @@ def destroy(app: dict, assume_yes: bool) -> int:
         if image_exists:
             actions.append(console.Markup(f"delete image repository {console.value(name)} from "
                                           f"ACR {console.value(settings['registry'])}"))
-        if owned_secret:
-            actions.append(console.Markup(f"delete and purge Key Vault secret "
-                                          f"{console.value(sid)}"))
+        for owned, secret in ((owned_secret, sid), (owned_signin, signin_sid)):
+            if owned:
+                actions.append(console.Markup(f"delete and purge Key Vault secret "
+                                              f"{console.value(secret)}"))
     if not actions:
         console.done(f"Nothing owned by {console.value(name)} to remove.")
         return 0
@@ -1160,7 +1396,13 @@ def destroy(app: dict, assume_yes: bool) -> int:
     if registered:
         run_quiet("ad", "app", "delete", "--id", registered["id"])
     if members:
-        run_quiet("rest", "--method", "delete", "--url", f"{GRAPH}/groups/{members['id']}")
+        # Another app may have registered while the user read the question.
+        registrations = pdt_applications()
+        if registrations is None or [other for other in registrations if other != own_id]:
+            console.note(f"kept: Microsoft Entra group {console.value(MEMBERS_GROUP)} (another "
+                         "pdt app uses it now)")
+        else:
+            run_quiet("rest", "--method", "delete", "--url", f"{GRAPH}/groups/{members['id']}")
     if orphan_vault:
         purge_vault(settings)
     if deletable and (not group_exists or destroy_group(settings, name)):
@@ -1183,6 +1425,8 @@ def destroy(app: dict, assume_yes: bool) -> int:
                       slow=f"deleting: ACR repository {console.value(name)}")
         if owned_secret:
             purge_secret(settings, sid)
+        if owned_signin:
+            purge_secret(settings, signin_sid)
         if deletable:
             list_remaining(rg)
         else:

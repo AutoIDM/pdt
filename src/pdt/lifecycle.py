@@ -52,7 +52,8 @@ command PDT_RUN_ID so the app's `runs/` folder ends with the run_id of the
 events. A SIGINT or SIGTERM to `run_job` goes on to the command, and the
 run ends with `job:run-failed` and reason=interrupted once the command exits. A deployed web
 app is a server, which its platform stops with SIGTERM when no request needs it, so that stop
-ends the run with `job:run-completed`, reason=stopped, and exit code 0. A web app whose
+ends the run with `job:run-completed`, reason=stopped, and exit code 0, when the server exits
+with 0 or by that SIGTERM; any other exit code is `job:run-failed`. A web app whose
 sign-in holds a credential with an end date gets that date in PDT_SIGNIN_ENDS. From
 SIGNIN_WARN_DAYS before it, `run_job` emits `job:run-failed` with the date as reason at
 each start of the app and then once a day, while the app serves on. `pdt run` calls
@@ -354,7 +355,8 @@ def run_job(app: str, provider: str, command: list[str], cwd: Path,
         if code < 0:
             code = 128 - code
         state = f"runs/*-{storage.RUN_ID}/"
-        if stopped and server and stopped[0] == signal.SIGTERM:
+        if (stopped and server and stopped[0] == signal.SIGTERM
+                and code in (0, 128 + signal.SIGTERM)):
             code = 0
             emit(JOB_RUN_COMPLETED, **params, exit_code=code, reason="stopped", state=state)
         elif stopped:
