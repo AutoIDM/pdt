@@ -230,6 +230,7 @@ def test_deploy_builds_the_service_behind_iap_with_a_mounted_read_folder(google,
     env = env_of(flag(deploy, "--set-env-vars"))
     assert env["PDT_PORT"] == "8050"
     assert env["PDT_URL"] == f"https://pdt-dashboard-{NUMBER}.{REGION}.run.app/"
+    assert env["PDT_IAP_AUDIENCE"] == f"/projects/{NUMBER}/locations/{REGION}/services/pdt-dashboard"
     assert env["PDT_STORAGE_READ_DIR"] == "/pdt/storage"
     [(other, folder)] = json.loads(env["PDT_STORAGE_READ_URLS"]).items()
     assert other == "warehouse" and folder.startswith("gs://pdt-data-") and folder.endswith("/warehouse/")
