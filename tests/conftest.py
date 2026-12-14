@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "verify" / "scri
 def console_on_stdout(monkeypatch):
     monkeypatch.setattr(console._console, "stderr", False)
     monkeypatch.setattr(console, "_warned", set())
+    monkeypatch.setattr(console, "_queued", [])
     monkeypatch.setenv("PDT_CONFIG_YML_WARNED", "")
 
 
