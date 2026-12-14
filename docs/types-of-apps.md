@@ -37,7 +37,7 @@ Azure web apps read another app's files (`storage.read`) on demand with `pdt sto
 
 `pdt deploy` sets up the cloud platform's sign-in for you, and pdt never sits in the request path. When someone visits your app, the cloud platform signs them in and checks their access before forwarding the request to your server. Your code reads who signed in with `pdt.utils.auth.current_user`. For access rules, client secrets, and consent, see [Who can sign in](settings.md#who-can-sign-in).
 
-**Google Cloud.** [Identity-Aware Proxy](https://cloud.google.com/iap/docs/concepts-overview) runs inside Google's network in front of Cloud Run. It signs visitors in with Google, checks IAM access by domain or group, and forwards approved requests to your container with the visitor's email header.
+**Google Cloud (`provider: google`).** [Identity-Aware Proxy](https://cloud.google.com/iap/docs/concepts-overview) runs inside Google's network in front of Cloud Run. It signs visitors in with Google, checks IAM access by domain or group, and forwards approved requests to your container with the visitor's email header.
 
 ```mermaid
 sequenceDiagram
@@ -56,7 +56,7 @@ sequenceDiagram
     S-->>B: 200, the page
 ```
 
-**Google Cloud with `provider: microsoft`.** Identity-Aware Proxy uses [Workforce Identity Federation](https://docs.cloud.google.com/iap/docs/use-workforce-identity-federation) to accept sign-in from Microsoft Entra. `pdt deploy` creates a workforce pool pointing at your Entra tenant and registers an Entra application for it. Identity-Aware Proxy checks IAM roles so `allowed_domains` admits tenant members and `allowed_groups` admits members of each listed Entra security group.
+**Google Cloud (`provider: microsoft`).** Identity-Aware Proxy uses [Workforce Identity Federation](https://cloud.google.com/iap/docs/use-workforce-identity-federation) to accept sign-in from Microsoft Entra. `pdt deploy` creates a workforce pool pointing at your Entra tenant and registers an Entra application for it. Identity-Aware Proxy checks IAM roles so `allowed_domains` admits tenant members and `allowed_groups` admits members of each listed Entra security group.
 
 ```mermaid
 sequenceDiagram

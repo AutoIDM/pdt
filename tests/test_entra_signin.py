@@ -13,7 +13,7 @@ TENANT = "11111111-2222-3333-4444-555555555555"
 
 def test_the_tenant_of_a_domain_comes_from_the_public_sign_in_metadata(monkeypatch):
     def urlopen(url, timeout):
-        if "contoso.com" in url:
+        if url == f"{entra.LOGIN}/contoso.com/v2.0/.well-known/openid-configuration":
             return io.BytesIO(json.dumps(
                 {"issuer": f"https://login.microsoftonline.com/{TENANT}/v2.0"}).encode())
         raise urllib.error.HTTPError(url, 400, "Bad Request", {}, None)
