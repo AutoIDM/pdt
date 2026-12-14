@@ -177,7 +177,8 @@ def vault_secret_url(settings: dict, sid: str) -> str:
 
 def app_body(settings: dict, app: dict, image: str, identity_id: str, secret_uri: str | None,
              storage_url: str | None, fingerprint: str, url: str,
-             signin_uri: str | None = None, signin_ends: str = "") -> dict:
+             signin_uri: str | None = None, signin_ends: str = "",
+             read_urls: dict[str, str] | None = None) -> dict:
     """The Container App as the resource manager API takes it. `signin_uri` is the Key Vault
     secret that holds the value of the sign-in's client secret (the body holds no secret
     value), and `signin_ends` the date it ends."""
@@ -190,6 +191,8 @@ def app_body(settings: dict, app: dict, image: str, identity_id: str, secret_uri
         env.append({"name": "PDT_ENV_SECRET_RESOURCE", "value": secret_uri})
     if storage_url:
         env.append({"name": "PDT_STORAGE_URL", "value": storage_url})
+    if read_urls:
+        env.append({"name": "PDT_STORAGE_READ_URLS", "value": json.dumps(read_urls, sort_keys=True)})
     if signin_ends:
         env.append({"name": lifecycle.SIGNIN_ENDS_ENV, "value": signin_ends})
     secrets = []
@@ -826,11 +829,13 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                    f"{console.value(settings['subscription'])} "
                    f"({console.value(settings['region'])})...")
     locks = shared_locks(settings, lock_owner(name))
-    store = store_settings(settings) if app["storage"] else None
+    read_apps = config.storage_read(app)
+    has_own_store = bool(app["storage"])
+    store = store_settings(settings) if (has_own_store or read_apps) else None
     vault_token = access_token(VAULT_RESOURCE)
     state = read_state(settings, name, bool(values), vault_token, locks, store,
                        held_token_store(settings, name, access_token(STORAGE_RESOURCE))
-                       if store else None, regions.local_currency())
+                       if has_own_store else None, regions.local_currency())
     with console.waiting("reading: Microsoft Entra"):
         verified = tenant_domains()
         stops, _ = audience_problems(app, verified)
@@ -898,8 +903,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if store:
         store_found, store_used = state["store"]
         store_present = store_exists(store, store_found)
-        usage = store_used if store_present else (0, 0)
-        note_if_unreadable(usage)
+        if has_own_store:
+            usage = store_used if store_present else (0, 0)
+            note_if_unreadable(usage)
     previous = held_signin_secret(registered, secret_ends)
     held = previous if vault_exists and signin_stored(settings, vault_token, signin_sid,
                                                       name) else None
@@ -939,9 +945,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     actions.append("ensure scoped Key Vault secret permissions for the deployer "
                    "and managed identity")
     if store:
-        read_apps = config.storage_read(app)
-        check_condition_size(name, read_apps)
-        actions += store_plan(store, store_present, name, resource_name, read_apps)
+        check_condition_size(name, read_apps, write=has_own_store)
+        actions += store_plan(store, store_present, name, resource_name, read_apps,
+                              write=has_own_store)
     actions.append(image_action(
         app, console.Markup(f"build and push image {console.value(image)}"),
         "ACR Tasks" if cloud else ""))
@@ -1070,7 +1076,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             assign_role(secret_scope(settings, sid), app_principal, SECRET_ROLE)
         if store:
             assign_role(store["container_id"], app_principal, STORE_ROLE,
-                        condition=store_condition(name, config.storage_read(app)))
+                        condition=store_condition(name, read_apps, write=has_own_store))
 
     fingerprint = ensure_image(app, image, "linux/amd64", "ACR Tasks" if cloud else "",
                                held_tags.get(BUILD_TAG), image_current, build)
@@ -1085,10 +1091,11 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     signin = ensure_signin_secret(settings, resource_name, signin_sid, name, registered["id"],
                                   held, keep)
     console.step(f"deploying Container App {console.value(resource_name)}")
+    read_urls = {other: store_url(store, other) for other in read_apps} if read_apps else None
     body = app_body(settings, app, pinned, identity_id, secret_uri,
-                    store_url(store, name) if store else None, fingerprint, url,
+                    store_url(store, name) if has_own_store else None, fingerprint, url,
                     vault_secret_url(settings, signin_sid) if signin else None,
-                    signin["endDateTime"][:10] if signin else "")
+                    signin["endDateTime"][:10] if signin else "", read_urls)
     gate_body = json.dumps(auth_body(settings, client_id, groups, bool(signin)))
     ingress = body["properties"]["configuration"]["ingress"]
     public = is_public(current)
@@ -1327,7 +1334,8 @@ def destroy(app: dict, assume_yes: bool) -> int:
     token = settings["token"]
     group_id_path = f"/subscriptions/{settings['subscription']}/resourceGroups/{rg}"
     locks = shared_locks(settings, lock_owner(name))
-    store = store_settings(settings) if app["storage"] else None
+    has_own_store = bool(app["storage"])
+    store = store_settings(settings) if (has_own_store or config.storage_read(app)) else None
     console.status("Checking current state in Azure subscription "
                    f"{console.value(settings['subscription'])} "
                    f"({console.value(settings['region'])})...")
@@ -1367,13 +1375,17 @@ def destroy(app: dict, assume_yes: bool) -> int:
             console.note(f"Container App {console.value(resource_name)} is not owned by this "
                          "app; keeping it")
         store_present = store_exists(store, store_read.result()) if store else False
-        deployer = cli_credential_store(settings, name) if store_present else None
+        deployer = cli_credential_store(settings, name) if (store_present and has_own_store) else None
         principal_id = ((current or {}).get("identity") or {}).get("principalId")
         grant = ""
-        if deployer and managed and principal_id:
-            grant = console.Markup(f"revoke {console.value(resource_name)}'s write access to "
-                                   f"{console.value(f'{name}/')} in {store_description(store)}")
-            warn_if_locked(deployer, name)
+        if store_present and managed and principal_id:
+            if has_own_store:
+                grant = console.Markup(f"revoke {console.value(resource_name)}'s write access to "
+                                       f"{console.value(f'{name}/')} in {store_description(store)}")
+                warn_if_locked(deployer, name)
+            else:
+                grant = console.Markup(f"revoke {console.value(resource_name)}'s read access to "
+                                       f"{store_description(store)}")
     if registered is not None and REGISTRATION_TAG not in (registered.get("tags") or []):
         console.note(f"Microsoft Entra application {console.value(resource_name)} is not "
                      "managed by PDT; keeping it")

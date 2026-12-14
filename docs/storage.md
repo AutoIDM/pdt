@@ -72,9 +72,9 @@ How your code reads those files depends on the app profile and cloud:
 
 | Profile and provider | How your app reads files | Notes |
 | --- | --- | --- |
-| Google Cloud web app | Normal file reads under `/pdt/storage/<app>/` (or `PDT_STORAGE_READ_DIR`), plus `storage.read_only` or `pdt storage read` | Cloud Run mounts each folder read-only through Cloud Storage FUSE. New files appear within about a minute. |
-| Azure web app | `storage.read_only("<app>")` in Python, or `pdt storage read <app> ls\|get` in any language | Azure Container Apps cannot mount Blob Storage, so there is no `/pdt/storage/` folder. Currently requires `storage.enabled: true` on Azure. Custom `Dockerfile` apps must install `pdt-cli[apps]` to run `pdt storage read`. |
-| Scheduled jobs (Azure and Google Cloud) | `storage.store(app="<app>")`, `storage.read_only("<app>")`, or `pdt storage read` | Works the same locally under `pdt run` and in the cloud. |
+| Google Cloud web app | Normal file reads under `/pdt/storage/<app>/` (or `PDT_STORAGE_READ_DIR`), plus `storage.read_only` or `pdt storage <app> ls\|get` | Cloud Run mounts each folder read-only through Cloud Storage FUSE. New files appear within about a minute. |
+| Azure web app | `storage.read_only("<app>")` in Python, or `pdt storage <app> ls\|get` in any language | Azure Container Apps cannot mount Blob Storage, so there is no `/pdt/storage/` folder. Works with `storage.enabled: false` too. Custom `Dockerfile` apps need only `pdt-cli[apps]` (no `pdt.yml` required in the container). |
+| Scheduled jobs (Azure and Google Cloud) | `storage.store(app="<app>")`, `storage.read_only("<app>")`, or `pdt storage <app> ls\|get` | Works the same locally under `pdt run` and in the cloud. |
 
 In Python, `storage.read_only` works identically across every provider and during local `pdt run`, so an app using it moves between clouds without code changes:
 
@@ -86,12 +86,12 @@ other = storage.store(app="other-app")
 storage.read_only("other-app").fetch("state/warehouse.duckdb", Path(".cache/warehouse.duckdb"))
 ```
 
-In any other language, run `pdt storage read` from the app folder. Inside a deployed container it authenticates with the app's own managed identity, so no login is needed:
+In any other language, run the standard `pdt storage` command inside your app. When `PDT_STORAGE_READ_URLS` is set (both during `pdt run` and in deployed containers), `pdt storage <app> ls|get` uses the app's own managed identity and needs no login:
 
 ```
-pdt storage read other-app ls
-pdt storage read other-app ls runs/ --json
-pdt storage read other-app get state/warehouse.duckdb /tmp/warehouse.duckdb
+pdt storage other-app ls
+pdt storage other-app ls runs/ --json
+pdt storage other-app get state/warehouse.duckdb /tmp/warehouse.duckdb
 ```
 
 ### How a web app reads another app's files
@@ -114,16 +114,16 @@ sequenceDiagram
     Note over F: Directory listings cache for about 1 minute
 ```
 
-**Azure.** Because Azure Container Apps cannot mount Blob Storage, your server fetches each file on demand with `pdt storage read` or `pdt.utils.storage.read_only`.
+**Azure.** Because Azure Container Apps cannot mount Blob Storage, your server fetches each file on demand with `pdt storage` or `pdt.utils.storage.read_only`.
 
 ```mermaid
 sequenceDiagram
     participant W as warehouse (a job)
     participant C as Blob Storage container
-    participant P as pdt storage read (a command in your container)
+    participant P as pdt storage (a command in your container)
     participant S as Your server (your container)
     W->>C: Write warehouse/sales.csv
-    S->>P: pdt storage read warehouse get sales.csv /tmp/sales.csv
+    S->>P: pdt storage warehouse get sales.csv /tmp/sales.csv
     P->>C: Read warehouse/sales.csv as the managed identity of the web app
     C-->>P: The file
     P-->>S: /tmp/sales.csv is written, exit 0

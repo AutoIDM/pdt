@@ -269,18 +269,31 @@ def cmd_run(args) -> int:
         if container:
             return run_container.run(app, local_url, lambda: web_watch.watch(app, local_url, True))
         web_watch.watch(app, local_url, False)
-        env = dict(os.environ, **{web_app.ENV_PORT: str(web_app.port(app)), web_app.ENV_URL: local_url,
-                                  web_app.ENV_STORAGE_READ_DIR: str(run_container.read_root())})
+        extra = {web_app.ENV_PORT: str(web_app.port(app)), web_app.ENV_URL: local_url,
+                 web_app.ENV_STORAGE_READ_DIR: str(run_container.read_root())}
+        if app["storage_read"]:
+            read_urls = {other: (run_container.read_root() / other).as_uri() + "/"
+                         for other in app["storage_read"]}
+            extra["PDT_STORAGE_READ_URLS"] = json.dumps(read_urls, sort_keys=True)
+        env = dict(os.environ, **extra)
         return run_container.serve(name, run_container.start(["uv", "run", "--script", "run.py"],
                                                              cwd=app["dir"], env=env))
+    run_env = dict(os.environ)
+    if app["storage_read"]:
+        project_root = config.find_project()
+        read_urls = {other: (project_root / ".pdt" / "storage" / other).as_uri() + "/"
+                     for other in app["storage_read"]}
+        run_env["PDT_STORAGE_READ_URLS"] = json.dumps(read_urls, sort_keys=True)
     if (app["dir"] / "run.py").is_file():
-        code = lifecycle.run_job(name, provider, ["uv", "run", "--script", "run.py"], app["dir"])
+        code = lifecycle.run_job(name, provider, ["uv", "run", "--script", "run.py"], app["dir"],
+                                 run_env if app["storage_read"] else None)
     else:
         wrapper = Path(__file__).with_name("run_powershell.py")
+        run_env["PDT_PROJECT"] = str(config.find_project())
         code = lifecycle.run_job(
             name, provider,
             ["uv", "run", "--project", str(Path.cwd()), "--script", str(wrapper), str(app["dir"])],
-            app["dir"], dict(os.environ, PDT_PROJECT=str(config.find_project())))
+            app["dir"], run_env)
     if (code == 0 and name == scaffold.STARTER
             and not config.is_deployed(name)):
         console.say()
@@ -506,11 +519,11 @@ def cmd_storage(args) -> int:
     as_json = "--json" in args.rest
     if as_json:
         console.to_stderr()
-        if not config.find_apps():
-            say_no_apps(as_json=True)
-            return 0
-    if args.app == "read" and "read" not in config.find_apps():
-        return storage_cli.read(args.rest)
+    if os.environ.get("PDT_STORAGE_READ_URLS") or os.environ.get("PDT_STORAGE_URL"):
+        return storage_cli.read_app(args.app, args.rest)
+    if as_json and not config.find_apps():
+        say_no_apps(as_json=True)
+        return 0
     use_app_folder(args)
     name = choose_app(args.app, "storage", quiet=as_json)
     if name is None:
@@ -768,9 +781,7 @@ def build_parser() -> argparse.ArgumentParser:
     app.completer = completion.apps
     rest = p.add_argument("rest", nargs=argparse.REMAINDER,
                           help="ls [PATH] [--recursive] [--json], get PATH [DEST], query SQL, "
-                               "unlock [--yes], destroy [--yes], or --open (after get: open the file); "
-                               "in an app folder, read OTHER ls|get: the files of an app in "
-                               "that app's storage.read list")
+                               "unlock [--yes], destroy [--yes], or --open (after get: open the file)")
     rest.completer = completion.storage_args
     p.set_defaults(func=cmd_storage)
     p = add_parser("runs", help="list a deployed app's recent runs")

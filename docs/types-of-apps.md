@@ -31,7 +31,7 @@ A web app runs an HTTP server in your cloud account behind the platform's own si
 | **Logs** | Log Analytics | Cloud Logging |
 | **Alerts** | Slack, Teams, email | Slack, Teams, email |
 
-Azure web apps read another app's files (`storage.read`) on demand with `pdt storage read` or `pdt.utils.storage.read_only` rather than from `/pdt/storage/`, because Azure Container Apps cannot mount Blob Storage. See [Keeping files between runs](storage.md#how-a-web-app-reads-another-apps-files).
+Azure web apps read another app's files (`storage.read`) on demand with `pdt storage <app> ls|get` or `pdt.utils.storage.read_only` rather than from `/pdt/storage/`, because Azure Container Apps cannot mount Blob Storage. See [Keeping files between runs](storage.md#how-a-web-app-reads-another-apps-files).
 
 ### How sign-in works
 

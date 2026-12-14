@@ -22,7 +22,7 @@ gives each vCPU 2 GiB and stops a request after 240 seconds, so there `memory` a
 finds each one's folder read-only under STORAGE_READ_DIR/<app>/, the way the
 platform does it best (a Cloud Storage volume on Cloud Run), and the folder URLs
 in PDT_STORAGE_READ_URLS. Azure Container Apps cannot mount Blob Storage, so there the
-app has no such folder: it reads each file with `pdt storage read` or
+app has no such folder: it reads each file with `pdt storage <app> ls|get` or
 `pdt.utils.storage.read_only`, which work on every provider.
 """
 
@@ -218,7 +218,4 @@ def problems(app: dict, provider: str) -> list[str]:
         problems.append(f"{where}: web.auth: list who may enter in allowed_domains, "
                         "allowed_groups, or both")
     problems.extend(resource_problems(web.get("resources"), where, provider))
-    if provider == "azure" and app["storage_read"] and not app["storage"]:
-        problems.append(f"{where}: storage.read needs storage.enabled: true on the azure provider, "
-                        "because the app reads other folders through its own store")
     return problems
