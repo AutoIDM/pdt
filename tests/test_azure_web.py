@@ -112,71 +112,81 @@ def test_the_gate_sends_each_visitor_to_the_microsoft_sign_in_of_the_tenant():
         "validation": {"defaultAuthorizationPolicy": {"allowedPrincipals": {"groups": [GROUP]}}}}
 
 
-MEMBERS = {"id": "members-0", "createdDateTime": "2026-01-01T00:00:00Z",
-           "description": web_az.MEMBERS_DESCRIPTION, "groupTypes": ["DynamicMembership"],
-           "membershipRule": '(user.userType -eq "Member")', "membershipRuleProcessingState": "On",
-           "securityEnabled": True}
+def domain_group_obj(domain="example.com", group_id="domain-0", created="2026-01-01T00:00:00Z"):
+    return {"id": group_id, "createdDateTime": created,
+            "displayName": web_az.domain_group_name(domain),
+            "description": web_az.domain_description(domain),
+            "groupTypes": ["DynamicMembership"],
+            "membershipRule": web_az.domain_rule(domain),
+            "membershipRuleProcessingState": "On", "securityEnabled": True}
 
 
-def test_the_members_group_holds_member_accounts_by_rule(monkeypatch):
+DOMAIN = domain_group_obj()
+
+
+def test_a_domain_group_holds_member_accounts_of_that_domain_by_rule(monkeypatch):
     calls = []
-    made = MEMBERS | {"id": "members-1"}
+    made = DOMAIN | {"id": "domain-1"}
 
     def az_json(*args):
         calls.append(args)
         return made if args[2] == "post" else {"value": [made]}
 
     monkeypatch.setattr(web_az, "az_json", az_json)
-    assert web_az.ensure_members_group(MEMBERS) == "members-0" and calls == []
-    assert web_az.ensure_members_group(None) == "members-1"
+    assert web_az.ensure_domain_group("Example.com", DOMAIN) == "domain-0" and calls == []
+    assert web_az.ensure_domain_group("Example.com", None) == "domain-1"
     body = body_of(calls[0])
-    assert body["membershipRule"] == '(user.userType -eq "Member")'
+    assert body["displayName"] == "pdt-domain-example.com"
+    assert body["mailNickname"] == "pdt-domain-example-com"
+    assert body["membershipRule"] == (
+        '(user.userType -eq "Member") -and (user.userPrincipalName -endsWith "@example.com")')
     assert body["groupTypes"] == ["DynamicMembership"] and body["securityEnabled"] is True
 
 
-def test_two_deploys_that_create_the_members_group_at_once_keep_the_older_one(monkeypatch):
+def test_two_deploys_that_create_a_domain_group_at_once_keep_the_older_one(monkeypatch):
     deleted = []
-    newer = MEMBERS | {"id": "members-1", "createdDateTime": "2026-01-02T00:00:00Z"}
+    newer = DOMAIN | {"id": "domain-1", "createdDateTime": "2026-01-02T00:00:00Z"}
     monkeypatch.setattr(web_az, "az_json", lambda *args: newer if args[2] == "post" else {
-        "value": [newer, MEMBERS]})
+        "value": [newer, DOMAIN]})
     monkeypatch.setattr(web_az, "az", lambda *args: deleted.append(url_of(args)) or Answer())
-    assert web_az.ensure_members_group(None) == "members-0"
-    assert deleted == ["https://graph.microsoft.com/v1.0/groups/members-1"]
+    assert web_az.ensure_domain_group("example.com", None) == "domain-0"
+    assert deleted == ["https://graph.microsoft.com/v1.0/groups/domain-1"]
 
 
-def test_a_refused_create_uses_the_members_group_another_deploy_made(monkeypatch):
+def test_a_refused_create_uses_the_domain_group_another_deploy_made(monkeypatch):
     monkeypatch.setattr(web_az, "az_json", lambda *args: None if args[2] == "post" else {
-        "value": [MEMBERS]})
-    assert web_az.ensure_members_group(None) == "members-0"
+        "value": [DOMAIN]})
+    assert web_az.ensure_domain_group("example.com", None) == "domain-0"
 
 
-def test_a_tenant_that_cannot_make_the_members_group_stops_the_deploy(monkeypatch):
+def test_a_tenant_that_cannot_make_a_domain_group_stops_the_deploy(monkeypatch):
     monkeypatch.setattr(web_az, "az_json", lambda *args: None)
     with pytest.raises(SystemExit):
-        web_az.ensure_members_group(None)
+        web_az.ensure_domain_group("example.com", None)
 
 
 @pytest.mark.parametrize("found", (
-    [MEMBERS | {"membershipRule": '(user.userType -eq "Guest")'}],
-    [MEMBERS | {"membershipRuleProcessingState": "Paused"}],
-    [MEMBERS | {"groupTypes": []}],
-    [MEMBERS | {"description": "made by a person"}],
-    [MEMBERS, MEMBERS | {"id": "members-1"}],
+    [DOMAIN | {"membershipRule": '(user.userType -eq "Member")'}],
+    [DOMAIN | {"membershipRule": '(user.userType -eq "Guest")'}],
+    [DOMAIN | {"membershipRuleProcessingState": "Paused"}],
+    [DOMAIN | {"groupTypes": []}],
+    [DOMAIN | {"description": "made by a person"}],
+    [DOMAIN, DOMAIN | {"id": "domain-1"}],
 ))
-def test_a_members_group_that_pdt_did_not_make_stops_the_deploy(monkeypatch, found):
+def test_a_domain_group_that_pdt_did_not_make_stops_the_deploy(monkeypatch, found):
     monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": found})
     with pytest.raises(SystemExit):
-        web_az.members_group()
+        web_az.domain_group("example.com")
 
 
-def test_the_members_group_is_read_or_the_deploy_stops(monkeypatch):
-    monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": [MEMBERS]})
-    assert web_az.members_group() == MEMBERS
+def test_a_domain_group_is_read_or_the_deploy_stops(monkeypatch):
+    monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": [DOMAIN]})
+    assert web_az.domain_group("example.com") == DOMAIN
     monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": []})
-    assert web_az.members_group() is None
+    assert web_az.domain_group("example.com") is None
     monkeypatch.setattr(web_az, "az_json", lambda *args: None)
     with pytest.raises(SystemExit):
-        web_az.members_group()
+        web_az.domain_group("example.com")
 
 
 def sku(plan="AAD_PREMIUM", status="Enabled", units=None, provisioning="Success"):
@@ -209,9 +219,12 @@ def test_a_domain_outside_the_tenant_stops_the_deploy(site):
 
 def test_the_deploy_warns_who_else_can_enter(site):
     app = site_app()
-    _stops, cautions = web_az.audience_problems(app, {"example.com", "other.com"})
-    assert cautions == ["allowed_domains: the Azure sign-in cannot check a domain, so the "
-                        "accounts of the other domains of your tenant can enter too: other.com"]
+    assert web_az.audience_problems(app, {"example.com", "other.com"}) == ([], [])
+    _stops, cautions = web_az.audience_problems(app, {"example.com", "other.com"},
+                                                whole_tenant=True)
+    assert cautions == ["allowed_domains: without an Entra ID P1 or P2 license, the Azure "
+                        "sign-in cannot check a domain, so the accounts of the other domains "
+                        "of your tenant can enter too: other.com"]
     app["auth"]["allowed_groups"] = ["sales"]
     _stops, cautions = web_az.audience_problems(app, {"example.com"})
     assert cautions == ["allowed_domains and allowed_groups add to each other: a person who "

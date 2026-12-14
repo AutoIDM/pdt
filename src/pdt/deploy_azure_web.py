@@ -41,15 +41,17 @@ an error page (HTTP 500) to a person in no permitted group and to a person in
 more than six groups. The gate admits a member of one of a list of security
 groups and answers 403 to every other account. `web.auth.allowed_groups` adds
 each group it names to that list. `web.auth.allowed_domains` must name domains
-of the tenant, and adds the group pdt-members: every member account of the
-tenant and no guest, by a membership rule, which needs a Microsoft Entra ID P1
-license. A tenant with no such license gets no group check for
-`allowed_domains`: every account of the tenant enters, guests too, and each
-deploy warns. A deploy that cannot read the licenses stops. One such group
+of the tenant, and adds one dynamic security group per domain,
+pdt-domain-<domain>: member accounts whose userPrincipalName ends in
+@<domain>, no guests, which needs a Microsoft Entra ID P1 or P2 license. A
+tenant with no such license gets no group check for `allowed_domains`: every
+account of the tenant enters, across all domains and including guests, and each
+deploy warns. A deploy that cannot read the licenses stops. Each domain group
 serves every pdt app of the tenant; a deploy and a destroy use it only when it
 is the one pdt makes (its rule, its description, and the only group of that
-name), and destroy deletes it when no application that pdt registered is
-left. The gate gives the app the visitor's claims in X-MS-CLIENT-PRINCIPAL.
+name), and destroy deletes all such groups when no application that pdt
+registered is left. The gate gives the app the visitor's claims in
+X-MS-CLIENT-PRINCIPAL.
 
 `pause` stops the app (the resource manager's stop action), and `unpause`
 starts it. A deploy keeps a paused app stopped. `runs` shows the deployed app
@@ -114,16 +116,15 @@ REGISTRATION_TAG = "managed-by-pdt"
 GUID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 REGISTER_HINT = ("Your Azure account must be allowed to register applications in Microsoft "
                  "Entra: the role Application Developer allows it.")
-# A group with a membership rule is the only way the gate can tell a member from a guest: it
+# Dynamic security groups are the only way the gate can check domains and keep guests out: it
 # checks group IDs and user IDs and no other claim
 # (https://learn.microsoft.com/en-us/azure/container-apps/authentication).
-MEMBERS_GROUP = "pdt-members"
-MEMBERS_RULE = '(user.userType -eq "Member")'
-MEMBERS_DESCRIPTION = "Every member account of the tenant, no guest. Managed by PDT."
-MEMBERS_HINT = ("The sign-in can keep guest accounts out of allowed_domains only with a group "
-                "that holds every member account, and that group needs a Microsoft Entra ID P1 "
-                "license. To keep guests out with no such license, remove allowed_domains and "
-                "list who may enter in allowed_groups.")
+DOMAIN_GROUP_PREFIX = "pdt-domain-"
+DOMAIN_GROUP_DESCRIPTION = "Member accounts of {domain}, no guests. Managed by PDT."
+DOMAIN_GROUP_HINT = ("The sign-in can restrict allowed_domains to member accounts of those "
+                     "domains only with dynamic groups, which need a Microsoft Entra ID P1 "
+                     "or P2 license. To keep guests out with no such license, remove "
+                     "allowed_domains and list who may enter in allowed_groups.")
 FREE_REQUESTS = 2_000_000
 # The name the Azure portal gives the Container App secret that holds the client secret.
 SIGNIN_SECRET = "microsoft-provider-authentication-secret"
@@ -333,7 +334,8 @@ def tenant_domains() -> set[str] | None:
             for domain in tenant.get("verifiedDomains") or []}
 
 
-def audience_problems(app: dict, domains: set[str] | None) -> tuple[list[str], list[str]]:
+def audience_problems(app: dict, domains: set[str] | None,
+                      whole_tenant: bool = False) -> tuple[list[str], list[str]]:
     """Who cannot sign in, as (problems that stop the deploy, cautions): the application pdt
     registers admits only accounts of the signed-in tenant."""
     wanted = app["auth"].get("allowed_domains") or []
@@ -344,9 +346,10 @@ def audience_problems(app: dict, domains: set[str] | None) -> tuple[list[str], l
              "sign in" for other in wanted if other.lower() not in domains]
     cautions = []
     others = sorted(domains - {name.lower() for name in wanted})
-    if wanted and others:
-        cautions.append("allowed_domains: the Azure sign-in cannot check a domain, so the accounts "
-                        f"of the other domains of your tenant can enter too: {', '.join(others)}")
+    if whole_tenant and wanted and others:
+        cautions.append("allowed_domains: without an Entra ID P1 or P2 license, the Azure "
+                        "sign-in cannot check a domain, so the accounts of the other domains "
+                        f"of your tenant can enter too: {', '.join(others)}")
     if wanted and app["auth"].get("allowed_groups"):
         cautions.append("allowed_domains and allowed_groups add to each other: a person who "
                         "matches one of them can enter. A group does not limit the domains")
@@ -388,46 +391,89 @@ def group_id(group: str) -> str:
     return str(found[0]["id"]).lower()
 
 
-def members_groups() -> list[dict] | None:
-    """Each group of the tenant named pdt-members, oldest first, or None when this sign-in may
-    not read them."""
+def domain_group_name(domain: str) -> str:
+    """The Entra dynamic security group that holds member accounts of `domain`."""
+    return f"{DOMAIN_GROUP_PREFIX}{domain.lower()}"
+
+
+def domain_rule(domain: str) -> str:
+    """The Entra dynamic membership rule for member accounts whose UPN ends in `@<domain>`."""
+    return f'(user.userType -eq "Member") -and (user.userPrincipalName -endsWith "@{domain.lower()}")'
+
+
+def domain_description(domain: str) -> str:
+    return DOMAIN_GROUP_DESCRIPTION.format(domain=domain.lower())
+
+
+def domain_groups(domain: str | None = None) -> list[dict] | None:
+    """Each group of the tenant named `pdt-domain-<domain>` (or every `pdt-domain-*` group when
+    `domain` is None), oldest first, or None when this sign-in may not read them."""
+    if domain is None:
+        clause = f"startswith(displayName,'{DOMAIN_GROUP_PREFIX}')"
+    else:
+        quoted = domain_group_name(domain).replace("'", "''")
+        clause = f"displayName eq '{quoted}'"
+    query = urllib.parse.quote(clause)
     answer = az_json("rest", "--method", "get", "--url",
-                     f"{GRAPH}/groups?$filter=displayName eq '{MEMBERS_GROUP}'&$select=id,"
-                     "createdDateTime,description,groupTypes,membershipRule,"
-                     "membershipRuleProcessingState,securityEnabled")
+                     f"{GRAPH}/groups?$filter={query}&$select=id,createdDateTime,description,"
+                     "displayName,groupTypes,membershipRule,membershipRuleProcessingState,"
+                     "securityEnabled")
     if answer is None:
         return None
     return sorted(answer.get("value") or [], key=lambda group: str(group.get("createdDateTime")))
 
 
-def made_by_pdt(group: dict) -> bool:
-    """Whether `group` is the members group as pdt makes it: each account of a tenant can make
+def made_by_pdt_domain(group: dict, domain: str) -> bool:
+    """Whether `group` is the domain group as pdt makes it: each account of a tenant can make
     a group with that name and choose its members."""
-    return ("DynamicMembership" in (group.get("groupTypes") or [])
+    return (bool(domain)
+            and "DynamicMembership" in (group.get("groupTypes") or [])
             and group.get("securityEnabled") is True
-            and group.get("membershipRule") == MEMBERS_RULE
+            and group.get("membershipRule") == domain_rule(domain)
             and group.get("membershipRuleProcessingState") == "On"
-            and group.get("description") == MEMBERS_DESCRIPTION)
+            and group.get("description") == domain_description(domain))
 
 
-def members_group() -> dict | None:
-    """The group pdt made that holds every member account of the tenant and no guest, or None
-    when no group has its name. Stops when the groups cannot be read, or when a group with its
-    name is not the one pdt makes or is not the only one."""
-    found = members_groups()
+def domain_group(domain: str) -> dict | None:
+    """The group pdt made for `domain`, or None when no group has its name. Stops when the
+    groups cannot be read, or when a group with its name is not the one pdt makes or is not
+    the only one."""
+    name = domain_group_name(domain)
+    found = domain_groups(domain)
     if found is None:
-        fail(f"web.auth.allowed_domains: pdt could not read group {console.value(MEMBERS_GROUP)} "
+        fail(f"web.auth.allowed_domains: pdt could not read group {console.value(name)} "
              "from your Microsoft Entra tenant; fix the access of your Azure account, or remove "
              "allowed_domains and list who may enter in allowed_groups")
-    if len(found) > 1 or found and not made_by_pdt(found[0]):
+    if len(found) > 1 or found and not made_by_pdt_domain(found[0], domain):
         fail(f"web.auth.allowed_domains: your Microsoft Entra tenant holds "
-             f"{console.value(len(found))} group(s) named {console.value(MEMBERS_GROUP)}, and pdt "
-             f"needs exactly one, with the membership rule {console.value(MEMBERS_RULE)} and the "
-             f"description {console.value(MEMBERS_DESCRIPTION)}. Each account of the tenant can "
-             "make a group with this name and choose its members, so pdt does not admit one it "
-             "did not make. Rename or delete the other groups and deploy again, or remove "
-             "allowed_domains and list who may enter in allowed_groups")
+             f"{console.value(len(found))} group(s) named {console.value(name)}, and pdt "
+             f"needs exactly one, with the membership rule {console.value(domain_rule(domain))} "
+             f"and the description {console.value(domain_description(domain))}. Each account of "
+             "the tenant can make a group with this name and choose its members, so pdt does not "
+             "admit one it did not make. Rename or delete the other groups and deploy again, or "
+             "remove allowed_domains and list who may enter in allowed_groups")
     return found[0] if found else None
+
+
+def deletable_domain_groups() -> list[dict]:
+    """Each `pdt-domain-*` group that pdt made and is the only group with its name."""
+    found = domain_groups()
+    if found is None:
+        console.note(f"pdt could not read {console.value(DOMAIN_GROUP_PREFIX + '*')} groups "
+                     "from Microsoft Entra, so it keeps them")
+        return []
+    by_name: dict[str, list[dict]] = {}
+    for group in found:
+        by_name.setdefault(str(group.get("displayName") or ""), []).append(group)
+    deletable = []
+    for group_name, matches in sorted(by_name.items()):
+        domain = group_name.removeprefix(DOMAIN_GROUP_PREFIX)
+        if len(matches) == 1 and made_by_pdt_domain(matches[0], domain):
+            deletable.append(matches[0])
+        else:
+            console.note(f"group {console.value(group_name)} in Microsoft Entra is not the one "
+                         "pdt makes; keeping it")
+    return deletable
 
 
 def has_premium() -> bool | None:
@@ -449,25 +495,26 @@ def has_premium() -> bool | None:
     return False
 
 
-def ensure_members_group(existing: dict | None) -> str:
-    """Create the members group when it is missing. Returns its object ID. Another deploy can
-    create it at the same time, so the oldest group pdt made is the one every deploy uses, and
-    a deploy deletes the one it made when that is not the oldest."""
+def ensure_domain_group(domain: str, existing: dict | None) -> str:
+    """Create the dynamic security group for `domain` when it is missing. Returns its object
+    ID. Another deploy can create it at the same time, so the oldest group pdt made is the
+    one every deploy uses, and a deploy deletes the one it made when that is not the oldest."""
     if existing:
         return existing["id"]
-    console.step(f"creating group {console.value(MEMBERS_GROUP)} in Microsoft Entra")
+    name = domain_group_name(domain)
+    console.step(f"creating group {console.value(name)} in Microsoft Entra")
     created = az_json("rest", "--method", "post", "--url", f"{GRAPH}/groups", "--body", json.dumps({
-        "displayName": MEMBERS_GROUP, "mailNickname": MEMBERS_GROUP, "mailEnabled": False,
+        "displayName": name, "mailNickname": clean_name(name, 64), "mailEnabled": False,
         "securityEnabled": True, "groupTypes": ["DynamicMembership"],
-        "membershipRule": MEMBERS_RULE, "membershipRuleProcessingState": "On",
-        "description": MEMBERS_DESCRIPTION}))
-    found = members_groups() or []
+        "membershipRule": domain_rule(domain), "membershipRuleProcessingState": "On",
+        "description": domain_description(domain)}))
+    found = domain_groups(domain) or []
     if created and not any(group.get("id") == created["id"] for group in found):
         found.append(created)
-    made = [group for group in found if made_by_pdt(group)]
+    made = [group for group in found if made_by_pdt_domain(group, domain)]
     if len(made) != len(found) or not made:
-        fail(f"could not create group {console.value(MEMBERS_GROUP)} in Microsoft Entra. "
-             + MEMBERS_HINT)
+        fail(f"could not create group {console.value(name)} in Microsoft Entra. "
+             + DOMAIN_GROUP_HINT)
     if created and created["id"] != made[0]["id"]:
         az("rest", "--method", "delete", "--url", f"{GRAPH}/groups/{created['id']}")
     return made[0]["id"]
@@ -788,29 +835,33 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                        held_token_store(settings, name, access_token(STORAGE_RESOURCE))
                        if store else None, regions.local_currency())
     with console.waiting("reading: Microsoft Entra"):
-        stops, cautions = audience_problems(app, tenant_domains())
+        verified = tenant_domains()
+        stops, _ = audience_problems(app, verified)
         if stops:
             fail("web.auth: " + "; ".join(console.escape(problem) for problem in stops))
         groups = [group_id(group) for group in app["auth"].get("allowed_groups") or []]
-        members = None
+        wanted_domains = list(dict.fromkeys(
+            domain.lower() for domain in app["auth"].get("allowed_domains") or []))
+        existing_domains: dict[str, dict | None] = {}
         whole_tenant = False
-        if app["auth"].get("allowed_domains"):
-            members = members_group()
-            premium = True if members is not None else has_premium()
+        if wanted_domains:
+            existing_domains = {domain: domain_group(domain) for domain in wanted_domains}
+            premium = True if any(existing_domains.values()) else has_premium()
             if premium is None:
                 fail("web.auth.allowed_domains: pdt may not read the licenses of your Microsoft "
-                     "Entra tenant, so it cannot tell whether the sign-in can keep guest "
-                     "accounts out. Sign in with an account that may read them (the role "
-                     "Directory Readers allows it), or remove allowed_domains and list who may "
-                     "enter in allowed_groups")
+                     "Entra tenant, so it cannot tell whether it can create dynamic domain "
+                     "groups. Sign in with an account that may read them (the role Directory "
+                     "Readers allows it), or remove allowed_domains and list who may enter in "
+                     "allowed_groups")
             whole_tenant = not premium
+        _stops, cautions = audience_problems(app, verified, whole_tenant=whole_tenant)
         if whole_tenant:
             guests = guest_count()
             counted = ("an unknown number of guest accounts" if guests is None
                        else f"{guests} guest account(s)")
             cautions.append(f"allowed_domains: every account of your tenant can enter, guest "
                             f"accounts too: the tenant has {counted} today, and each guest "
-                            "account added later can enter as well. " + MEMBERS_HINT)
+                            "account added later can enter as well. " + DOMAIN_GROUP_HINT)
         registered = registration(resource_name)
     for caution in cautions:
         console.warn(f"web.auth: {console.escape(caution)}")
@@ -936,11 +987,12 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if whole_tenant:
         actions.append("let every account of your Microsoft Entra tenant enter, guest accounts "
                        "too")
-    elif app["auth"].get("allowed_domains"):
-        actions.append(console.Markup(
-            ("use existing" if members else "create")
-            + f" Microsoft Entra group {console.value(MEMBERS_GROUP)} (every member account of "
-            "the tenant, no guest) and let its members enter"))
+    elif wanted_domains:
+        for domain in wanted_domains:
+            actions.append(console.Markup(
+                ("use existing" if existing_domains[domain] else "create")
+                + f" Microsoft Entra group {console.value(domain_group_name(domain))} (member "
+                f"accounts of {console.value(domain)}, no guests) and let its members enter"))
     if not whole_tenant:
         for group_name in app["auth"].get("allowed_groups") or []:
             actions.append(console.Markup(f"let the members of {console.value(group_name)} enter"))
@@ -1026,8 +1078,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     secret_uri = ensure_secret(settings, sid, values, payload, current_secret, name)
     if whole_tenant:
         groups = None
-    elif app["auth"].get("allowed_domains"):
-        groups = [ensure_members_group(members)] + groups
+    elif wanted_domains:
+        groups = [ensure_domain_group(domain, existing_domains[domain])
+                  for domain in wanted_domains] + groups
     registered = ensure_registration(resource_name, url, registered)
     client_id = str(registered["appId"])
     signin = ensure_signin_secret(settings, resource_name, signin_sid, name, registered["id"],
@@ -1328,20 +1381,12 @@ def destroy(app: dict, assume_yes: bool) -> int:
                      "managed by PDT; keeping it")
         registered = None
     own_id = (registered or {}).get("id")
-    members = None
+    domain_deletes: list[dict] = []
     if registrations is None:
         console.note(f"pdt could not read the applications of your Microsoft Entra tenant, so "
-                     f"it keeps group {console.value(MEMBERS_GROUP)}")
+                     f"it keeps {console.value(DOMAIN_GROUP_PREFIX + '*')} groups")
     elif not [other for other in registrations if other != own_id]:
-        found = members_groups()
-        if found is None:
-            console.note(f"pdt could not read group {console.value(MEMBERS_GROUP)} from "
-                         "Microsoft Entra, so it keeps it")
-        elif len(found) == 1 and made_by_pdt(found[0]):
-            members = found[0]
-        elif found:
-            console.note(f"group {console.value(MEMBERS_GROUP)} in Microsoft Entra is not the one "
-                         "pdt makes; keeping it")
+        domain_deletes = deletable_domain_groups()
     held = held_read.result()
     actions = [console.Markup(f"remove lock {console.value(lock.name)} from {lock.label}")
                for lock in held]
@@ -1350,8 +1395,9 @@ def destroy(app: dict, assume_yes: bool) -> int:
     if registered:
         actions.append(console.Markup(f"delete Microsoft Entra application "
                                       f"{console.value(resource_name)}"))
-    if members:
-        actions.append(console.Markup(f"delete Microsoft Entra group {console.value(MEMBERS_GROUP)}"
+    for group in domain_deletes:
+        actions.append(console.Markup(f"delete Microsoft Entra group "
+                                      f"{console.value(group['displayName'])}"
                                       " (no other pdt app uses it)"))
     orphan_vault = vault_read is not None and managed_by_pdt(
         (vault_read.result() or {}).get("properties"))
@@ -1395,14 +1441,16 @@ def destroy(app: dict, assume_yes: bool) -> int:
         revoke_role(store["container_id"], principal_id, STORE_ROLE)
     if registered:
         run_quiet("ad", "app", "delete", "--id", registered["id"])
-    if members:
+    if domain_deletes:
         # Another app may have registered while the user read the question.
         registrations = pdt_applications()
         if registrations is None or [other for other in registrations if other != own_id]:
-            console.note(f"kept: Microsoft Entra group {console.value(MEMBERS_GROUP)} (another "
-                         "pdt app uses it now)")
+            for group in domain_deletes:
+                console.note(f"kept: Microsoft Entra group {console.value(group['displayName'])} "
+                             "(another pdt app uses it now)")
         else:
-            run_quiet("rest", "--method", "delete", "--url", f"{GRAPH}/groups/{members['id']}")
+            for group in domain_deletes:
+                run_quiet("rest", "--method", "delete", "--url", f"{GRAPH}/groups/{group['id']}")
     if orphan_vault:
         purge_vault(settings)
     if deletable and (not group_exists or destroy_group(settings, name)):

@@ -266,18 +266,23 @@ On both clouds, `allowed_domains` and `allowed_groups` add to each other. Anyone
 | Setting | Google Cloud (Identity-Aware Proxy) | Azure (built-in authentication) |
 | --- | --- | --- |
 | Account scope | Accounts in your project's Google Cloud organization. | Accounts in your deploying Azure account's Microsoft Entra tenant. |
-| `allowed_domains` | Lets Google accounts in the listed domains enter. | Lets tenant member accounts enter across every domain in the tenant, not just the listed ones. Every listed domain must belong to the tenant, or `pdt deploy` stops. |
+| `allowed_domains` | Lets Google accounts in the listed domains enter. | With Entra ID P1 or P2, lets tenant member accounts whose sign-in name (`userPrincipalName`) ends in a listed domain enter, excluding guests. Without P1 or P2, lets every account in the tenant enter across all domains, including guests. Every listed domain must belong to the tenant, or `pdt deploy` stops. |
 | `allowed_groups` | Lets members of the listed Google groups enter. | Lets members of the listed Entra security groups enter, except when `allowed_domains` runs without a P1 or P2 license. Non-security-enabled Microsoft 365 groups and distribution lists never appear in the sign-in token, so `pdt deploy` rejects them. |
 
 #### How `allowed_domains` works on Azure
 
-Azure's built-in authentication checks group IDs and user IDs, not domain names. Because of that limit, `allowed_domains` behaves differently depending on your Entra license:
+Azure's built-in authentication checks group IDs and user IDs, not domain names. On a tenant with an Entra ID P1 or P2 license, pdt bridges that gap by creating one shared dynamic security group per listed domain (`pdt-domain-<domain>`) with the rule `(user.userType -eq "Member") -and (user.userPrincipalName -endsWith "@<domain>")`. That matches only member accounts whose sign-in name ends in that domain, keeping out other tenant domains and external guests.
+
+Two things to keep in mind with dynamic domain groups on P1 or P2:
+
+- **Initial evaluation delay.** Microsoft Entra populates a brand-new dynamic group asynchronously, which usually takes a few seconds to a few minutes. The very first sign-in right after creating a new domain group can briefly return HTTP 403 until Entra finishes evaluating the rule.
+- **Matches `userPrincipalName`, not `mail`.** The rule checks `userPrincipalName` (the same sign-in name `current_user` returns), not the unverified `mail` attribute. If a user's `userPrincipalName` uses a different domain than their email address, add them through a group in `allowed_groups` instead.
 
 | Tenant license state | What happens | What to do |
 | --- | --- | --- |
-| Active Entra ID P1 or P2 | pdt creates one shared dynamic security group named `pdt-members` with rule `(user.userType -eq "Member")` and admits it. All tenant member accounts can enter across all tenant domains, and external guests cannot. `pdt destroy` removes `pdt-members` with your last pdt web app. | Nothing extra. Because any user in a tenant can create a group named `pdt-members`, pdt refuses to use one that does not match its exact rule, active state, description, and uniqueness. |
-| No P1 or P2 license | Dynamic groups are unavailable, so `allowed_domains` admits every account in the tenant, including external guests, and `allowed_groups` adds no restriction. Every deploy warns with the guest count, even when it is 0, because guests invited later can also enter. | To keep guests out without P1, remove `allowed_domains` and list specific security groups in `allowed_groups`. |
-| Deployer cannot read licenses | `pdt deploy` stops before making changes because pdt cannot tell whether guests would be blocked. | Sign in with an account that has Directory Readers, or replace `allowed_domains` with `allowed_groups`. |
+| Active Entra ID P1 or P2 | pdt creates one shared dynamic security group per listed domain (`pdt-domain-<domain>`) matching member accounts whose `userPrincipalName` ends in `@<domain>`, and admits those groups. Accounts in other tenant domains and external guests cannot enter. `pdt destroy` removes these groups with your last pdt web app. | Nothing extra. Because any user in a tenant can create a group with that name, pdt refuses to use a `pdt-domain-<domain>` group that does not match its exact rule, active state, description, and uniqueness. |
+| No P1 or P2 license | Dynamic groups are unavailable, so `allowed_domains` admits every account in the tenant across all domains, including external guests, and `allowed_groups` adds no restriction. Every deploy warns with the other tenant domains and the guest count, even when it is 0, because guests invited later can also enter. | To limit access by domain or keep guests out without P1, remove `allowed_domains` and list specific security groups in `allowed_groups`. |
+| Deployer cannot read licenses | `pdt deploy` stops before making changes because pdt cannot tell whether it can create dynamic domain groups. | Sign in with an account that has Directory Readers, or replace `allowed_domains` with `allowed_groups`. |
 
 #### Azure client secrets and consent
 

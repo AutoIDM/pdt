@@ -7,7 +7,7 @@ from concurrent.futures import Future
 
 import pytest
 
-from conftest import add_app
+from conftest import add_app, plain
 from pdt import config, deploy_azure, deploy_azure_web as web_az
 from pdt.deploy_azure_container_apps import Release
 
@@ -120,8 +120,9 @@ def cloud(project, monkeypatch):
         "shared_locks": lambda *args: [],
         "access_token": lambda resource="": "vault-token",
         "read_state": read_state,
-        "tenant_domains": lambda: {"example.com"},
-        "members_group": lambda: cloud.members,
+        "tenant_domains": lambda: {"example.com", "sub.example.com", "other.com"},
+        "domain_group": lambda domain: cloud.members.get(domain) if isinstance(
+            cloud.members, dict) else cloud.members,
         "has_premium": lambda: cloud.premium,
         "guest_count": lambda: cloud.guests,
         "registration": lambda name: cloud.registered,
@@ -138,7 +139,7 @@ def cloud(project, monkeypatch):
         "ensure_image": lambda *args: "f" * 32,
         "ensure_secret": lambda settings, sid, values, payload, current, name: (
             ENV_URI if values else None),
-        "ensure_members_group": lambda existing: "members-0",
+        "ensure_domain_group": lambda domain, existing: f"domain-{domain}",
         "ensure_registration": lambda name, url, existing: cloud.registered or {
             "id": "object-1", "appId": "client-1", "passwordCredentials": []},
         "add_signin_secret": lambda object_id, days: type("Answer", (), {
@@ -263,7 +264,7 @@ def test_a_forced_deploy_replaces_an_unexpired_client_secret_and_passes_its_end_
     cloud.app = deployed_app(secret_ends=day(300), renews=day(240))
     cloud.registered = {"id": "object-1", "appId": "client-1", "tags": ["managed-by-pdt"],
                         "passwordCredentials": [held]}
-    cloud.signin_in_vault = True
+    cloud.signin_stored = True
     monkeypatch.setenv("PDT_FORCE", "1")
     assert web_az.deploy(site(), True) == 0
     assert "vault" in cloud.names() and "restart" in cloud.names()
@@ -273,8 +274,26 @@ def test_a_forced_deploy_replaces_an_unexpired_client_secret_and_passes_its_end_
     assert {"name": "PDT_SIGNIN_ENDS", "value": day(365)} in env
 
 
+def test_p1_creates_a_group_per_allowed_domain_without_warning_about_other_domains(
+        cloud, monkeypatch):
+    warnings = []
+    monkeypatch.setattr(web_az.console, "warn", warnings.append)
+    cloud.members, cloud.premium = {"example.com": {"id": "domain-example.com"}}, True
+    assert web_az.deploy(
+        site(WEB_APP.replace("[example.com]", "[example.com, sub.example.com]")), True) == 0
+    assert warnings == []
+    auth, = [event[1] for event in cloud.events if event[0] == "auth"]
+    groups = auth["properties"]["identityProviders"]["azureActiveDirectory"]["validation"][
+        "defaultAuthorizationPolicy"]["allowedPrincipals"]["groups"]
+    assert groups == ["domain-example.com", "domain-sub.example.com"]
+    assert any("use existing Microsoft Entra group pdt-domain-example.com" in line
+               for line in plain(cloud.plan))
+    assert any("create Microsoft Entra group pdt-domain-sub.example.com" in line
+               for line in plain(cloud.plan))
+
+
 def test_a_deploy_that_cannot_read_the_licenses_stops_before_any_change(cloud):
-    cloud.members, cloud.premium = None, None
+    cloud.members, cloud.premium = {}, None
     with pytest.raises(SystemExit):
         web_az.deploy(site(), True)
     assert cloud.plan == [] and cloud.names() == ["read_state"]
@@ -286,10 +305,11 @@ def test_a_tenant_with_no_p1_license_always_warns_that_guests_can_enter(cloud, m
                                                                        guests, counted):
     warnings = []
     monkeypatch.setattr(web_az.console, "warn", warnings.append)
-    cloud.members, cloud.premium, cloud.guests = None, False, guests
+    cloud.members, cloud.premium, cloud.guests = {}, False, guests
     assert web_az.deploy(site(), True) == 0
     warning, = [text for text in warnings if "guest" in text]
     assert counted in warning and "added later can enter as well" in warning
+    assert any("other domains of your tenant can enter too" in text for text in warnings)
     auth, = [event[1] for event in cloud.events if event[0] == "auth"]
     assert "validation" not in auth["properties"]["identityProviders"]["azureActiveDirectory"]
 
@@ -371,7 +391,7 @@ def ruin(cloud, monkeypatch):
         "secret_owned": lambda settings, token, sid, name: cloud.record("owned", sid) or True,
         "pdt_applications": lambda: (None if state["registrations"] is None
                                      else list(state["registrations"])),
-        "members_groups": lambda: state["members"],
+        "domain_groups": lambda domain=None: state["members"],
         "has_image": lambda *args: True,
         "environment_release": lambda settings: Release(),
         "release_environment": lambda settings, release: cloud.record("release"),
@@ -387,10 +407,16 @@ def ruin(cloud, monkeypatch):
     return state
 
 
-MEMBERS = {"id": "members-0", "createdDateTime": "2026-01-01T00:00:00Z",
-           "description": web_az.MEMBERS_DESCRIPTION, "groupTypes": ["DynamicMembership"],
-           "membershipRule": '(user.userType -eq "Member")', "membershipRuleProcessingState": "On",
-           "securityEnabled": True}
+def domain_group(domain="example.com", group_id="domain-0"):
+    return {"id": group_id, "createdDateTime": "2026-01-01T00:00:00Z",
+            "displayName": web_az.domain_group_name(domain),
+            "description": web_az.domain_description(domain),
+            "groupTypes": ["DynamicMembership"],
+            "membershipRule": web_az.domain_rule(domain),
+            "membershipRuleProcessingState": "On", "securityEnabled": True}
+
+
+MEMBERS = domain_group()
 
 
 def deleted(cloud):
@@ -407,7 +433,7 @@ def deleted(cloud):
     return found
 
 
-def test_destroy_beside_other_apps_names_them_and_keeps_the_members_group(cloud, ruin):
+def test_destroy_beside_other_apps_names_them_and_keeps_the_domain_groups(cloud, ruin):
     ruin["resources"].append({"type": "Microsoft.App/jobs",
                               "tags": {"managed-by": "pdt", "pdt-app": "report"}})
     ruin["registrations"].append("object-2")
@@ -417,13 +443,15 @@ def test_destroy_beside_other_apps_names_them_and_keeps_the_members_group(cloud,
     assert ("purge", "pdt-site-env") in cloud.events and ("purge", "pdt-site-signin") in cloud.events
 
 
-def test_destroy_of_the_last_app_deletes_the_members_group_pdt_made(cloud, ruin):
+def test_destroy_of_the_last_app_deletes_the_domain_groups_pdt_made(cloud, ruin):
+    ruin["members"] = [MEMBERS, domain_group("sub.example.com", "domain-1")]
     assert web_az.destroy(site(), True) == 0
-    assert deleted(cloud) == ["object-1", "https://graph.microsoft.com/v1.0/groups/members-0"]
+    assert deleted(cloud) == ["object-1", "https://graph.microsoft.com/v1.0/groups/domain-0",
+                              "https://graph.microsoft.com/v1.0/groups/domain-1"]
     assert "destroy_group" in cloud.names() and "release" in cloud.names()
 
 
-def test_destroy_keeps_the_members_group_when_an_app_registered_while_it_asked(cloud, ruin,
+def test_destroy_keeps_the_domain_groups_when_an_app_registered_while_it_asked(cloud, ruin,
                                                                                monkeypatch):
     answers = [["object-1"], ["object-1", "object-3"]]
     monkeypatch.setattr(web_az, "pdt_applications", lambda: answers.pop(0))
@@ -431,22 +459,22 @@ def test_destroy_keeps_the_members_group_when_an_app_registered_while_it_asked(c
     assert deleted(cloud) == ["object-1"]
 
 
-def test_destroy_deletes_a_members_group_a_failed_destroy_left(cloud, ruin):
+def test_destroy_deletes_a_domain_group_a_failed_destroy_left(cloud, ruin):
     cloud.registered = None
     ruin["registrations"] = []
     assert web_az.destroy(site(), True) == 0
-    assert deleted(cloud) == ["https://graph.microsoft.com/v1.0/groups/members-0"]
+    assert deleted(cloud) == ["https://graph.microsoft.com/v1.0/groups/domain-0"]
 
 
 @pytest.mark.parametrize("found", ([MEMBERS | {"description": "made by a person"}],
-                                   [MEMBERS, MEMBERS | {"id": "members-1"}]))
-def test_destroy_keeps_a_members_group_pdt_did_not_make(cloud, ruin, found):
+                                   [MEMBERS, MEMBERS | {"id": "domain-1"}]))
+def test_destroy_keeps_a_domain_group_pdt_did_not_make(cloud, ruin, found):
     ruin["members"] = found
     assert web_az.destroy(site(), True) == 0
     assert deleted(cloud) == ["object-1"]
 
 
-def test_destroy_keeps_the_members_group_when_it_cannot_read_the_applications(cloud, ruin):
+def test_destroy_keeps_the_domain_groups_when_it_cannot_read_the_applications(cloud, ruin):
     ruin["registrations"] = None
     assert web_az.destroy(site(), True) == 0
     assert deleted(cloud) == ["object-1"]
