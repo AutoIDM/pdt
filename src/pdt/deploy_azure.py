@@ -525,7 +525,7 @@ def save_subscription(app: dict, sub: dict) -> None:
 
 def subscription_tenant(subscription: str) -> str:
     """The id of the tenant (directory) that holds `subscription`, or "". Azure names it in
-    the answer to a read with no sign-in, so pdt can log in to it before any account can."""
+    the answer to a read with no sign-in, so pdt finds it before the user logs in to that tenant."""
     url = arm_url(f"/subscriptions/{urllib.parse.quote(subscription)}")
     try:
         READ_OPENER.open(url, timeout=10)
