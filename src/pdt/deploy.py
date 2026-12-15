@@ -339,9 +339,11 @@ def resolved(platform: dict) -> dict:
 
 
 def moved(recorded: dict, platform: dict) -> bool:
+    """A found key that only one side holds is not a move: a deploy with no terminal saves
+    none, and a later command can save it into pdt.yml."""
     old, new = config.place(recorded), config.place(resolved(platform))
-    return any(old.get(key) != value for key, value in new.items()) or any(
-        key not in new for key in old if key not in config.FOUND_KEYS)
+    return any(old.get(key) != new.get(key) for key in {*old, *new}
+               if key not in config.FOUND_KEYS or (key in old and key in new))
 
 
 def say_places(app: dict, recorded: dict) -> None:

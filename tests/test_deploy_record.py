@@ -150,6 +150,19 @@ def test_an_unset_account_or_a_change_that_is_not_a_place_asks_nothing(project, 
     assert [command for _, command, _ in cloud.calls] == ["deploy"]
 
 
+@pytest.mark.parametrize("text,line", [(AWS, '  account: "123456789012"\n'),
+                                       (AZURE, "  subscription: sub-1\n"),
+                                       (GOOGLE, "  project: my-project\n")])
+def test_a_found_key_saved_after_the_deploy_asks_nothing(project, monkeypatch, text, line):
+    (project / "pdt.yml").write_text(text.replace(line, ""))
+    deploy.record_place(APP, None)
+    (project / "pdt.yml").write_text(text)
+    cloud = Cloud(monkeypatch)
+    assert deploy.deploy(APP, assume_yes=True, run=False) == 0
+    assert cloud.asked == []
+    assert [command for _, command, _ in cloud.calls] == ["deploy"]
+
+
 def test_an_app_deployed_by_an_older_pdt_gets_no_question_and_its_next_deploy_records_it(
         project, monkeypatch):
     (project / "pdt.yml").write_text(AZURE)
