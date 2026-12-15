@@ -1343,13 +1343,10 @@ def storage_problems(app: dict, storage) -> list[str]:
         return problems + ["storage.read must be a list of app names"]
     provider = app["platform"].get("provider")
     if (app["app_profile"] == "job" and provider in PROVIDERS
-            and provider not in ("azure", "google-cloud")):
-        problems.append("storage.read works with the azure and google-cloud providers only, "
-                        f"and this app uses {provider}; remove the key")
+            and provider not in ("aws", "azure", "google-cloud")):
+        problems.append("storage.read works with the aws, azure, and google-cloud providers "
+                        f"only, and this app uses {provider}; remove the key")
         provider = None
-    elif app["app_profile"] == "job" and storage.get("enabled", True) is False:
-        problems.append("storage.read needs storage.enabled: true for a job, because the job "
-                        "reads other folders through its own store")
     apps = app_folders()
     for name in dict.fromkeys(names):
         if names.count(name) > 1:

@@ -10,7 +10,8 @@ from pdt.deploy_common import CLOUD_NAME_ENV, DEPLOY_TAG, FORCE_ENV, REBUILD_ENV
 
 SUBSCRIPTION = "11111111-1111-1111-1111-111111111111"
 SHARED = deploy_azure.Environment("pdt-shared", "pdt-eastus2", True)
-APP = {"name": "report", "schedule": "0 0 * * *", "storage": False, "platform": {}, "pause": False}
+APP = {"name": "report", "schedule": "0 0 * * *", "storage": False, "storage_read": [],
+       "platform": {}, "pause": False}
 MANAGED = {"tags": {"managed-by": "pdt"}}
 GROUP = MANAGED | {"location": "eastus2"}
 ARM_AUTH = {"properties": {"policies": {"azureADAuthenticationAsArmPolicy": {"status": "enabled"}}}}
@@ -43,7 +44,8 @@ def settings() -> dict:
 MISSING = {("identity", "create"): {"id": "/identity", "principalId": "runner"}}
 
 
-def deploy(monkeypatch, answers, job_after=None, plan_only=False, reconcile=None, target=None):
+def deploy(monkeypatch, answers, job_after=None, plan_only=False, reconcile=None, target=None,
+           app=APP):
     calls = []
 
     def answer(args):
@@ -74,7 +76,7 @@ def deploy(monkeypatch, answers, job_after=None, plan_only=False, reconcile=None
     monkeypatch.setattr(azure, "ensure_image", built_image)
     monkeypatch.setattr(azure, "pushed_image", lambda settings, name: f"{name}@sha256:1")
     monkeypatch.setattr(azure, "reconcile_job", reconcile or (lambda *args: job_after))
-    assert azure.deploy(APP, True, plan_only) == 0
+    assert azure.deploy(app, True, plan_only) == 0
     return calls
 
 
@@ -95,6 +97,23 @@ def test_a_deploy_with_everything_in_place_makes_no_redundant_call(monkeypatch):
         {"tags": azure.job_tags("report", "f" * 32) | {DEPLOY_TAG: "target"}}]
     assert [call for call in calls if call[:2] == ("role", "assignment")
             and call[2] != "list"] == []
+
+
+def test_a_job_with_no_store_of_its_own_gets_read_access_and_the_folder_urls(monkeypatch):
+    store = deploy_azure.store_settings(settings())
+    container = {"properties": {"metadata": {"managed_by": "pdt"}}}
+    answers = PRESENT | {("storage", "account", "show"): MANAGED,
+                         ("storage", "container-rm", "show"): container}
+    reconciled = []
+    calls = deploy(monkeypatch, answers, app=APP | {"storage_read": ["client1"]},
+                   reconcile=lambda *args: reconciled.append(args) or JOB)
+    [args] = reconciled
+    storage_url, read_urls = args[6], args[10]
+    assert storage_url is None
+    assert read_urls == {"client1": deploy_azure.store_url(store, "client1")}
+    conditions = [json.loads(call[4])["condition"]
+                  for call in ran(calls, "role", "assignment", "update")]
+    assert deploy_azure.store_condition("report", ["client1"], write=False) in conditions
 
 
 def tagged(value: str) -> dict:

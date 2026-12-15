@@ -1,3 +1,4 @@
+import json
 import zipfile
 from io import BytesIO
 from types import SimpleNamespace
@@ -8,7 +9,8 @@ from botocore.exceptions import ClientError
 
 from conftest import add_app, plain
 from pdt import deploy_aws_batch as batch_deploy
-from pdt.deploy_common import BUILD_TAG, DEPLOY_TAG, FORCE_ENV, REBUILD_ENV, SECRET_TAG
+from pdt.deploy_aws import store_read_statements
+from pdt.deploy_common import BUILD_TAG, DEPLOY_TAG, FORCE_ENV, REBUILD_ENV, SECRET_TAG, store_name
 from pdt.deploy_aws_batch import (
     BUILD_LOG_GROUP, BUILD_PROJECT, BUILD_ROLE, REPOSITORY,
     build_bucket,
@@ -210,7 +212,8 @@ def deploy(project, monkeypatch):
         "ensure_job_queue": lambda *args: "arn:queue",
         "ensure_log_group": lambda logs, name: log_groups.append(name),
         "ensure_secret": lambda *args: "arn:secret",
-        "ensure_roles": lambda *args: ("arn:execution", "arn:job", "arn:scheduler"),
+        "ensure_roles": lambda *args: roles.__setitem__("grants", args[-1]) or (
+            "arn:execution", "arn:job", "arn:scheduler"),
         "ensure_role": lambda iam, name, service, policy, statements: roles.setdefault(
             name, (service, statements)) and f"arn:aws:iam::{ACCOUNT}:role/{name}",
         "ensure_job_definition": lambda *args: definitions.append(args) or "arn:definition",
@@ -224,7 +227,7 @@ def deploy(project, monkeypatch):
         command) or SimpleNamespace(returncode=0, stdout="", stderr=""))
 
     def run(cloud: bool, status="SUCCEEDED", revisions=(), digest="sha256:abc", plan=False,
-            secrets=None):
+            secrets=None, storage_read=()):
         monkeypatch.setattr(batch_deploy, "build_in_cloud",
                             lambda app, builder, image_platform: cloud)
         monkeypatch.setattr(batch_deploy, "active_job_definitions",
@@ -236,7 +239,8 @@ def deploy(project, monkeypatch):
                  "scheduler": None, "secretsmanager": secrets, "sts": None,
                  "definitions": definitions}
         monkeypatch.setattr(batch_deploy, "batch_clients", lambda session: fakes)
-        app = {"name": "my-app", "dir": app_dir, "storage": False, "schedule": "0 6 * * *",
+        app = {"name": "my-app", "dir": app_dir, "storage": False,
+               "storage_read": list(storage_read), "schedule": "0 6 * * *",
                "timezone": "UTC", "pause": False, "platform": {"provider": "aws"}}
         try:
             code = batch_deploy.deploy(app, assume_yes=not plan, plan_only=plan)
@@ -342,6 +346,20 @@ def test_a_local_build_never_touches_codebuild_or_the_build_bucket(deploy):
     assert fakes["codebuild"].started == [] and fakes["codebuild"].calls == []
     assert fakes["s3"].buckets == {} and fakes["s3"].calls == []
     assert BUILD_ROLE not in roles and BUILD_LOG_GROUP not in log_groups
+
+
+def test_a_job_with_no_store_of_its_own_gets_read_access_and_the_folder_urls(deploy):
+    code, fakes, _commands, roles, _logs = deploy(cloud=False, storage_read=["client1"])
+    assert code == 0
+    store = store_name(ACCOUNT)
+    assert store in fakes["s3"].buckets
+    [(_batch, desired, _digest, _fingerprint)] = fakes["definitions"]
+    environment = {item["name"]: item["value"]
+                   for item in desired["containerProperties"]["environment"]}
+    assert "PDT_STORAGE_URL" not in environment
+    assert json.loads(environment["PDT_STORAGE_READ_URLS"]) == {
+        "client1": f"s3://{store}/client1/"}
+    assert roles["grants"] == store_read_statements(store, ["client1"])
 
 
 @pytest.mark.parametrize("cloud", [True, False])

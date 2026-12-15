@@ -313,7 +313,7 @@ def test_the_plan_only_reads(google, monkeypatch, capsys):
 
 
 def test_the_env_flag_keeps_commas_and_equals_signs_in_values():
-    value = gweb.env_flag([("A", "x,y"), ("B", '{"k": "v=1"}')])
+    value = gc.env_flag([("A", "x,y"), ("B", '{"k": "v=1"}')])
     assert env_of(value) == {"A": "x,y", "B": '{"k": "v=1"}'}
 
 

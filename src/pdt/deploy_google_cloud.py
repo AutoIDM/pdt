@@ -222,6 +222,8 @@ CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 KEY_CREDENTIALS = None
 TOKEN_LOCK = threading.Lock()
 GCLOUD_READY = False
+# `gcloud ... --set-env-vars` splits on commas unless the value starts with ^<delimiter>^.
+ENV_DELIMITER = "|"
 
 
 def gcloud(*args: str, data: str | None = None, slow: str = "",
@@ -942,6 +944,11 @@ def builder_email(project: str) -> str:
 
 def store_url(bucket: str, app_name: str) -> str:
     return f"gs://{bucket}/{app_name}/"
+
+
+def env_flag(pairs: list[tuple[str, str]]) -> str:
+    """One --set-env-vars value whose values may hold commas (a JSON of folder URLs)."""
+    return f"^{ENV_DELIMITER}^" + ENV_DELIMITER.join(f"{key}={value}" for key, value in pairs)
 
 
 def store_condition(bucket: str, app_name: str) -> str:
@@ -1833,6 +1840,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     runner = f"{SHARED_RUNNER}@{project}.iam.gserviceaccount.com"
     bucket = store_bucket(project)
     store = app["storage"]
+    needs_bucket = bool(store or app["storage_read"])
 
     builder = builder_email(project)
     builds = build_bucket(project)
@@ -1875,7 +1883,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             builds_exists = described is not None
         bucket_exists = False
         described = bucket_read()
-        if store:
+        if needs_bucket:
             require_managed(described, f"bucket {console.value(bucket)}")
             bucket_exists = described is not None
         # With storage off, the bucket may still hold grants an earlier deploy made.
@@ -1986,9 +1994,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                                   + f" service account {console.value(sa)}"))
     if store:
         actions += store_plan_lines(f"bucket {console.value(bucket)}", bucket_exists, sa, name)
-        actions += [console.Markup(f"grant {console.value(sa)} read access to "
-                                   f"{console.value(f'{other}/')} in bucket {console.value(bucket)}")
-                    for other in app["storage_read"]]
+    actions += [console.Markup(f"grant {console.value(sa)} read access to "
+                               f"{console.value(f'{other}/')} in bucket {console.value(bucket)}")
+                for other in app["storage_read"]]
     actions += [console.Markup(f"remove {console.value(sa)} read access to "
                                f"{console.value(f'{bucket}/{other}/')}")
                 for other in stale_reads]
@@ -2065,17 +2073,15 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                                      job_service_account_id(name), "--project", project,
                                      "--display-name", f"{JOB_SA_DISPLAY_NAME} {name}",
                                      "--description", "Managed by PDT"))
-    if store:
-        if not bucket_exists:
-            console.step(f"creating bucket {console.value(bucket)}")
-            run_quiet("storage", "buckets", "create", f"gs://{bucket}",
-                      "--location", region, "--project", project,
-                      "--uniform-bucket-level-access", "--public-access-prevention")
-            run_quiet("storage", "buckets", "update", f"gs://{bucket}", "--update-labels",
-                      ",".join(f"{key}={value}" for key, value in STORE_TAGS.items()))
-    write_all([*((grant_store_access(bucket, name, sa),
-                  *(grant_store_read(bucket, other, sa) for other in app["storage_read"]))
-                 if store else ()),
+    if needs_bucket and not bucket_exists:
+        console.step(f"creating bucket {console.value(bucket)}")
+        run_quiet("storage", "buckets", "create", f"gs://{bucket}",
+                  "--location", region, "--project", project,
+                  "--uniform-bucket-level-access", "--public-access-prevention")
+        run_quiet("storage", "buckets", "update", f"gs://{bucket}", "--update-labels",
+                  ",".join(f"{key}={value}" for key, value in STORE_TAGS.items()))
+    write_all([*((grant_store_access(bucket, name, sa),) if store else ()),
+               *(grant_store_read(bucket, other, sa) for other in app["storage_read"]),
                *(revoke_store_read(bucket, other, sa) for other in stale_reads)])
     if secret_state:
         if secret_state == "create":
@@ -2097,6 +2103,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         env_vars.append(("PDT_ENV_SECRET_RESOURCE", f"projects/{project}/secrets/{sid}"))
     if store:
         env_vars.append(("PDT_STORAGE_URL", store_url(bucket, name)))
+    if app["storage_read"]:
+        env_vars.append(("PDT_STORAGE_READ_URLS", json.dumps(
+            {other: store_url(bucket, other) for other in app["storage_read"]}, sort_keys=True)))
     labels = {"managed-by": "pdt", BUILD_TAG: fingerprint}
     body = run_job_body(run_job, job, project, pinned, sa, labels, env_vars,
                         sid if values else "")
@@ -2108,7 +2117,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         if values:
             args += ["--set-secrets", f"PDT_ENV_JSON={sid}:latest"]
         if env_vars:
-            args += ["--set-env-vars", ",".join(f"{key}={value}" for key, value in env_vars)]
+            args += ["--set-env-vars", env_flag(env_vars)]
         proc = gcloud(*args, slow=f"deploying: Cloud Run job {console.value(job)}",
                       transient=TRANSIENT if sa_exists else NEW_ACCOUNT_TRANSIENT)
         if proc.returncode != 0:

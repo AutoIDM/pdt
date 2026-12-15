@@ -74,7 +74,7 @@ How your code reads those files depends on the app profile and cloud:
 | --- | --- | --- |
 | Google Cloud web app | Normal file reads under `/pdt/storage/<app>/` (or `PDT_STORAGE_READ_DIR`), plus `storage.read_only` or `pdt storage <app> ls\|get` | Cloud Run mounts each folder read-only through Cloud Storage FUSE. New files appear within about a minute. |
 | Azure web app | `storage.read_only("<app>")` in Python, or `pdt storage <app> ls\|get` in any language | Azure Container Apps cannot mount Blob Storage, so there is no `/pdt/storage/` folder. Works with `storage.enabled: false` too. Custom `Dockerfile` apps need only `pdt-cli[apps]` (no `pdt.yml` required in the container). |
-| Scheduled jobs (Azure and Google Cloud) | `storage.store(app="<app>")`, `storage.read_only("<app>")`, or `pdt storage <app> ls\|get` | Works the same locally under `pdt run` and in the cloud. |
+| Scheduled jobs (AWS, Azure, and Google Cloud) | `storage.store(app="<app>")`, `storage.read_only("<app>")`, or `pdt storage <app> ls\|get` in any language, PowerShell too | Works the same locally under `pdt run` and in the cloud. Works with `storage.enabled: false` too. |
 
 In Python, `storage.read_only` works identically across every provider and during local `pdt run`, so an app using it moves between clouds without code changes:
 

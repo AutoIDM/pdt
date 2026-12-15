@@ -355,7 +355,7 @@ def set_job_secret(job: str, rg: str, secret_uri: str, identity_id: str) -> None
 
 def job_body(registry: str, job: str, image: str, cron: str, identity_id: str,
              secret_uri: str | None, storage_url: str | None, app_name: str,
-             fingerprint: str) -> dict:
+             fingerprint: str, read_urls: dict[str, str] | None = None) -> dict:
     """The parts of the job resource that deploy sets, as the resource manager API takes them."""
     env = []
     if secret_uri:
@@ -363,6 +363,8 @@ def job_body(registry: str, job: str, image: str, cron: str, identity_id: str,
         env.append({"name": "PDT_ENV_SECRET_RESOURCE", "value": secret_uri})
     if storage_url:
         env.append({"name": "PDT_STORAGE_URL", "value": storage_url})
+    if read_urls:
+        env.append({"name": "PDT_STORAGE_READ_URLS", "value": json.dumps(read_urls, sort_keys=True)})
     secrets = [{"name": "pdt-env", "keyVaultUrl": secret_uri, "identity": identity_id}]
     return {
         "identity": {"type": "SystemAssigned,UserAssigned",
@@ -428,11 +430,12 @@ def normalized_job(resource: dict) -> dict:
 
 def reconcile_job(settings: dict[str, str], job: str, image: str, cron: str,
                   identity_id: str, secret_uri: str | None, storage_url: str | None,
-                  current: dict | None, app_name: str, fingerprint: str) -> dict | None:
+                  current: dict | None, app_name: str, fingerprint: str,
+                  read_urls: dict[str, str] | None = None) -> dict | None:
     """Create or update the job. Return it as Azure now holds it, or None after a create."""
     rg = settings["resource_group"]
     body = job_body(settings["registry"], job, image, cron, identity_id, secret_uri,
-                    storage_url, app_name, fingerprint)
+                    storage_url, app_name, fingerprint, read_urls)
     if current is None:
         env = body["properties"]["template"]["containers"][0]["env"]
         args = [
@@ -1244,11 +1247,14 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                    f"({console.value(settings['region'])})...")
     locks = shared_locks(settings, lock_owner(name))
     legacy = legacy_job_name(name)
-    store = store_settings(settings) if app["storage"] else None
+    read_apps = config.storage_read(app)
+    has_own_store = bool(app["storage"])
+    store = store_settings(settings) if (has_own_store or read_apps) else None
     state = read_state(settings, name, bool(values),
                        access_token(VAULT_RESOURCE) if values else "", locks, store,
                        held_token_store(settings, name, access_token(STORAGE_RESOURCE))
-                       if store else None, regions.local_currency(), (job, legacy, current_job))
+                       if has_own_store else None, regions.local_currency(),
+                       (job, legacy, current_job))
     check_shared_names(settings, state["resources"])
     refuse_profile_change(state["resources"], name, "job")
     group = state["group"]
@@ -1288,8 +1294,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if store:
         store_found, store_used = state["store"]
         store_present = store_exists(store, store_found)
-        usage = store_used if store_present else (0, 0)
-        note_if_unreadable(usage)
+        if has_own_store:
+            usage = store_used if store_present else (0, 0)
+            note_if_unreadable(usage)
 
     image = f"{settings['registry']}.azurecr.io/{name}:latest"
     deployed = ((current_job or {}).get("tags") or {}).get(BUILD_TAG)
@@ -1314,9 +1321,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     actions.append("ensure scoped Key Vault secret permissions for the deployer "
                    "and managed identity")
     if store:
-        read_apps = config.storage_read(app)
-        check_condition_size(name, read_apps)
-        actions += store_plan(store, store_present, name, job, read_apps)
+        check_condition_size(name, read_apps, write=has_own_store)
+        actions += store_plan(store, store_present, name, job, read_apps, write=has_own_store)
     actions.append(image_action(
         app, console.Markup(f"build and push image {console.value(image)}"),
         "ACR Tasks" if cloud else ""))
@@ -1407,8 +1413,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     console.step(f"reconciling Container Apps Job {console.value(job)}")
     try:
         resource = reconcile_job(settings, job, pinned, cron, identity_id, secret_uri,
-                                 store_url(store, name) if store else None, current_job, name,
-                                 fingerprint)
+                                 store_url(store, name) if has_own_store else None, current_job,
+                                 name, fingerprint,
+                                 {other: store_url(store, other) for other in read_apps})
     except SystemExit:
         report_job_failure(settings, job)
         raise
@@ -1422,7 +1429,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         assign_role(secret_scope(settings, sid), principal, SECRET_ROLE)
     if store:
         assign_role(store["container_id"], principal, STORE_ROLE,
-                    condition=store_condition(name, config.storage_read(app)))
+                    condition=store_condition(name, read_apps, write=has_own_store))
     for lock in locks:
         lock.remove()
     if not write_tags(settings, job, job_tags(name, fingerprint) | target):
