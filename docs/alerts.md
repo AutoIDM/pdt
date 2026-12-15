@@ -47,4 +47,52 @@ SLACK_WEBHOOK_B0123ABC=https://hooks.slack.com/services/T0123ABC/B0123ABC/replac
 TEAMS_WEBHOOK_0123456789ABCDEF=https://example.api.powerplatform.com/workflows/0123456789abcdef/replace-this-secret
 ```
 
+## Send your own alert
+
+An app can send an alert of its own, for example when a report finds something that a person must act on. Give the alert a name `<group>:<name>` in lowercase letters, digits, and hyphens, such as `license:waste-over-limit`. The groups `app` and `job` hold pdt's own events, so an app cannot use them.
+
+From Python:
+
+```python
+from pdt.utils import alerts
+
+alerts.send("license:waste-over-limit", "Monthly license waste is over the limit",
+            link="https://example.com/licenses", monthly_waste="$1,250.00", threshold="$1,000.00")
+```
+
+From PowerShell or any other program, send the same alert with `pdt alert`:
+
+```
+pdt alert license:waste-over-limit "Monthly license waste is over the limit" --link https://example.com/licenses --field 'monthly_waste=$1,250.00' --field 'threshold=$1,000.00'
+```
+
+The message names the app, shows the text, shows one labelled line for each field, and shows the link as an **Open** button in Slack and Teams. pdt sends it through the same `alerts:` list and webhooks as its own events, in a deployed job and in a local `pdt run`.
+
+No entry receives your alert until you select it. Add its name, or a pattern such as `"license:*"`, to `events`. `all` also selects it. When no entry selects it, the alert goes to the entries that list `unhandled`, which is the console when you list none.
+
+```yaml
+# pdt.yml
+alerts:
+  - type: teams
+    webhook: 0123456789abcdef
+    events: [job:run-failed, "license:*"]
+```
+
+A job that runs every hour can find the same problem every hour. To send at most one alert a day, keep the date of the last alert in `state/`:
+
+```python
+from datetime import datetime, timezone
+
+from pdt.utils import alerts, storage
+
+with storage.sync() as run:
+    ...
+    today = datetime.now(timezone.utc).date().isoformat()
+    last_alert = run.state / "last_alert_date.txt"
+    if waste > limit and not (last_alert.exists() and last_alert.read_text().strip() == today):
+        alerts.send("license:waste-over-limit", "Monthly license waste is over the limit",
+                    monthly_waste=f"${waste:,.2f}")
+        last_alert.write_text(today)
+```
+
 For the full list of alert keys, wildcard rules (`all`, `job:*`, `app:*`, `unhandled`), and every event name, see [Settings: `alerts:` entries](settings.md#alerts-entries).

@@ -40,8 +40,10 @@ transport never changes the exit code of a run, a deploy, or a destroy, and pdt 
 no event about a failed delivery.
 
 `job:` names are events of a scheduled job's run, `app:` names are events
-of the app itself. The names pdt emits are the constants below; `emit`
-takes any name, so an app can emit its own. The standard parameters are
+of the app itself. The names pdt emits are the constants below. An app sends
+its own event with pdt.utils.alerts.send or `pdt alert`, under a name
+`<group>:<name>` that `custom_event_problem` accepts, in a group other than
+RESERVED_GROUPS. `emit` takes any name, so an app that calls it directly still works. The standard parameters are
 project, app, and provider (the configured one), and for a `job:run-*` event
 run_id, deployed (false for a local `pdt run`), and trigger (`schedule` or
 `manual`). `app:secrets-updated` adds action and count, and no env var name or value.
@@ -69,6 +71,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import queue
+import re
 import signal
 import subprocess
 import sys
@@ -104,6 +107,8 @@ APP_SECRETS_UPDATED = "app:secrets-updated"
 EVENTS = (APP_DEPLOY_STARTED, APP_DEPLOY_COMPLETED, APP_DEPLOY_FAILED, JOB_RUN_STARTED,
           JOB_RUN_COMPLETED, JOB_RUN_FAILED, JOB_PAUSED, JOB_UNPAUSED, APP_DESTROY_STARTED,
           APP_DESTROY_COMPLETED, APP_DESTROY_FAILED, APP_SECRETS_UPDATED)
+RESERVED_GROUPS = ("app", "job")
+CUSTOM_EVENT = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*:[a-z0-9]+(-[a-z0-9]+)*")
 # Set to `manual` for one execution by the pdt command that starts a deployed run.
 TRIGGER_ENV = "PDT_TRIGGER"
 SIGNIN_ENDS_ENV = "PDT_SIGNIN_ENDS"
@@ -299,6 +304,18 @@ def emit(name: str, **params: object) -> Event:
                 threading.Thread(target=_deliver_each, args=(_queues[key],), daemon=True).start()
             _queues[key].put(item)
     return event
+
+
+def custom_event_problem(name: str) -> str:
+    """Why an app cannot send an event of this name, or "" when it can."""
+    if not CUSTOM_EVENT.fullmatch(name):
+        return (f"{name!r} is not an event name; use <group>:<name> in lowercase letters, digits, "
+                "and hyphens, for example license:waste-over-limit")
+    if name.partition(":")[0] in RESERVED_GROUPS:
+        return (f"{name!r} is in a group that pdt keeps for its own events "
+                f"({', '.join(group + ':' for group in RESERVED_GROUPS)}); use another group, "
+                "for example license:waste-over-limit")
+    return ""
 
 
 def app_params(app: str, provider: str) -> dict[str, object]:

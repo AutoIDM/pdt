@@ -1,5 +1,6 @@
 import io
 import os
+import re
 import signal
 import sys
 import threading
@@ -12,6 +13,7 @@ from conftest import add_app, started
 from rich.console import Console
 
 from pdt import cli, config, console, deploy, lifecycle, scaffold
+from pdt.utils import alerts
 
 
 def record(monkeypatch, **more):
@@ -416,3 +418,27 @@ def test_pdt_run_names_the_configured_provider(project, monkeypatch):
     assert cli.main() == 0
     assert (seen[0]["provider"], seen[0]["deployed"], seen[0]["trigger"]) == (
         "azure", False, "manual")
+
+
+@pytest.mark.parametrize(("name", "error"), [
+    ("job:run-failed", "in a group that pdt keeps for its own events (app:, job:)"),
+    ("app:license-waste", "in a group that pdt keeps for its own events (app:, job:)"),
+    ("waste-over-limit", "is not an event name; use <group>:<name>"),
+    ("License:Waste", "is not an event name; use <group>:<name>"),
+])
+def test_an_app_sends_no_event_without_a_group_or_in_a_group_of_pdt(project, monkeypatch,
+                                                                     name, error):
+    monkeypatch.chdir(add_app(project, "license-findings"))
+    seen = record(monkeypatch)
+    with pytest.raises(ValueError, match=re.escape(error)):
+        alerts.send(name, "Monthly license waste is over the limit")
+    assert seen == []
+
+
+def test_with_no_alerts_entry_a_local_send_prints_the_alert_and_its_text(project, monkeypatch):
+    monkeypatch.chdir(add_app(project, "license-findings"))
+    out = io.StringIO()
+    monkeypatch.setattr(console, "_console", Console(file=out, width=200))
+    alerts.send("license:waste-over-limit", "Monthly license waste is over the limit")
+    assert ("Waste over limit: license-findings: Monthly license waste is over the limit"
+            in out.getvalue())
