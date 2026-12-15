@@ -21,7 +21,11 @@ the app through it, so the job prints the lifecycle events of the pdt that
 deployed it, as the Windows task does. The folder is not on the app's
 sys.path, so it never shadows the pdt the app installs. The
 app's run.py declares pdt in its script header, so every deployment
-installs the package from the index the same way a local run does. An app
+installs the package from the index the same way a local run does. When this pdt is not a release from an index
+(`local_pdt`: an editable install, an install from a local folder, or a git
+checkout), the context also holds a wheel built from its source in .pdt-wheel,
+and the image installs that wheel in place of the release of the same version,
+so the image runs the code that deployed it. An app
 made of .ps1 files has no run.py; POWERSHELL_DOCKERFILE installs
 pdt-cli[apps] at this pdt's version, then pwsh through that pdt's own
 `pdt.pwsh` (the pinned, checksum-verified archive; its powershell.config.json
@@ -124,7 +128,7 @@ COPY --chown={APP_USER}:{APP_USER} .pdt-lifecycle /opt/pdt-lifecycle
 RUN uv sync --script /opt/pdt-lifecycle/pdt/lifecycle.py
 WORKDIR /workspace/{{app}}
 ENV PDT_PROJECT=/workspace NO_COLOR=1 DBT_USE_COLORS=false PYTHONUNBUFFERED=1
-COPY --chown={APP_USER}:{APP_USER} .pdt-script .
+{{pdt_copy}}COPY --chown={APP_USER}:{APP_USER} .pdt-script .
 RUN uv sync --script run.py && rm -rf "$(uv python dir)"/*/lib/python*/site-packages/pip*
 COPY --chown={APP_USER}:{APP_USER} . /workspace
 """ + ENTRYPOINT.replace("{start}", "uv run --script run.py")
@@ -132,7 +136,7 @@ POWERSHELL_DOCKERFILE = f"FROM {BASE_IMAGE}\n" + """\
 RUN pip uninstall -y --root-user-action=ignore pip
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libicu76 libssl3t64 libgssapi-krb5-2 && rm -rf /var/lib/apt/lists/*
 ENV POWERSHELL_TELEMETRY_OPTOUT=1 PDT_PROJECT=/workspace NO_COLOR=1 PYTHONUNBUFFERED=1
-RUN uv venv /opt/pdt && uv pip install --python /opt/pdt "pdt-cli[apps]=={version}"
+{pdt_copy}RUN uv venv /opt/pdt && uv pip install --python /opt/pdt "{pdt_requirement}"
 RUN pwsh="$(XDG_DATA_HOME=/opt/pwsh-data /opt/pdt/bin/python -m pdt.pwsh)" && ln -s "$pwsh" /usr/local/bin/pwsh && echo '{{"LogLevel":"Critical"}}' > "$(dirname "$pwsh")/powershell.config.json"
 {modules}""" + AS_APP_USER + f"""\
 COPY --chown={APP_USER}:{APP_USER} .pdt-lifecycle /opt/pdt-lifecycle
@@ -140,6 +144,9 @@ RUN uv sync --script /opt/pdt-lifecycle/pdt/lifecycle.py
 WORKDIR /workspace/{{app}}
 {{sync}}COPY --chown={APP_USER}:{APP_USER} . /workspace
 """ + ENTRYPOINT
+WHEEL_DIR = ".pdt-wheel"
+WHEEL_COPY = f"COPY {WHEEL_DIR} /opt/pdt-wheel\n"
+PDT_PIN = re.compile(r"\bpdt-cli(\[[^\]]*\])?\s*==\s*[^\"',\s]+")
 # The PEP 723 script block, with the reference regex of the PEP.
 SCRIPT_HEADER = re.compile(r"(?m)^# /// script$\s(?:^#(?:| .*)$\s)+^# ///$")
 LIFECYCLE_MODULES = ("__init__.py", "alert_message.py", "config.py", "console.py", "lifecycle.py",
@@ -175,13 +182,57 @@ def store_name(seed: str) -> str:
     return f"{STORE_PREFIX}-{store_suffix(seed)}"
 
 
+def local_pdt() -> tuple[Path, str] | None:
+    """The source folder of this pdt and why the image installs it, or None for a release.
+
+    `direct_url.json` (PEP 610) names the folder of an editable install or of an install from
+    a local folder; a package whose folder sits in a git checkout is the clone's own source.
+    """
+    from importlib.metadata import PackageNotFoundError, distribution
+    try:
+        direct = json.loads(distribution("pdt-cli").read_text("direct_url.json") or "{}")
+    except PackageNotFoundError:
+        direct = {}
+    url = direct.get("url", "")
+    if url.startswith("file://") and "dir_info" in direct:
+        why = ("an editable install" if direct["dir_info"].get("editable")
+               else "an install from a local folder")
+        return Path(urllib.request.url2pathname(urllib.parse.urlparse(url).path)), why
+    root = Path(__file__).resolve().parents[2]
+    if (root / "pyproject.toml").is_file() and (root / ".git").exists():
+        return root, "a git checkout"
+    return None
+
+
+def build_local_wheel(stage: Path, source: Path) -> str:
+    """Build a wheel of `source` into the staged context and return its file name. Hatchling
+    builds the same bytes from the same files, so an unchanged source keeps the fingerprint."""
+    out = stage / WHEEL_DIR
+    proc = subprocess.run(["uv", "build", "--wheel", "--quiet", "--out-dir", str(out),
+                           str(source)], capture_output=True, text=True)
+    wheels = sorted(out.glob("pdt_cli-*.whl"))
+    if proc.returncode != 0 or not wheels:
+        console.say(console.escape(proc.stderr.strip()))
+        fail(f"building pdt from {console.value(source)} failed; fix the problem above and "
+             "deploy again")
+    return wheels[0].name
+
+
+def pdt_plan_text() -> str:
+    from pdt import __version__
+    source = local_pdt()
+    if source is None:
+        return f"pdt-cli {__version__} from PyPI"
+    return f"pdt from its source in {source[0]} ({source[1]})"
+
+
 def own_dockerfile(app: dict) -> Path | None:
     """The app's own Dockerfile, when it ships one."""
     path = Path(app["dir"]) / "Dockerfile"
     return path if path.is_file() else None
 
 
-def powershell_dockerfile(app: dict) -> str:
+def powershell_dockerfile(app: dict, wheel: str = "") -> str:
     from pdt import __version__, powershell
     modules = powershell.scan(app, app["platform"]["provider"]).modules
     # Exec form, because the install command holds $ and quotes that sh would expand.
@@ -192,8 +243,10 @@ def powershell_dockerfile(app: dict) -> str:
                 ' && rm -rf "$(uv python dir)"/*/lib/python*/site-packages/pip*\n')
         start = "uv run --script run.py"
     return POWERSHELL_DOCKERFILE.format(
-        app=app["name"], version=__version__, modules=f"RUN {command}\n" if modules else "",
-        sync=sync, start=start)
+        app=app["name"], modules=f"RUN {command}\n" if modules else "", sync=sync, start=start,
+        pdt_copy=WHEEL_COPY if wheel else "",
+        pdt_requirement=(f"pdt-cli[apps] @ file:///opt/pdt-wheel/{wheel}" if wheel
+                         else f"pdt-cli[apps]=={__version__}"))
 
 
 def write_dockerfile(stage: Path, app: dict) -> None:
@@ -205,14 +258,23 @@ def write_dockerfile(stage: Path, app: dict) -> None:
     name next to pdt.yml, so a custom file starts from the generated one.
     """
     own = own_dockerfile(app)
+    source = local_pdt() if own is None else None
+    wheel = build_local_wheel(stage, source[0]) if source else ""
     if own is not None:
         shutil.copy(own, stage / "Dockerfile")
     elif config.powershell_scripts(app["dir"]):
-        (stage / "Dockerfile").write_text(powershell_dockerfile(app))
+        (stage / "Dockerfile").write_text(powershell_dockerfile(app, wheel))
     else:
-        (stage / "Dockerfile").write_text(DOCKERFILE.format(app=app["name"]))
+        (stage / "Dockerfile").write_text(DOCKERFILE.format(
+            app=app["name"], pdt_copy=WHEEL_COPY if wheel else ""))
     if own is None and (Path(app["dir"]) / "run.py").is_file():
         stage_script_header(stage, Path(app["dir"]))
+        if wheel:
+            for script in (stage / ".pdt-script" / "run.py", stage / app["name"] / "run.py"):
+                script.write_text(PDT_PIN.sub(
+                    lambda pin: f"pdt-cli{pin.group(1) or ''} @ file:///opt/pdt-wheel/{wheel}",
+                    script.read_text()))
+                script.with_name("run.py.lock").unlink(missing_ok=True)
     ignore = Path(app["dir"]) / ".dockerignore"
     if ignore.is_file():
         text = context_ignore_text(ignore.read_text(), app["name"])
@@ -259,7 +321,7 @@ def image_action(app: dict, what: console.Markup, cloud_builder: str = "") -> co
     if own_dockerfile(app) is not None:
         dockerfile = f"{app['name']}/Dockerfile"
         return console.Markup(f"{what}{where} (from {console.value(dockerfile)})")
-    return console.Markup(f"{what}{where}")
+    return console.Markup(f"{what}{where}, with {console.value(pdt_plan_text())}")
 
 
 def context_fingerprint(stage: Path, image_platform: str) -> str:
