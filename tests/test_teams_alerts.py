@@ -170,7 +170,7 @@ def test_the_workflow_url_of_each_teams_entry_is_a_required_env_var_so_deploy_se
 def test_setup_writes_pdt_yml_and_env_then_sends_the_test_on_yes(project, workflow, monkeypatch):
     url, seen, _answer = workflow
     monkeypatch.delenv("TEAMS_WEBHOOK_0A1B2C3D4E5F", raising=False)
-    queue = answers(monkeypatch, "1 2", "", "", url, "y", "y")
+    queue = answers(monkeypatch, "2", "", "2 3 6", "", url, "y", "y")
     assert alerts_cli.setup() == 0
     assert queue == []
     assert config.load_yaml(project / "pdt.yml")["alerts"] == [{
@@ -185,7 +185,7 @@ def test_setup_writes_pdt_yml_and_env_then_sends_the_test_on_yes(project, workfl
 
 def test_a_host_outside_power_platform_asks_to_use_it_anyway(project, monkeypatch):
     asked = []
-    answers(monkeypatch, "1 2", "", "", "https://example.com/hook")
+    answers(monkeypatch, "2", "", "2 3 6", "", "https://example.com/hook")
     monkeypatch.setattr(alerts_cli.console, "confirm", lambda text, **_k: asked.append(text) or "anyway" in text)
     assert alerts_cli.setup() == 0
     assert asked[0] == "https://example.com/hook is not a Teams workflow address. Use it anyway?"
@@ -197,7 +197,7 @@ def test_a_host_outside_power_platform_asks_to_use_it_anyway(project, monkeypatc
 def test_enter_at_the_url_prints_the_workflows_steps(project, monkeypatch):
     lines = []
     monkeypatch.setattr(alerts_cli.console, "bullet", lines.append)
-    answers(monkeypatch, "1 2", "", "", "", "https://a.environment.api.powerplatform.com/w", "n")
+    answers(monkeypatch, "2", "", "2 3 6", "", "", "https://a.environment.api.powerplatform.com/w", "n")
     assert alerts_cli.setup() == 0
     assert len(lines) == 4
     assert lines[0].startswith("1. In Teams, go to the channel for alerts")
@@ -207,7 +207,7 @@ def test_enter_at_the_url_prints_the_workflows_steps(project, monkeypatch):
 def test_a_url_that_is_not_a_web_address_warns_and_asks_again(project, monkeypatch):
     warned = []
     monkeypatch.setattr(alerts_cli.console, "warn", warned.append)
-    answers(monkeypatch, "1 2", "", "", "teams", "https://a.environment.api.powerplatform.com/w", "n")
+    answers(monkeypatch, "2", "", "2 3 6", "", "teams", "https://a.environment.api.powerplatform.com/w", "n")
     assert alerts_cli.setup() == 0
     assert warned == ["A Teams workflow URL starts with https:// and ends in "
                       ".api.powerplatform.com. Press Enter to stop."]
@@ -241,17 +241,19 @@ def test_setup_finishes_each_type_from_events_to_test_before_the_next_starts(
         project, monkeypatch):
     monkeypatch.delenv("SLACK_WEBHOOK_B1", raising=False)
     monkeypatch.delenv(f"TEAMS_WEBHOOK_{TEAMS_ID.upper()}", raising=False)
-    shown = asked_in_order(monkeypatch, "2", "", "", SLACK_URL, "n", "", TEAMS_URL, "n")
+    shown = asked_in_order(monkeypatch, "1 2", "", "6", "", SLACK_URL, "n", "6", "", TEAMS_URL, "n")
     assert alerts_cli.setup() == 0
     boxes = "Type numbers to turn them on or off, or press Enter to go on"
     assert shown == [
         "Where should pdt send alerts?", boxes, "Where should pdt send alerts?", boxes,
         "Slack (1 of 2)", "Which events should go to Slack?", boxes,
+        "Which events should go to Slack?", boxes,
         "Paste a webhook URL, or press Enter to make one in your browser",
         "saved  SLACK_WEBHOOK_B1 in .env",
         "saved  the Slack webhook B1 entry under alerts: in pdt.yml",
         "Send a test message to Slack webhook B1 now?",
         "Microsoft Teams (2 of 2)", "Which events should go to Microsoft Teams?", boxes,
+        "Which events should go to Microsoft Teams?", boxes,
         "Paste the workflow URL, or press Enter to see how to make one",
         f"saved  TEAMS_WEBHOOK_{TEAMS_ID.upper()} in .env",
         f"saved  the Teams workflow {TEAMS_ID} entry under alerts: in pdt.yml",
@@ -263,7 +265,7 @@ def test_a_stop_in_the_second_type_keeps_the_first_saved_and_the_second_as_writt
     monkeypatch.delenv("SLACK_WEBHOOK_B1", raising=False)
     (project / "pdt.yml").write_text("platform:\n  provider: azure\nalerts:\n"
                                      "  - type: teams\n    webhook: w1\n    events: [all]\n")
-    asked_in_order(monkeypatch, "1", "", "", SLACK_URL, "n", "", "y", KeyboardInterrupt)
+    asked_in_order(monkeypatch, "1", "", "2 3 6", "", SLACK_URL, "n", "", "y", KeyboardInterrupt)
     with pytest.raises(KeyboardInterrupt):
         alerts_cli.setup()
     assert config.load_yaml(project / "pdt.yml")["alerts"] == [

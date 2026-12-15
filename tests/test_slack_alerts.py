@@ -196,7 +196,7 @@ def test_setup_with_a_pasted_webhook_writes_pdt_yml_and_env_then_sends_the_test_
         project, webhook, monkeypatch):
     url, seen, _answer = webhook
     monkeypatch.delenv("SLACK_WEBHOOK_B1", raising=False)
-    queue = answers(monkeypatch, "", "1", "", url, "y", "y")
+    queue = answers(monkeypatch, "1", "", "1 2 3 6", "", url, "y", "y")
     assert alerts_cli.setup() == 0
     assert queue == []
     assert config.load_yaml(project / "pdt.yml")["alerts"] == [{
@@ -213,7 +213,7 @@ def test_setup_with_a_pasted_webhook_writes_pdt_yml_and_env_then_sends_the_test_
 def test_setup_again_for_the_same_webhook_replaces_its_entry(project, webhook, monkeypatch):
     url, _seen, _answer = webhook
     monkeypatch.delenv("SLACK_WEBHOOK_B1", raising=False)
-    answers(monkeypatch, "", "", url, "y", "n")
+    answers(monkeypatch, "1", "", "2 3 6", "", url, "y", "n")
     alerts_cli.setup()
     answers(monkeypatch, "", "4", "", "n", "n")
     alerts_cli.setup()
@@ -242,7 +242,7 @@ def test_setup_sends_no_test_message_on_the_default_answer_and_names_pdt_alerts_
         project, webhook, monkeypatch, capsys):
     url, seen, _answer = webhook
     monkeypatch.delenv("SLACK_WEBHOOK_B1", raising=False)
-    answers(monkeypatch, "", "", url, "y", "n")
+    answers(monkeypatch, "1", "", "2 3 6", "", url, "y", "n")
     assert alerts_cli.setup() == 0
     assert seen == []
     assert "Send one later with pdt alerts test." in capsys.readouterr().out
@@ -311,12 +311,12 @@ def test_unchecking_the_only_entry_leaves_an_empty_list(project, monkeypatch):
     assert config.load_yaml(project / "pdt.yml")["alerts"] == []
 
 
-def test_console_starts_unchecked_and_adds_an_entry_with_no_secret_and_no_test(
+def test_nothing_starts_checked_and_console_adds_an_entry_with_no_secret_and_no_test(
         project, monkeypatch):
     shown = first_checked(monkeypatch)
-    answers(monkeypatch, "1 3", "", "3 5", "")
+    answers(monkeypatch, "3", "", "1 2 4 6 7 8 9 10 11 12", "")
     assert alerts_cli.setup() == 0
-    assert shown["Where should pdt send alerts?"] == ["[x] Slack: a message in a Slack channel"]
+    assert shown == {}
     assert config.load_yaml(project / "pdt.yml")["alerts"] == [{"type": "console", "events": [
         event for event in lifecycle.EVENTS
         if event not in ("app:deploy-failed", "job:run-completed")]}]
@@ -324,7 +324,7 @@ def test_console_starts_unchecked_and_adds_an_entry_with_no_secret_and_no_test(
 
 
 def test_every_event_checked_is_written_as_all(project, monkeypatch):
-    answers(monkeypatch, "1 3", "", "")
+    answers(monkeypatch, "3", "", "1 2 3 4 5 6 7 8 9 10 11 12", "")
     alerts_cli.setup()
     assert (project / "pdt.yml").read_text().endswith(
         "alerts:\n  - type: console\n    events: [all]\n")
@@ -360,7 +360,7 @@ def test_setup_through_the_slack_app_names_the_entry_by_the_channel_from_connect
     threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     monkeypatch.setattr(alerts_cli, "CLIENT_ID", "123.456")
     monkeypatch.setattr(alerts_cli, "CONNECT_URL", f"http://127.0.0.1:{server.server_port}/slack")
-    answers(monkeypatch, "", "", "y")
+    answers(monkeypatch, "1", "", "2 3 6", "", "y")
     opened = []
 
     def browser(authorize):

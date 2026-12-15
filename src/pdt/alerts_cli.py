@@ -53,7 +53,6 @@ MANIFEST = {
 @dataclass(frozen=True)
 class Setup:
     label: str
-    events: tuple[str, ...]
     # The entry's own keys and its .env values, or None when the user gave up.
     configure: Callable[[], tuple[dict, dict[str, str]] | None]
     test: Callable[[dict, str], None] | None
@@ -219,15 +218,11 @@ def teams_test(entry: dict, project: str) -> None:
 
 
 SETUPS = {
-    "slack": Setup("Slack: a message in a Slack channel",
-                   (lifecycle.APP_DEPLOY_COMPLETED, lifecycle.APP_DEPLOY_FAILED,
-                    lifecycle.JOB_RUN_FAILED),
-                   slack_configure, slack_test, lambda entry: f"Slack {slack.label(entry)}"),
-    "teams": Setup("Microsoft Teams: a message in a Teams channel",
-                   (lifecycle.APP_DEPLOY_COMPLETED, lifecycle.APP_DEPLOY_FAILED,
-                    lifecycle.JOB_RUN_FAILED),
-                   teams_configure, teams_test, lambda entry: f"Teams {teams.label(entry)}"),
-    "console": Setup("Console: a line in the output of pdt and of each run", lifecycle.EVENTS,
+    "slack": Setup("Slack: a message in a Slack channel", slack_configure, slack_test,
+                   lambda entry: f"Slack {slack.label(entry)}"),
+    "teams": Setup("Microsoft Teams: a message in a Teams channel", teams_configure, teams_test,
+                   lambda entry: f"Teams {teams.label(entry)}"),
+    "console": Setup("Console: a line in the output of pdt and of each run",
                      lambda: ({}, {}), None, lambda entry: "console"),
 }
 
@@ -303,7 +298,7 @@ def setup() -> int:
     current = first_valid_not_unhandled(alerts) if isinstance(alerts, list) else {}
     types = checkboxes("Where should pdt send alerts?",
                        [(name, item.label) for name, item in SETUPS.items()],
-                       list(current) if isinstance(alerts, list) else list(SETUPS)[:1])
+                       list(current))
     alerts = alerts if isinstance(alerts, list) else []
     existing = {name: alerts[entry.index] for name, entry in current.items()}
     start = alerts
@@ -312,7 +307,7 @@ def setup() -> int:
         item = SETUPS[name]
         title = item.label.partition(":")[0]
         old = existing.get(name)
-        checked = current[name].events if name in current else list(item.events)
+        checked = current[name].events if name in current else []
         console.say()
         console.heading(console.escape(f"{title} ({number} of {len(types)})"))
         events = checkboxes(f"Which events should go to {title}?",
