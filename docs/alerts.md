@@ -10,7 +10,7 @@ Run the setup wizard from your project folder:
 pdt alerts setup
 ```
 
-`pdt alerts setup` asks which alert destinations you want (Slack or Microsoft Teams) and which events each destination should receive, writes the `alerts:` list into `pdt.yml`, stores the secret webhook URLs in `.env` (never in YAML), and offers to send a test message.
+`pdt alerts setup` asks which alert destinations you want (Slack or Microsoft Teams) and which events each destination should receive, writes the `alerts:` list into `pdt.yml`, stores the secret webhook URLs in `.env` (never in YAML), and offers to send a test message. Nothing starts checked, because each alert posts to a channel that other people read: you choose each destination and each event.
 
 To verify your configured alerts at any time:
 
