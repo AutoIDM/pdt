@@ -28,6 +28,11 @@ def no_provider_lookup(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def pdt_is_a_release(monkeypatch):
+    monkeypatch.setattr(deploy_common, "local_pdt", lambda: None)
+
+
+@pytest.fixture(autouse=True)
 def price_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(deploy_common, "PRICE_CACHE", tmp_path / "prices")
     return tmp_path / "prices"

@@ -4,15 +4,38 @@ import shutil
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
 from conftest import add_app, plain
-from pdt import __version__, powershell
+from pdt import __version__, deploy_common, powershell
 from pdt.config import validate_app
 from pdt.deploy_common import (
-    DOCKERFILE, ENTRYPOINT, POWERSHELL_DOCKERFILE, image_action, run_build,
+    DOCKERFILE, ENTRYPOINT, POWERSHELL_DOCKERFILE, image_action, local_pdt, run_build,
     write_dockerfile)
+
+WHEEL = f"pdt_cli-{__version__}-py3-none-any.whl"
+HEADER = ('# /// script\n# requires-python = ">=3.12"\n'
+          f'# dependencies = ["pdt-cli[apps]=={__version__}", "requests"]\n# ///\n')
+
+
+@pytest.fixture
+def local_source(tmp_path, monkeypatch):
+    """pdt runs from a source checkout; `uv build` writes a wheel and nothing else runs."""
+    builds = []
+
+    def build(command, **kwargs):
+        builds.append(command)
+        out = command[command.index("--out-dir") + 1]
+        os.makedirs(out, exist_ok=True)
+        (tmp_path / "stage" / ".pdt-wheel" / WHEEL).write_bytes(b"wheel")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(deploy_common, "local_pdt",
+                        lambda: (tmp_path / "pdt-source", "an editable install"))
+    monkeypatch.setattr(deploy_common.subprocess, "run", build)
+    return builds
 
 
 def staged(tmp_path, name, own=None):
@@ -29,11 +52,12 @@ def staged(tmp_path, name, own=None):
 def test_an_app_without_a_dockerfile_gets_the_generated_one(tmp_path):
     app, stage = staged(tmp_path, "my-report")
     write_dockerfile(stage, app)
-    assert (stage / "Dockerfile").read_text() == DOCKERFILE.format(app="my-report")
+    assert (stage / "Dockerfile").read_text() == DOCKERFILE.format(app="my-report", pdt_copy="")
     assert not (stage / ".dockerignore").exists()
-    assert image_action(app, "build image x") == "build image x with Docker on this computer"
+    assert plain([image_action(app, "build image x")]) == [
+        f"build image x with Docker on this computer, with pdt-cli {__version__} from PyPI"]
     assert plain([image_action(app, "build image x", "Cloud Build")]) == [
-        "build image x in the cloud with Cloud Build"]
+        f"build image x in the cloud with Cloud Build, with pdt-cli {__version__} from PyPI"]
 
 
 def test_the_generated_dockerfile_installs_from_the_script_header_before_the_rest(tmp_path):
@@ -90,7 +114,7 @@ def test_an_app_dockerignore_is_moved_to_the_context_root(tmp_path):
 def test_the_entrypoint_runs_the_app_in_lifecycle_and_ends_the_log_with_the_exit_code(tmp_path):
     (tmp_path / "uv").write_text("#!/bin/sh\necho \"uv $*\"\nexit 3\n")
     (tmp_path / "uv").chmod(0o755)
-    line = next(line for line in DOCKERFILE.format(app="report").splitlines()
+    line = next(line for line in DOCKERFILE.format(app="report", pdt_copy="").splitlines()
                 if line.startswith("ENTRYPOINT "))
     command = json.loads(line.removeprefix("ENTRYPOINT "))
     proc = subprocess.run(command, capture_output=True, text=True,
@@ -107,7 +131,7 @@ def test_the_entrypoint_passes_sigterm_on_and_still_ends_the_log_with_the_exit_c
     (tmp_path / "uv").write_text(
         f"#!/bin/sh\ntrap 'echo stopped; exit 143' TERM\ntouch {ready}\nwhile :; do sleep 0.1; done\n")
     (tmp_path / "uv").chmod(0o755)
-    line = next(line for line in DOCKERFILE.format(app="report").splitlines()
+    line = next(line for line in DOCKERFILE.format(app="report", pdt_copy="").splitlines()
                 if line.startswith("ENTRYPOINT "))
     proc = subprocess.Popen(json.loads(line.removeprefix("ENTRYPOINT ")), stdout=subprocess.PIPE,
                             text=True, env={"PATH": f"{tmp_path}:/usr/bin:/bin"})
@@ -143,7 +167,8 @@ def test_a_powershell_app_gets_the_powershell_dockerfile_with_its_modules(powers
     command = powershell.install_command(app["modules"])
     install = f'RUN {json.dumps(["pwsh", "-NoProfile", "-Command", command])}\n'
     assert text == POWERSHELL_DOCKERFILE.format(
-        app="my-report", version=__version__, modules=install, sync="",
+        app="my-report", modules=install, sync="", pdt_copy="",
+        pdt_requirement=f"pdt-cli[apps]=={__version__}",
         start="/opt/pdt/bin/python -m pdt.run_powershell .")
     assert scans == ["aws"]
     pdt_line = f'RUN uv venv /opt/pdt && uv pip install --python /opt/pdt "pdt-cli[apps]=={__version__}"\n'
@@ -239,3 +264,46 @@ def test_two_docker_logins_at_once_run_one_after_the_other(monkeypatch):
     for thread in logins:
         thread.join()
     assert overlapped == [False, False]
+
+
+def test_a_python_app_installs_the_local_pdt_in_place_of_the_release(tmp_path, local_source):
+    app, stage = staged(tmp_path, "my-report")
+    for folder in (app["dir"], stage / "my-report"):
+        folder.mkdir(exist_ok=True)
+        (folder / "run.py").write_text(HEADER + "def main():\n    return 0\n")
+        (folder / "run.py.lock").write_text("pdt-cli 0.0.1\n")
+    write_dockerfile(stage, app)
+    [build] = local_source
+    assert build[:3] == ["uv", "build", "--wheel"] and build[-1] == str(tmp_path / "pdt-source")
+    assert "COPY .pdt-wheel /opt/pdt-wheel\nCOPY --chown=pdt:pdt .pdt-script ." in (
+        stage / "Dockerfile").read_text()
+    for script in (stage / ".pdt-script" / "run.py", stage / "my-report" / "run.py"):
+        assert (f'# dependencies = ["pdt-cli[apps] @ file:///opt/pdt-wheel/{WHEEL}", "requests"]'
+                in script.read_text())
+        assert not script.with_name("run.py.lock").exists()
+    assert plain([image_action(app, "build image x")]) == [
+        "build image x with Docker on this computer, with pdt from its source in "
+        f"{tmp_path / 'pdt-source'} (an editable install)"]
+
+
+def test_a_powershell_app_installs_the_local_pdt_in_place_of_the_release(powershell_app,
+                                                                        local_source):
+    app, stage, _scans = powershell_app
+    write_dockerfile(stage, app)
+    text = (stage / "Dockerfile").read_text()
+    assert (f'COPY .pdt-wheel /opt/pdt-wheel\nRUN uv venv /opt/pdt && uv pip install --python '
+            f'/opt/pdt "pdt-cli[apps] @ file:///opt/pdt-wheel/{WHEEL}"') in text
+    assert f"pdt-cli[apps]=={__version__}" not in text
+
+
+@pytest.mark.parametrize("direct,why", [
+    ({"url": "file:///src/pdt", "dir_info": {"editable": True}}, "an editable install"),
+    ({"url": "file:///src/pdt", "dir_info": {}}, "an install from a local folder"),
+])
+def test_an_install_from_a_folder_names_that_folder(monkeypatch, direct, why):
+    class Distribution:
+        def read_text(self, name):
+            return json.dumps(direct) if name == "direct_url.json" else None
+
+    monkeypatch.setattr("importlib.metadata.distribution", lambda name: Distribution())
+    assert local_pdt() == (Path("/src/pdt"), why)
