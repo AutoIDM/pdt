@@ -251,9 +251,7 @@ def test_setup_sends_no_test_message_on_the_default_answer_and_names_pdt_alerts_
 def test_setup_connects_and_tests_an_entry_with_no_events(project, webhook, monkeypatch):
     url, seen, _answer = webhook
     monkeypatch.delenv("SLACK_WEBHOOK_B1", raising=False)
-    checked = " ".join(str(lifecycle.EVENTS.index(event) + 1)
-                       for event in alerts_cli.SETUPS["slack"].events)
-    answers(monkeypatch, "", checked, "", url, "y", "y")
+    answers(monkeypatch, "1", "", "", url, "y", "y")
     assert alerts_cli.setup() == 0
     assert config.load_yaml(project / "pdt.yml")["alerts"] == [
         {"type": "slack", "webhook": "B1", "events": []}]
