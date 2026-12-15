@@ -58,7 +58,7 @@ UNHANDLED = Tone("#868686", ":white_circle:", "⚪", "emphasis")
 READY = Tone("#2EB67D", ":white_check_mark:", "✅", "good")
 FIELDS = {"project": "Project", "app": "App", "provider": "Provider", "deployed": "Where",
           "trigger": "Trigger", "exit_code": "Exit code", "run_id": "Run id", "state": "Logs"}
-HIDDEN = {"url"}
+HIDDEN = {"url", "text"}
 CLOUDS = {"aws": "AWS", "azure": "Azure", "google-cloud": "Google Cloud"}
 MAX_FIELDS = 10
 SENTENCES = {
@@ -121,6 +121,7 @@ def event_message(event, unhandled: bool = False) -> Message:
         tone=tone,
         note=(f"*Unhandled event.* No alerts entry lists `{event.name}`, so it came here "
               "through `unhandled`." if unhandled else ""),
+        text=str(params.get("text", "")),
         fields=tuple(fields),
         url=str(params["url"]) if "url" in params else "",
         footer=f"`{event.name}` at {event.at:%Y-%m-%d %H:%M} UTC, sent by pdt")
@@ -128,10 +129,12 @@ def event_message(event, unhandled: bool = False) -> Message:
 
 def event_sentence(event) -> str:
     """One event as the console says it, such as `Run of hello-world failed (interrupted, exit code 130)`.
-    An event that SENTENCES does not name, or one without an `app`, says the title of event_message."""
+    An event that SENTENCES does not name, or one without an `app`, says the title of event_message
+    and its `text`."""
     params = event.params
     if event.name not in SENTENCES or "app" not in params:
-        return event_message(event).title
+        title = event_message(event).title
+        return f"{title}: {params['text']}" if params.get("text") else title
     provider = str(params.get("provider"))
     place = CLOUDS.get(provider) or ("this computer" if provider == "windows" else "")
     sentence = SENTENCES[event.name].format(

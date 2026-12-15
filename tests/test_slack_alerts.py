@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import pytest
 from conftest import add_app
 
-from pdt import alert_message, alerts_cli, config, deploy, lifecycle, slack
+from pdt import alert_message, alerts_cli, cli, config, deploy, lifecycle, slack
 
 AT = datetime(2026, 10, 13, 14, 2, tzinfo=timezone.utc)
 PARAMS = {"project": "contoso-jobs", "app": "sync-users", "provider": "aws"}
@@ -470,3 +470,27 @@ def test_in_a_menu_space_turns_the_marked_box_on_or_off(press, capsys):
     out = capsys.readouterr().out
     assert "Type numbers" not in out
     assert [line for line in out.splitlines() if line][-2:] == ["  [x] Teams", "  [x] Console"]
+
+
+def test_pdt_alert_posts_the_app_text_fields_and_link_to_each_entry_that_selects_it(
+        project, webhook, monkeypatch):
+    url, seen, _answer = webhook
+    monkeypatch.setenv("SLACK_WEBHOOK_B1", url)
+    monkeypatch.setenv("SLACK_WEBHOOK_B2", url)
+    (project / "pdt.yml").write_text(
+        "platform:\n  provider: aws\nalerts:\n"
+        "  - {type: slack, webhook: B1, events: ['license:*']}\n"
+        "  - {type: slack, webhook: B2, events: ['job:*']}\n")
+    monkeypatch.chdir(add_app(project, "license-findings"))
+    monkeypatch.setattr("sys.argv", [
+        "pdt", "alert", "license:waste-over-limit", "Monthly license waste is over the limit",
+        "--link", "https://example.com/licenses", "--field", "monthly_waste=$1,250.00"])
+    assert cli.main() == 0
+    [payload] = seen
+    blocks = payload["attachments"][0]["blocks"]
+    assert blocks[0]["text"]["text"] == ":large_blue_circle: Waste over limit: license-findings"
+    assert {"type": "section", "text": {
+        "type": "mrkdwn", "text": "Monthly license waste is over the limit"}} in blocks
+    fields = [field["text"] for block in blocks for field in block.get("fields", [])]
+    assert "*App*\nlicense-findings" in fields and "*Monthly waste*\n$1,250.00" in fields
+    assert blocks[-2]["elements"][0]["url"] == "https://example.com/licenses"
