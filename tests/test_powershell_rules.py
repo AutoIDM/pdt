@@ -12,6 +12,7 @@ EMPTY_FILE = {
     "parseErrors": [], "requires": None, "usingModules": [], "importModules": [], "commands": [],
     "definedFunctions": [], "params": [], "localInvocations": [], "strings": [], "types": [],
     "newObjects": [], "assemblies": [], "dynamic": [], "remoting": [], "envReads": [],
+    "alertSends": [],
 }
 
 
@@ -488,3 +489,14 @@ def test_each_env_var_a_script_reads_and_config_does_not_list_is_found_once():
 def test_an_env_var_read_is_no_finding(provider):
     seen = facts(script("r.ps1", envReads=[env_read("TENANT_ID", 2)]))
     assert judge(seen, {"run_scripts": None, "env": {}}, provider, no_gallery).findings == []
+
+
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="needs pwsh")
+def test_the_extractor_reads_the_name_of_each_pdt_alert(tmp_path, monkeypatch):
+    (tmp_path / "report.ps1").write_text(
+        "pdt alert license:waste-over-limit \"Waste is over the limit\" --field seats=4\n"
+        "pdt alerts test\n"
+        "& pdt alert 'license:seats-unused' 'Seats are unused'\n")
+    monkeypatch.setattr(powershell.pwsh, "ensure_pwsh", lambda: shutil.which("pwsh"))
+    assert powershell.alert_sends(powershell.extract(tmp_path)) == [
+        ("report.ps1:1", "license:waste-over-limit"), ("report.ps1:3", "license:seats-unused")]

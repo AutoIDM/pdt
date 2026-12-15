@@ -238,7 +238,18 @@ class Current:
     events: list[str]
 
 
-def first_valid_not_unhandled(alerts: list) -> dict[str, Current]:
+def sent_names() -> list[str]:
+    """The alerts that the apps of the project send, in name order."""
+    names: set[str] = set()
+    for app in config.find_apps():
+        try:
+            names |= {name for _where, name in config.sent_alerts(config.merged_app(app))}
+        except config.ConfigError:
+            continue
+    return sorted(names)
+
+
+def first_valid_not_unhandled(alerts: list, choices: list[str]) -> dict[str, Current]:
     found = {}
     for index, alert in enumerate(alerts):
         try:
@@ -247,7 +258,7 @@ def first_valid_not_unhandled(alerts: list) -> dict[str, Current]:
             continue
         if (parsed["type"] in SETUPS and parsed["type"] not in found
                 and lifecycle.UNHANDLED not in parsed["events"] + parsed["exclude-events"]):
-            found[parsed["type"]] = Current(index, [event for event in lifecycle.EVENTS
+            found[parsed["type"]] = Current(index, [event for event in choices
                                                     if lifecycle.receives(parsed, event)])
     return found
 
@@ -300,7 +311,8 @@ def setup() -> int:
         state[OFFERED] = True
         config.write_state(state)
     alerts = config.load_yaml(project / config.PROJECT_FILE).get("alerts")
-    current = first_valid_not_unhandled(alerts) if isinstance(alerts, list) else {}
+    choices = [*lifecycle.EVENTS, *sent_names()]
+    current = first_valid_not_unhandled(alerts, choices) if isinstance(alerts, list) else {}
     types = checkboxes("Where should pdt send alerts?",
                        [(name, item.label) for name, item in SETUPS.items()],
                        list(current) if isinstance(alerts, list) else list(SETUPS)[:1])
@@ -317,7 +329,7 @@ def setup() -> int:
         console.heading(console.escape(f"{title} ({number} of {len(types)})"))
         events = checkboxes(f"Which events should go to {title}?",
                             [(event, f"{alert_message.event_words(event)} ({event})")
-                             for event in lifecycle.EVENTS],
+                             for event in choices],
                             checked)
         if not events:
             console.say(f"No events chosen, so {console.escape(title)} gets no alerts until "
@@ -335,8 +347,11 @@ def setup() -> int:
             keys, values = found
         same = old is not None and events == checked and all(
             old.get(key) == value for key, value in keys.items())
+        kept = [pattern for pattern in (old or {}).get("events", [])
+                if pattern != lifecycle.ALL
+                and not any(lifecycle.matches(pattern, event) for event in choices)]
         entry = old if same else {"type": name, **keys, "events": (
-            [lifecycle.ALL] if events == list(lifecycle.EVENTS) else events)}
+            [lifecycle.ALL] if events == choices else [*events, *kept])}
         alerts = save(project, alerts, old, entry, values)
         if item.test is None:
             continue

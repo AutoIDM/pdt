@@ -178,6 +178,7 @@ def cmd_validate(args) -> int:
         console.styled(config.project_line())
     problems = config.validate_by_app(names)
     original_env = os.environ.copy()
+    apps, sent = {}, {}
     try:
         for name in names:
             os.environ.clear()
@@ -194,12 +195,17 @@ def cmd_validate(args) -> int:
             elif not args.json:
                 console.name(name)
                 console.detail(f"runs {console.value('run.py')}")
+            apps[name] = app
+            try:
+                sent[name] = config.sent_alerts(app)
+            except ConfigError:
+                pass
             if not args.json:
                 try:
                     found = config.found_env_lines(app)
                 except ConfigError:
                     found = []
-                for line in [*found, *sources]:
+                for line in [*found, *config.found_alert_lines(sent.get(name, [])), *sources]:
                     console.detail(line)
             missing = config.missing_env(app)
             if missing != "":
@@ -210,6 +216,8 @@ def cmd_validate(args) -> int:
     finally:
         os.environ.clear()
         os.environ.update(original_env)
+    for warning in config.alert_warnings(apps, sent):
+        console.warn(console.escape(warning))
     if args.json:
         console.data(json.dumps({"ok": not problems, "problems": [
             {"app": app_name, "message": message} for app_name, message in problems]}))
