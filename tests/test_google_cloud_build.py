@@ -277,9 +277,12 @@ def test_a_job_with_no_store_of_its_own_gets_read_access_and_the_folder_urls(pro
     fake = FakeGcloud()
     app = deploy_app(project, monkeypatch, fake, cloud=False)
     monkeypatch.setattr(google, "build_image", lambda *args: None)
+    plans = []
+    monkeypatch.setattr(google, "confirm", lambda actions, *_a, **_k: plans.append(actions) or True)
     app["storage_read"] = ["client1"]
     bucket = f"pdt-data-{store_suffix('my-project')}"
     assert google.deploy(app, True) == 0
+    assert any(f"create bucket {bucket}" in line for line in plain(plans[0]))
     assert fake.ran("storage", "buckets", "create", f"gs://{bucket}")
     [deploy] = fake.ran("run", "jobs", "deploy")
     assert deploy[deploy.index("--set-env-vars") + 1] == (

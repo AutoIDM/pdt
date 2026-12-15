@@ -1992,8 +1992,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                                       f"{console.value(sid)}"))
     actions.append(console.Markup(("use existing" if sa_exists else "create")
                                   + f" service account {console.value(sa)}"))
-    if store:
-        actions += store_plan_lines(f"bucket {console.value(bucket)}", bucket_exists, sa, name)
+    if needs_bucket:
+        lines = store_plan_lines(f"bucket {console.value(bucket)}", bucket_exists, sa, name)
+        actions += lines if store else lines[:1]
     actions += [console.Markup(f"grant {console.value(sa)} read access to "
                                f"{console.value(f'{other}/')} in bucket {console.value(bucket)}")
                 for other in app["storage_read"]]
