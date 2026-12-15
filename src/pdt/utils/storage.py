@@ -84,9 +84,11 @@ READ_URLS_ENV = "PDT_STORAGE_READ_URLS"
 # (https://learn.microsoft.com/azure/role-based-access-control/troubleshooting), Google Cloud
 # IAM changes about 7 (https://cloud.google.com/iam/docs/access-change-propagation), and AWS IAM
 # is eventually consistent (https://docs.aws.amazon.com/IAM/latest/UserGuide/troubleshoot_general.html).
-ACCESS_WAIT = timedelta(minutes=10)
-ACCESS_RETRY_SECONDS = 15
-REFUSED_CODES = {"AuthorizationPermissionMismatch", "AuthorizationFailure", "AccessDenied"}
+_ACCESS_WAIT = timedelta(minutes=10)
+_WEB_ACCESS_WAIT = timedelta(seconds=30)
+_ACCESS_RETRY_BASE = 5
+_ACCESS_RETRY_MAX = 30
+_REFUSED_CODES = {"AuthorizationPermissionMismatch", "AuthorizationFailure", "AccessDenied"}
 
 
 class StorageLocked(Exception):
@@ -176,13 +178,13 @@ def reclaimable(held: dict) -> bool:
     return same_machine and isinstance(pid, int) and not _process_alive(pid)
 
 
-def access_refused(error: BaseException) -> bool:
+def _access_refused(error: BaseException) -> bool:
     """Whether the store refused this identity (HTTP 403), in the form of any cloud SDK or of
     the fsspec error that wraps one."""
     while error is not None:
         response = getattr(error, "response", None)
         code = response.get("Error", {}).get("Code") if isinstance(response, dict) else None
-        if (getattr(error, "error_code", None) in REFUSED_CODES or code in REFUSED_CODES
+        if (getattr(error, "error_code", None) in _REFUSED_CODES or code in _REFUSED_CODES
                 or getattr(error, "status_code", None) == 403
                 or getattr(error, "code", None) == 403):
             return True
@@ -190,20 +192,28 @@ def access_refused(error: BaseException) -> bool:
     return False
 
 
-def until_access(action):
-    """`action()`, tried again while the store refuses access, until ACCESS_WAIT has passed."""
-    give_up = time.monotonic() + ACCESS_WAIT.total_seconds()
+def _access_wait() -> timedelta:
+    return _WEB_ACCESS_WAIT if os.environ.get("PDT_PORT") else _ACCESS_WAIT
+
+
+def _until_access(action):
+    """Run `action()`, retrying with backoff while the store refuses access."""
+    give_up = time.monotonic() + _access_wait().total_seconds()
+    delay = _ACCESS_RETRY_BASE
     while True:
         try:
             return action()
         except Exception as error:
-            if not access_refused(error) or time.monotonic() >= give_up:
+            remaining = give_up - time.monotonic()
+            if not _access_refused(error) or remaining <= 0:
                 raise
-            sys.stderr.write(f"pdt: the data store refused access ({type(error).__name__}); a "
-                             "deploy's new access can take some minutes to apply, so pdt tries "
-                             f"again in {ACCESS_RETRY_SECONDS} seconds\n")
+            wait = min(delay, remaining)
+            sys.stderr.write(
+                "pdt: storage access was refused; new deploy permissions can take a few minutes "
+                f"to apply — retrying in {round(wait)}s\n")
             sys.stderr.flush()
-            time.sleep(ACCESS_RETRY_SECONDS)
+            time.sleep(wait)
+            delay = min(delay * 2, _ACCESS_RETRY_MAX)
 
 
 def root(app: str | None = None) -> str:
@@ -589,10 +599,10 @@ class Store:
     def open(self, path: str, mode: str = "rb"):
         if mode.strip("bt") != "r":
             self._refuse_write()
-        return self.fs().open(path, mode)
+        return _until_access(lambda: self.fs().open(path, mode))
 
     def ls(self, path: str = "") -> list[str]:
-        return self.fs().ls(path, detail=False)
+        return _until_access(lambda: self.fs().ls(path, detail=False))
 
     def run_folder(self) -> str:
         return f"runs/{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{RUN_ID}/"
@@ -604,7 +614,7 @@ class Store:
     def read_lock(self) -> dict | None:
         """The lock body as written, however old, or None when there is none."""
         try:
-            with self.open(LOCK) as f:
+            with self.fs().open(LOCK, "rb") as f:
                 held = json.loads(f.read())
             datetime.fromisoformat(held["started"])
         except (OSError, ValueError, KeyError, TypeError):
@@ -628,7 +638,7 @@ class Store:
             self.backend().delete(LOCK)
 
     def pull(self, remote: str, local: Path, lock_ttl: timedelta = LOCK_TTL) -> Lease:
-        return until_access(lambda: self._pull_once(remote, local, lock_ttl))
+        return _until_access(lambda: self._pull_once(remote, local, lock_ttl))
 
     def _pull_once(self, remote: str, local: Path, lock_ttl: timedelta) -> Lease:
         backend = self.backend()
@@ -656,9 +666,10 @@ class Store:
             files.append((remote + DONE, b""))
         for path, data in files:
             if lease is None:
-                backend.put(path, data)
+                _until_access(lambda p=path, d=data: backend.put(p, d))
             else:
-                backend.put_if_version(path, data, lease.versions.get(path))
+                _until_access(
+                    lambda p=path, d=data: backend.put_if_version(p, d, lease.versions.get(p)))
         if lease is not None:
             self._release_lock(backend, lease)
 
@@ -669,7 +680,7 @@ class Store:
         when the file is there afterwards, or None when the store has no such file.
         """
         backend = self.backend()
-        version = until_access(lambda: backend.versions(remote)).get(remote)
+        version = _until_access(lambda: backend.versions(remote)).get(remote)
         if version is None:
             return local if local.is_file() else None
         marker = local.with_name(local.name + ".version")
@@ -678,7 +689,7 @@ class Store:
         local.parent.mkdir(parents=True, exist_ok=True)
         temporary = local.with_name(f"{local.name}.{uuid.uuid4().hex[:8]}.tmp")
         try:
-            backend.dirfs().get_file(remote, str(temporary))
+            _until_access(lambda: backend.dirfs().get_file(remote, str(temporary)))
             os.replace(temporary, local)
         finally:
             temporary.unlink(missing_ok=True)

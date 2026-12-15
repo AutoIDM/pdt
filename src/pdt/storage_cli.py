@@ -18,15 +18,17 @@ USAGE = ("usage: pdt storage <app> ls [path] [--recursive] [--json] | get <path>
 READ_USAGE = "usage: pdt storage <app> ls [path] [--recursive] [--json] | get <path> [dest]"
 
 
-def ls(store, path, as_json: bool = False, recursive: bool = False) -> int:
+def ls(store, path, as_json: bool = False, recursive: bool = False, retry: bool = False) -> int:
+    call = storage._until_access if retry else (lambda fn: fn())
     with console.waiting(f"reading: {console.value(path or '/')}"):
         fs = store.fs()
         try:
             if recursive:
                 entries = [dict(entry, name=name) for name, entry in
-                           sorted(fs.find(path, detail=True).items())]
+                           sorted(call(lambda: fs.find(path, detail=True)).items())]
             else:
-                entries = sorted(fs.ls(path, detail=True), key=lambda entry: entry["name"])
+                entries = sorted(call(lambda: fs.ls(path, detail=True)),
+                                 key=lambda entry: entry["name"])
         except FileNotFoundError:
             entries = []
         totals = {entry["name"].rstrip("/"): [0, 0] for entry in entries
@@ -55,10 +57,11 @@ def ls(store, path, as_json: bool = False, recursive: bool = False) -> int:
     return 0
 
 
-def get(store, path, dest: Path, show: bool = False) -> int:
+def get(store, path, dest: Path, show: bool = False, retry: bool = False) -> int:
     saved = dest / Path(path).name if dest.is_dir() else dest
+    call = storage._until_access if retry else (lambda fn: fn())
     with console.waiting(f"downloading: {console.value(path)}"):
-        store.fs().get(path, str(dest))
+        call(lambda: store.fs().get(path, str(dest)))
     console.done(f"saved {console.value(path)} to {console.value(dest)}")
     return runs_cli.open_place(str(saved.resolve())) if show else 0
 
@@ -166,9 +169,9 @@ def read_app(other: str | None, rest: list[str]) -> int:
         if subcommand == "ls":
             # Azure's Blob ABAC rule permits listing by folder prefix (recursive find) and refuses
             # a non-recursive directory check.
-            return storage.until_access(lambda: ls(store, remote, as_json, recursive=True))
+            return ls(store, remote, as_json, recursive=True, retry=True)
         dest = Path(args[1] if len(args) > 1 else Path(remote).name)
-        return storage.until_access(lambda: get(store, remote, dest))
+        return get(store, remote, dest, retry=True)
     except ModuleNotFoundError as e:
         console.error(f"missing {console.value(e.name or str(e))}; install "
                       f"{console.value('pdt-cli[apps]')} in this container to read cloud storage")

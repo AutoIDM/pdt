@@ -428,7 +428,7 @@ def test_the_first_pull_after_a_deploy_waits_until_the_store_grants_access(
     lease = store.pull("state/", tmp_path / "local")
     assert (tmp_path / "local" / "x").read_text() == "x"
     assert len(calls) == 3 and lease.lock
-    assert capsys.readouterr().err.count("the data store refused access") == 2
+    assert capsys.readouterr().err.count("storage access was refused") == 2
 
 
 def test_a_refusal_that_lasts_past_the_wait_stops_the_run(store, tmp_path, monkeypatch):
@@ -437,7 +437,44 @@ def test_a_refusal_that_lasts_past_the_wait_stops_the_run(store, tmp_path, monke
     monkeypatch.setattr(storage.time, "monotonic", lambda: next(clock))
     with pytest.raises(AzureRefusal):
         store.pull("state/", tmp_path / "local")
-    assert len(calls) == storage.ACCESS_WAIT.total_seconds() // 60
+    assert len(calls) == storage._ACCESS_WAIT.total_seconds() // 60
+
+
+def test_web_apps_cap_the_access_wait_at_30_seconds(store, tmp_path, monkeypatch):
+    monkeypatch.setenv("PDT_PORT", "8080")
+    calls = refusing(store, monkeypatch, AzureRefusal(), times=1000)
+    waits = []
+    clock = [0.0]
+
+    def sleep(seconds):
+        waits.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(storage.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(storage.time, "sleep", sleep)
+    with pytest.raises(AzureRefusal):
+        store.pull("state/", tmp_path / "local")
+    assert waits == [5, 10, 15]
+    assert len(calls) == 4
+
+
+def test_push_also_waits_for_new_access(store, tmp_path, monkeypatch):
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    (out_dir / "report.csv").write_text("a,b\n")
+    calls = []
+    real = type(store.backend()).put
+
+    def put(backend, path, data):
+        calls.append(path)
+        if len(calls) == 1:
+            raise AzureRefusal()
+        return real(backend, path, data)
+
+    monkeypatch.setattr(type(store.backend()), "put", put)
+    monkeypatch.setattr(storage.time, "sleep", lambda seconds: None)
+    store.push(out_dir, "runs/1/")
+    assert len(calls) == 3  # report.csv (refused), report.csv (ok), _complete
 
 
 def test_an_error_that_is_not_a_refusal_is_not_tried_again(store, tmp_path, monkeypatch):
