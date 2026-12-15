@@ -16,6 +16,7 @@ dependencies = [
     "rich-argparse>=1.8.0",
     "argcomplete",
     "shellingham",
+    "fsspec",
 ]
 
 [project.urls]
@@ -30,7 +31,6 @@ apps = [
     "boto3",
     "boto3[crt]; sys_platform != 'win32' or platform_machine != 'ARM64'",
     "google-cloud-secret-manager",
-    "fsspec",
     "s3fs>=2024",
     "gcsfs",
     "adlfs",
