@@ -72,6 +72,7 @@ outlives any single app's deploy/destroy cycle.
 
 from __future__ import annotations
 
+import atexit
 import base64
 import dataclasses
 import hashlib
@@ -146,7 +147,7 @@ WORKDIR /workspace/{{app}}
 """ + ENTRYPOINT
 WHEEL_DIR = ".pdt-wheel"
 WHEEL_COPY = f"COPY {WHEEL_DIR} /opt/pdt-wheel\n"
-PDT_PIN = re.compile(r"\bpdt-cli(\[[^\]]*\])?\s*==\s*[^\"',\s]+")
+PDT_PIN = re.compile(r"\bpdt-cli(\[[^\]]*\])?(?:\s*(?:==|>=|<=|~=|!=|>|<)\s*[^\"',\s]+)?")
 # The PEP 723 script block, with the reference regex of the PEP.
 SCRIPT_HEADER = re.compile(r"(?m)^# /// script$\s(?:^#(?:| .*)$\s)+^# ///$")
 LIFECYCLE_MODULES = ("__init__.py", "alert_message.py", "config.py", "console.py", "lifecycle.py",
@@ -204,26 +205,39 @@ def local_pdt() -> tuple[Path, str] | None:
     return None
 
 
+_LOCAL_WHEELS: dict[Path, Path] = {}
+
+
 def build_local_wheel(stage: Path, source: Path) -> str:
-    """Build a wheel of `source` into the staged context and return its file name. Hatchling
-    builds the same bytes from the same files, so an unchanged source keeps the fingerprint."""
+    """Build a wheel of `source` once per process, copy it into the staged context, and return
+    its file name. Hatchling builds the same bytes from the same files, so an unchanged source
+    keeps the fingerprint."""
+    resolved = source.resolve()
+    cached = _LOCAL_WHEELS.get(resolved)
+    if cached is None or not cached.is_file():
+        cache_dir = Path(tempfile.mkdtemp(prefix="pdt-local-wheel-"))
+        atexit.register(shutil.rmtree, cache_dir, ignore_errors=True)
+        proc = subprocess.run(["uv", "build", "--wheel", "--quiet", "--out-dir", str(cache_dir),
+                               str(source)], capture_output=True, text=True)
+        wheels = sorted(cache_dir.glob("pdt_cli-*.whl"))
+        if proc.returncode != 0 or not wheels:
+            console.say(console.escape(proc.stderr.strip()))
+            fail(f"building pdt from {console.value(source)} failed; fix the problem above and "
+                 "deploy again")
+        cached = wheels[0]
+        _LOCAL_WHEELS[resolved] = cached
     out = stage / WHEEL_DIR
-    proc = subprocess.run(["uv", "build", "--wheel", "--quiet", "--out-dir", str(out),
-                           str(source)], capture_output=True, text=True)
-    wheels = sorted(out.glob("pdt_cli-*.whl"))
-    if proc.returncode != 0 or not wheels:
-        console.say(console.escape(proc.stderr.strip()))
-        fail(f"building pdt from {console.value(source)} failed; fix the problem above and "
-             "deploy again")
-    return wheels[0].name
+    out.mkdir(exist_ok=True)
+    shutil.copy2(cached, out / cached.name)
+    return cached.name
 
 
-def pdt_plan_text() -> str:
-    from pdt import __version__
-    source = local_pdt()
-    if source is None:
-        return f"pdt-cli {__version__} from PyPI"
-    return f"pdt from its source in {source[0]} ({source[1]})"
+def _rewrite_pdt_pin(text: str, wheel: str) -> str:
+    return SCRIPT_HEADER.sub(
+        lambda header: PDT_PIN.sub(
+            lambda pin: f"pdt-cli{pin.group(1) or ''} @ file:///opt/pdt-wheel/{wheel}",
+            header.group(0)),
+        text, count=1)
 
 
 def own_dockerfile(app: dict) -> Path | None:
@@ -271,9 +285,7 @@ def write_dockerfile(stage: Path, app: dict) -> None:
         stage_script_header(stage, Path(app["dir"]))
         if wheel:
             for script in (stage / ".pdt-script" / "run.py", stage / app["name"] / "run.py"):
-                script.write_text(PDT_PIN.sub(
-                    lambda pin: f"pdt-cli{pin.group(1) or ''} @ file:///opt/pdt-wheel/{wheel}",
-                    script.read_text()))
+                script.write_text(_rewrite_pdt_pin(script.read_text(), wheel))
                 script.with_name("run.py.lock").unlink(missing_ok=True)
     ignore = Path(app["dir"]) / ".dockerignore"
     if ignore.is_file():
@@ -321,7 +333,12 @@ def image_action(app: dict, what: console.Markup, cloud_builder: str = "") -> co
     if own_dockerfile(app) is not None:
         dockerfile = f"{app['name']}/Dockerfile"
         return console.Markup(f"{what}{where} (from {console.value(dockerfile)})")
-    return console.Markup(f"{what}{where}, with {console.value(pdt_plan_text())}")
+    source = local_pdt()
+    if source is not None:
+        return console.Markup(
+            f"{what}{where}, using local pdt from {console.value(source[0])} "
+            f"({console.escape(source[1])})")
+    return console.Markup(f"{what}{where}")
 
 
 def context_fingerprint(stage: Path, image_platform: str) -> str:

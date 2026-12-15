@@ -24,12 +24,13 @@ HEADER = ('# /// script\n# requires-python = ">=3.12"\n'
 def local_source(tmp_path, monkeypatch):
     """pdt runs from a source checkout; `uv build` writes a wheel and nothing else runs."""
     builds = []
+    monkeypatch.setattr(deploy_common, "_LOCAL_WHEELS", {})
 
     def build(command, **kwargs):
         builds.append(command)
-        out = command[command.index("--out-dir") + 1]
-        os.makedirs(out, exist_ok=True)
-        (tmp_path / "stage" / ".pdt-wheel" / WHEEL).write_bytes(b"wheel")
+        out = Path(command[command.index("--out-dir") + 1])
+        out.mkdir(parents=True, exist_ok=True)
+        (out / WHEEL).write_bytes(b"wheel")
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(deploy_common, "local_pdt",
@@ -54,10 +55,9 @@ def test_an_app_without_a_dockerfile_gets_the_generated_one(tmp_path):
     write_dockerfile(stage, app)
     assert (stage / "Dockerfile").read_text() == DOCKERFILE.format(app="my-report", pdt_copy="")
     assert not (stage / ".dockerignore").exists()
-    assert plain([image_action(app, "build image x")]) == [
-        f"build image x with Docker on this computer, with pdt-cli {__version__} from PyPI"]
+    assert image_action(app, "build image x") == "build image x with Docker on this computer"
     assert plain([image_action(app, "build image x", "Cloud Build")]) == [
-        f"build image x in the cloud with Cloud Build, with pdt-cli {__version__} from PyPI"]
+        "build image x in the cloud with Cloud Build"]
 
 
 def test_the_generated_dockerfile_installs_from_the_script_header_before_the_rest(tmp_path):
@@ -268,9 +268,10 @@ def test_two_docker_logins_at_once_run_one_after_the_other(monkeypatch):
 
 def test_a_python_app_installs_the_local_pdt_in_place_of_the_release(tmp_path, local_source):
     app, stage = staged(tmp_path, "my-report")
+    body = 'NOTE = "pdt-cli==0.1.0"\ndef main():\n    return 0\n'
     for folder in (app["dir"], stage / "my-report"):
         folder.mkdir(exist_ok=True)
-        (folder / "run.py").write_text(HEADER + "def main():\n    return 0\n")
+        (folder / "run.py").write_text(HEADER + body)
         (folder / "run.py.lock").write_text("pdt-cli 0.0.1\n")
     write_dockerfile(stage, app)
     [build] = local_source
@@ -281,8 +282,17 @@ def test_a_python_app_installs_the_local_pdt_in_place_of_the_release(tmp_path, l
         assert (f'# dependencies = ["pdt-cli[apps] @ file:///opt/pdt-wheel/{WHEEL}", "requests"]'
                 in script.read_text())
         assert not script.with_name("run.py.lock").exists()
+    assert 'NOTE = "pdt-cli==0.1.0"' in (stage / "my-report" / "run.py").read_text()
+    # A second stage in the same process reuses the cached wheel instead of rebuilding.
+    stage2 = tmp_path / "stage2"
+    stage2.mkdir()
+    (stage2 / "my-report").mkdir()
+    (stage2 / "my-report" / "run.py").write_text(HEADER + body)
+    write_dockerfile(stage2, app)
+    assert len(local_source) == 1
+    assert (stage2 / ".pdt-wheel" / WHEEL).read_bytes() == b"wheel"
     assert plain([image_action(app, "build image x")]) == [
-        "build image x with Docker on this computer, with pdt from its source in "
+        "build image x with Docker on this computer, using local pdt from "
         f"{tmp_path / 'pdt-source'} (an editable install)"]
 
 

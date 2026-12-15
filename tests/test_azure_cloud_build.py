@@ -5,7 +5,7 @@ import pytest
 from rich.text import Text
 
 from conftest import add_app, plain
-from pdt import __version__, deploy_azure_container_apps, deploy_common
+from pdt import deploy_azure_container_apps, deploy_common
 from test_azure_shared_locks import EXISTING, fake_deploy
 
 SETTINGS = {
@@ -125,8 +125,7 @@ def test_the_plan_names_the_build_place_and_the_build_follows_it(monkeypatch, tm
     app = {"name": "report", "dir": tmp_path, "schedule": "0 0 * * *", "storage": False,
            "platform": {}, "pause": False}
     assert module.deploy(app, True) == 0
-    assert (f"build and push image pdtregistry.azurecr.io/report:latest {where}, with pdt-cli "
-            f"{__version__} from PyPI") in plain(plans[0])
+    assert f"build and push image pdtregistry.azurecr.io/report:latest {where}" in plain(plans[0])
     assert builds[0][2:] == ("report", cloud)
 
 
