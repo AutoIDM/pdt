@@ -23,7 +23,7 @@ sys.path, so it never shadows the pdt the app installs. The
 app's run.py declares pdt in its script header, so every deployment
 installs the package from the index the same way a local run does. An app
 made of .ps1 files has no run.py; POWERSHELL_DOCKERFILE installs
-pdt-cli[apps] at this pdt's version, then pwsh through that pdt's own
+pdt-cli[apps] at this pdt's version, with its `pdt` command on the PATH, then pwsh through that pdt's own
 `pdt.pwsh` (the pinned, checksum-verified archive; its powershell.config.json
 turns off the startup trace lines pwsh otherwise writes to the job's log), then the PowerShell
 modules its scripts need (each one exercised, so a broken module fails the
@@ -132,7 +132,7 @@ POWERSHELL_DOCKERFILE = f"FROM {BASE_IMAGE}\n" + """\
 RUN pip uninstall -y --root-user-action=ignore pip
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libicu76 libssl3t64 libgssapi-krb5-2 && rm -rf /var/lib/apt/lists/*
 ENV POWERSHELL_TELEMETRY_OPTOUT=1 PDT_PROJECT=/workspace NO_COLOR=1 PYTHONUNBUFFERED=1
-RUN uv venv /opt/pdt && uv pip install --python /opt/pdt "pdt-cli[apps]=={version}"
+RUN uv venv /opt/pdt && uv pip install --python /opt/pdt "pdt-cli[apps]=={version}" && ln -s /opt/pdt/bin/pdt /usr/local/bin/pdt
 RUN pwsh="$(XDG_DATA_HOME=/opt/pwsh-data /opt/pdt/bin/python -m pdt.pwsh)" && ln -s "$pwsh" /usr/local/bin/pwsh && echo '{{"LogLevel":"Critical"}}' > "$(dirname "$pwsh")/powershell.config.json"
 {modules}""" + AS_APP_USER + f"""\
 COPY --chown={APP_USER}:{APP_USER} .pdt-lifecycle /opt/pdt-lifecycle
