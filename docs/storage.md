@@ -4,6 +4,8 @@ A scheduled job runs, writes some files, and stops. Then the container it ran in
 
 pdt creates one bucket per cloud account, named `pdt-data-` plus a short code, and gives each app its own folder inside it. When your app runs in the cloud, `PDT_STORAGE_URL` points at that folder. A Windows scheduled task points it at `%ProgramData%\pdt\APP\storage\`. When you run `pdt run APP` on your own computer, it points at `.pdt/storage/APP/` inside your project instead. Your app code is the same in every place.
 
+A deploy gives the app access to its folder, and the cloud applies that access some minutes later (Azure takes up to 10 minutes). So when the first run after a deploy finds the folder refused, it logs `pdt: the data store refused access` and tries again every 15 seconds for up to 10 minutes, instead of failing.
+
 ## Reading and writing files in Python
 
 Write and read files with `pdt.utils.storage`:

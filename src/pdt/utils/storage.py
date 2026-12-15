@@ -59,6 +59,7 @@ import json
 import os
 import socket
 import sys
+import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 import uuid
@@ -78,6 +79,14 @@ LOCK_TTL = timedelta(minutes=30)
 # JSON {app name: folder url} of the other apps' storage this app may read (`storage.read` in
 # its config). The deployed job and `pdt run` set it; `read_only(app)` reads it.
 READ_URLS_ENV = "PDT_STORAGE_READ_URLS"
+# A cloud applies the access that a deploy grants some minutes later, so the first run after a
+# deploy can start before it: Azure role assignments take up to 10 minutes
+# (https://learn.microsoft.com/azure/role-based-access-control/troubleshooting), Google Cloud
+# IAM changes about 7 (https://cloud.google.com/iam/docs/access-change-propagation), and AWS IAM
+# is eventually consistent (https://docs.aws.amazon.com/IAM/latest/UserGuide/troubleshoot_general.html).
+ACCESS_WAIT = timedelta(minutes=10)
+ACCESS_RETRY_SECONDS = 15
+REFUSED_CODES = {"AuthorizationPermissionMismatch", "AuthorizationFailure", "AccessDenied"}
 
 
 class StorageLocked(Exception):
@@ -165,6 +174,36 @@ def reclaimable(held: dict) -> bool:
     same_machine = held.get("host") == HOST and held.get("boot", "") == BOOT_ID
     pid = held.get("pid")
     return same_machine and isinstance(pid, int) and not _process_alive(pid)
+
+
+def access_refused(error: BaseException) -> bool:
+    """Whether the store refused this identity (HTTP 403), in the form of any cloud SDK or of
+    the fsspec error that wraps one."""
+    while error is not None:
+        response = getattr(error, "response", None)
+        code = response.get("Error", {}).get("Code") if isinstance(response, dict) else None
+        if (getattr(error, "error_code", None) in REFUSED_CODES or code in REFUSED_CODES
+                or getattr(error, "status_code", None) == 403
+                or getattr(error, "code", None) == 403):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
+def until_access(action):
+    """`action()`, tried again while the store refuses access, until ACCESS_WAIT has passed."""
+    give_up = time.monotonic() + ACCESS_WAIT.total_seconds()
+    while True:
+        try:
+            return action()
+        except Exception as error:
+            if not access_refused(error) or time.monotonic() >= give_up:
+                raise
+            sys.stderr.write(f"pdt: the data store refused access ({type(error).__name__}); a "
+                             "deploy's new access can take some minutes to apply, so pdt tries "
+                             f"again in {ACCESS_RETRY_SECONDS} seconds\n")
+            sys.stderr.flush()
+            time.sleep(ACCESS_RETRY_SECONDS)
 
 
 def root(app: str | None = None) -> str:
@@ -589,6 +628,9 @@ class Store:
             self.backend().delete(LOCK)
 
     def pull(self, remote: str, local: Path, lock_ttl: timedelta = LOCK_TTL) -> Lease:
+        return until_access(lambda: self._pull_once(remote, local, lock_ttl))
+
+    def _pull_once(self, remote: str, local: Path, lock_ttl: timedelta) -> Lease:
         backend = self.backend()
         lock = self._take_lock(backend, lock_ttl) if remote.startswith("state") else {}
         try:
@@ -627,7 +669,7 @@ class Store:
         when the file is there afterwards, or None when the store has no such file.
         """
         backend = self.backend()
-        version = backend.versions(remote).get(remote)
+        version = until_access(lambda: backend.versions(remote)).get(remote)
         if version is None:
             return local if local.is_file() else None
         marker = local.with_name(local.name + ".version")

@@ -166,9 +166,9 @@ def read_app(other: str | None, rest: list[str]) -> int:
         if subcommand == "ls":
             # Azure's Blob ABAC rule permits listing by folder prefix (recursive find) and refuses
             # a non-recursive directory check.
-            return ls(store, remote, as_json, recursive=True)
+            return storage.until_access(lambda: ls(store, remote, as_json, recursive=True))
         dest = Path(args[1] if len(args) > 1 else Path(remote).name)
-        return get(store, remote, dest)
+        return storage.until_access(lambda: get(store, remote, dest))
     except ModuleNotFoundError as e:
         console.error(f"missing {console.value(e.name or str(e))}; install "
                       f"{console.value('pdt-cli[apps]')} in this container to read cloud storage")
