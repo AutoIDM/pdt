@@ -248,6 +248,18 @@ def test_setup_sends_no_test_message_on_the_default_answer_and_names_pdt_alerts_
     assert "Send one later with pdt alerts test." in capsys.readouterr().out
 
 
+def test_setup_connects_and_tests_an_entry_with_no_events(project, webhook, monkeypatch):
+    url, seen, _answer = webhook
+    monkeypatch.delenv("SLACK_WEBHOOK_B1", raising=False)
+    checked = " ".join(str(lifecycle.EVENTS.index(event) + 1)
+                       for event in alerts_cli.SETUPS["slack"].events)
+    answers(monkeypatch, "", checked, "", url, "y", "y")
+    assert alerts_cli.setup() == 0
+    assert config.load_yaml(project / "pdt.yml")["alerts"] == [
+        {"type": "slack", "webhook": "B1", "events": []}]
+    assert "no events yet" in json.dumps(seen)
+
+
 APP_EVENTS = ["app:deploy-started", "app:deploy-completed", "app:deploy-failed", "app:destroy-started",
       "app:destroy-completed", "app:destroy-failed", "app:secrets-updated"]
 SET_UP = ('platform:\n  provider: azure\nalerts:\n'

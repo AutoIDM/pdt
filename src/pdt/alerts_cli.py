@@ -315,9 +315,8 @@ def setup() -> int:
                              for event in lifecycle.EVENTS],
                             checked)
         if not events:
-            console.say(f"No events chosen, so {console.escape(title)} gets no alerts.")
-            alerts = save(project, alerts, old, None, {})
-            continue
+            console.say(f"No events chosen, so {console.escape(title)} gets no alerts until "
+                        f"you add events to its entry in {console.value(config.PROJECT_FILE)}.")
         keys = {key: old[key] for key in sorted(lifecycle.TRANSPORTS[name].keys)
                 if key in (old or {})}
         values: dict[str, str] = {}
