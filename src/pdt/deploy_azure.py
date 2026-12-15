@@ -542,39 +542,44 @@ def no_role(who: str, subscription: str, tenant: str) -> None:
     console.warn(f"{console.value(who)} has no role in Azure subscription "
                  f"{console.value(subscription)}.")
     console.say("An owner of the subscription must give this account a role on it, for example "
-                "Contributor. The owner adds it under Access control (IAM) of the subscription:")
-    console.bullet(console.value(
-        f"https://portal.azure.com/#@{tenant}/resource/subscriptions/{subscription}/users"))
+                "Contributor.")
+    console.link("Access control (IAM)",
+                 portal_url({"tenant": tenant}, f"resource/subscriptions/{subscription}/users"))
 
 
 def choose_subscription(app: dict, requested: str, can_ask: bool) -> dict:
     available = az_json("account", "list", "--all") or []
-    tenant = subscription_tenant(requested) if requested else ""
-    if tenant and tenant not in {sub.get("tenantId") for sub in available}:
-        console.warn(f"Azure subscription {console.value(requested)} is in another Azure "
-                     "directory than this login.")
-        if not can_ask:
-            fail(f"run `{console.value('pdt az login --tenant ' + tenant)}` to log in to that "
-                 "directory, then run the same command again")
-        try:
-            answer = console.confirm("Log in to that directory now (opens a browser)?")
-        except EOFError:
-            answer = False
-        if answer:
-            login(requested)
-            available = az_json("account", "list", "--all") or []
     for sub in available:
         if requested in (sub.get("id"), sub.get("name")):
             return sub
-    if tenant and tenant in {sub.get("tenantId") for sub in available}:
-        user = (available[0].get("user") or {}).get("name") or "This Azure login"
-        no_role(user, requested, tenant)
+    tenant = subscription_tenant(requested) if requested else ""
+    if tenant:
+        if tenant not in {sub.get("tenantId") for sub in available}:
+            console.warn(f"Azure subscription {console.value(requested)} belongs to a different "
+                         "Azure directory than this login.")
+            if not can_ask:
+                answer = False
+            else:
+                try:
+                    answer = console.confirm("Log in to that directory now (opens a browser)?")
+                except EOFError:
+                    answer = False
+            if not answer:
+                fail(f"run {console.value('pdt az login --tenant ' + tenant)} to log in to "
+                     "that directory, then run the same command again")
+            login(requested)
+            available = az_json("account", "list", "--all") or []
+            for sub in available:
+                if requested in (sub.get("id"), sub.get("name")):
+                    return sub
+        in_tenant = [sub for sub in available if sub.get("tenantId") == tenant]
+        if in_tenant:
+            user = (in_tenant[0].get("user") or {}).get("name") or "This Azure login"
+            no_role(user, requested, tenant)
+            raise SystemExit(1)
     if not available:
         fail("your Azure account has no subscription yet; create one at "
              f"{console.value(SUBSCRIPTIONS_URL)}")
-    for sub in available:
-        if requested in (sub.get("id"), sub.get("name")):
-            return sub
     if os.environ.get(config.DEPLOYED_PLATFORM_ENV):
         console.error(f"{console.value(app['name'])} is deployed to Azure subscription "
                       f"{console.value(requested)}. This Azure login cannot use it.")
