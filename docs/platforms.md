@@ -31,7 +31,7 @@ platform:
   # environment: my-group/my-environment
 ```
 
-`subscription` is optional. When it is missing or wrong, the deploy asks you to choose one.
+`subscription` is optional. When it is missing or wrong, the deploy asks you to choose one. When `subscription` is set, pdt finds the Azure directory (tenant) that holds it and logs in to that directory, so a guest account or an account from another directory sees the subscription too. An account with no role on the subscription gets the link where an owner of the subscription gives it one, for example Contributor.
 
 By default, every pdt project in a subscription shares one Container Apps environment per region, `pdt-<region>` in the resource group `pdt-shared`, because Azure caps the number of environments per subscription. Destroying the last job or web app in that environment removes it, and removes `pdt-shared` once no environments remain. Set `platform.environment` to use an environment you already own. pdt never creates, changes, or deletes it.
 
