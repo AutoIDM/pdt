@@ -453,7 +453,7 @@ TEAMS_WEBHOOK_0123456789ABCDEF=https://example.api.powerplatform.com/workflows/0
 | `job:run-failed` | A run fails. |
 | `job:paused` | `pdt pause` stops the schedule. |
 | `job:unpaused` | `pdt unpause` lets the schedule start runs again. |
-| `<group>:<name>`, for example `license:waste-over-limit` | An app sends its own alert with `alerts.send` or `pdt alert`. See [Send your own alert](alerts.md#send-your-own-alert). |
+| `<group>:<name>`, for example `reports:over-limit` | An app sends its own alert with `alerts.send` or `pdt alert`. See [Send your own alert](alerts.md#send-your-own-alert). |
 
 These names have a special meaning in `events` and `exclude-events`:
 

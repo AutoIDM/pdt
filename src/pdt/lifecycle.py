@@ -310,11 +310,11 @@ def custom_event_problem(name: str) -> str:
     """Why an app cannot send an event of this name, or "" when it can."""
     if not CUSTOM_EVENT.fullmatch(name):
         return (f"{name!r} is not an event name; use <group>:<name> in lowercase letters, digits, "
-                "and hyphens, for example license:waste-over-limit")
+                "and hyphens, for example reports:over-limit")
     if name.partition(":")[0] in RESERVED_GROUPS:
         return (f"{name!r} is in a group that pdt keeps for its own events "
                 f"({', '.join(group + ':' for group in RESERVED_GROUPS)}); use another group, "
-                "for example license:waste-over-limit")
+                "for example reports:over-limit")
     return ""
 
 
