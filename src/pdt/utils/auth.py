@@ -18,6 +18,9 @@ has no gate, so `current_user` returns "" there.
 
     from pdt.utils.auth import current_user
     email = current_user(self.headers)
+
+`sign_out_url` is the address that ends the visitor's session at the gate, for
+a Sign out link. The app draws the link itself; see the web-hello example.
 """
 
 from __future__ import annotations
@@ -32,6 +35,12 @@ AZURE_APP_ENV = "CONTAINER_APP_NAME"
 AZURE_CLAIMS_HEADER = "X-MS-CLIENT-PRINCIPAL"
 SIGNIN_NAME_CLAIMS = ("preferred_username", "upn",
                       "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn")
+# Identity-Aware Proxy ends its session for the app on this query, on any path,
+# and sends the browser back through Google's account chooser.
+GOOGLE_SIGN_OUT_URL = "/?gcp-iap-mode=CLEAR_LOGIN_COOKIE"
+# Container Apps authentication ends its session here, then opens the app at /,
+# which sends the browser to the Microsoft sign-in.
+AZURE_SIGN_OUT_URL = "/.auth/logout?post_logout_redirect_uri=/"
 
 
 def header(headers, name: str) -> str:
@@ -65,3 +74,12 @@ def current_user(headers) -> str:
         return next((claims[name] for name in SIGNIN_NAME_CLAIMS if claims.get(name)), "")
     text = header(headers, IAP_EMAIL_HEADER)
     return text.split(":", 1)[1] if text.startswith("accounts.google.com:") else text
+
+
+def sign_out_url() -> str:
+    """Where a Sign out link points: the gate's sign-out on the cloud the app runs on.
+
+    A local `pdt run` has no gate, so show the link only when `current_user` names
+    someone.
+    """
+    return AZURE_SIGN_OUT_URL if os.environ.get(AZURE_APP_ENV) else GOOGLE_SIGN_OUT_URL

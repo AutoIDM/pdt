@@ -5,7 +5,8 @@ from email.message import Message
 import pytest
 
 from pdt.utils.auth import (
-    AZURE_APP_ENV, AZURE_CLAIMS_HEADER, IAP_EMAIL_HEADER, current_user)
+    AZURE_APP_ENV, AZURE_CLAIMS_HEADER, AZURE_SIGN_OUT_URL, GOOGLE_SIGN_OUT_URL, IAP_EMAIL_HEADER,
+    current_user, sign_out_url)
 
 
 def test_the_iap_header_names_the_visitor():
@@ -89,3 +90,10 @@ def test_a_claim_that_cannot_be_read_leaves_the_others(monkeypatch):
     value = base64.b64encode(json.dumps({"claims": [
         "x", None, {"typ": "email"}, {"typ": "upn", "val": "bo@example.com"}]}).encode()).decode()
     assert current_user({AZURE_CLAIMS_HEADER: value}) == "bo@example.com"
+
+
+def test_sign_out_ends_the_session_at_the_gate_of_the_cloud(monkeypatch):
+    monkeypatch.delenv(AZURE_APP_ENV, raising=False)
+    assert sign_out_url() == GOOGLE_SIGN_OUT_URL
+    monkeypatch.setenv(AZURE_APP_ENV, "pdt-site-0a1b2c3")
+    assert sign_out_url() == AZURE_SIGN_OUT_URL

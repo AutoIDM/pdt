@@ -113,6 +113,8 @@ from pdt.utils.auth import current_user
 email = current_user(self.headers)  # returns the visitor's email, or "" locally
 ```
 
+For a Sign out link, point it at `sign_out_url()`. It returns the sign-out address of the gate on the cloud the app runs on: `/?gcp-iap-mode=CLEAR_LOGIN_COOKIE` on Google Cloud, which ends the IAP session and shows Google's account chooser, and `/.auth/logout?post_logout_redirect_uri=/` on Azure, which ends the Container Apps sign-in and sends the visitor to the Microsoft sign-in. Show the link only when `current_user` names someone: a local `pdt run` has no sign-in. The `web-hello` example draws the visitor's email and the link in its page header; copy it, or draw them in your own page. A page that names the visitor should be sent with `Cache-Control: private, no-store`. An app that does not use Python can link to the same addresses.
+
 ### Microsoft Graph app-only auth (`pdt.utils.entra`)
 
 ```python
