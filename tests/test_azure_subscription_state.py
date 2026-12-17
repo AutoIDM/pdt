@@ -17,3 +17,21 @@ def test_a_disabled_subscription_names_the_state_and_the_fix():
     assert "Disabled" in message
     assert deploy_azure.SUBSCRIPTIONS_URL in message
     assert "platform.subscription" in message
+
+
+TENANT = {"id": "aaaa0000-0000-0000-0000-000000000000",
+          "tenantId": "aaaa0000-0000-0000-0000-000000000000",
+          "name": "N/A(tenant level account)", "state": "Enabled"}
+
+
+def test_a_tenant_level_account_is_not_a_subscription():
+    message = deploy_azure.subscription_problem(TENANT)
+    assert "tenant (directory) id, not a subscription id" in message
+    assert "platform.subscription" in message
+
+
+def test_a_tenant_level_account_is_never_chosen(monkeypatch, capsys):
+    monkeypatch.setattr(deploy_azure, "az_json", lambda *args: [TENANT])
+    with pytest.raises(SystemExit):
+        deploy_azure.choose_subscription({"name": "app1"}, TENANT["id"], True)
+    assert "your Azure account has no subscription yet" in capsys.readouterr().out

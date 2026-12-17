@@ -410,8 +410,10 @@ def test_health_shows_a_serving_web_app_as_ok_and_running(capsys):
 def test_health_json_and_a_clean_exit(capsys):
     assert runs_cli.health({"a": [NEWEST], "d": []}, True) == 0
     assert json.loads(capsys.readouterr().out) == [
-        {"app": "a", "status": "ok", "last_run": T0.isoformat(), "succeeded": 1, "runs": 1},
-        {"app": "d", "status": "not yet run", "last_run": None, "succeeded": 0, "runs": 0},
+        {"app": "a", "status": "ok", "last_run": T0.isoformat(), "succeeded": 1, "runs": 1,
+         "url": None},
+        {"app": "d", "status": "not yet run", "last_run": None, "succeeded": 0, "runs": 0,
+         "url": None},
     ]
 
 

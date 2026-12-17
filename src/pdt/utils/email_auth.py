@@ -213,7 +213,7 @@ def can_prompt(interactive: bool | None) -> bool:
     # A build server can give the job a terminal, so isatty alone is not enough.
     if os.environ.get("CI", "").strip() != "":
         return False
-    return sys.stdin.isatty() and sys.stdout.isatty()
+    return console.isatty(sys.stdin) and console.isatty(sys.stdout)
 
 
 def _confirm(provider: str, user: str) -> None:

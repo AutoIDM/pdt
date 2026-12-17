@@ -64,7 +64,7 @@ from pdt import console, deploy_google_cloud as gc, regions, runs_cli
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, STORE_TAGS, CostEstimate, build_in_cloud, cached_price, ensure_image,
-    fail, fetch_json, gather_secrets, image_action, secret_contents, skip_unchanged,
+    fail, fetch_json, gather_secrets, image_action, report_url, secret_contents, skip_unchanged,
     store_kept_line, store_plan_lines, target_labels, warn_if_locked)
 from pdt import web_app
 from pdt.web_app import (
@@ -88,8 +88,6 @@ PROBE = "periodSeconds=5,timeoutSeconds=5,failureThreshold=18"
 # A service account ID has 6 to 30 characters.
 SA_ID_MAX = 30
 SA_DISPLAY_NAME = gc.WEB_DISPLAY_NAME
-# `gcloud ... --set-env-vars` splits on commas unless the value starts with ^<delimiter>^.
-ENV_DELIMITER = "|"
 SERVICE_USAGE = "https://serviceusage.googleapis.com/v1beta1"
 DIRECTORY = "https://admin.googleapis.com/admin/directory/v1"
 RESOURCE_MANAGER = "https://cloudresourcemanager.googleapis.com/v1"
@@ -140,11 +138,6 @@ def project_number(project: str) -> str:
 def service_url(app_name: str, number: str, region: str) -> str:
     """The URL Cloud Run gives a service, known before the first deploy."""
     return f"https://{service_name(app_name)}-{number}.{region}.run.app/"
-
-
-def env_flag(pairs: list[tuple[str, str]]) -> str:
-    """One --set-env-vars value whose values may hold commas (a JSON of folder URLs)."""
-    return f"^{ENV_DELIMITER}^" + ENV_DELIMITER.join(f"{key}={value}" for key, value in pairs)
 
 
 def read_urls(app: dict, bucket: str) -> dict[str, str]:
@@ -304,7 +297,7 @@ def deploy_args(app: dict, project: str, region: str, sa: str, image: str, url: 
         env.append(("PDT_ENV_SECRET_RESOURCE", f"projects/{project}/secrets/{sid}"))
     if store_url:
         env.append(("PDT_STORAGE_URL", store_url))
-    args += ["--set-env-vars", env_flag(env)]
+    args += ["--set-env-vars", gc.env_flag(env)]
     # With no secret, a binding from an earlier deploy must go, or the app keeps old values.
     args += ["--set-secrets", f"PDT_ENV_JSON={sid}:latest"] if sid else ["--clear-secrets"]
     return args
@@ -752,6 +745,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                          "--member", member, "--role", IAP_ROLE)
     gc.record_deploy("services", service, region, project, target)
     console.done(f"Deployed {console.value(name)}: {console.value(url)}")
+    report_url(url)
     if app["pause"]:
         console.note(f"{console.value(name)} is paused; {console.value(f'pdt unpause {name}')} "
                      "starts it")
@@ -971,7 +965,13 @@ def deployed_runs(project: str, region: str, service: str) -> list[runs_cli.Run]
     annotations = (current.get("metadata") or {}).get("annotations") or {}
     if annotations.get(SCALING_MODE) == "manual" and str(annotations.get(MANUAL_COUNT)) == "0":
         status = "stopped"
-    return [runs_cli.Run(service, datetime.datetime.fromisoformat(when), None, status)]
+    # status.urls holds the hash URL and the deterministic one that deploy prints
+    # (https://SERVICE-NUMBER.REGION.run.app); status.url holds only the hash URL.
+    urls = (current.get("status") or {}).get("urls") or []
+    url = next((url for url in urls if url.endswith(f".{region}.run.app")),
+               (current.get("status") or {}).get("url") or "")
+    return [runs_cli.Run(service, datetime.datetime.fromisoformat(when), None, status,
+                         url=f"{url.rstrip('/')}/" if url else "")]
 
 
 def service_filter(service: str) -> str:

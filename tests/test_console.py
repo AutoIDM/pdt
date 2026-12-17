@@ -372,6 +372,37 @@ def test_a_wait_off_a_terminal_prints_one_plain_line_on_stderr_each_time(capsys)
                                    "reading: run list\nreading: run list\n")
 
 
+class Device(io.StringIO):
+    def isatty(self):
+        return True
+
+
+@pytest.mark.parametrize("nul", [True, False])
+def test_the_windows_null_device_is_no_terminal(monkeypatch, nul):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(console, "_windows_nul", lambda stream: nul)
+    monkeypatch.setattr(sys, "stdin", Device())
+    monkeypatch.setattr(sys, "stdout", Device())
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("CLOUD_RUN_JOB", raising=False)
+    out = console.MainThreadConsole()
+    assert console.isatty(sys.stdout) is not nul
+    assert out.is_terminal is not nul
+    assert out.is_interactive is not nul
+    assert email_auth.can_prompt(None) is not nul
+
+
+def test_a_spinner_on_a_stream_without_its_characters_prints_them_as_question_marks(
+        monkeypatch):
+    out = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    monkeypatch.setattr(console, "_console", console.MainThreadConsole(
+        file=out, force_terminal=True, force_interactive=True, color_system=None, width=100))
+    with console.waiting("reading: demo"):
+        pass
+    out.flush()
+    assert "? reading: demo" in out.buffer.getvalue().decode("cp1252")
+
+
 def test_a_wait_off_a_terminal_of_a_second_or_more_ends_with_its_seconds(capsys):
     with console.waiting("reading: resources") as wait:
         wait.start -= 3

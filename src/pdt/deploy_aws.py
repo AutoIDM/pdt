@@ -1045,6 +1045,16 @@ def store_statements(bucket: str, app_name: str) -> list[dict]:
     ]
 
 
+def store_read_statements(bucket: str, app_names: list[str]) -> list[dict]:
+    return [
+        {"Effect": "Allow", "Action": ["s3:GetObject"],
+         "Resource": [f"arn:aws:s3:::{bucket}/{name}/*" for name in app_names]},
+        {"Effect": "Allow", "Action": ["s3:ListBucket"],
+         "Resource": f"arn:aws:s3:::{bucket}",
+         "Condition": {"StringLike": {"s3:prefix": [f"{name}/*" for name in app_names]}}},
+    ]
+
+
 def store_exists(s3, name: str) -> bool:
     try:
         s3.head_bucket(Bucket=name)

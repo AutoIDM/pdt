@@ -115,6 +115,18 @@ def test_a_person_at_the_keyboard_still_gets_the_subscription_written_back(
     assert writes == [ACCOUNT["id"]]
 
 
+def test_a_tenant_level_login_is_not_written_back_as_the_subscription(
+        azure_app, monkeypatch, capsys):
+    tenant = {"id": "aaaa", "tenantId": "aaaa", "name": "N/A(tenant level account)"}
+    monkeypatch.setattr(deploy_azure, "az_json", lambda *args: tenant)
+    writes = saved(monkeypatch)
+    monkeypatch.setattr(deploy_azure, "can_prompt", lambda interactive: True)
+    with pytest.raises(SystemExit):
+        deploy_azure.preflight(azure_app, deploy_azure.azure_settings(azure_app))
+    assert writes == []
+    assert "not a subscription id" in capsys.readouterr().out
+
+
 def test_an_unattended_run_with_an_unknown_subscription_names_the_fix(
         project, azure_app, monkeypatch, capsys):
     (project / "pdt.yml").write_text(

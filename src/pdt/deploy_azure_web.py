@@ -98,7 +98,7 @@ from pdt.deploy_azure_container_apps import (
 )
 from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, FORCE_ENV, CostEstimate, build_in_cloud, convert_from_usd, ensure_image, fail, gather_secrets,
-    image_action, report_cloud_name, run_secrets, skip_unchanged, store_cost_label, target_labels,
+    image_action, report_cloud_name, report_url, run_secrets, skip_unchanged, store_cost_label, target_labels,
     warn_if_locked)
 
 APP_CONTAINER = "app"
@@ -1148,6 +1148,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                      f"{console.value(resource_name)} failed, so the next deploy deploys every "
                      "resource again.")
     console.done(f"Deployed {console.value(name)}: {console.value(url)}")
+    report_url(url)
     if app["pause"]:
         console.note(f"{console.value(name)} is paused; {console.value(f'pdt unpause {name}')} "
                      "starts it")
@@ -1188,7 +1189,8 @@ def deployed_runs(settings: dict, name: str, app_name: str = "") -> list[runs_cl
                      "before that day to replace it.")
     if props.get("runningStatus") == "Stopped":
         status = "stopped"
-    return [runs_cli.Run(name, started, None, status)]
+    fqdn = ((props.get("configuration") or {}).get("ingress") or {}).get("fqdn")
+    return [runs_cli.Run(name, started, None, status, url=f"https://{fqdn}/" if fqdn else "")]
 
 
 def read_lines(settings: dict, name: str,

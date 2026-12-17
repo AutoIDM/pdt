@@ -161,6 +161,7 @@ SECRET_TAG = "pdt-secret"
 FORCE_ENV = "PDT_FORCE"
 CLOUD_NAME_ENV = "PDT_CLOUD_NAME_FILE"
 JOB_PAGE_ENV = "PDT_JOB_PAGE_FILE"
+URL_ENV = "PDT_URL_FILE"
 DEPLOY_ONLY_KEYS = ("schedule", "timezone", "pause", "enabled", "job")
 SECRET_HASH_ITERATIONS = 200_000
 STORE_PREFIX = "pdt-data"
@@ -370,6 +371,13 @@ def report_cloud_name(line: str) -> None:
 def report_job_page(url: str) -> None:
     """Have `pdt deploy` print `url`, the job's page in the cloud console, with the next steps."""
     path = os.environ.get(JOB_PAGE_ENV)
+    if path:
+        Path(path).write_text(url, encoding="utf-8")
+
+
+def report_url(url: str) -> None:
+    """Have `pdt deploy` record `url`, the web app's address, in `.pdt/state` for `pdt list`."""
+    path = os.environ.get(URL_ENV)
     if path:
         Path(path).write_text(url, encoding="utf-8")
 

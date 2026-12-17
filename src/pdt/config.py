@@ -651,12 +651,26 @@ def mark_deployed(name: str, platform: dict | None) -> None:
         if platform is None:
             apps.discard(name)
             platforms.pop(name, None)
+            (state.get("urls") or {}).pop(name, None)
         else:
             apps.add(name)
             platforms[name] = platform
         state["deployed"] = sorted(apps)
         state["platforms"] = platforms
         write_state(state)
+
+
+def record_url(name: str, url: str) -> None:
+    """Record the URL of the deployed web app, so `pdt list` shows it with no cloud read."""
+    with state_locked():
+        state = read_state()
+        if (state.get("urls") or {}).get(name) != url:
+            state["urls"] = {**(state.get("urls") or {}), name: url}
+            write_state(state)
+
+
+def deployed_url(name: str) -> str | None:
+    return (read_state().get("urls") or {}).get(name)
 
 
 def deployed_platform(name: str) -> dict | None:
@@ -1188,9 +1202,9 @@ def validate() -> list[str]:
     return [problem for _app, problem in validate_by_app()]
 
 
-def validate_by_app() -> list[tuple[str | None, str]]:
+def validate_by_app(names: list[str] | None = None) -> list[tuple[str | None, str]]:
     """Each problem with the app it belongs to, or None when it belongs to the
-    project or to more than one app."""
+    project or to more than one app. `names` limits the app checks to those apps."""
     problems = []
     try:
         root_cfg = load_yaml(find_project() / PROJECT_FILE)
@@ -1205,7 +1219,6 @@ def validate_by_app() -> list[tuple[str | None, str]]:
             lifecycle.parse_alerts(root_cfg["alerts"], PROJECT_FILE)
         except ConfigError as e:
             problems.append(str(e))
-    apps = find_apps()
     entries = root_cfg.get("apps")
     if entries is not None and not isinstance(entries, list):
         problems.append(f"{PROJECT_FILE}: apps must be a list, one `- name: <app>` per app")
@@ -1217,7 +1230,8 @@ def validate_by_app() -> list[tuple[str | None, str]]:
         if entry["name"] not in app_folders():
             problems.append(f"{PROJECT_FILE}: app {entry['name']!r} has no directory with a run.py or a .ps1 file")
     found = [(None, problem) for problem in problems]
-    found += [(name, problem) for name in apps for problem in validate_app(name)]
+    found += [(name, problem) for name in (find_apps() if names is None else names)
+              for problem in validate_app(name)]
     # Every app re-checks the shared platform: block; report it once.
     owners = {}
     for name, problem in found:
@@ -1329,13 +1343,10 @@ def storage_problems(app: dict, storage) -> list[str]:
         return problems + ["storage.read must be a list of app names"]
     provider = app["platform"].get("provider")
     if (app["app_profile"] == "job" and provider in PROVIDERS
-            and provider not in ("azure", "google-cloud")):
-        problems.append("storage.read works with the azure and google-cloud providers only, "
-                        f"and this app uses {provider}; remove the key")
+            and provider not in ("aws", "azure", "google-cloud")):
+        problems.append("storage.read works with the aws, azure, and google-cloud providers "
+                        f"only, and this app uses {provider}; remove the key")
         provider = None
-    elif app["app_profile"] == "job" and storage.get("enabled", True) is False:
-        problems.append("storage.read needs storage.enabled: true for a job, because the job "
-                        "reads other folders through its own store")
     apps = app_folders()
     for name in dict.fromkeys(names):
         if names.count(name) > 1:

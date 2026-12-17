@@ -64,7 +64,7 @@ def listens_on_all_interfaces(port: int) -> bool | None:
 
 
 def can_open_browser() -> bool:
-    return sys.stdout.isatty() and os.environ.get("CI", "").strip() == ""
+    return console.isatty(sys.stdout) and os.environ.get("CI", "").strip() == ""
 
 
 def watch(app: dict, local_url: str, container: bool) -> threading.Thread:

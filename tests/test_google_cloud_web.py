@@ -313,7 +313,7 @@ def test_the_plan_only_reads(google, monkeypatch, capsys):
 
 
 def test_the_env_flag_keeps_commas_and_equals_signs_in_values():
-    value = gweb.env_flag([("A", "x,y"), ("B", '{"k": "v=1"}')])
+    value = gc.env_flag([("A", "x,y"), ("B", '{"k": "v=1"}')])
     assert env_of(value) == {"A": "x,y", "B": '{"k": "v=1"}'}
 
 
@@ -377,6 +377,19 @@ def test_the_deployed_service_is_one_run(monkeypatch):
     assert run.status == "stopped"
     monkeypatch.setattr(gc, "read_json_or_none", lambda *args: None)
     assert gweb.deployed_runs(PROJECT, REGION, "pdt-dashboard") == []
+
+
+def test_the_service_run_has_the_url_of_this_app_s_service(monkeypatch):
+    def describe(*args):
+        service = args[3]
+        return {"metadata": {"creationTimestamp": "2026-11-01T10:00:00Z"},
+                "status": {"url": f"https://{service}-x7k2-uc.a.run.app",
+                           "urls": [f"https://{service}-{NUMBER}.{REGION}.run.app",
+                                    f"https://{service}-x7k2-uc.a.run.app"]}}
+
+    monkeypatch.setattr(gc, "read_json_or_none", describe)
+    [run] = gweb.deployed_runs(PROJECT, REGION, gweb.service_name("dashboard"))
+    assert run.url == gweb.service_url("dashboard", NUMBER, REGION)
 
 
 def test_read_lines_reads_the_output_and_both_system_logs_of_the_service(monkeypatch):

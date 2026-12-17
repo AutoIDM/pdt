@@ -122,7 +122,7 @@ def test_the_plan_names_the_build_place_and_the_build_follows_it(monkeypatch, tm
     monkeypatch.setattr(module, "build_in_cloud", lambda app, builder, image_platform: cloud)
     monkeypatch.setattr(module, "image_action", deploy_common.image_action)
     monkeypatch.setattr(module, "build_image", lambda *args: builds.append(args))
-    app = {"name": "report", "dir": tmp_path, "schedule": "0 0 * * *", "storage": False,
+    app = {"name": "report", "dir": tmp_path, "schedule": "0 0 * * *", "storage": False, "storage_read": [],
            "platform": {}, "pause": False}
     assert module.deploy(app, True) == 0
     assert f"build and push image pdtregistry.azurecr.io/report:latest {where}" in plain(plans[0])
@@ -132,7 +132,7 @@ def test_the_plan_names_the_build_place_and_the_build_follows_it(monkeypatch, tm
 def test_an_unchanged_app_skips_the_build_and_the_job_keeps_its_image(project, monkeypatch,
                                                                        capsys):
     module = deploy_azure_container_apps
-    app = app_in(project) | {"schedule": "0 0 * * *", "storage": False, "pause": False}
+    app = app_in(project) | {"schedule": "0 0 * * *", "storage": False, "storage_read": [], "pause": False}
     reconciled = []
 
     def deploy(answers):
@@ -143,13 +143,13 @@ def test_an_unchanged_app_skips_the_build_and_the_job_keeps_its_image(project, m
         return ("build",) in events
 
     assert deploy({})
-    fingerprint = reconciled[-1][-1]
+    fingerprint = reconciled[-1][9]
     pinned = "pdtregistry.azurecr.io/report@sha256:old"
     job = {"tags": {"managed-by": "pdt", "pdt-app": "report", deploy_common.BUILD_TAG: fingerprint},
            "properties": {"template": {"containers": [{"image": pinned}]}}}
     capsys.readouterr()
     assert not deploy({("containerapp", "job"): job, ("acr", "manifest"): {}})
-    assert reconciled[-1][2] == pinned and reconciled[-1][-1] == fingerprint
+    assert reconciled[-1][2] == pinned and reconciled[-1][9] == fingerprint
     assert ("Image pdtregistry.azurecr.io/report:latest is unchanged; skipped the build and "
             "push.") in said(capsys)
     assert deploy({("containerapp", "job"): job})

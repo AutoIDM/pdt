@@ -105,7 +105,7 @@ def test_a_google_cloud_plan_shows_the_plan_and_changes_nothing(project, monkeyp
     monkeypatch.setattr(module, "run_quiet", lambda *args, **kwargs: pytest.fail("changed"))
     monkeypatch.setattr(module, "confirm", lambda *args: pytest.fail("asked to proceed"))
     app = {"name": "report", "dir": project, "schedule": "0 6 * * *", "timezone": "UTC",
-           "storage": False, "pause": False,
+           "storage": False, "storage_read": [], "pause": False,
            "platform": {"project": "demo-project", "region": "us-central1"}}
 
     assert module.deploy(app, True, plan_only=True) == 0

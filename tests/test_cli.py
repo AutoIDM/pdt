@@ -788,12 +788,39 @@ def test_health_json_lists_the_apps_in_order(project, monkeypatch, capsys):
     captured = capsys.readouterr()
     assert json.loads(captured.out) == [
         {"app": "app-a", "status": "failed", "last_run": "2026-09-23T10:00:00+00:00",
-         "succeeded": 0, "runs": 1},
-        {"app": "app-b", "status": "not yet run", "last_run": None, "succeeded": 0, "runs": 0},
-        {"app": "app-c", "status": "unknown", "last_run": None, "succeeded": 0, "runs": 0}]
+         "succeeded": 0, "runs": 1, "url": None},
+        {"app": "app-b", "status": "not yet run", "last_run": None, "succeeded": 0, "runs": 0,
+         "url": None},
+        {"app": "app-c", "status": "unknown", "last_run": None, "succeeded": 0, "runs": 0,
+         "url": None}]
     lines = captured.err.splitlines()
     assert lines[:2] == ["line from app-a", "line from app-b"]
     assert "platform.provider must be one of" in lines[2]
+
+
+def test_health_and_list_json_give_a_web_app_its_url_and_a_job_none(project, monkeypatch,
+                                                                    capsys):
+    add_app(project, "report", "schedule: daily\n")
+    add_app(project, "site", "app_profile: web\nweb:\n  auth:\n    provider: microsoft\n"
+                             "    allowed_domains: [example.com]\n")
+    url = "https://pdt-site-1234567.nice.eastus.azurecontainerapps.io/"
+
+    def fake_output(provider, command, app_name, extra, stderr=None):
+        if app_name == "report":
+            return 0, one_run("succeeded")
+        return 0, json.dumps([{"id": "pdt-site-1234567", "started": "2026-09-23T10:00:00+00:00",
+                               "ended": None, "status": "running", "exit_code": None,
+                               "number": 1, "url": url}]) + "\n"
+
+    monkeypatch.setattr(deploy, "dispatch_output", fake_output)
+    assert run_cli(monkeypatch, "health", "--all") == 0
+    assert capsys.readouterr().out.splitlines()[2].split()[-1] == url
+    assert run_cli(monkeypatch, "health", "--all", "--json") == 0
+    assert {row["app"]: row["url"] for row in json.loads(capsys.readouterr().out)} == {
+        "report": None, "site": url}
+    assert run_cli(monkeypatch, "list", "--json") == 0
+    assert {record["name"]: record["url"] for record in json.loads(capsys.readouterr().out)} == {
+        "report": None, "site": url}
 
 
 PARSER_COMMANDS = cli.build_parser().commands
@@ -927,7 +954,7 @@ def test_list_json_has_the_fields_the_table_shows(project, monkeypatch, capsys):
     records = {record["name"]: record for record in json.loads(capsys.readouterr().out)}
     assert records["hello-world"] == {"name": "hello-world", "profile": "job", "schedule": "daily",
                                       "platform": "azure", "enabled": True, "paused": False,
-                                      "error": None}
+                                      "error": None, "url": None}
     assert records["not-ready"]["enabled"] is False
     assert records["broken"]["platform"] is None
     assert records["broken"]["error"]
@@ -949,6 +976,34 @@ def test_validate_json_of_a_valid_project_prints_no_discovery_lines(project, mon
     assert json.loads(captured.out) == {"ok": True, "problems": []}
     assert "Project folder" not in captured.err
     assert "runs run.py" not in captured.err
+
+
+@pytest.fixture
+def one_app_needs_a_secret(project, monkeypatch):
+    monkeypatch.delenv("APP2_TOKEN", raising=False)
+    add_app(project, "app1", "schedule: daily\n")
+    add_app(project, "app2", "schedule: daily\nenv:\n  required: [APP2_TOKEN]\n")
+    return project
+
+
+def test_validate_checks_only_the_app_it_names(one_app_needs_a_secret, monkeypatch, capsys):
+    assert run_cli(monkeypatch, "validate", "app1") == 0
+    assert "app2" not in capsys.readouterr().out
+    assert run_cli(monkeypatch, "validate", "app2", "--json") == 1
+    assert [problem["app"] for problem in json.loads(capsys.readouterr().out)["problems"]] == ["app2"]
+
+
+def test_validate_inside_an_app_folder_checks_that_app(one_app_needs_a_secret, monkeypatch):
+    monkeypatch.chdir(one_app_needs_a_secret / "app1")
+    assert run_cli(monkeypatch, "validate") == 0
+    assert run_cli(monkeypatch, "validate", "--all") == 1
+
+
+def test_validate_at_the_project_top_checks_every_app(one_app_needs_a_secret, monkeypatch, capsys):
+    assert run_cli(monkeypatch, "validate") == 1
+    capsys.readouterr()
+    assert run_cli(monkeypatch, "validate", "--json") == 1
+    assert [problem["app"] for problem in json.loads(capsys.readouterr().out)["problems"]] == ["app2"]
 
 
 def test_validate_names_no_app_for_a_problem_every_app_shares(project, monkeypatch):
