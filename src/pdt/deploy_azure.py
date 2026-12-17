@@ -448,11 +448,11 @@ def preflight(app: dict, settings: dict) -> dict:
                  f"`{console.value('pdt az account set --subscription ' + account['id'])}`, "
                  "then run the plan again")
         run_quiet("account", "set", "--subscription", account["id"])
-    elif not requested and can_ask:
-        save_subscription(app, account)
     problem = subscription_problem(account)
     if problem:
         fail(console.escape(problem))
+    if not requested and can_ask:
+        save_subscription(app, account)
     settings["subscription"] = str(account["id"])
     settings["tenant"] = str(account.get("tenantId") or "")
     # A first deploy learns the subscription here, and its names must match
@@ -479,7 +479,18 @@ WRITABLE_SUBSCRIPTION_STATES = ("enabled", "pastdue")
 SUBSCRIPTIONS_URL = "https://portal.azure.com/#view/Microsoft_Azure_Billing/SubscriptionsBladeV2"
 
 
+# `az login --allow-no-subscriptions` lists each directory with no subscription as an
+# account whose id is the tenant id. Azure bills no resource to it.
+def tenant_level(account: dict) -> bool:
+    return (account.get("id") == account.get("tenantId")
+            or account.get("name") == "N/A(tenant level account)")
+
+
 def subscription_problem(account: dict) -> str:
+    if tenant_level(account):
+        return (f"{account.get('id')} is an Azure tenant (directory) id, not a subscription id. "
+                f"Create a subscription at {SUBSCRIPTIONS_URL}, or set platform.subscription in "
+                f"{config.PROJECT_FILE} to a subscription id.")
     state = str(account.get("state") or "")
     if not state or state.lower() in WRITABLE_SUBSCRIPTION_STATES:
         return ""
@@ -523,7 +534,8 @@ def save_subscription(app: dict, sub: dict) -> None:
 
 
 def choose_subscription(app: dict, requested: str, can_ask: bool) -> dict:
-    available = az_json("account", "list", "--all") or []
+    available = [sub for sub in az_json("account", "list", "--all") or []
+                 if not tenant_level(sub)]
     if not available:
         fail("your Azure account has no subscription yet; create one at "
              f"{console.value(SUBSCRIPTIONS_URL)}")
