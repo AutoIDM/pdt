@@ -161,12 +161,24 @@ def cmd_list(args) -> int:
 
 
 def cmd_validate(args) -> int:
+    if args.all and args.app is not None:
+        console.error("pick an app or --all, not both")
+        return 1
+    if args.app is None and (args.all or config.current_app() is None):
+        names = config.find_apps()
+    else:
+        chosen = choose_app(args.app, "validate", quiet=args.json)
+        if chosen is None:
+            return 1
+        if args.app is None and not args.json:
+            console.command("pdt validate --all", "check every app")
+        names = [chosen]
     if not args.json:
         console.styled(config.project_line())
-    problems = config.validate_by_app()
+    problems = config.validate_by_app(names)
     original_env = os.environ.copy()
     try:
-        for name in config.find_apps():
+        for name in names:
             os.environ.clear()
             os.environ.update(original_env)
             try:
@@ -708,6 +720,12 @@ def build_parser() -> argparse.ArgumentParser:
     output.add_argument("--json", action="store_true", help="print JSON for a script or an agent")
     p.set_defaults(func=cmd_list)
     p = add_parser("validate", help="check config and env")
+    app = p.add_argument("app", nargs="?",
+                         help="one app's folder name; leave it off inside an app folder to "
+                              "check that app, or anywhere else to check every app")
+    app.completer = completion.apps
+    p.add_argument("--all", action="store_true",
+                   help="check every enabled app, even inside an app folder")
     p.add_argument("--json", action="store_true", help="print JSON for a script or an agent")
     p.set_defaults(func=cmd_validate)
     p = add_parser("run", help="run an app locally")

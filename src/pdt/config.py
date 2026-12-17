@@ -1202,9 +1202,9 @@ def validate() -> list[str]:
     return [problem for _app, problem in validate_by_app()]
 
 
-def validate_by_app() -> list[tuple[str | None, str]]:
+def validate_by_app(names: list[str] | None = None) -> list[tuple[str | None, str]]:
     """Each problem with the app it belongs to, or None when it belongs to the
-    project or to more than one app."""
+    project or to more than one app. `names` limits the app checks to those apps."""
     problems = []
     try:
         root_cfg = load_yaml(find_project() / PROJECT_FILE)
@@ -1219,7 +1219,6 @@ def validate_by_app() -> list[tuple[str | None, str]]:
             lifecycle.parse_alerts(root_cfg["alerts"], PROJECT_FILE)
         except ConfigError as e:
             problems.append(str(e))
-    apps = find_apps()
     entries = root_cfg.get("apps")
     if entries is not None and not isinstance(entries, list):
         problems.append(f"{PROJECT_FILE}: apps must be a list, one `- name: <app>` per app")
@@ -1231,7 +1230,8 @@ def validate_by_app() -> list[tuple[str | None, str]]:
         if entry["name"] not in app_folders():
             problems.append(f"{PROJECT_FILE}: app {entry['name']!r} has no directory with a run.py or a .ps1 file")
     found = [(None, problem) for problem in problems]
-    found += [(name, problem) for name in apps for problem in validate_app(name)]
+    found += [(name, problem) for name in (find_apps() if names is None else names)
+              for problem in validate_app(name)]
     # Every app re-checks the shared platform: block; report it once.
     owners = {}
     for name, problem in found:

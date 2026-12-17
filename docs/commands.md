@@ -10,7 +10,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 | `pdt examples` | List the bundled example apps |
 | `pdt new APP [--from EXAMPLE \| --from-scripts]` | Add an app from an example, or scaffold `run.py` and `requirements.psd1` for PowerShell scripts |
 | `pdt list [--names \| --json]` | Show every app with its profile, schedule, platform, enabled, and paused state |
-| `pdt validate [--json]` | Check project/app config files, PowerShell modules, and required env vars |
+| `pdt validate [APP \| --all] [--json]` | Check project/app config files, PowerShell modules, and required env vars |
 | `pdt run APP [--deployed [--follow]]` | Run an app locally, or trigger/open a deployed app |
 | `pdt deploy APP [--plan \| --yes \| --run \| --rebuild \| --force]` | Preview or deploy an app (`--all [--skip-failures]` for all enabled apps) |
 | `pdt destroy APP [--yes]` | Remove all deployed resources for an app (`--all [--skip-failures]` for all deployed apps) |
@@ -38,7 +38,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 ## Run and validate
 
 - **`pdt list [--names | --json]`** — Show every app in the project with its profile, schedule, platform, `enabled`, and `paused` status. `--names` prints only enabled app names (one per line). `--json` prints a JSON array of objects with `name`, `profile`, `schedule`, `platform`, `enabled`, `paused`, `error` (string or `null`), and `url`. `url` is the address of a web app that a deploy or `pdt health` on this computer recorded, and `null` for a job or an app with no record.
-- **`pdt validate [--json]`** — Validate `pdt.yml` files, scan PowerShell scripts and modules, verify required env vars, and check email config. Exits `1` if any problem is found. `--json` prints `{"ok": true|false, "problems": [{"app": "..."|null, "message": "..."}]}`.
+- **`pdt validate [APP] [--all] [--json]`** — Validate `pdt.yml` files, scan PowerShell scripts and modules, verify required env vars, and check email config. Exits `1` if any problem is found. With `APP`, checks the project `pdt.yml` and only that app. Inside an app folder, checks only that app unless `--all` is passed. `--json` prints `{"ok": true|false, "problems": [{"app": "..."|null, "message": "..."}]}`.
 - **`pdt run APP [--deployed [--follow]]`** — Run `APP` locally using the project's config, `.env`, and `.pdt/storage/APP/`. For a web app, serves locally on `http://127.0.0.1:<port>/` and opens the browser. With `--deployed`, starts one run of a deployed job immediately (or opens a deployed web app's URL). Add `--follow` with `--deployed` on a job to stream its log until completion and exit with the run's exit code (`0` on success, `1` on failure).
 
 ## Deploy

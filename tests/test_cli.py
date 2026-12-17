@@ -978,6 +978,34 @@ def test_validate_json_of_a_valid_project_prints_no_discovery_lines(project, mon
     assert "runs run.py" not in captured.err
 
 
+@pytest.fixture
+def one_app_needs_a_secret(project, monkeypatch):
+    monkeypatch.delenv("APP2_TOKEN", raising=False)
+    add_app(project, "app1", "schedule: daily\n")
+    add_app(project, "app2", "schedule: daily\nenv:\n  required: [APP2_TOKEN]\n")
+    return project
+
+
+def test_validate_checks_only_the_app_it_names(one_app_needs_a_secret, monkeypatch, capsys):
+    assert run_cli(monkeypatch, "validate", "app1") == 0
+    assert "app2" not in capsys.readouterr().out
+    assert run_cli(monkeypatch, "validate", "app2", "--json") == 1
+    assert [problem["app"] for problem in json.loads(capsys.readouterr().out)["problems"]] == ["app2"]
+
+
+def test_validate_inside_an_app_folder_checks_that_app(one_app_needs_a_secret, monkeypatch):
+    monkeypatch.chdir(one_app_needs_a_secret / "app1")
+    assert run_cli(monkeypatch, "validate") == 0
+    assert run_cli(monkeypatch, "validate", "--all") == 1
+
+
+def test_validate_at_the_project_top_checks_every_app(one_app_needs_a_secret, monkeypatch, capsys):
+    assert run_cli(monkeypatch, "validate") == 1
+    capsys.readouterr()
+    assert run_cli(monkeypatch, "validate", "--json") == 1
+    assert [problem["app"] for problem in json.loads(capsys.readouterr().out)["problems"]] == ["app2"]
+
+
 def test_validate_names_no_app_for_a_problem_every_app_shares(project, monkeypatch):
     (project / "pdt.yml").write_text("platform:\n  provider: azure\n  colour: blue\n")
     add_app(project, "hello-world")
