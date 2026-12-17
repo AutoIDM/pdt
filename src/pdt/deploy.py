@@ -686,7 +686,8 @@ HEALTH_PARALLEL = 8
 def child_can_ask() -> bool:
     """Whether a provider script started for --json output could ask a question here: it asks
     on this process's stderr (see console.json_output), not on stdout as can_prompt checks."""
-    return os.environ.get("CI", "").strip() == "" and sys.stdin.isatty() and sys.stderr.isatty()
+    return (os.environ.get("CI", "").strip() == "" and console.isatty(sys.stdin)
+            and console.isatty(sys.stderr))
 
 
 def health(app_names: list[str], as_json: bool) -> int:

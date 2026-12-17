@@ -633,7 +633,7 @@ class Parser(argparse.ArgumentParser):
         if typo is not None:
             choices = [choice for action in self._actions for choice in action.choices or []]
             message += "." + did_you_mean(typo.group(1), choices, f"{self.prog} {{}}")
-        if not sys.stderr.isatty():
+        if not console.isatty(sys.stderr):
             super().error(message)
         self.print_usage(sys.stderr)
         message = re.sub(r"`[^`]*`", lambda quoted: quoted[0].replace(" ", "\0"), message)

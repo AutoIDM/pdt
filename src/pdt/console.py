@@ -38,6 +38,7 @@ from rich.console import Console
 from rich.control import Control
 from rich.markup import escape
 from rich.segment import ControlType
+from rich.status import Status
 from rich.style import Style
 from rich.text import Text
 
@@ -65,6 +66,10 @@ class MainThreadConsole(Console):
         if main:
             drain()
         super().print(*objects, **options)
+
+    @property
+    def is_terminal(self) -> bool:
+        return super().is_terminal and not _null_device(self.file)
 
     def end_line(self) -> None:
         """End the current line, before any queued line prints."""
@@ -106,6 +111,34 @@ def drain_at_exit() -> None:
 
 
 atexit.register(drain_at_exit)
+
+
+def _windows_nul(stream: Any) -> bool:
+    """True when `stream` is a character device that is no console, such as NUL. A stream
+    with no file descriptor, a file, and a pipe are none."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    try:
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(stream.fileno()))
+    except (AttributeError, OSError, ValueError):
+        return False
+    kernel32 = ctypes.windll.kernel32
+    return (kernel32.GetFileType(handle) == 2  # FILE_TYPE_CHAR
+            and not kernel32.GetConsoleMode(handle, ctypes.byref(wintypes.DWORD())))
+
+
+def _null_device(stream: Any) -> bool:
+    """True for the Windows null device NUL (`> $null`, `>/dev/null`), which Python's isatty()
+    calls a terminal."""
+    return sys.platform == "win32" and _windows_nul(stream)
+
+
+def isatty(stream: Any) -> bool:
+    """True when `stream` is a terminal that a person can see or type in. Use it in place of
+    the stream's own isatty(), which is also True for the Windows null device."""
+    return stream is not None and stream.isatty() and not _null_device(stream)
+
 
 _color_system = os.environ.get("PDT_COLOR_SYSTEM") or "auto"
 # soft_wrap keeps a long path or command on one logical line: the terminal
@@ -272,6 +305,15 @@ class Wait:
         return line
 
 
+def _spinner(line: Any) -> Status:
+    """A spinner for `line`. A character that the output's encoding has no code for, such as a
+    Braille frame on a cp1252 stream, prints as ?, so a progress line cannot fail a command."""
+    reconfigure = getattr(_console.file, "reconfigure", None)
+    if reconfigure is not None:
+        reconfigure(errors="replace")
+    return _console.status(line)
+
+
 @contextmanager
 def waiting(message: str, once: bool = False) -> Iterator[Wait]:
     """On a terminal that can animate, a spinner line under the output that names the wait and
@@ -280,7 +322,7 @@ def waiting(message: str, once: bool = False) -> Iterator[Wait]:
     gives its seconds, so a CI log shows how long each phase took. `message` has the form `<action>: details`. A wait in
     a worker thread shows no spinner, since the thread that started it may show one."""
     wait = Wait(message)
-    if _data is not None and not sys.stderr.isatty():
+    if _data is not None and not isatty(sys.stderr):
         yield wait
         return
     if not _console.is_interactive or _data is not None:
@@ -297,7 +339,7 @@ def waiting(message: str, once: bool = False) -> Iterator[Wait]:
     if threading.current_thread() is not threading.main_thread():
         yield wait
         return
-    with _console.status(wait):
+    with _spinner(wait):
         yield wait
 
 
@@ -317,7 +359,7 @@ class WaitOn:
         if not _console.is_interactive or _data is not None:
             _print(f"[dim]{state}: {self.name}[/]", stderr=True)
         elif self.spinner is None:
-            self.spinner = _console.status(self)
+            self.spinner = _spinner(self)
             self.spinner.start()
 
     def __rich__(self) -> Text:
@@ -589,7 +631,7 @@ def _answer(prompt: Text, password: bool = False) -> str:
             _console.print(prompt, end="")
             return _typed(password)
         answer = _console.input(prompt, password=password)
-        if sys.stdin is not None and not sys.stdin.isatty():
+        if not isatty(sys.stdin):
             _console.end_line()
         return answer
     except (EOFError, KeyboardInterrupt):
@@ -636,8 +678,7 @@ def confirm(question: str = "Proceed?", default: bool = False, choices: str = ""
 def _at_terminal() -> bool:
     """True when the input and the output are a terminal. rich also reports a terminal for
     output in a pipe when FORCE_COLOR or TTY_COMPATIBLE is set, so ask the file too."""
-    return (sys.stdin is not None and sys.stdin.isatty() and _console.is_terminal
-            and _console.file.isatty())
+    return isatty(sys.stdin) and _console.is_terminal and isatty(_console.file)
 
 
 def can_menu() -> bool:
