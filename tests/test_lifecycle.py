@@ -1,5 +1,6 @@
 import io
 import os
+import re
 import signal
 import sys
 import threading
@@ -12,6 +13,7 @@ from conftest import add_app, started
 from rich.console import Console
 
 from pdt import cli, config, console, deploy, lifecycle, scaffold
+from pdt.utils import alerts
 
 
 def record(monkeypatch, **more):
@@ -416,3 +418,51 @@ def test_pdt_run_names_the_configured_provider(project, monkeypatch):
     assert cli.main() == 0
     assert (seen[0]["provider"], seen[0]["deployed"], seen[0]["trigger"]) == (
         "azure", False, "manual")
+
+
+@pytest.mark.parametrize(("name", "error"), [
+    ("job:run-failed", "in a group that pdt keeps for its own events (app:, job:)"),
+    ("app:over-limit", "in a group that pdt keeps for its own events (app:, job:)"),
+    ("over-limit", "is not an event name; use <group>:<name>"),
+    ("Reports:Over", "is not an event name; use <group>:<name>"),
+])
+def test_an_app_sends_no_event_without_a_group_or_in_a_group_of_pdt(project, monkeypatch,
+                                                                     name, error):
+    monkeypatch.chdir(add_app(project, "app1"))
+    seen = record(monkeypatch)
+    with pytest.raises(ValueError, match=re.escape(error)):
+        alerts.send(name, "Two reports are over the limit")
+    assert seen == []
+
+
+def test_with_no_alerts_entry_a_local_send_prints_the_alert_and_its_text(project, monkeypatch):
+    monkeypatch.chdir(add_app(project, "app1"))
+    out = io.StringIO()
+    monkeypatch.setattr(console, "_console", Console(file=out, width=200))
+    alerts.send("reports:over-limit", "Two reports are over the limit")
+    assert ("Over limit: app1: Two reports are over the limit"
+            in out.getvalue())
+
+
+@pytest.mark.parametrize("text", ["", "   "])
+def test_an_alert_with_no_text_raises_and_sends_nothing(project, monkeypatch, text):
+    monkeypatch.chdir(add_app(project, "app1"))
+    seen = record(monkeypatch)
+    with pytest.raises(ValueError, match="the alert reports:over-limit has no text, so pdt sent "
+                                         "nothing"):
+        alerts.send("reports:over-limit", text)
+    assert seen == []
+
+
+@pytest.mark.parametrize(("argv", "error"), [
+    (["reports:over-limit", " "], "the alert reports:over-limit has no text"),
+    (["", "Two reports are over the limit"], "'' is not an event name"),
+])
+def test_pdt_alert_with_no_text_or_no_name_exits_1_and_sends_nothing(project, monkeypatch,
+                                                                     capsys, argv, error):
+    monkeypatch.chdir(add_app(project, "app1"))
+    seen = record(monkeypatch)
+    monkeypatch.setattr("sys.argv", ["pdt", "alert", *argv])
+    assert cli.main() == 1
+    assert f"error: {error}" in capsys.readouterr().out
+    assert seen == []

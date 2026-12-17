@@ -83,6 +83,10 @@ die(1, "missing input", path="data.csv")  # logs error and exits with code 1
 
 Levels are `debug`, `info`, `warning`, and `error`. Output is human-readable text locally and one JSON object per line when `LOG_FORMAT=json` (the default on Cloud Run).
 
+### Alerts (`pdt.utils.alerts`)
+
+- `alerts.send("reports:over-limit", "summary text", link=url, name=value)` — Send an alert of the app's own to each `alerts:` entry that selects its name. An empty or blank text raises `ValueError` and sends nothing. `pdt alert` does the same from PowerShell or any other program. See [Send your own alert](alerts.md#send-your-own-alert).
+
 ### Storage (`pdt.utils.storage`)
 
 - `storage.store()` — Open this app's persistent store (`open()`, `fs()`, `run_folder()`, `pull()`, `push()`, `abort()`).

@@ -28,6 +28,7 @@ from pdt.config import ConfigError
 if not completion.COMPLETING:
     from pdt import (alerts_cli, console, deploy, gui_cli, lifecycle, powershell, pwsh,
                      runs_cli, scaffold, storage_cli, upgrade)
+    from pdt.utils import alerts
     from pdt.utils.email_auth import can_prompt
     from pdt.utils.send_email import auth_env_file, email_problems, prepare_email_auth
 
@@ -597,6 +598,23 @@ def cmd_alerts(args) -> int:
     return alerts_cli.setup() if args.action == "setup" else alerts_cli.test()
 
 
+def cmd_alert(args) -> int:
+    fields = {}
+    for field in args.field or []:
+        key, equals, value = field.partition("=")
+        if not equals or not key:
+            console.error(f"--field {console.escape(field)}: use NAME=VALUE, for example "
+                          "--field total=1250")
+            return 1
+        fields[key] = value
+    try:
+        alerts.send(args.name, args.text, link=args.link, **fields)
+    except ValueError as e:
+        console.error(console.escape(str(e)))
+        return 1
+    return 0
+
+
 def cmd_gui(args) -> int:
     return gui_cli.main(args.port, args.background, args.no_browser, args.stop)
 
@@ -672,7 +690,7 @@ COMMAND_GROUPS = {
     "Get started": ["init", "examples", "new", "upgrade", "completion"],
     "Run and validate": ["list", "validate", "run"],
     "Deploy": ["deploy", "destroy", "login", "pause", "unpause"],
-    "Check a deployed app": ["health", "runs", "logs", "alerts", "gui"],
+    "Check a deployed app": ["health", "runs", "logs", "alerts", "alert", "gui"],
     "Manage app data": ["secrets", "storage"],
     "Cloud CLIs": ["aws", "az", "gcloud"],
 }
@@ -856,6 +874,13 @@ def build_parser() -> argparse.ArgumentParser:
         "test", help="send a test message to every alert that is set up",
         formatter_class=HelpFormatter)
     p.set_defaults(func=cmd_alerts)
+    p = add_parser("alert", help="send an alert of your app's own to the alerts that select it")
+    p.add_argument("name", help="the event name, <group>:<name>, for example reports:over-limit")
+    p.add_argument("text", help="the summary line of the message")
+    p.add_argument("--link", help="a URL that the message shows as an Open button")
+    p.add_argument("--field", action="append", metavar="NAME=VALUE",
+                   help="a labelled line in the message; repeat it for more lines")
+    p.set_defaults(func=cmd_alert)
     p = add_parser("gui", help="open the project's dashboard in your web browser")
     p.add_argument("--port", type=int, default=config.GUI_PORT,
                    help=f"the local port to serve on (default: {config.GUI_PORT})")
