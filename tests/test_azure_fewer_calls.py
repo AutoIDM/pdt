@@ -37,16 +37,26 @@ def settings() -> dict:
         "subscription": SUBSCRIPTION, "resource_group": "pdt", "region": "eastus2",
         "registry": "pdtregistry", "environment": SHARED, "identity": "pdt-runner",
         "workspace": "pdt-logs", "vault": "pdt-vault", "deployer_object_id": "deployer",
-        "deployer_principal_type": "User", "suffix": "abc1234def", "token": "t", "tenant": "tenant",
+        "deployer_name": "someone@example.com", "deployer_principal_type": "User", "suffix": "abc1234def", "token": "t", "tenant": "tenant",
     }
 
 
 MISSING = {("identity", "create"): {"id": "/identity", "principalId": "runner"}}
+CHECK_ROLES = azure.check_roles
+CONTRIBUTOR = [
+    {"actions": ["*"], "notActions": ["Microsoft.Authorization/*/Delete",
+                                      "Microsoft.Authorization/*/Write",
+                                      "Microsoft.Authorization/elevateAccess/Action"]},
+    {"actions": ["Microsoft.Storage/storageAccounts/blobServices/containers/write"],
+     "notActions": []},
+    {"actions": ["Microsoft.Authorization/*/read"], "notActions": []},
+]
+OWNER = [{"actions": ["*"], "notActions": []}]
 
 
 def deploy(monkeypatch, answers, job_after=None, plan_only=False, reconcile=None, target=None,
-           app=APP):
-    calls = []
+           app=APP, permissions=None, calls=None):
+    calls = [] if calls is None else calls
 
     def answer(args):
         calls.append(args)
@@ -58,6 +68,9 @@ def deploy(monkeypatch, answers, job_after=None, plan_only=False, reconcile=None
         return "Registered" if args[:2] == ("provider", "show") else "value"
 
     fake_azure_reads(monkeypatch, lambda *command: answer(command))
+    if permissions is not None:
+        monkeypatch.setattr(azure, "check_roles", CHECK_ROLES)
+        answers = answers | {("rest", "--method", "get"): permissions}
     if target:
         monkeypatch.setattr(azure, "target_labels", lambda *args: target)
     for module in (azure, deploy_azure):
@@ -375,3 +388,41 @@ def test_a_redeploy_reads_each_role_it_checks_at_once_and_a_first_deploy_reads_n
         ("runner", "Key Vault Secrets User"), ("deployer", deploy_azure.STORE_ROLE),
         ("job-principal", "Key Vault Secrets Officer"), ("job-principal", deploy_azure.STORE_ROLE)]
     assert wanted[1] == []
+
+
+def writes(calls):
+    return [call for call in calls if call[:3] != ("rest", "--method", "get") and any(
+        word in call for word in ("create", "update", "delete", "set", "patch"))]
+
+
+@pytest.mark.parametrize("plan_only", [True, False])
+def test_an_account_that_may_not_grant_roles_stops_before_any_change(monkeypatch, capsys,
+                                                                       plan_only):
+    calls = []
+    with pytest.raises(SystemExit):
+        deploy(monkeypatch, MISSING, job_after=JOB, plan_only=plan_only,
+               permissions=CONTRIBUTOR, calls=calls)
+    assert writes(calls) == []
+    out = " ".join(capsys.readouterr().out.split())
+    assert "someone@example.com may not grant roles" in out
+    assert "/resourceGroups/pdt/providers/Microsoft.KeyVault/vaults/pdt-vault" in out
+    assert "Owner, Role Based Access Control Administrator, or User Access Administrator" in out
+
+
+def test_an_account_that_may_grant_roles_deploys(monkeypatch):
+    calls = deploy(monkeypatch, MISSING, job_after=JOB, permissions=OWNER)
+    assert ran(calls, "rest", "--method", "get")
+    assert ran(calls, "role", "assignment", "create")
+
+
+def test_a_deploy_that_creates_no_role_assignment_reads_no_permission(monkeypatch):
+    vault = deploy_azure.resource_id(settings(), "Microsoft.KeyVault", "vaults", "pdt-vault")
+    registry = deploy_azure.resource_id(settings(), "Microsoft.ContainerRegistry", "registries",
+                                        "pdtregistry")
+    monkeypatch.setattr(deploy_azure, "READ_ROLES", {
+        (vault, "deployer", deploy_azure.SECRET_ROLE): ASSIGNED,
+        (registry, "runner", "AcrPull"): ASSIGNED,
+        (vault, "runner", "Key Vault Secrets User"): ASSIGNED})
+    calls = deploy(monkeypatch, PRESENT, job_after=JOB, permissions=CONTRIBUTOR)
+    assert ran(calls, "rest", "--method", "get") == []
+    assert ran(calls, "role", "assignment", "create") == []

@@ -129,6 +129,7 @@ def cloud(project, monkeypatch):
         "registration": lambda name: cloud.registered,
         "signin_stored": lambda settings, token, sid, name: cloud.signin_stored,
         "read_held_roles": lambda *args: cloud.record("read_roles", args[-1]),
+        "check_roles": lambda *args: None,
         "confirm": lambda actions, yes, cost=None: cloud.plan.extend(actions) or True,
         "write_tags": lambda settings, name, tags: cloud.record("tags", tags) or True,
         "ensure_environment": lambda *args: None,

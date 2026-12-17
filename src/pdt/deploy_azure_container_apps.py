@@ -68,7 +68,7 @@ from pdt.deploy_azure import (
     COMMON_PROVIDERS, ENVIRONMENT_TYPE, JOBS_API_VERSION, MANAGEMENT_API, RECENT_RUNS, SECRET_ROLE,
     STORAGE_RESOURCE, STORE_ROLE, VAULT_RESOURCE, access_token, arm_get, arm_list, arm_url,
     assign_role, az, az_json, az_tsv,
-    azure_settings, check_condition_size, check_shared_names, clean_name, cli_credential_store, cost_estimate,
+    azure_settings, check_condition_size, check_role_writes, check_shared_names, clean_name, cli_credential_store, cost_estimate,
     deleted_vault, delete_unless_locked,
     destroy_group, disable_secret_version, exchange_rate, ensure_group, ensure_group_and_vault,
     ensure_secret, ensure_store, ensure_workspace, group_can_be_deleted, held_token_store, list_remaining,
@@ -1151,6 +1151,25 @@ def read_held_roles(settings: dict, sid: str, values: dict, store: dict | None,
     read_roles(settings["token"], held + list(extra))
 
 
+def check_roles(settings: dict, sid: str, values: dict, store: dict | None,
+                identity: dict | None, principal: str, condition: str) -> None:
+    """`check_role_writes` for each role that the deploy grants. `principal` is the app's own
+    identity, empty when the deploy creates it, and `condition` is the one of its storage role."""
+    vault_id = resource_id(settings, "Microsoft.KeyVault", "vaults", settings["vault"])
+    deployer = settings["deployer_object_id"]
+    runner = ((identity or {}).get("properties") or {}).get("principalId") or ""
+    grants = [(vault_id, deployer, SECRET_ROLE, ""),
+              (resource_id(settings, "Microsoft.ContainerRegistry", "registries",
+                           settings["registry"]), runner, "AcrPull", ""),
+              (vault_id, runner, "Key Vault Secrets User", "")]
+    if values:
+        grants.append((secret_scope(settings, sid), principal, SECRET_ROLE, ""))
+    if store:
+        grants += [(store["container_id"], deployer, STORE_ROLE, ""),
+                   (store["container_id"], principal, STORE_ROLE, condition)]
+    check_role_writes(settings, grants)
+
+
 def retire_job(settings: dict[str, str], job: str, current: dict, store: dict | None,
                sid: str) -> None:
     """Delete a job that is about to be recreated under a new name."""
@@ -1339,6 +1358,11 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                                   + (" (paused)" if app["pause"] else "")))
     cost = cost_estimate_for(settings["region"], cron, average_run_seconds(executions),
                              1 if values else 0, usage, state["price_read"])
+    read_held_roles(settings, sid, values, store, store_present, vault_exists, identity,
+                    current_job)
+    check_roles(settings, sid, values, store, identity,
+                ((current_job or {}).get("identity") or {}).get("principalId") or "",
+                store_condition(name, config.storage_read(app)) if store else "")
     if plan_only:
         return show_plan(actions, cost)
     if not confirm(actions, assume_yes, cost):
@@ -1349,8 +1373,6 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                                                                  without_target(held_tags)):
         fail(f"removing tag {console.value(DEPLOY_TAG)} from Container Apps Job "
              f"{console.value(job)} failed; nothing was changed. Run the deploy again.")
-    read_held_roles(settings, sid, values, store, store_present, vault_exists, identity,
-                    current_job)
     found = {"Microsoft.App": environment_exists or current_job is not None,
              "Microsoft.ContainerRegistry": registry_exists,
              "Microsoft.OperationalInsights": logs_exist,

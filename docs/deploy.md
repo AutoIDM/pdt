@@ -18,6 +18,8 @@ pdt deploy my-report
 
 A deploy to AWS, Azure, or Google Cloud builds the app's image with Docker on your computer when Docker is running, and in the cloud when it is not (see [Choosing where apps run](platforms.md)). The command prints a resource plan and a monthly cost estimate before it changes anything. Add `--yes` (or `-y`) to skip the question, or `--rebuild` to rebuild and push the image even when the app did not change.
 
+Before it changes anything, a deploy checks that your account has the permissions the deploy uses. On AWS it checks each action. On Azure it checks that your account may grant roles (`Microsoft.Authorization/roleAssignments/write`) at each place where the deploy gives a role to the app or to you, because the Contributor role cannot. When the permission is missing, `pdt deploy` and `pdt deploy --plan` stop, name the account and the places, and name the roles that would work: Owner, Role Based Access Control Administrator, or User Access Administrator. A redeploy that gives no new role does not need the permission.
+
 pdt builds the image again only when something in it changed: the app folder, the Dockerfile, or the app's own settings. A change to another app's entry in the project `pdt.yml`, or to a schedule, does not build the image again, and neither does a newer pdt by itself.
 
 On AWS, Azure, and Google Cloud, deploy skips unchanged apps. When only the `.env` values of a job changed, deploy updates only its secret. Add `--force` to deploy an app anyway, for example after someone changed a resource in the cloud console.
