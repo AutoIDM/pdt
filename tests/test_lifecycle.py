@@ -442,3 +442,27 @@ def test_with_no_alerts_entry_a_local_send_prints_the_alert_and_its_text(project
     alerts.send("license:waste-over-limit", "Monthly license waste is over the limit")
     assert ("Waste over limit: license-findings: Monthly license waste is over the limit"
             in out.getvalue())
+
+
+@pytest.mark.parametrize("text", ["", "   "])
+def test_an_alert_with_no_text_raises_and_sends_nothing(project, monkeypatch, text):
+    monkeypatch.chdir(add_app(project, "app1"))
+    seen = record(monkeypatch)
+    with pytest.raises(ValueError, match="the alert reports:over-limit has no text, so pdt sent "
+                                         "nothing"):
+        alerts.send("reports:over-limit", text)
+    assert seen == []
+
+
+@pytest.mark.parametrize(("argv", "error"), [
+    (["reports:over-limit", " "], "the alert reports:over-limit has no text"),
+    (["", "Two reports are over the limit"], "'' is not an event name"),
+])
+def test_pdt_alert_with_no_text_or_no_name_exits_1_and_sends_nothing(project, monkeypatch,
+                                                                     capsys, argv, error):
+    monkeypatch.chdir(add_app(project, "app1"))
+    seen = record(monkeypatch)
+    monkeypatch.setattr("sys.argv", ["pdt", "alert", *argv])
+    assert cli.main() == 1
+    assert f"error: {error}" in capsys.readouterr().out
+    assert seen == []
