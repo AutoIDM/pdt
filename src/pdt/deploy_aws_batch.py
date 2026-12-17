@@ -57,7 +57,8 @@ from pdt.deploy_aws import (
     console_note, console_url, log_group_url,
     already_exists, create_if_absent, delete_if_present, error_code, not_found,
     delete_schedule_group, other_schedules, preflight, resource_exists, retry, secret_statements,
-    store_cost, store_exists, store_statements, store_url, with_conflict_retry,
+    store_cost, store_exists, store_read_statements, store_statements, store_url,
+    with_conflict_retry,
     with_role_propagation_retry,
 )
 from pdt.deploy_common import (
@@ -892,6 +893,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     image = f"{account}.dkr.ecr.{region}.amazonaws.com/{REPOSITORY}:{names['image_tag']}"
     bucket = store_name(account)
     store = deployer_store(app, session, account) if app["storage"] else None
+    read_apps = app["storage_read"]
     uploads = build_bucket(account, region)
     deployed = recorded.get(BUILD_TAG)
 
@@ -899,8 +901,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         vpc_id, subnets = default_network(clients["ec2"])
         return vpc_id, subnets, find_security_group(clients["ec2"], vpc_id)
 
-    def store_state() -> tuple[bool, tuple[int, int]]:
+    def store_state() -> tuple[bool, tuple[int, int] | None]:
         present = store_exists(clients["s3"], bucket)
+        if store is None:
+            return present, None
         return present, store.usage() if present else (0, 0)
 
     console.status(f"Checking current state in account {console.value(account)} "
@@ -914,7 +918,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             "secret": pool.submit(resource_exists, clients["secretsmanager"], "describe_secret",
                                   SecretId=names["secret"]),
         }
-        if store:
+        if store or read_apps:
             reads["store"] = pool.submit(store_state)
         if cloud:
             reads["project"] = pool.submit(build_project, clients["codebuild"])
@@ -929,7 +933,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     move_environment = bool(environment_groups) and environment_groups != [group_id]
     schedule_exists = found["schedule"]
     secret_exists = found["secret"]
-    store_present, usage = found["store"] if store else (False, None)
+    store_present, usage = found["store"] if store or read_apps else (False, None)
     if cloud:
         project = found["project"]
         build_role_exists = found["build_role"]
@@ -979,9 +983,13 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         actions.append(console.Markup(
             f"move Batch compute environment {console.value(COMPUTE_ENVIRONMENT.name)} from "
             f"security group {groups} to {console.value(SECURITY_GROUP)}"))
-    if store:
-        actions += store_plan_lines(f"bucket {console.value(bucket)}", store_present,
-                                    names["job_role"], app["name"])
+    if store or read_apps:
+        lines = store_plan_lines(f"bucket {console.value(bucket)}", store_present,
+                                 names["job_role"], app["name"])
+        actions += lines if store else lines[:1]
+    actions += [console.Markup(f"grant {console.value(names['job_role'])} read access to "
+                               f"{console.value(f'{other}/')} in bucket {console.value(bucket)}")
+                for other in read_apps]
     estimate = cost_estimate_for(clients["logs"], names, region, cron, schedule_exists, usage,
                                  regions.local_currency())
     wait_for_permissions()
@@ -1006,10 +1014,15 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     secret_arn = ensure_secret(clients["secretsmanager"], names["secret"], payload)
     environment = {"PDT_ENV_SECRET_RESOURCE": secret_arn}
     grants = []
-    if store:
+    if store or read_apps:
         ensure_store(clients["s3"], bucket, region)
+    if store:
         environment["PDT_STORAGE_URL"] = store_url(bucket, app["name"])
         grants = store_statements(bucket, app["name"])
+    if read_apps:
+        environment["PDT_STORAGE_READ_URLS"] = json.dumps(
+            {other: store_url(bucket, other) for other in read_apps}, sort_keys=True)
+        grants += store_read_statements(bucket, read_apps)
     execution, job_role, scheduler_role = ensure_roles(
         clients["iam"], names, account, region, secret_arn, grants)
     image = f"{repository_uri}:{names['image_tag']}"

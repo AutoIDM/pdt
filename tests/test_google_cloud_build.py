@@ -122,7 +122,7 @@ def deploy_app(project, monkeypatch, fake, cloud):
     monkeypatch.delenv("PDT_ARTIFACT_REGISTRY_REPO", raising=False)
     monkeypatch.delenv("PDT_CLOUD_RUN_SERVICE_ACCOUNT", raising=False)
     return {"name": "report", "dir": folder, "schedule": "daily", "timezone": "Etc/UTC",
-            "pause": False, "storage": False,
+            "pause": False, "storage": False, "storage_read": [],
             "platform": {"project": "my-project", "region": "us-central1"}}
 
 
@@ -270,6 +270,26 @@ def test_the_job_runs_the_pushed_digest_and_records_the_fingerprint(project, mon
     assert deploy[deploy.index("--image") + 1] == pinned("sha256:new")
     labels = deploy[deploy.index("--labels") + 1]
     assert re.fullmatch(f"managed-by=pdt,{BUILD_TAG}=[0-9a-f]{{32}}", labels)
+
+
+def test_a_job_with_no_store_of_its_own_gets_read_access_and_the_folder_urls(project,
+                                                                           monkeypatch, capsys):
+    fake = FakeGcloud()
+    app = deploy_app(project, monkeypatch, fake, cloud=False)
+    monkeypatch.setattr(google, "build_image", lambda *args: None)
+    plans = []
+    monkeypatch.setattr(google, "confirm", lambda actions, *_a, **_k: plans.append(actions) or True)
+    app["storage_read"] = ["client1"]
+    bucket = f"pdt-data-{store_suffix('my-project')}"
+    assert google.deploy(app, True) == 0
+    assert any(f"create bucket {bucket}" in line for line in plain(plans[0]))
+    assert fake.ran("storage", "buckets", "create", f"gs://{bucket}")
+    [deploy] = fake.ran("run", "jobs", "deploy")
+    assert deploy[deploy.index("--set-env-vars") + 1] == (
+        f'^|^PDT_STORAGE_READ_URLS={{"client1": "gs://{bucket}/client1/"}}')
+    out = " ".join(capsys.readouterr().out.split())
+    assert f"read access to {bucket}/client1/" in out
+    assert "write access" not in out
 
 
 @pytest.mark.parametrize("cloud", [True, False])
