@@ -13,6 +13,7 @@ says the outcome in words, so the tone is never the only sign of it.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -178,9 +179,9 @@ def secret_value(name: str) -> str:
 
 
 def post(url: str, payload: dict, service: str) -> str:
-    request = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
-                                     headers={"Content-Type": "application/json"})
     try:
+        request = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
+                                         headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
             return response.read().decode(errors="replace").strip()
     except urllib.error.HTTPError as e:
@@ -188,3 +189,6 @@ def post(url: str, payload: dict, service: str) -> str:
         raise RuntimeError(f"{service} answered HTTP {e.code}: {body or e.reason}") from None
     except urllib.error.URLError as e:
         raise RuntimeError(f"{service} could not be reached: {e.reason}") from None
+    except (ValueError, http.client.InvalidURL):
+        raise RuntimeError(f"the {service} webhook URL is not a valid web address; run "
+                           "pdt alerts setup to connect it again") from None
