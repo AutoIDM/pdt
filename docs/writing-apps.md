@@ -113,15 +113,7 @@ from pdt.utils.auth import current_user
 email = current_user(self.headers)  # returns the visitor's email, or "" locally
 ```
 
-Show who is signed in, with a Sign out link, on each HTML page the app sends:
-
-```python
-from pdt.utils.auth import with_account
-
-body = with_account(page, self.headers)  # page is str or bytes; returns bytes
-```
-
-`with_account` puts the account block where the page has `<!-- pdt:account -->`, for example in its header, or as a bar at the top of a page with no mark. The block is a round button with the visitor's initial; a click opens a menu with their email and Sign out. It takes its color and font from the page. Sign out ends the IAP session (`/?gcp-iap-mode=CLEAR_LOGIN_COOKIE`) and sends the visitor to Google's account chooser, where they sign in again as the same person or another. On Azure, Sign out goes to `/.auth/logout?post_logout_redirect_uri=/`, which ends the Container Apps sign-in and sends the visitor to the Microsoft sign-in. The gate then opens the app at `/`, so the block brings the visitor back to the address they left, including its query and `#` part, when it comes before the app's own scripts in the page. A local `pdt run` has no sign-in, so the block says so. It reads the page as HTML and takes only a real `<!-- pdt:account -->` comment and a real `<body>` tag, so the same text inside a `<script>`, a `<style>`, or an attribute value, for example in data from a visitor, cannot move the block. The page names the visitor, so send it with `Cache-Control: private, no-store`. The block holds an inline `<style>` and `<script>`; an app with a Content-Security-Policy must allow them. An app that does not use Python can link to the same Sign out URL and read the visitor from the headers in [`web.auth:` keys](settings.md#webauth-keys). The `web-hello` example uses it.
+For a Sign out link, point it at `sign_out_url()`. It returns the sign-out address of the gate on the cloud the app runs on: `/?gcp-iap-mode=CLEAR_LOGIN_COOKIE` on Google Cloud, which ends the IAP session and shows Google's account chooser, and `/.auth/logout?post_logout_redirect_uri=/` on Azure, which ends the Container Apps sign-in and sends the visitor to the Microsoft sign-in. Show the link only when `current_user` names someone: a local `pdt run` has no sign-in. The `web-hello` example draws the visitor's email and the link in its page header; copy it, or draw them in your own page. A page that names the visitor should be sent with `Cache-Control: private, no-store`. An app that does not use Python can link to the same addresses.
 
 ### Microsoft Graph app-only auth (`pdt.utils.entra`)
 
