@@ -121,7 +121,7 @@ def _windows_nul(stream: Any) -> bool:
     from ctypes import wintypes
     try:
         handle = wintypes.HANDLE(msvcrt.get_osfhandle(stream.fileno()))
-    except (OSError, ValueError):
+    except (AttributeError, OSError, ValueError):
         return False
     kernel32 = ctypes.windll.kernel32
     return (kernel32.GetFileType(handle) == 2  # FILE_TYPE_CHAR
