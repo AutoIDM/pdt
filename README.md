@@ -151,7 +151,7 @@ A [Meltano app](docs/platforms.md#meltano-apps) to build an integration from. It
 
 ### web-hello
 
-A web app (`app_profile: web`) that greets the person who signed in.
+A web app (`app_profile: web`) that greets the person who signed in. `pdt new` sets its sign-in to match the project's cloud: Microsoft on Azure, Google on Google Cloud.
 
 ## Support
 
