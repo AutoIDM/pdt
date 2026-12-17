@@ -280,6 +280,7 @@ def test_a_destroy_with_a_record_needs_the_recorded_azure_subscription(project, 
         {"app": APP, "platform": {"provider": "azure", "subscription": "sub-1"}}))
     monkeypatch.setattr(deploy_azure, "az_json",
                         lambda *args: [{"id": "sub-2", "name": "Other"}])
+    monkeypatch.setattr(deploy_azure, "subscription_tenant", lambda subscription: "")
     monkeypatch.setattr("builtins.input", lambda prompt="": "1")
     with pytest.raises(SystemExit) as stopped:
         deploy_azure.choose_subscription(config.merged_app(APP), "sub-1", True)

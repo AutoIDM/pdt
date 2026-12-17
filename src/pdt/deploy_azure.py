@@ -77,6 +77,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -522,14 +523,63 @@ def save_subscription(app: dict, sub: dict) -> None:
     config.save_platform_key(app, "subscription", sub["id"])
 
 
+def subscription_tenant(subscription: str) -> str:
+    """The id of the tenant (directory) that holds `subscription`, or "". Azure names it in
+    the answer to a read with no sign-in, so pdt finds it before the user logs in to that tenant."""
+    url = arm_url(f"/subscriptions/{urllib.parse.quote(subscription)}")
+    try:
+        READ_OPENER.open(url, timeout=10)
+    except urllib.error.HTTPError as exc:
+        found = re.search(r'authorization_uri="https://[^/]+/([0-9a-f-]{36})"',
+                          exc.headers.get("WWW-Authenticate", ""))
+        return found.group(1) if found else ""
+    except OSError:
+        return ""
+    return ""
+
+
+def no_role(who: str, subscription: str, tenant: str) -> None:
+    console.warn(f"{console.value(who)} has no role in Azure subscription "
+                 f"{console.value(subscription)}.")
+    console.say("An owner of the subscription must give this account a role on it, for example "
+                "Contributor.")
+    console.link("Access control (IAM)",
+                 portal_url({"tenant": tenant}, f"resource/subscriptions/{subscription}/users"))
+
+
 def choose_subscription(app: dict, requested: str, can_ask: bool) -> dict:
     available = az_json("account", "list", "--all") or []
-    if not available:
-        fail("your Azure account has no subscription yet; create one at "
-             f"{console.value(SUBSCRIPTIONS_URL)}")
     for sub in available:
         if requested in (sub.get("id"), sub.get("name")):
             return sub
+    tenant = subscription_tenant(requested) if requested else ""
+    if tenant:
+        if tenant not in {sub.get("tenantId") for sub in available}:
+            console.warn(f"Azure subscription {console.value(requested)} belongs to a different "
+                         "Azure directory than this login.")
+            if not can_ask:
+                answer = False
+            else:
+                try:
+                    answer = console.confirm("Log in to that directory now (opens a browser)?")
+                except EOFError:
+                    answer = False
+            if not answer:
+                fail(f"run {console.value('pdt az login --tenant ' + tenant)} to log in to "
+                     "that directory, then run the same command again")
+            login(requested)
+            available = az_json("account", "list", "--all") or []
+            for sub in available:
+                if requested in (sub.get("id"), sub.get("name")):
+                    return sub
+        in_tenant = [sub for sub in available if sub.get("tenantId") == tenant]
+        if in_tenant:
+            user = (in_tenant[0].get("user") or {}).get("name") or "This Azure login"
+            no_role(user, requested, tenant)
+            raise SystemExit(1)
+    if not available:
+        fail("your Azure account has no subscription yet; create one at "
+             f"{console.value(SUBSCRIPTIONS_URL)}")
     if os.environ.get(config.DEPLOYED_PLATFORM_ENV):
         console.error(f"{console.value(app['name'])} is deployed to Azure subscription "
                       f"{console.value(requested)}. This Azure login cannot use it.")
@@ -573,9 +623,11 @@ def choose_subscription(app: dict, requested: str, can_ask: bool) -> dict:
 
 
 def login(requested: str) -> None:
+    tenant = subscription_tenant(requested) if requested else ""
     console.status("Opening your browser for the Azure login...")
     with console.waiting("waiting: Azure login in the browser"):
-        proc = subprocess.run([*AZ, "login"], capture_output=True, text=True)
+        proc = subprocess.run([*AZ, "login", *(["--tenant", tenant] if tenant else [])],
+                              capture_output=True, text=True)
     if proc.returncode == 0:
         return
     output = proc.stdout + proc.stderr
@@ -584,6 +636,9 @@ def login(requested: str) -> None:
         fail(f"{console.value('pdt az login')} failed; fix the problem above and re-run")
     user = re.search(r"No subscriptions found for (\S+)\.", output)
     who = user.group(1) if user else "your Azure account"
+    if tenant:
+        no_role(who, requested, tenant)
+        raise SystemExit(1)
     console.warn(f"The login worked, but {console.value(who)} has no Azure subscription.")
     console.say("Azure bills every resource to a subscription, so deploy cannot continue without one.")
     console.bullet(f"1. Create one at {console.value(SUBSCRIPTIONS_URL)}")

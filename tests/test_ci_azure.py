@@ -1,5 +1,7 @@
 import base64
 import json
+import subprocess
+import urllib.error
 
 import pytest
 
@@ -262,3 +264,74 @@ def test_the_last_line_of_the_menu_takes_a_typed_subscription_id(
     with pytest.raises(SystemExit):
         deploy_azure.choose_subscription(azure_app, "", True)
     assert "type one of the subscription ids" in capsys.readouterr().out
+
+
+TENANT = "44444444-4444-4444-4444-444444444444"
+
+
+@pytest.mark.parametrize("status, header, expected", [
+    (401, f'Bearer authorization_uri="https://login.windows.net/{TENANT}", error="invalid_token"',
+     TENANT),
+    (404, "", ""),
+])
+def test_the_tenant_of_a_subscription_comes_from_the_answer_with_no_sign_in(
+        monkeypatch, status, header, expected):
+    def refuse(url, timeout):
+        raise urllib.error.HTTPError(url, status, "", {"WWW-Authenticate": header}, None)
+
+    monkeypatch.setattr(deploy_azure.READ_OPENER, "open", refuse)
+    assert deploy_azure.subscription_tenant(OTHER["id"]) == expected
+
+
+def test_a_subscription_in_another_directory_logs_in_to_that_directory(azure_app, monkeypatch):
+    lists = [[{**ACCOUNT, "tenantId": "home"}], [{**OTHER, "tenantId": TENANT}]]
+    monkeypatch.setattr(deploy_azure, "az_json", lambda *args: lists.pop(0))
+    monkeypatch.setattr(deploy_azure, "subscription_tenant", lambda subscription: TENANT)
+    logins = []
+    monkeypatch.setattr(deploy_azure, "login", logins.append)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "y")
+    assert deploy_azure.choose_subscription(azure_app, OTHER["id"], True)["id"] == OTHER["id"]
+    assert logins == [OTHER["id"]]
+
+
+def test_a_login_with_no_role_in_the_subscription_names_the_role_and_not_a_new_subscription(
+        monkeypatch, capsys):
+    monkeypatch.setattr(deploy_azure, "subscription_tenant", lambda subscription: TENANT)
+    runs = []
+
+    def run(args, **kwargs):
+        runs.append(args)
+        return subprocess.CompletedProcess(args, 1, "", "No subscriptions found for guest@example.com.")
+
+    monkeypatch.setattr(deploy_azure.subprocess, "run", run)
+    with pytest.raises(SystemExit):
+        deploy_azure.login(OTHER["id"])
+    assert runs[0][-2:] == ["--tenant", TENANT]
+    out = capsys.readouterr().out
+    assert "guest@example.com has no role in Azure subscription" in out
+    assert "Contributor" in out
+    assert "Create one" not in out
+
+
+def test_an_already_visible_subscription_skips_the_tenant_lookup(azure_app, monkeypatch):
+    monkeypatch.setattr(deploy_azure, "az_json", lambda *args: [ACCOUNT])
+    monkeypatch.setattr(deploy_azure, "subscription_tenant",
+                        lambda subscription: pytest.fail("should not look up tenant"))
+    assert deploy_azure.choose_subscription(azure_app, ACCOUNT["id"], True)["id"] == ACCOUNT["id"]
+
+
+def test_missing_role_in_the_subscription_tenant_stops_without_offering_other_subscriptions(
+        azure_app, monkeypatch, capsys):
+    available = [
+        {**ACCOUNT, "tenantId": "home", "user": {"name": "home@example.com"}},
+        {"id": "sub-other-in-tenant", "name": "Other", "tenantId": TENANT,
+         "user": {"name": "guest@example.com"}},
+    ]
+    monkeypatch.setattr(deploy_azure, "az_json", lambda *args: available)
+    monkeypatch.setattr(deploy_azure, "subscription_tenant", lambda subscription: TENANT)
+    with pytest.raises(SystemExit):
+        deploy_azure.choose_subscription(azure_app, OTHER["id"], True)
+    out = capsys.readouterr().out
+    assert "guest@example.com has no role in Azure subscription" in out
+    assert "home@example.com" not in out
+    assert "not one of your subscriptions" not in out
