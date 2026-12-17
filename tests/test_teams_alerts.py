@@ -1,4 +1,5 @@
 import json
+import sys
 import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -7,7 +8,8 @@ from pathlib import Path
 import pytest
 from conftest import add_app, plain
 
-from pdt import alert_message, alerts_cli, config, lifecycle, teams
+from pdt import alert_message, alerts_cli, cli, config, lifecycle, teams
+from pdt.utils import alerts
 
 AT = datetime(2026, 10, 13, 14, 2, tzinfo=timezone.utc)
 PARAMS = {"project": "contoso-jobs", "app": "sync-users", "provider": "aws"}
@@ -319,3 +321,46 @@ def test_every_pdt_module_lifecycle_imports_is_in_lifecycle_modules():
                     path = f"{folder}/{alias.name}.py" if folder else f"{alias.name}.py"
                     pending.append(path if (pdt_dir / path).exists() else f"{folder}.py")
     assert seen <= set(LIFECYCLE_MODULES)
+
+
+def test_an_entry_that_lists_only_an_app_alert_gets_it_in_a_deployed_run_and_no_pdt_event(
+        project, workflow, monkeypatch):
+    url, seen, _answer = workflow
+    (project / "pdt.yml").write_text(
+        "platform:\n  provider: azure\nalerts:\n"
+        "  - {type: teams, webhook: 0a1b2c3d4e5f, events: [reports:over-limit]}\n")
+    monkeypatch.delenv("TEAMS_WEBHOOK_0A1B2C3D4E5F", raising=False)
+    monkeypatch.setenv("PDT_ENV_JSON", json.dumps({"TEAMS_WEBHOOK_0A1B2C3D4E5F": url}))
+    monkeypatch.setenv("PDT_PROJECT", str(project))
+    monkeypatch.chdir(add_app(project, "app1"))
+    assert lifecycle.run_job("app1", "azure", [sys.executable, "-c", ""], Path.cwd(),
+                             deployed=True) == 0
+    lifecycle.emit("app:deploy-failed", **lifecycle.app_params("app1", "azure"))
+    lifecycle.flush()
+    assert seen == []
+    alerts.send("reports:over-limit", "Two reports are over the limit")
+    [payload] = seen
+    assert body(payload)[1] == {"type": "TextBlock", "text": "Two reports are over the limit",
+                                "wrap": True}
+
+
+NOT_A_URL = "the Teams webhook URL is not a valid web address; run pdt alerts setup"
+
+
+@pytest.mark.parametrize(("url", "problem"), [
+    ("example.api.powerplatform.com/workflows/0a1b2c3d4e5f/SECRET-PART", NOT_A_URL),
+    ("https://example.api.powerplatform.com/workflows/0a1b2c3d4e5f/SECRET PART", NOT_A_URL),
+    ("https://127.0.0.1:9/workflows/0a1b2c3d4e5f/SECRET-PART", "Teams could not be reached"),
+])
+def test_a_failed_post_names_the_problem_and_never_the_webhook_url(project, monkeypatch, capsys,
+                                                                    url, problem):
+    (project / "pdt.yml").write_text(
+        "alerts:\n  - {type: teams, webhook: 0a1b2c3d4e5f, events: ['reports:*']}\n")
+    monkeypatch.setenv("TEAMS_WEBHOOK_0A1B2C3D4E5F", url)
+    monkeypatch.chdir(add_app(project, "app1"))
+    monkeypatch.setattr("sys.argv", ["pdt", "alert", "reports:over-limit", "Two reports"])
+    assert cli.main() == 0
+    out, err = capsys.readouterr()
+    assert f"The teams alert could not send reports:over-limit: {problem}" in err
+    assert "[alert] not delivered to teams: Over limit: app1: Two reports" in out
+    assert "SECRET" not in out + err
