@@ -199,6 +199,22 @@ def test_quick_start_copies_the_powershell_hello_world(project):
     assert validate_app("hello-powershell") == []
 
 
+@pytest.mark.parametrize("provider, signin, groups", [
+    ("azure", "microsoft", "Entra groups"),
+    ("google-cloud", "google", "Google groups"),
+])
+def test_new_web_app_signs_in_where_the_project_runs(project, capsys, provider, signin, groups):
+    (project / PROJECT_FILE).write_text(f"platform:\n  provider: {provider}\n")
+    assert scaffold.new_app("web1", "web-hello") == 0
+    text = (project / "web1" / APP_FILE).read_text()
+    assert f"    provider: {signin}\n" in text
+    assert f"# Or only members of these {groups}" in text
+    assert validate_app("web1") == []
+    out = capsys.readouterr().out
+    assert "the web app itself" in out
+    assert "how often it runs" not in out
+
+
 def test_new_app_copies_an_examples_data_files(project):
     assert scaffold.new_app("license-audit", "azure-license-waste") == 0
     app = project / "license-audit"

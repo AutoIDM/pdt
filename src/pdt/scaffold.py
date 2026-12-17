@@ -7,7 +7,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from pdt import config, console, deploy, powershell, pwsh, regions, watch
+from pdt import config, console, deploy, powershell, pwsh, regions, watch, web_app
 from pdt.version import release
 from pdt.config import (APP_FILE, PROJECT_FILE, ConfigError, app_name_problem, find_project,
                         merged_app, powershell_scripts)
@@ -42,6 +42,10 @@ PROVIDER_CHOICES = [
 ]
 NAMES = {**regions.PROVIDER_NAMES, "windows": "Windows Task Scheduler"}
 PLATFORM_TEMPLATE = "#platform:"
+GROUP_COMMENTS = {
+    "google": "# Or only members of these Google groups.",
+    "microsoft": "# Or only members of these Entra groups (an email, display name, or object ID).",
+}
 
 
 def _needed(answer: str) -> str:
@@ -693,10 +697,22 @@ def new_app(name: str, source: str | None) -> int:
         raise ConfigError(
             f"there is no example named {source!r}. Run `pdt examples` to see them.")
     copy_example(root, name, example)
+    app_file = destination / APP_FILE
+    web = config.load_yaml(app_file).get("app_profile") == "web"
+    if web:
+        provider = (config.load_yaml(root / PROJECT_FILE).get("platform") or {}).get("provider")
+        signins = [signin for (place, signin) in web_app.GATES if place == provider]
+        if signins:
+            app_file.write_text(app_file.read_text()
+                                .replace("provider: google", f"provider: {signins[0]}")
+                                .replace("# Or only members of these groups.",
+                                         GROUP_COMMENTS[signins[0]]))
     console.done(f"Created {console.value(f'{name}/')} from the {console.value(example.name)} "
                  "example.")
-    files = [(f"{name}/{job}", "the job itself") for job in powershell_scripts(destination) or ["run.py"]]
-    files.append((f"{name}/{APP_FILE}", "how often it runs and what it needs"))
+    itself = "the web app itself" if web else "the job itself"
+    files = [(f"{name}/{job}", itself) for job in powershell_scripts(destination) or ["run.py"]]
+    files.append((f"{name}/{APP_FILE}", "who may sign in and what it needs" if web
+                  else "how often it runs and what it needs"))
     needs_secrets = (destination / "env.template").is_file()
     if needs_secrets:
         files.append((f"{name}/env.template", f"the secrets to copy into {console.value('.env')}"))

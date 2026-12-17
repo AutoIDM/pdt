@@ -147,7 +147,7 @@ PowerShell job. Writes a small CSV report with `Export-Csv`, and pdt keeps the f
 
 ### web-hello
 
-A web app (`app_profile: web`) that greets the person who signed in.
+A web app (`app_profile: web`) that greets the person who signed in. `pdt new` sets its sign-in to match the project's cloud: Microsoft on Azure, Google on Google Cloud.
 
 ## Support
 
