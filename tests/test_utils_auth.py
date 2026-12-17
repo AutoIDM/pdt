@@ -4,8 +4,9 @@ from email.message import Message
 
 import pytest
 
-from pdt.utils.auth import (ACCOUNT_MARK, AZURE_APP_ENV, AZURE_CLAIMS_HEADER, IAP_EMAIL_HEADER,
-                            SIGN_OUT_PATH, account_html, current_user, with_account)
+from pdt.utils.auth import (ACCOUNT_MARK, AZURE_APP_ENV, AZURE_CLAIMS_HEADER,
+                            AZURE_SIGN_OUT_PATH, IAP_EMAIL_HEADER, SIGN_OUT_PATH, account_html,
+                            current_user, with_account)
 
 
 def test_the_iap_header_names_the_visitor():
@@ -148,3 +149,12 @@ def test_a_claim_that_cannot_be_read_leaves_the_others(monkeypatch):
     value = base64.b64encode(json.dumps({"claims": [
         "x", None, {"typ": "email"}, {"typ": "upn", "val": "bo@example.com"}]}).encode()).decode()
     assert current_user({AZURE_CLAIMS_HEADER: value}) == "bo@example.com"
+
+
+def test_on_azure_sign_out_ends_the_container_apps_session(monkeypatch):
+    monkeypatch.setenv(AZURE_APP_ENV, "pdt-site-0a1b2c3")
+    block = account_html({AZURE_CLAIMS_HEADER: principal(("preferred_username", "bo@example.com"))})
+    assert "bo@example.com" in block
+    assert f'class="pdt-account-signout" href="{AZURE_SIGN_OUT_PATH}"' in block
+    assert SIGN_OUT_PATH not in block
+    assert "Microsoft" in block and "Google" not in block

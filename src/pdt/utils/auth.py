@@ -52,6 +52,9 @@ SIGNIN_NAME_CLAIMS = ("preferred_username", "upn",
 # browser back to the app through Google's account chooser. The visitor signs in
 # again, as the same person or another, or closes the tab.
 SIGN_OUT_PATH = "/?gcp-iap-mode=CLEAR_LOGIN_COOKIE"
+# On Azure, Container Apps authentication ends the session at /.auth/logout and
+# then opens the app at /, which sends the visitor to the Microsoft sign-in.
+AZURE_SIGN_OUT_PATH = "/.auth/logout?post_logout_redirect_uri=/"
 # Where `with_account` puts the account block.
 ACCOUNT_MARK = "<!-- pdt:account -->"
 
@@ -201,6 +204,11 @@ def account_html(headers, bar: bool = False) -> str:
         body = ('<span class="pdt-account-local" title="A local run has no sign-in">'
                 'Local run</span>')
         return f'{ACCOUNT_STYLE}<div class="{kind}" role="group" aria-label="Account">{body}</div>'
+    if os.environ.get(AZURE_APP_ENV):
+        sign_out, note = AZURE_SIGN_OUT_PATH, "Then sign in again with Microsoft, as anyone with access."
+    else:
+        sign_out, note = SIGN_OUT_PATH, ("Google then shows its account chooser, to sign in again "
+                                         "as anyone with access.")
     name = html.escape(email)
     body = (f'<details class="pdt-account-menu"><summary title="Signed in as {name}" '
             f'aria-label="Account: {name}">'
@@ -208,9 +216,8 @@ def account_html(headers, bar: bool = False) -> str:
             f'</summary><div class="pdt-account-panel">'
             f'<div class="pdt-account-label">Signed in as</div>'
             f'<div class="pdt-account-email">{name}</div>'
-            f'<a class="pdt-account-signout" href="{SIGN_OUT_PATH}">Sign out</a>'
-            f'<div class="pdt-account-label pdt-account-note">Google then shows its account '
-            f'chooser, to sign in again as anyone with access.</div></div></details>')
+            f'<a class="pdt-account-signout" href="{sign_out}">Sign out</a>'
+            f'<div class="pdt-account-label pdt-account-note">{note}</div></div></details>')
     return (f'{ACCOUNT_STYLE}<div class="{kind}" role="group" aria-label="Account">{body}</div>'
             f'{ACCOUNT_SCRIPT}')
 
