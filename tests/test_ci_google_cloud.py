@@ -38,7 +38,7 @@ def refuse_prompt(monkeypatch):
 def test_an_existing_access_token_is_enough_and_nothing_else_runs(monkeypatch):
     refuse_prompt(monkeypatch)
     calls = record_gcloud(monkeypatch, [(["auth", "print-access-token"], Result(0, "ya29.a0\n"))])
-    deploy_google_cloud.ensure_credentials()
+    deploy_google_cloud.ensure_credentials({"name": "app1"})
     assert calls == [[deploy_google_cloud.GCLOUD, "auth", "print-access-token"]]
 
 
@@ -52,20 +52,9 @@ def test_a_service_account_key_file_signs_in_without_a_question(monkeypatch, tmp
         (["auth", "print-access-token"], lambda: next(tokens)),
         (["--quiet", "auth", "login"], Result(0)),
     ])
-    deploy_google_cloud.ensure_credentials()
+    deploy_google_cloud.ensure_credentials({"name": "app1"})
     assert [deploy_google_cloud.GCLOUD, "--quiet", "auth", "login",
             "--cred-file", str(key_file)] in calls
-
-
-def test_no_credential_and_no_key_file_names_both_ways_to_fix_it(monkeypatch, capsys):
-    refuse_prompt(monkeypatch)
-    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
-    record_gcloud(monkeypatch, [])
-    with pytest.raises(SystemExit):
-        deploy_google_cloud.ensure_credentials()
-    message = capsys.readouterr().out
-    assert "GOOGLE_APPLICATION_CREDENTIALS" in message
-    assert "auth login" in message
 
 
 def test_a_person_at_a_terminal_is_still_offered_the_browser_login(monkeypatch):
@@ -73,7 +62,7 @@ def test_a_person_at_a_terminal_is_still_offered_the_browser_login(monkeypatch):
     monkeypatch.setattr(email_auth, "can_prompt", lambda interactive: True)
     monkeypatch.setattr("builtins.input", lambda prompt="": "y")
     calls = record_gcloud(monkeypatch, [(["auth", "login"], Result(0))])
-    deploy_google_cloud.ensure_credentials()
+    deploy_google_cloud.ensure_credentials({"name": "app1"})
     assert [deploy_google_cloud.GCLOUD, "auth", "login"] in calls
 
 

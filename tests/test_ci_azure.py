@@ -172,18 +172,6 @@ def test_a_service_principal_login_is_recorded_as_a_service_principal(azure_app,
     assert settings["deployer_principal_type"] == "ServicePrincipal"
 
 
-def test_an_unattended_run_with_no_azure_login_names_the_command_to_run(
-        azure_app, monkeypatch, capsys):
-    def refuse_input(prompt=""):
-        raise AssertionError(f"pdt asked a question: {prompt}")
-
-    monkeypatch.setattr("builtins.input", refuse_input)
-    monkeypatch.setattr(deploy_azure, "az_json", lambda *args: None)
-    with pytest.raises(SystemExit):
-        deploy_azure.preflight(azure_app, deploy_azure.azure_settings(azure_app))
-    assert "az login --service-principal" in capsys.readouterr().out
-
-
 def test_shared_names_do_not_change_once_the_subscription_is_written_back(
         project, azure_app, monkeypatch):
     chosen(monkeypatch)

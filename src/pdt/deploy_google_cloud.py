@@ -743,7 +743,7 @@ def login_with_key_file() -> bool:
     return have_credentials()
 
 
-def ensure_credentials() -> None:
+def ensure_credentials(app: dict) -> None:
     with console.waiting("checking: Google Cloud sign-in"):
         signed_in = have_credentials()
     if signed_in:
@@ -751,9 +751,10 @@ def ensure_credentials() -> None:
     if config.unsaved() is None and login_with_key_file():
         return
     if not can_ask():
-        fail(f"no Google Cloud sign-in on this computer; set "
-             f"{console.value('GOOGLE_APPLICATION_CREDENTIALS')} to a service account key file, "
-             f"or run {console.value(f'{GCLOUD} auth login')}")
+        fail(f"no Google Cloud sign-in on this computer; run "
+             f"`{console.value('pdt login ' + app['name'])}` to sign in, or on a build server "
+             f"set {console.value('GOOGLE_APPLICATION_CREDENTIALS')} to a service account key "
+             "file")
     console.warn("gcloud has no active Google account yet.")
     try:
         answer = console.confirm("Log in now (opens a browser)?")
@@ -772,7 +773,7 @@ def preflight(app: dict, project: str, assume_yes: bool) -> str:
     step runs gcloud; a person who signed in with `gcloud auth login` has the CLI installed."""
     if gcloud_sdk.installed() or not sign_in_with_key_file():
         gcloud_path()
-        ensure_credentials()
+        ensure_credentials(app)
     if project in ("", "my-project"):
         project = choose_project(app, project)
     return project

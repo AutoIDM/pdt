@@ -427,9 +427,10 @@ def preflight(app: dict, settings: dict) -> dict:
         account = az_json("account", "show")
     if not account:
         if not can_ask:
-            login_command = "az login --service-principal -u <id> -p <secret> --tenant <tenant>"
-            fail(f"no Azure sign-in on this computer; run `{console.value(login_command)}` "
-                 "before this command")
+            login_command = "pdt az login --service-principal -u <id> -p <secret> --tenant <tenant>"
+            fail(f"no Azure sign-in on this computer; run "
+                 f"`{console.value('pdt login ' + app['name'])}` to sign in, or on a build "
+                 f"server run `{console.value(login_command)}` before this command")
         console.warn("You are not logged in to Azure yet.")
         try:
             answer = console.confirm("Log in now (opens a browser)?")
