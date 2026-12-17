@@ -26,7 +26,7 @@ The cost estimate shows prices in the currency of your computer's regional setti
 
 For a **scheduled job**, after each deploy pdt asks `Start a run now and show its log? [y/N]`. Typing `y` starts one run (as `pdt run my-report --deployed` does) and prints the run's log lines as they arrive (as `pdt logs my-report --follow` does). The deploy then exits with the run's result: `0` when the run succeeded, `1` when it failed. Because a run can have side effects—such as sending email—the default is no. With `--yes`, or with no terminal (a build server), pdt does not ask and starts no run. Add `--run` to start the run and follow its log with no question.
 
-For a **web app** (`app_profile: web`), `pdt deploy` prints the deployed URL instead of asking to start a run, and restarts the service with the new code.
+For a **web app** (`app_profile: web`), `pdt deploy` prints the deployed URL instead of asking to start a run, and restarts the service with the new code. To find the URL later, run `pdt health APP` or `pdt list --json`. Both give the URL of the app that this project deployed, not of another app with a similar name.
 
 To deploy every enabled app in the project:
 

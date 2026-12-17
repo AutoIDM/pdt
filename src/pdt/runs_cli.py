@@ -52,6 +52,7 @@ class Run:
     status: str
     exit_code: int | None = None
     number: int = 0
+    url: str = ""
 
 
 @dataclasses.dataclass
@@ -135,7 +136,7 @@ def marker_status(lines: list[Line], running: Callable[[], bool]) -> str:
 def run_json(run: Run) -> dict:
     return {"id": run.id, "started": run.started.isoformat(),
             "ended": run.ended.isoformat() if run.ended else None, "status": run.status,
-            "exit_code": run.exit_code, "number": run.number}
+            "exit_code": run.exit_code, "number": run.number, **({"url": run.url} if run.url else {})}
 
 
 def parse_runs(output: str) -> list[Run] | None:
@@ -148,7 +149,8 @@ def parse_runs(output: str) -> list[Run] | None:
         return None
     return [Run(record["id"], datetime.fromisoformat(record["started"]),
                 datetime.fromisoformat(record["ended"]) if record["ended"] else None,
-                record["status"], record["exit_code"], record["number"]) for record in records]
+                record["status"], record["exit_code"], record["number"], record.get("url") or "")
+            for record in records]
 
 
 def local_text(moment: datetime, form: str = "%Y-%m-%d %H:%M:%S") -> str:
@@ -791,21 +793,22 @@ def health_row(app_name: str, found: list[Run] | None, service: bool = False) ->
     finished runs, since a service never finishes."""
     if found is None:
         return {"app": app_name, "status": "unknown", "last_run": None,
-                "succeeded": 0, "runs": 0}
+                "succeeded": 0, "runs": 0, "url": None}
     if not found:
         return {"app": app_name, "status": "not yet run", "last_run": None,
-                "succeeded": 0, "runs": 0}
+                "succeeded": 0, "runs": 0, "url": None}
     found = found[:DEFAULT_RUNS]
     if service:
         status = {"running": "ok"}.get(found[0].status, found[0].status)
         return {"app": app_name, "status": status, "last_run": found[0].started.isoformat(),
-                "succeeded": 0, "runs": 0, "recent": found[0].status}
+                "succeeded": 0, "runs": 0, "recent": found[0].status,
+                "url": found[0].url or None}
     status = {"succeeded": "ok"}.get(found[0].status, found[0].status)
     # A run that is still going has no result yet, so "Recent" counts finished runs only.
     finished = [run for run in found if run.status != "running"]
     return {"app": app_name, "status": status, "last_run": found[0].started.isoformat(),
             "succeeded": sum(run.status == "succeeded" for run in finished),
-            "runs": len(finished)}
+            "runs": len(finished), "url": None}
 
 
 def health(app_runs: dict[str, list[Run] | None], as_json: bool,
@@ -815,13 +818,15 @@ def health(app_runs: dict[str, list[Run] | None], as_json: bool,
     if as_json:
         console.data(json.dumps(rows))
     else:
+        with_url = any(row["url"] for row in rows)
         console.table(
-            ["App", "Status", "Last run", "Recent"],
+            ["App", "Status", "Last run", "Recent", *(["URL"] if with_url else [])],
             [[row["app"], row["status"],
               local_text(datetime.fromisoformat(row["last_run"]))
               if row["last_run"] else "",
               row.get("recent")
-              or (f"{row['succeeded']} of {row['runs']} succeeded" if row["runs"] else "")]
+              or (f"{row['succeeded']} of {row['runs']} succeeded" if row["runs"] else ""),
+              *([row["url"] or ""] if with_url else [])]
              for row in rows],
             row_styles=[["bold", console.RUN_STATUS_COLOURS[row["status"]]] for row in rows])
     return 1 if any(row["status"] in ("failed", "unknown") for row in rows) else 0

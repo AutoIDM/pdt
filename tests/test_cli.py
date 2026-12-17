@@ -788,12 +788,39 @@ def test_health_json_lists_the_apps_in_order(project, monkeypatch, capsys):
     captured = capsys.readouterr()
     assert json.loads(captured.out) == [
         {"app": "app-a", "status": "failed", "last_run": "2026-09-23T10:00:00+00:00",
-         "succeeded": 0, "runs": 1},
-        {"app": "app-b", "status": "not yet run", "last_run": None, "succeeded": 0, "runs": 0},
-        {"app": "app-c", "status": "unknown", "last_run": None, "succeeded": 0, "runs": 0}]
+         "succeeded": 0, "runs": 1, "url": None},
+        {"app": "app-b", "status": "not yet run", "last_run": None, "succeeded": 0, "runs": 0,
+         "url": None},
+        {"app": "app-c", "status": "unknown", "last_run": None, "succeeded": 0, "runs": 0,
+         "url": None}]
     lines = captured.err.splitlines()
     assert lines[:2] == ["line from app-a", "line from app-b"]
     assert "platform.provider must be one of" in lines[2]
+
+
+def test_health_and_list_json_give_a_web_app_its_url_and_a_job_none(project, monkeypatch,
+                                                                    capsys):
+    add_app(project, "report", "schedule: daily\n")
+    add_app(project, "site", "app_profile: web\nweb:\n  auth:\n    provider: microsoft\n"
+                             "    allowed_domains: [example.com]\n")
+    url = "https://pdt-site-1234567.nice.eastus.azurecontainerapps.io/"
+
+    def fake_output(provider, command, app_name, extra, stderr=None):
+        if app_name == "report":
+            return 0, one_run("succeeded")
+        return 0, json.dumps([{"id": "pdt-site-1234567", "started": "2026-09-23T10:00:00+00:00",
+                               "ended": None, "status": "running", "exit_code": None,
+                               "number": 1, "url": url}]) + "\n"
+
+    monkeypatch.setattr(deploy, "dispatch_output", fake_output)
+    assert run_cli(monkeypatch, "health", "--all") == 0
+    assert capsys.readouterr().out.splitlines()[2].split()[-1] == url
+    assert run_cli(monkeypatch, "health", "--all", "--json") == 0
+    assert {row["app"]: row["url"] for row in json.loads(capsys.readouterr().out)} == {
+        "report": None, "site": url}
+    assert run_cli(monkeypatch, "list", "--json") == 0
+    assert {record["name"]: record["url"] for record in json.loads(capsys.readouterr().out)} == {
+        "report": None, "site": url}
 
 
 PARSER_COMMANDS = cli.build_parser().commands
@@ -927,7 +954,7 @@ def test_list_json_has_the_fields_the_table_shows(project, monkeypatch, capsys):
     records = {record["name"]: record for record in json.loads(capsys.readouterr().out)}
     assert records["hello-world"] == {"name": "hello-world", "profile": "job", "schedule": "daily",
                                       "platform": "azure", "enabled": True, "paused": False,
-                                      "error": None}
+                                      "error": None, "url": None}
     assert records["not-ready"]["enabled"] is False
     assert records["broken"]["platform"] is None
     assert records["broken"]["error"]

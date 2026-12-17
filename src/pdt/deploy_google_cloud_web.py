@@ -64,7 +64,7 @@ from pdt import console, deploy_google_cloud as gc, regions, runs_cli
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, STORE_TAGS, CostEstimate, build_in_cloud, cached_price, ensure_image,
-    fail, fetch_json, gather_secrets, image_action, secret_contents, skip_unchanged,
+    fail, fetch_json, gather_secrets, image_action, report_url, secret_contents, skip_unchanged,
     store_kept_line, store_plan_lines, target_labels, warn_if_locked)
 from pdt import web_app
 from pdt.web_app import (
@@ -752,6 +752,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                          "--member", member, "--role", IAP_ROLE)
     gc.record_deploy("services", service, region, project, target)
     console.done(f"Deployed {console.value(name)}: {console.value(url)}")
+    report_url(url)
     if app["pause"]:
         console.note(f"{console.value(name)} is paused; {console.value(f'pdt unpause {name}')} "
                      "starts it")
@@ -971,7 +972,13 @@ def deployed_runs(project: str, region: str, service: str) -> list[runs_cli.Run]
     annotations = (current.get("metadata") or {}).get("annotations") or {}
     if annotations.get(SCALING_MODE) == "manual" and str(annotations.get(MANUAL_COUNT)) == "0":
         status = "stopped"
-    return [runs_cli.Run(service, datetime.datetime.fromisoformat(when), None, status)]
+    # status.urls holds the hash URL and the deterministic one that deploy prints
+    # (https://SERVICE-NUMBER.REGION.run.app); status.url holds only the hash URL.
+    urls = (current.get("status") or {}).get("urls") or []
+    url = next((url for url in urls if url.endswith(f".{region}.run.app")),
+               (current.get("status") or {}).get("url") or "")
+    return [runs_cli.Run(service, datetime.datetime.fromisoformat(when), None, status,
+                         url=f"{url.rstrip('/')}/" if url else "")]
 
 
 def service_filter(service: str) -> str:

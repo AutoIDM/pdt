@@ -137,7 +137,8 @@ def cmd_list(args) -> int:
     records = []
     for name in apps:
         record = {"name": name, "profile": None, "schedule": None, "platform": None,
-                  "enabled": config.is_enabled(name), "paused": None, "error": None}
+                  "enabled": config.is_enabled(name), "paused": None, "error": None,
+                  "url": config.deployed_url(name)}
         try:
             app = config.merged_app(name)
             record["profile"] = app["app_profile"]
