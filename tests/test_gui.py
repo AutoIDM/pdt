@@ -278,7 +278,11 @@ def test_the_actions_name_the_commands_they_run(gui):
 
 
 def test_the_health_grid_shows_runs_and_projects_the_schedule(gui):
-    runs_answer(gui)
+    shift = datetime.now(UTC) - timedelta(hours=1) - T0
+    runs_answer(gui, [
+        dict(run, started=(datetime.fromisoformat(run["started"]) + shift).isoformat(),
+             ended=(datetime.fromisoformat(run["ended"]) + shift).isoformat())
+        for run in RUNS])
     gui.client.get("/")
     grid = gui.client.get("/health/", {"gran": "day"}).content.decode()
     assert "<svg" in grid and 'class="hg-bad"' in grid

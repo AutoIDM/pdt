@@ -101,9 +101,9 @@ from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, SECRET_TAG, STORE_TAGS, CostEstimate, build_in_cloud, cached_price,
     convert_from_usd, ensure_image, fail, fetch_json, gather_secrets, image_action,
-    only_secrets_changed, run_build, run_main, run_secrets, secret_contents, skip_unchanged,
-    ssh_build_args, store_cost_label, store_kept_line, store_name, store_plan_lines,
-    store_suffix, target_labels, warn_if_locked)
+    only_secrets_changed, report_job_page, run_build, run_main, run_secrets, secret_contents,
+    skip_unchanged, ssh_build_args, store_cost_label, store_kept_line, store_name,
+    store_plan_lines, store_suffix, target_labels, warn_if_locked)
 from pdt import runs_cli
 from pdt import storage_cli
 from pdt.utils import email_auth
@@ -1809,6 +1809,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     project = preflight(app, project, assume_yes)
     values = gather_secrets(app)
     job = f"pdt-{name}"
+    report_job_page(f"https://console.cloud.google.com/run/jobs/details/{region}/{job}"
+                    f"?project={project}")
     repo = os.environ.get("PDT_ARTIFACT_REGISTRY_REPO", "").strip() or "pdt"
     override = os.environ.get("PDT_CLOUD_RUN_SERVICE_ACCOUNT", "").strip()
     target = target_labels(app, "linux/amd64", values, {

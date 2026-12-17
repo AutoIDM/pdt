@@ -67,6 +67,9 @@ from pdt.deploy_common import (
     fail, fetch_json, gather_secrets, image_action, secret_contents, skip_unchanged,
     store_kept_line, store_plan_lines, target_labels, warn_if_locked)
 from pdt import web_app
+from pdt.web_app import (
+    MONTH_SECONDS, REQUESTS_A_VISIT, SECONDS_A_VISIT, VISITS_A_WEEKDAY, VISITS_A_WEEKEND_DAY,
+    WEEKDAYS_A_MONTH, WEEKEND_DAYS_A_MONTH)
 
 IAP_API = "iap.googleapis.com"
 # `gcloud run deploy --iap` reads the project through Resource Manager, and asks to turn the API
@@ -307,15 +310,6 @@ def deploy_args(app: dict, project: str, region: str, sa: str, image: str, url: 
     return args
 
 
-MONTH_SECONDS = 730 * 3600
-WEEKDAYS_A_MONTH = 21.7
-WEEKEND_DAYS_A_MONTH = 8.7
-# A new app has no use to measure yet. These defaults come from the first web app pdt ran:
-# each visit starts an instance (a cold start), serves about 3 requests, and bills about 7 s.
-VISITS_A_WEEKDAY = 20
-VISITS_A_WEEKEND_DAY = 2
-SECONDS_A_VISIT = 7
-REQUESTS_A_VISIT = 3
 # How far back the estimate reads the deployed service's use, and the least of a weekday (or of
 # a weekend) it needs before it trusts the measured numbers.
 HISTORY_DAYS = 14

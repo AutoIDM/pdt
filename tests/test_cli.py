@@ -857,6 +857,45 @@ def test_storage_ls_json_stdout_holds_only_json(project, monkeypatch, capsys, ca
         json.loads(out)
 
 
+@pytest.fixture
+def report(project, monkeypatch):
+    add_app(project, "warehouse", "schedule: hourly\n")
+    add_app(project, "report", "schedule: daily\nstorage:\n  read: [warehouse]\n")
+    folder = project / ".pdt" / "storage" / "warehouse"
+    folder.mkdir(parents=True)
+    (folder / "sales.csv").write_text("1,2")
+    monkeypatch.delenv("PDT_STORAGE_URL", raising=False)
+    monkeypatch.setenv("PDT_STORAGE_READ_URLS",
+                       json.dumps({"warehouse": folder.as_uri() + "/"}))
+    monkeypatch.chdir(project / "report")
+    return project / "report"
+
+
+def test_storage_reads_a_listed_app_via_read_urls_also_without_pdt_yml(
+        report, tmp_path, monkeypatch, capsys):
+    outside = tmp_path / "custom-container"
+    outside.mkdir()
+    monkeypatch.chdir(outside)
+    assert run_cli(monkeypatch, "storage", "warehouse", "ls", "--recursive", "--json") == 0
+    assert [entry["name"] for entry in json.loads(capsys.readouterr().out)] == ["sales.csv"]
+    assert run_cli(monkeypatch, "storage", "warehouse", "get", "sales.csv", "copy.csv") == 0
+    assert (outside / "copy.csv").read_text() == "1,2"
+
+
+def test_storage_read_only_mode_refuses_unlisted_apps_writes_bad_flags_and_traversal(
+        report, monkeypatch, capsys):
+    assert run_cli(monkeypatch, "storage", "hello-world", "ls") == 1
+    assert "may not read the storage of 'hello-world'" in capsys.readouterr().out
+    assert run_cli(monkeypatch, "storage", "warehouse", "destroy") == 1
+    assert "usage: pdt storage" in capsys.readouterr().out
+    assert run_cli(monkeypatch, "storage", "warehouse", "ls", "--unknown") == 1
+    assert "unknown option" in capsys.readouterr().out
+    assert run_cli(monkeypatch, "storage", "warehouse", "get", "../other/secret.csv") == 1
+    assert "invalid path" in capsys.readouterr().out
+    assert run_cli(monkeypatch, "storage", "warehouse", "get", "missing.csv") == 1
+    assert "was not found" in capsys.readouterr().out
+
+
 def test_json_commands_are_found():
     assert {"list", "validate", "health", "runs", "logs"} <= set(JSON_COMMANDS)
 

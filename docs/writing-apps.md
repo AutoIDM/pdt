@@ -9,7 +9,7 @@ A Python app has a `run.py` with a `main()` function. It declares its dependenci
 ```python
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["pdt-cli[apps]==0.1.18"]
+# dependencies = ["pdt-cli[apps]==0.1.19"]
 # ///
 from pathlib import Path
 
@@ -47,7 +47,7 @@ This writes `requirements.psd1` (which replaces module auto-detection; `pdt vali
 
 ## Web apps
 
-A web app is an HTTP server that pdt deploys behind a platform sign-in gate. Set `app_profile: web` in the app's `pdt.yml` (do not set `schedule`). Web apps deploy to Google Cloud Run behind Identity-Aware Proxy (IAP).
+A web app runs an HTTP server in your cloud account behind the platform's sign-in. Set `app_profile: web` in the app's `pdt.yml`, leave out `schedule`, and deploy to Google Cloud Run (`provider: google`) or Azure Container Apps (`provider: microsoft`). For how sign-in and access rules work on each cloud, see [How sign-in works](types-of-apps.md#how-sign-in-works) and [Who can sign in](settings.md#who-can-sign-in).
 
 ```yaml
 app_profile: web
@@ -62,11 +62,11 @@ storage:
   read: [warehouse]
 ```
 
-A web app is either a `run.py` or a folder with a `Dockerfile` and `pdt.yml`. It must listen on `0.0.0.0` at the port given in `PDT_PORT` and respond `2xx` or `3xx` on `health_path` within 90 seconds of startup.
+Put either a `run.py` file or a `Dockerfile` next to `pdt.yml`. Listen on `0.0.0.0` at the port in `PDT_PORT`, and return a 2xx or 3xx status on `health_path` within 90 seconds of startup.
 
-Visitors sign in at IAP before any request reaches your server, so the app needs no login code. Read the signed-in visitor's email with `pdt.utils.auth.current_user(headers)` (from `X-Goog-Authenticated-User-Email`; returns `""` during local `pdt run`).
+Your app needs no sign-in code. Call `pdt.utils.auth.current_user(headers)` to get the signed-in visitor's email or Microsoft Entra sign-in name (it returns `""` during a local `pdt run`). See [`web.auth:` keys](settings.md#webauth-keys) for the exact headers and claims each cloud sends.
 
-`pdt run APP` serves the app on `http://127.0.0.1:<port>/` and opens it in your browser (`Ctrl+C` stops it). `pdt run APP --deployed` opens the deployed URL.
+`pdt run APP` serves the app on `http://127.0.0.1:<port>/` and opens your browser. Press `Ctrl+C` to stop it. `pdt run APP --deployed` opens the deployed URL.
 
 ## Built-in Python helpers (`pdt.utils`)
 
@@ -110,7 +110,7 @@ Uses whichever transport env vars are configured (SMTP, Microsoft Graph, SES, or
 ```python
 from pdt.utils.auth import current_user
 
-email = current_user(self.headers)  # returns email behind IAP, or "" locally
+email = current_user(self.headers)  # returns the visitor's email, or "" locally
 ```
 
 Show who is signed in, with a Sign out link, on each HTML page the app sends:

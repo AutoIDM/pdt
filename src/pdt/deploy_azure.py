@@ -21,7 +21,8 @@
 
 Shared login, subscription, resource group, Key Vault, price, and cost code
 lives here. The job itself, a scheduled Container Apps Job, is in
-deploy_azure_container_apps.py.
+deploy_azure_container_apps.py. A web app, a Container App behind built-in
+authentication, is in deploy_azure_web.py.
 
 The Azure CLI is a Python package, so the script header installs it and
 `az` runs it inside this process. A new `python -m azure.cli` process for
@@ -661,7 +662,8 @@ def read_roles(token: str, wanted: list[tuple[str, str, str]]) -> None:
                              ("role", "assignment", "list"))
         except ReadError:
             return None
-        return [{"id": item["id"], **item["properties"]} for item in found or []
+        return [{"id": item["id"], "name": item["name"], **item["properties"]}
+                for item in found or []
                 if item["properties"]["scope"].lower() == scope.lower()
                 and item["properties"]["principalId"] == principal_id
                 and item["properties"]["roleDefinitionId"].endswith(f"/{ROLE_IDS[role]}")]
@@ -792,6 +794,21 @@ def check_shared_names(settings: dict[str, str], group_resources: list | None) -
                  f"{console.value(config.PROJECT_FILE)}.\n"
                  f"If nothing uses it, remove it and deploy again:\n"
                  f"  {console.value(delete_command)}")
+
+
+PROFILE_TYPES = {"job": "microsoft.app/jobs", "web": "microsoft.app/containerapps"}
+
+
+def refuse_profile_change(group_resources: list | None, name: str, profile: str) -> None:
+    """Stop when the app is deployed under its other profile: neither profile's deploy or
+    destroy removes the other's resources."""
+    other = "job" if profile == "web" else "web"
+    if any(str(item.get("type")).lower() == PROFILE_TYPES[other] and owned_by(item, name)
+           for item in group_resources or []):
+        fail(f"{console.value(name)} is still deployed from when it was a {console.value(other)} "
+             f"app; set app_profile: {console.value(other)} and run "
+             f"{console.value(f'pdt destroy {name}')}, then set app_profile: "
+             f"{console.value(profile)} and run {console.value(f'pdt deploy {name}')} again")
 
 
 SECRET_MISSING_OR_NOT_GRANTED = (403, 404)
@@ -1196,38 +1213,33 @@ def store_exists(store: dict[str, str],
     return bool(metadata)
 
 
-def store_condition(app_name: str, read_apps: list[str] | tuple[str, ...] = ()) -> str:
+def store_condition(app_name: str, read_apps: list[str] | tuple[str, ...] = (),
+                    write: bool = True) -> str:
     """The grammar and the action names come from "Example Azure role assignment
     conditions for Blob Storage":
     https://learn.microsoft.com/en-us/azure/storage/blobs/storage-auth-abac-examples
     """
     read = f"ActionMatches{{'{BLOB_ACTION}/read'}}"
-    if read_apps:
-        folders = [f"{name}/" for name in [app_name, *read_apps]]
-        paths = " OR ".join(f"@Resource[{BLOB_ACTION}:path] StringStartsWith '{folder}'"
-                            for folder in folders)
-        prefixes = " OR ".join(f"@Request[{BLOB_ACTION}:prefix] StringStartsWith '{folder}'"
-                               for folder in folders)
-        return (
-            f"((!(ActionMatches{{'{BLOB_ACTION}/write'}})"
-            f" AND !(ActionMatches{{'{BLOB_ACTION}/add/action'}})"
-            f" AND !(ActionMatches{{'{BLOB_ACTION}/delete'}}))"
-            f" OR (@Resource[{BLOB_ACTION}:path] StringStartsWith '{app_name}/'))"
-            f" AND ((!({read} AND NOT SubOperationMatches{{'Blob.List'}}))"
-            f" OR ({paths}))"
-            f" AND ((!({read} AND SubOperationMatches{{'Blob.List'}}))"
-            f" OR ({prefixes}))")
+    folders = [f"{name}/" for name in ([app_name, *read_apps] if write else read_apps)]
+    paths = " OR ".join(f"@Resource[{BLOB_ACTION}:path] StringStartsWith '{folder}'"
+                        for folder in folders)
+    prefixes = " OR ".join(f"@Request[{BLOB_ACTION}:prefix] StringStartsWith '{folder}'"
+                           for folder in folders)
+    writes = (f"!(ActionMatches{{'{BLOB_ACTION}/write'}})"
+              f" AND !(ActionMatches{{'{BLOB_ACTION}/add/action'}})"
+              f" AND !(ActionMatches{{'{BLOB_ACTION}/delete'}})")
+    write_clause = (f"(({writes}) OR (@Resource[{BLOB_ACTION}:path] StringStartsWith "
+                    f"'{app_name}/'))" if write else f"({writes})")
     return (
-        f"((!({read} AND NOT SubOperationMatches{{'Blob.List'}})"
-        f" AND !(ActionMatches{{'{BLOB_ACTION}/write'}})"
-        f" AND !(ActionMatches{{'{BLOB_ACTION}/delete'}}))"
-        f" OR (@Resource[{BLOB_ACTION}:path] StringStartsWith '{app_name}/'))"
+        f"{write_clause}"
+        f" AND ((!({read} AND NOT SubOperationMatches{{'Blob.List'}}))"
+        f" OR ({paths}))"
         f" AND ((!({read} AND SubOperationMatches{{'Blob.List'}}))"
-        f" OR (@Request[{BLOB_ACTION}:prefix] StringStartsWith '{app_name}/'))")
+        f" OR ({prefixes}))")
 
 
-def check_condition_size(app_name: str, read_apps: list[str]) -> None:
-    condition = store_condition(app_name, read_apps).encode()
+def check_condition_size(app_name: str, read_apps: list[str], write: bool = True) -> None:
+    condition = store_condition(app_name, read_apps, write=write).encode()
     if len(condition) > CONDITION_LIMIT:
         fail(f"storage.read in {console.value(f'{app_name}/{config.APP_FILE}')} names "
              f"{len(read_apps)} apps. The access rule that names them is {len(condition)} "
@@ -1236,8 +1248,12 @@ def check_condition_size(app_name: str, read_apps: list[str]) -> None:
 
 def store_plan(store: dict[str, str], exists: bool, app_name: str,
                identity: str,
-               read_apps: list[str] | tuple[str, ...] = ()) -> list[console.Markup]:
-    return store_plan_lines(store_description(store), exists, identity, app_name) + [
+               read_apps: list[str] | tuple[str, ...] = (),
+               write: bool = True) -> list[console.Markup]:
+    base = store_plan_lines(store_description(store), exists, identity, app_name)
+    if not write:
+        base = base[:1]
+    return base + [
         console.Markup(f"grant {console.value(identity)} read access to "
                        f"{console.value(f'{name}/')} in {store_description(store)}")
         for name in read_apps
@@ -1356,6 +1372,9 @@ def run_command(app: dict, args: argparse.Namespace) -> int:
         return relogin("" if requested == PLACEHOLDER_SUBSCRIPTION else requested)
     if args.command == "storage":
         return storage(app, preflight(app, azure_settings(app)), args.rest, args.yes)
+    if app["app_profile"] == "web":
+        from pdt import deploy_azure_web as web_module
+        return web_module.command(app, args.command, args.rest, args.yes, args.plan)
     from pdt import deploy_azure_container_apps as module
     if args.command == "runs":
         return module.runs(app, preflight(app, azure_settings(app)), args.rest)

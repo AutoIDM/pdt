@@ -21,7 +21,7 @@ def settings() -> dict:
         "subscription": SUBSCRIPTION, "resource_group": "pdt", "region": "eastus2",
         "registry": "pdtregistry", "environment": SHARED, "identity": "pdt-runner",
         "workspace": "pdt-logs", "vault": "pdt-vault", "deployer_object_id": "d",
-        "deployer_principal_type": "User", "suffix": "abc1234def", "token": "t",
+        "deployer_principal_type": "User", "suffix": "abc1234def", "token": "t", "tenant": "t",
     }
 
 
@@ -173,7 +173,7 @@ def test_destroy_does_not_delete_an_environment_a_job_joined_since_the_plan(monk
                         lambda *args: pytest.fail(f"deleted with {args}"))
     deploy_azure_container_apps.release_environment(
         settings(), deploy_azure_container_apps.Release(environment=True, group=True))
-    assert "still runs 1 job in resource group pdt-other; keeping it" in capsys.readouterr().out
+    assert "still runs 1 app in resource group pdt-other; keeping it" in capsys.readouterr().out
 
 
 def test_destroy_does_not_delete_a_group_an_app_joined_since_the_plan(monkeypatch, capsys):

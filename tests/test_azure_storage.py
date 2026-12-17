@@ -44,16 +44,18 @@ def test_plan_lines_use_the_shared_words():
         "use existing ")
 
 
-def test_the_grant_condition_of_an_app_with_no_read_list_is_the_released_string():
-    released = (
-        "((!(ActionMatches{'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read'} AND NOT SubOperationMatches{'Blob.List'})"
-        " AND !(ActionMatches{'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write'})"
+def test_the_grant_condition_of_an_app_with_no_read_list_holds_it_to_its_own_folder():
+    condition = (
+        "((!(ActionMatches{'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write'})"
+        " AND !(ActionMatches{'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/add/action'})"
         " AND !(ActionMatches{'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/delete'}))"
+        " OR (@Resource[Microsoft.Storage/storageAccounts/blobServices/containers/blobs:path] StringStartsWith 'my-report/'))"
+        " AND ((!(ActionMatches{'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read'} AND NOT SubOperationMatches{'Blob.List'}))"
         " OR (@Resource[Microsoft.Storage/storageAccounts/blobServices/containers/blobs:path] StringStartsWith 'my-report/'))"
         " AND ((!(ActionMatches{'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read'} AND SubOperationMatches{'Blob.List'}))"
         " OR (@Request[Microsoft.Storage/storageAccounts/blobServices/containers/blobs:prefix] StringStartsWith 'my-report/'))")
-    assert deploy_azure.store_condition("my-report") == released
-    assert deploy_azure.store_condition("my-report", []) == released
+    assert deploy_azure.store_condition("my-report") == condition
+    assert deploy_azure.store_condition("my-report", []) == condition
 
 
 def test_the_grant_condition_adds_read_and_list_of_each_named_folder():
@@ -82,6 +84,19 @@ def test_a_condition_longer_than_azure_allows_stops_the_deploy(capsys):
         "9976 bytes long, and Azure allows 8192 bytes. Remove names from the list.")
 
 
+def test_a_read_only_grant_condition_denies_all_writes_and_limits_reads():
+    assert deploy_azure.store_condition("dashboard", ["a", "b"], write=False) == (
+        "(!(ActionMatches{'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write'})"
+        " AND !(ActionMatches{'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/add/action'})"
+        " AND !(ActionMatches{'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/delete'}))"
+        " AND ((!(ActionMatches{'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read'} AND NOT SubOperationMatches{'Blob.List'}))"
+        " OR (@Resource[Microsoft.Storage/storageAccounts/blobServices/containers/blobs:path] StringStartsWith 'a/'"
+        " OR @Resource[Microsoft.Storage/storageAccounts/blobServices/containers/blobs:path] StringStartsWith 'b/'))"
+        " AND ((!(ActionMatches{'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read'} AND SubOperationMatches{'Blob.List'}))"
+        " OR (@Request[Microsoft.Storage/storageAccounts/blobServices/containers/blobs:prefix] StringStartsWith 'a/'"
+        " OR @Request[Microsoft.Storage/storageAccounts/blobServices/containers/blobs:prefix] StringStartsWith 'b/'))")
+
+
 def test_plan_lines_show_each_folder_the_job_may_read():
     store = deploy_azure.store_settings(SETTINGS)
     lines = plain(deploy_azure.store_plan(store, True, "report", "pdt-runner", ["a", "b"]))
@@ -90,6 +105,11 @@ def test_plan_lines_show_each_folder_the_job_may_read():
                           f"grant pdt-runner read access to a/ in {where}",
                           f"grant pdt-runner read access to b/ in {where}"]
     assert len(lines) == 5
+    read_only = plain(deploy_azure.store_plan(store, True, "dashboard", "pdt-runner", ["a", "b"],
+                                              write=False))
+    assert read_only[1:3] == [f"grant pdt-runner read access to a/ in {where}",
+                              f"grant pdt-runner read access to b/ in {where}"]
+    assert len(read_only) == 4
 
 
 def test_another_storage_error_is_raised():
