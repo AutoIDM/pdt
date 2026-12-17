@@ -327,6 +327,15 @@ def test_a_refused_delete_stops_the_clean_up_and_not_the_deploy(monkeypatch, cap
     assert "kept the old images of report" in capsys.readouterr().out
 
 
+def test_a_failed_registry_read_does_not_stop_the_deploy(monkeypatch, capsys):
+    def refuse(settings, repository, actions):
+        raise deploy_azure.ReadError(("acr", "manifest", "show"), "ERROR: 503 Unavailable")
+
+    monkeypatch.setattr(azure, "registry_token", refuse)
+    azure.delete_old_images(SETTINGS, "report", "pdtregistry.azurecr.io/report@sha256:job")
+    assert "kept the old images of report" in capsys.readouterr().out
+
+
 def test_a_repository_with_no_old_manifest_asks_for_no_delete_token(monkeypatch):
     monkeypatch.setitem(MANIFESTS, "manifests", MANIFESTS["manifests"][3:])
     assert old_image_deletes(monkeypatch) == []

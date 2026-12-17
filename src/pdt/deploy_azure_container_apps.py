@@ -67,7 +67,7 @@ from pdt import config, console, lifecycle, regions, runs_cli, sizes
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_azure import (
     COMMON_PROVIDERS, ENVIRONMENT_TYPE, JOBS_API_VERSION, MANAGEMENT_API, READ_OPENER, RECENT_RUNS,
-    SECRET_ROLE,
+    SECRET_ROLE, ReadError,
     STORAGE_RESOURCE, STORE_ROLE, VAULT_RESOURCE, access_token, arm_get, arm_list, arm_url,
     assign_role, az, az_json, az_tsv,
     azure_settings, check_condition_size, check_shared_names, clean_name, cli_credential_store, cost_estimate,
@@ -177,31 +177,30 @@ def delete_old_images(settings: dict, image_name: str, pinned: str) -> None:
     """Delete the old images of the app from the ACR. The manifest of the tag `latest`, each
     manifest that it names, and the image that the job runs stay.
 
-    A failed delete stops the clean-up and not the deploy: the job already runs the new image.
+    A failed request stops the clean-up and not the deploy: the job already runs the new image.
     """
     registry = settings["registry"]
-    read = registry_reader(settings, image_name)
-    latest = read(f"/v2/{image_name}/manifests/latest") or {}
-    kept = {entry["digest"] for entry in latest.get("manifests") or []}
-    kept.add(pinned.rpartition("@")[2])
-    listed = read(f"/acr/v1/{image_name}/_manifests?orderby=timeasc") or {}
-    old = old_images(listed.get("manifests") or [], kept, datetime.datetime.now(datetime.UTC))
-    if not old:
-        return
-    console.step(f"deleting {console.value(len(old))} old image manifest(s) of "
-                 f"{console.value(image_name)} from "
-                 f"ACR {console.value(registry)}")
-    access = registry_token(settings, image_name, "delete")
-    for digest in old:
-        request = urllib.request.Request(
-            f"https://{registry}.azurecr.io/v2/{image_name}/manifests/{digest}", method="DELETE",
-            headers={"Authorization": f"Bearer {access}"})
-        try:
-            READ_OPENER.open(request, timeout=30).close()
-        except OSError as exc:
-            console.note(f"ACR {console.value(registry)} kept the old images of "
-                         f"{console.value(image_name)}: {console.escape(str(exc))}")
+    try:
+        read = registry_reader(settings, image_name)
+        latest = read(f"/v2/{image_name}/manifests/latest") or {}
+        kept = {entry["digest"] for entry in latest.get("manifests") or []}
+        kept.add(pinned.rpartition("@")[2])
+        listed = read(f"/acr/v1/{image_name}/_manifests?orderby=timeasc") or {}
+        old = old_images(listed.get("manifests") or [], kept, datetime.datetime.now(datetime.UTC))
+        if not old:
             return
+        console.step(f"deleting {console.value(len(old))} old image manifest(s) of "
+                     f"{console.value(image_name)} from "
+                     f"ACR {console.value(registry)}")
+        access = registry_token(settings, image_name, "delete")
+        for digest in old:
+            request = urllib.request.Request(
+                f"https://{registry}.azurecr.io/v2/{image_name}/manifests/{digest}",
+                method="DELETE", headers={"Authorization": f"Bearer {access}"})
+            READ_OPENER.open(request, timeout=30).close()
+    except (ReadError, OSError) as exc:
+        console.note(f"ACR {console.value(registry)} kept the old images of "
+                     f"{console.value(image_name)}: {console.escape(str(exc))}")
 
 
 def pushed_image(settings: dict, image_name: str) -> str:
@@ -1484,7 +1483,6 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     except SystemExit:
         report_job_failure(settings, job)
         raise
-    delete_old_images(settings, name, pinned)
     set_job_paused(settings, job, app["pause"], resource)
     principal = ((resource or {}).get("identity") or {}).get("principalId") or job_principal_id(
         job, rg)
@@ -1498,6 +1496,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                     condition=store_condition(name, read_apps, write=has_own_store))
     for lock in locks:
         lock.remove()
+    delete_old_images(settings, name, pinned)
     if not write_tags(settings, job, job_tags(name, fingerprint) | target):
         console.warn(f"Writing tag {console.value(DEPLOY_TAG)} on Container Apps Job "
                      f"{console.value(job)} failed, so the next deploy deploys every resource "
