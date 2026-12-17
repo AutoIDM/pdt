@@ -140,6 +140,36 @@ def test_an_unattended_run_with_an_unknown_subscription_names_the_fix(
     assert "set platform.subscription in pdt.yml, or set PDT_AZURE_SUBSCRIPTION" in out
 
 
+def test_a_read_command_with_a_subscription_the_login_cannot_use_stops_and_saves_nothing(
+        project, azure_app, monkeypatch, capsys):
+    text = "platform:\n  provider: azure\n  subscription: \"not-a-subscription\"\n"
+    (project / "pdt.yml").write_text(text)
+    app = config.merged_app("my-report")
+    monkeypatch.setenv(config.READ_ONLY_ENV, "1")
+    monkeypatch.setattr(deploy_azure, "can_prompt", lambda interactive: True)
+    monkeypatch.setattr(deploy_azure, "az_json", lambda *args: (
+        ACCOUNT if args[:2] == ("account", "show") else [ACCOUNT, OTHER]))
+    monkeypatch.setattr("builtins.input", lambda prompt="": pytest.fail("asked a question"))
+    with pytest.raises(SystemExit):
+        deploy_azure.preflight(app, deploy_azure.azure_settings(app))
+    out = " ".join(capsys.readouterr().out.split())
+    assert ("platform.subscription not-a-subscription in pdt.yml is not a subscription that the "
+            "Azure login someone@example.com can use.") in out
+    assert "pdt az login" in out
+    assert (project / "pdt.yml").read_text() == text
+
+
+def test_a_read_command_does_not_write_the_subscription_into_the_project(azure_app,
+                                                                         monkeypatch):
+    chosen(monkeypatch)
+    writes = saved(monkeypatch)
+    monkeypatch.setenv(config.READ_ONLY_ENV, "1")
+    monkeypatch.setattr(deploy_azure, "can_prompt", lambda interactive: True)
+    settings = deploy_azure.preflight(azure_app, deploy_azure.azure_settings(azure_app))
+    assert writes == []
+    assert settings["subscription"] == ACCOUNT["id"]
+
+
 @pytest.mark.parametrize("filler", ["", "a", "ab", "abc"])
 def test_the_deployer_object_id_comes_out_of_the_access_token(filler):
     token = jwt_for({"oid": DEPLOYER, "appid": filler})

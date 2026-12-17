@@ -91,11 +91,17 @@ def provider_command(provider: str, command: str, app_name: str, assume_yes: boo
     return args + (extra or [])
 
 
+# The provider commands that save no value into pdt.yml (config.READ_ONLY_ENV).
+READ_COMMANDS = ("logs", "runs", "storage", "deployed")
+
+
 def provider_env(extra: list[str] | None = None, rebuild: bool = False,
-                 force: bool = False) -> dict[str, str]:
+                 force: bool = False, command: str = "") -> dict[str, str]:
     from pdt import version
     env = dict(os.environ, PDT_PROJECT=str(config.find_project()),
                **{version.VERSION_ENV: __version__, version.RELEASE_ENV: version.release()})
+    if command in READ_COMMANDS:
+        env[config.READ_ONLY_ENV] = "1"
     if "--json" in (extra or []):
         env["PDT_JSON_OUTPUT"] = "1"
     if rebuild:
@@ -140,7 +146,7 @@ def dispatch(provider: str, command: str, app_name: str, assume_yes: bool,
              extra: list[str] | None = None, rebuild: bool = False,
              platform: dict | None = None, force: bool = False) -> int:
     args = provider_command(provider, command, app_name, assume_yes, extra)
-    env = provider_env(extra, rebuild, force)
+    env = provider_env(extra, rebuild, force, command)
     if platform is not None:
         env[config.DEPLOYED_PLATFORM_ENV] = json.dumps({"app": app_name, "platform": platform})
     return run_provider(args, env=env).returncode
@@ -151,7 +157,8 @@ def dispatch_output(provider: str, command: str, app_name: str,
     """Like dispatch, but return what the provider script prints on stdout. `stderr` is a file
     for the script's other lines, or None for this process's stderr."""
     proc = run_provider(provider_command(provider, command, app_name, False, extra),
-                        env=provider_env(extra), stdout=subprocess.PIPE, stderr=stderr, text=True)
+                        env=provider_env(extra, command=command), stdout=subprocess.PIPE,
+                        stderr=stderr, text=True)
     return proc.returncode, proc.stdout
 
 
@@ -424,9 +431,10 @@ def provider_step(command: str, provider: str, app_name: str, assume_yes: bool,
                   rebuild: bool = False, platform: dict | None = None,
                   force: bool = False) -> int:
     """Run `deploy` or `destroy` through the provider script between its STEP_EVENTS, and
-    record whether the app is now deployed: a deploy records its place before and after the
-    script, deploys to a found key the record keeps, and restores the old record when the
-    user declines; a destroy that succeeds forgets the app."""
+    record whether the app is now deployed: a deploy records its place before the script and
+    the same place after it, plus each found key the script saved, deploys to a found key the
+    record keeps, and restores the old record when the user declines; a destroy that succeeds
+    forgets the app."""
     started, completed, failed = STEP_EVENTS[command]
     if command == "deploy":
         was_deployed = config.is_deployed(app_name)
@@ -441,11 +449,11 @@ def provider_step(command: str, provider: str, app_name: str, assume_yes: bool,
                         platform=platform, force=force)
     except KeyboardInterrupt:
         if command == "deploy":
-            record_place(app_name, written)
+            record_found(app_name, written)
         lifecycle.emit(failed, **params, reason="interrupted")
         raise
     if command == "deploy" and code != DECLINED:
-        record_place(app_name, written)
+        record_found(app_name, written)
     elif command == "deploy" and (before is not None or not was_deployed):
         config.mark_deployed(app_name, before)
     if code in (DECLINED, 130, -signal.SIGINT):
@@ -469,6 +477,15 @@ def record_place(app_name: str, before: dict | None) -> dict:
                              if before and before.get(key) and not platform.get(key)}}
     config.mark_deployed(app_name, record)
     return record
+
+
+def record_found(app_name: str, written: dict) -> None:
+    """Record `written` again after the provider script, adding each found key that the script
+    saved (the subscription a first deploy chose), so a pdt.yml that another command changed
+    meanwhile does not change the record."""
+    platform = resolved(config.merged_app(app_name)["platform"])
+    config.mark_deployed(app_name, {**written, **{key: platform[key] for key in config.FOUND_KEYS
+                                                  if platform.get(key) and not written.get(key)}})
 
 
 def offer_run(app_name: str, provider: str, assume_yes: bool, run: bool | None) -> int | None:

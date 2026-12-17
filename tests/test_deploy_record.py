@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 
 import pytest
 
@@ -97,6 +98,32 @@ def test_a_deploy_records_the_url_it_prints_and_a_destroy_forgets_it(project, mo
     assert config.deployed_url(APP) == "https://pdt-site-1234567.nice.eastus.azurecontainerapps.io/"
     assert deploy.destroy(APP) == 0
     assert config.deployed_url(APP) is None
+
+
+def test_the_record_keeps_the_place_deployed_to_when_pdt_yml_changes_meanwhile(project,
+                                                                              monkeypatch):
+    (project / "pdt.yml").write_text(AZURE)
+    cloud = Cloud(monkeypatch)
+
+    def dispatch(*args, **kwargs):
+        (project / "pdt.yml").write_text(AZURE.replace("sub-1", "sub-2"))
+        return cloud.dispatch(*args, **kwargs)
+
+    monkeypatch.setattr(deploy, "dispatch", dispatch)
+    assert deploy.deploy(APP, run=False) == 0
+    assert config.deployed_places()[APP]["subscription"] == "sub-1"
+
+
+@pytest.mark.parametrize("command,read_only", [("logs", True), ("runs", True),
+                                               ("storage", True), ("deploy", False)])
+def test_a_read_command_runs_the_provider_read_only(project, monkeypatch, command, read_only):
+    (project / "pdt.yml").write_text(AZURE)
+    seen = []
+    monkeypatch.setattr(deploy, "announce_install", lambda script: None)
+    monkeypatch.setattr(deploy, "run_provider", lambda args, env: seen.append(env) or
+                        subprocess.CompletedProcess(args, 0))
+    deploy.dispatch("azure", command, APP, False)
+    assert (config.READ_ONLY_ENV in seen[0]) == read_only
 
 
 @pytest.mark.parametrize("move", MOVES)

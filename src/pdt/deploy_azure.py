@@ -451,7 +451,7 @@ def preflight(app: dict, settings: dict) -> dict:
     problem = subscription_problem(account)
     if problem:
         fail(console.escape(problem))
-    if not requested and can_ask:
+    if not requested and can_ask and not config.read_only():
         save_subscription(app, account)
     settings["subscription"] = str(account["id"])
     settings["tenant"] = str(account.get("tenantId") or "")
@@ -548,6 +548,12 @@ def choose_subscription(app: dict, requested: str, can_ask: bool) -> dict:
         console.next_steps([("pdt az login", "log in with an account that can use it"),
                             (f"pdt destroy {app['name']}", "")])
         raise SystemExit(1)
+    if config.read_only():
+        who = ((az_json("account", "show") or {}).get("user") or {}).get("name") or "unknown"
+        fail(f"platform.subscription {console.value(requested)} in {console.value('pdt.yml')} "
+             f"is not a subscription that the Azure login {console.value(who)} can use. Run "
+             f"`{console.value('pdt az login')}` as an account that can use it, then run the "
+             "same command again")
     console.warn(f"platform.subscription {console.value(repr(requested))} in "
                  f"{console.value('pdt.yml')} is not one of your subscriptions.")
     if not can_ask:

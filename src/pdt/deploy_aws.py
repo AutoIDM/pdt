@@ -366,7 +366,8 @@ def adopt_account(app: dict, session) -> str:
     account = identity["Account"]
     console.field("These credentials belong to AWS account", account)
     console.bullet(console.value(identity["Arn"]))
-    config.save_platform_key(app, "account", account)
+    if not config.read_only():
+        config.save_platform_key(app, "account", account)
     return account
 
 
@@ -469,7 +470,7 @@ def choose(labels: list[str], default: int = 0, details: list[str] | None = None
 def choose_profile(app: dict, session) -> str:
     profiles = session.available_profiles
     if not profiles:
-        if not can_ask():
+        if not can_ask() or config.read_only():
             fail(f"no AWS profile is on this computer; create one, then add "
                  f"`{console.value('profile: <name>')}` under {console.value('platform:')} in "
                  f"{console.value('pdt.yml')}, or set {console.value('AWS_ACCESS_KEY_ID')} and "
@@ -478,7 +479,7 @@ def choose_profile(app: dict, session) -> str:
     if len(profiles) == 1:
         console.field("Using the only AWS profile on this computer", profiles[0])
         return profiles[0]
-    if not can_ask():
+    if not can_ask() or config.read_only():
         fail(f"no AWS profile selected; add `{console.value('profile: <name>')}` under "
              f"{console.value('platform:')} in {console.value('pdt.yml')}, or set "
              f"{console.value('AWS_PROFILE=<name>')} "
