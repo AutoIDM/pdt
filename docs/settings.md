@@ -624,7 +624,7 @@ pdt creates this folder in the project and keeps it out of git. Do not edit the 
 
 | File | What it holds |
 | --- | --- |
-| `.pdt/state` | The deployed apps, and where each one is deployed. |
+| `.pdt/state` | The deployed apps, where each one is deployed, and the URL of each web app. |
 | `.pdt/storage/<app>/` | The storage folder of `pdt run` on your computer. |
 
 `.pdt/state` changes what pdt does in these ways:

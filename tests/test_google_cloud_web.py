@@ -379,6 +379,19 @@ def test_the_deployed_service_is_one_run(monkeypatch):
     assert gweb.deployed_runs(PROJECT, REGION, "pdt-dashboard") == []
 
 
+def test_the_service_run_has_the_url_of_this_app_s_service(monkeypatch):
+    def describe(*args):
+        service = args[3]
+        return {"metadata": {"creationTimestamp": "2026-11-01T10:00:00Z"},
+                "status": {"url": f"https://{service}-x7k2-uc.a.run.app",
+                           "urls": [f"https://{service}-{NUMBER}.{REGION}.run.app",
+                                    f"https://{service}-x7k2-uc.a.run.app"]}}
+
+    monkeypatch.setattr(gc, "read_json_or_none", describe)
+    [run] = gweb.deployed_runs(PROJECT, REGION, gweb.service_name("dashboard"))
+    assert run.url == gweb.service_url("dashboard", NUMBER, REGION)
+
+
 def test_read_lines_reads_the_output_and_both_system_logs_of_the_service(monkeypatch):
     seen = []
     output = [{"timestamp": "2026-11-12T10:00:00Z", "textPayload": "Starting new instance",

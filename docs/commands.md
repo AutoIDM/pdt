@@ -37,7 +37,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 
 ## Run and validate
 
-- **`pdt list [--names | --json]`** — Show every app in the project with its profile, schedule, platform, `enabled`, and `paused` status. `--names` prints only enabled app names (one per line). `--json` prints a JSON array of objects with `name`, `profile`, `schedule`, `platform`, `enabled`, `paused`, and `error` (string or `null`).
+- **`pdt list [--names | --json]`** — Show every app in the project with its profile, schedule, platform, `enabled`, and `paused` status. `--names` prints only enabled app names (one per line). `--json` prints a JSON array of objects with `name`, `profile`, `schedule`, `platform`, `enabled`, `paused`, `error` (string or `null`), and `url`. `url` is the address of a web app that a deploy or `pdt health` on this computer recorded, and `null` for a job or an app with no record.
 - **`pdt validate [--json]`** — Validate `pdt.yml` files, scan PowerShell scripts and modules, verify required env vars, and check email config. Exits `1` if any problem is found. `--json` prints `{"ok": true|false, "problems": [{"app": "..."|null, "message": "..."}]}`.
 - **`pdt run APP [--deployed [--follow]]`** — Run `APP` locally using the project's config, `.env`, and `.pdt/storage/APP/`. For a web app, serves locally on `http://127.0.0.1:<port>/` and opens the browser. With `--deployed`, starts one run of a deployed job immediately (or opens a deployed web app's URL). Add `--follow` with `--deployed` on a job to stream its log until completion and exit with the run's exit code (`0` on success, `1` on failure).
 
@@ -57,7 +57,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 
 ## Check a deployed app
 
-- **`pdt health [APP] [--all] [--json]`** — Show whether each deployed app's last run succeeded (or whether a web app is healthy); exits `1` when any checked app failed. Inside an app folder, checks only that app unless `--all` is passed.
+- **`pdt health [APP] [--all] [--json]`** — Show whether each deployed app's last run succeeded (or whether a web app is healthy); exits `1` when any checked app failed. A web app also shows its URL, read from the app that this project deployed. `--json` gives `url` for a web app and `null` for a job. Inside an app folder, checks only that app unless `--all` is passed.
 - **`pdt runs APP [--since WINDOW] [--span DURATION] [--count N] [--open] [--json]`** — List recent runs of a deployed app with exit codes. Defaults to the 10 newest runs. `--since` accepts `12h`, `3d`, `2w`, `2026-09-20`, or `2026-09-20T14:00`; `--span` limits runs to a duration after `--since` (`12h`, `3d`, `2w`); `--count N` keeps at most `N` newest runs. Run numbers stay stable across filters. `--open` opens the runs view in Task Scheduler or the cloud console.
 - **`pdt logs APP [N] [--id ID] [--failed] [--errors] [--since ...] [--span ...] [--count N] [--lines N] [--head] [--full] [--follow] [--list] [--open] [--json]`** — Read the log of run `N` as `pdt runs` numbers it (default `1`, the newest).
   - Selection: `--failed` picks the newest failed run; `--id ID` picks by run ID (repeatable; `--json` returns an object keyed by ID); `--list` lists available run logs with the same window flags as `pdt runs`.

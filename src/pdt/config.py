@@ -651,12 +651,26 @@ def mark_deployed(name: str, platform: dict | None) -> None:
         if platform is None:
             apps.discard(name)
             platforms.pop(name, None)
+            (state.get("urls") or {}).pop(name, None)
         else:
             apps.add(name)
             platforms[name] = platform
         state["deployed"] = sorted(apps)
         state["platforms"] = platforms
         write_state(state)
+
+
+def record_url(name: str, url: str) -> None:
+    """Record the URL of the deployed web app, so `pdt list` shows it with no cloud read."""
+    with state_locked():
+        state = read_state()
+        if (state.get("urls") or {}).get(name) != url:
+            state["urls"] = {**(state.get("urls") or {}), name: url}
+            write_state(state)
+
+
+def deployed_url(name: str) -> str | None:
+    return (read_state().get("urls") or {}).get(name)
 
 
 def deployed_platform(name: str) -> dict | None:

@@ -601,6 +601,23 @@ def test_the_deployed_app_is_one_run_since_its_last_deploy(monkeypatch, app_prop
     assert run.started.isoformat() == "2026-12-09T10:00:00+00:00"
 
 
+def test_runs_json_gives_the_url_of_the_app_this_project_deployed(site, monkeypatch, capsys):
+    ours = web_az.job_name(SETTINGS, "site")
+    other = web_az.job_name({**SETTINGS, "suffix": "0ther0ne00"}, "site")
+    assert ours != other and ours.startswith("pdt-site-") and other.startswith("pdt-site-")
+
+    def get(token, url, az_command, missing=(404,)):
+        name = url.split("/containerApps/")[1].split("?")[0].split("/")[0]
+        return {"properties": {"runningStatus": "Running", "configuration": {"ingress": {
+            "fqdn": f"{name}.nice.eastus.azurecontainerapps.io"}}},
+            "systemData": {"createdAt": "2026-12-09T10:00:00+00:00"}}
+
+    monkeypatch.setattr(web_az, "arm_get", get)
+    assert web_az.runs(site_app(), SETTINGS, ["--json"]) == 0
+    [run] = json.loads(capsys.readouterr().out)
+    assert run["url"] == f"https://{ours}.nice.eastus.azurecontainerapps.io/"
+
+
 def test_an_app_that_is_not_deployed_has_no_run(monkeypatch):
     monkeypatch.setattr(web_az, "arm_get", lambda *args, **kw: None)
     assert web_az.deployed_runs(SETTINGS, NAME) == []

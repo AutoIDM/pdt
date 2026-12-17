@@ -35,7 +35,8 @@ from typing import Iterator
 from pdt import (__version__, alerts_cli, config, console, lifecycle, powershell, pwsh, regions,
                  runs_cli)
 from pdt.config import ConfigError
-from pdt.deploy_common import CLOUD_NAME_ENV, FORCE_ENV, JOB_PAGE_ENV, REBUILD_ENV, CostEstimate
+from pdt.deploy_common import (
+    CLOUD_NAME_ENV, FORCE_ENV, JOB_PAGE_ENV, REBUILD_ENV, URL_ENV, CostEstimate)
 from pdt.utils.email_auth import can_prompt
 from pdt.utils.send_email import auth_env_file, email_problems, prepare_email_auth
 
@@ -225,15 +226,20 @@ def _deploy(app_name: str, assume_yes: bool, run: bool | None, rebuild: bool,
     with tempfile.TemporaryDirectory() as folder:
         name_file = Path(folder) / "cloud-name"
         page_file = Path(folder) / "job-page"
+        url_file = Path(folder) / "url"
         os.environ[CLOUD_NAME_ENV] = str(name_file)
         os.environ[JOB_PAGE_ENV] = str(page_file)
+        os.environ[URL_ENV] = str(url_file)
         try:
             code = provider_step("deploy", provider, app_name, assume_yes, rebuild, force=force)
         finally:
             os.environ.pop(CLOUD_NAME_ENV)
             os.environ.pop(JOB_PAGE_ENV)
+            os.environ.pop(URL_ENV)
         cloud_name = name_file.read_text(encoding="utf-8") if name_file.is_file() else ""
         job_page = page_file.read_text(encoding="utf-8") if page_file.is_file() else ""
+        if code == 0 and url_file.is_file():
+            config.record_url(app_name, url_file.read_text(encoding="utf-8"))
     if code != 0:
         return code
     if app["app_profile"] == "web":
@@ -732,6 +738,8 @@ def health(app_names: list[str], as_json: bool) -> int:
         else:
             sys.stderr.write(lines[app_name])
             app_runs[app_name] = found[app_name]
+        if app_runs[app_name] and app_runs[app_name][0].url:
+            config.record_url(app_name, app_runs[app_name][0].url)
     return runs_cli.health(app_runs, as_json, services)
 
 

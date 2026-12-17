@@ -3,7 +3,8 @@ import os
 
 import pytest
 
-from pdt import alerts_cli, cli, config, console, deploy, deploy_aws, deploy_azure, scaffold
+from pdt import (alerts_cli, cli, config, console, deploy, deploy_aws, deploy_azure, deploy_common,
+                 scaffold)
 
 APP = scaffold.STARTER
 AWS = "platform:\n  provider: aws\n  region: us-east-1\n  account: \"123456789012\"\n"
@@ -80,6 +81,22 @@ def test_the_record_keeps_the_keys_a_deploy_saved(project, monkeypatch):
     assert deploy.deploy(APP, run=False) == 0
     assert config.deployed_places()[APP] == {"provider": "aws", "region": "us-east-1",
                                              "account": "123456789012"}
+
+
+def test_a_deploy_records_the_url_it_prints_and_a_destroy_forgets_it(project, monkeypatch):
+    (project / "pdt.yml").write_text(AZURE)
+    cloud = Cloud(monkeypatch)
+
+    def dispatch(*args, **kwargs):
+        if args[1] == "deploy":
+            deploy_common.report_url("https://pdt-site-1234567.nice.eastus.azurecontainerapps.io/")
+        return cloud.dispatch(*args, **kwargs)
+
+    monkeypatch.setattr(deploy, "dispatch", dispatch)
+    assert deploy.deploy(APP, run=False) == 0
+    assert config.deployed_url(APP) == "https://pdt-site-1234567.nice.eastus.azurecontainerapps.io/"
+    assert deploy.destroy(APP) == 0
+    assert config.deployed_url(APP) is None
 
 
 @pytest.mark.parametrize("move", MOVES)
