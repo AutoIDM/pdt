@@ -377,19 +377,19 @@ class Device(io.StringIO):
         return True
 
 
-@pytest.mark.parametrize("windows_console", [False, True])
-def test_the_windows_null_device_is_no_terminal(monkeypatch, windows_console):
+@pytest.mark.parametrize("nul", [True, False])
+def test_the_windows_null_device_is_no_terminal(monkeypatch, nul):
     monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(console, "_windows_console", lambda stream: windows_console)
+    monkeypatch.setattr(console, "_windows_nul", lambda stream: nul)
     monkeypatch.setattr(sys, "stdin", Device())
     monkeypatch.setattr(sys, "stdout", Device())
     monkeypatch.delenv("CI", raising=False)
     monkeypatch.delenv("CLOUD_RUN_JOB", raising=False)
     out = console.MainThreadConsole()
-    assert console.isatty(sys.stdout) is windows_console
-    assert out.is_terminal is windows_console
-    assert out.is_interactive is windows_console
-    assert email_auth.can_prompt(None) is windows_console
+    assert console.isatty(sys.stdout) is not nul
+    assert out.is_terminal is not nul
+    assert out.is_interactive is not nul
+    assert email_auth.can_prompt(None) is not nul
 
 
 def test_a_spinner_on_a_stream_without_its_characters_prints_them_as_question_marks(

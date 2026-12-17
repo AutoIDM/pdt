@@ -113,18 +113,25 @@ def drain_at_exit() -> None:
 atexit.register(drain_at_exit)
 
 
-def _windows_console(stream: Any) -> bool:
-    """True when `stream` is a Windows console, which answers GetConsoleMode."""
+def _windows_nul(stream: Any) -> bool:
+    """True when `stream` is a character device that is no console, such as NUL. A stream
+    with no file descriptor, a file, and a pipe are none."""
     import ctypes
     import msvcrt
-    return bool(ctypes.windll.kernel32.GetConsoleMode(msvcrt.get_osfhandle(stream.fileno()),
-                                                      ctypes.byref(ctypes.c_ulong())))
+    from ctypes import wintypes
+    try:
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(stream.fileno()))
+    except (OSError, ValueError):
+        return False
+    kernel32 = ctypes.windll.kernel32
+    return (kernel32.GetFileType(handle) == 2  # FILE_TYPE_CHAR
+            and not kernel32.GetConsoleMode(handle, ctypes.byref(wintypes.DWORD())))
 
 
 def _null_device(stream: Any) -> bool:
     """True for the Windows null device NUL (`> $null`, `>/dev/null`), which Python's isatty()
     calls a terminal."""
-    return sys.platform == "win32" and stream.isatty() and not _windows_console(stream)
+    return sys.platform == "win32" and _windows_nul(stream)
 
 
 def isatty(stream: Any) -> bool:
