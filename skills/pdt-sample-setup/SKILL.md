@@ -63,7 +63,8 @@ A bad message lists all of the steps, shows a command, explains how the integrat
 ## Safety rules
 
 - Never ask the person to type or paste a password, a key, or another secret into the chat. If they paste one, do not repeat it. Tell them in one sentence to replace that key later, because the chat keeps a copy.
-- Never read, search, print, or copy the settings file (`.env`) yourself. You only add lines to its end with a command that does not read it, and open it in the person's text editor.
+- Never read, search, print, or copy the settings file (`.env`) yourself. You only add lines to its end with a command that does not read it, and open it in the person's text editor. Never edit, move, rename, or rewrite it, also when a step fails (for example, no `sed -i`).
+- Never upload a file to a file-sharing site.
 - Ask before each change in the person's systems: a new user, key, or permission, and a real run.
 - Never run `pdt deploy APP --yes` before the person saw the plan in plain words and agreed.
 - Never run `pdt destroy`, `pdt pause`, `pdt unpause`, `pdt storage APP destroy`, `pdt storage APP unlock`, or `pdt secrets APP save`, unless the person asks for that action or agrees to it.
@@ -167,7 +168,7 @@ Fetch and follow the credentials guide: https://raw.githubusercontent.com/AutoID
 
 Do step 3 for the system that the app reads from, and step 4 for the system that it changes. Use AGENTS.md, Credential goals and Settings.
 
-Check: at the end of step 4, `pdt validate` reports no problem. Fix each problem that it names.
+Check: at the end of step 4, `pdt validate` reports no missing setting. Fix each problem that it names, except `platform.provider`: step 6 sets it.
 
 ### Step 5 of 6: test run
 
@@ -191,11 +192,13 @@ Check: at the end of step 4, `pdt validate` reports no problem. Fix each problem
    3. Your Google Cloud account
    4. This Windows computer (it must stay on)
 
-   Put the answer in `pdt.yml` under `platform:` as `provider: azure`, `aws`, `google-cloud`, or `windows`.
+   Put the answer in `pdt.yml` under `platform:` as `provider: azure`, `aws`, `google-cloud`, or `windows`. Do not set `provider` before the person chose.
 3. Run `pdt deploy APP --plan`. Tell the person, in at most three sentences, what it makes, where, how often it runs, and the monthly cost estimate. Ask: "Turn on the schedule?"
 4. If pdt needs a sign-in to the cloud account, run `pdt login APP`. It opens the sign-in page in the browser. Ask the person to sign in and tell you "done".
-5. After a yes, run `pdt deploy APP --yes`.
-6. Run `pdt health`. Read the schedule in `<app>/config.yml`.
+5. After a yes, turn on the schedule with its real runs, as AGENTS.md, Turn it on says. Without the `PDT_STEPS` part, each scheduled run is a test run that changes nothing.
+   - `provider: windows`: append the `PDT_STEPS` line to the settings file, then run `pdt deploy APP --yes`.
+   - Other providers: run `pdt deploy APP --yes`, then the `pdt secrets APP set PDT_STEPS` command.
+6. Run `pdt health`. Read the schedule in `<app>/pdt.yml`.
 7. The last message has at most three sentences: the integration is on, and when it runs. They can ask you "Is my integration working?" at any time. For help, give the links in AGENTS.md, Help.
 
 Tell the person about an item of AGENTS.md, What AutoIDM usually handles only when it applies to them, in one sentence.

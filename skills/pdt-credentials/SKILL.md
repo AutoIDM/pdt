@@ -69,14 +69,14 @@ Some goals are not on a web page, for example a permission on a Windows server o
 
 This section is the interim way to store the values. When pdt has its own way to collect secrets, only this section changes.
 
-The settings file is the `.env` file in the integrations folder, next to `pdt.yml`. `pdt init` makes it, and only the person's user account can read it. pdt reads it on this computer, and sends the values to the secret store of the place where the integration runs when the schedule is turned on.
+The settings file is the `.env` file in the integrations folder, next to `pdt.yml`. `pdt init` makes it, and only the person's user account can read it. pdt reads it on this computer, and sends the values to the secret store of the place where the integration runs when the schedule is turned on. The Windows provider has no secret store: its scheduled runs read the file itself.
 
 1. Before the first system, add the lines to the end of the settings file. Use a command that appends and does not read the file (for example `>>` in a shell, or `Add-Content` in PowerShell). Never read the file yourself, also when it is empty.
-   - Run `pdt validate` to find the missing names. Add one line for each, in the form `NAME=`. Add an optional name from AGENTS.md, Settings only when the person needs it. Do not add `PDT_STEPS`.
+   - Run `pdt validate` to find the missing names. Add one line for each, in the form `NAME=`. Add an optional name from AGENTS.md, Settings only when the person needs it. Do not add `PDT_STEPS`: the setup guide adds it, only when the schedule turns on.
    - Above each name, add one comment line with the system and a few plain words, for example `# BambooHR: the key of the integration's user`.
    - At the top of the new lines, add: `# Paste each value right after its = sign, with no spaces. Save the file when you are done.`
    - When AGENTS.md or `env.template` says that a value goes in double quotes (for example a certificate), write `NAME=""` and the comment "paste between the quotes". Type the quotes yourself, because some text editors change typed quotes into curly quotes.
-   - If you already know a value that is not secret, write it after the `=`.
+   - If you already know a value that is not secret, write it after the `=`. When you learn one later, append a new line `NAME=value`, because pdt uses the last line of a name. Never edit or delete a line of the file.
    - Do not add a line for a value that you will make on this computer (see item 5).
 2. Open the settings file in the person's text editor, and ask them to keep it open during the connect steps:
    - macOS: `open -e <path>` (TextEdit)
@@ -88,7 +88,7 @@ The settings file is the `.env` file in the integrations folder, next to `pdt.ym
 4. After each system, ask the person to save the file. Then run `pdt validate`. It names each missing setting and does not show values. Tell the person which line is still empty, if any.
 5. A private key that you make on this computer (for example with openssl): append it to the settings file with a command that does not print it, in the form that AGENTS.md says. Keep the key file outside the app folder, and tell the person where it is.
 
-To renew a value later, the person pastes the new value over the old one in the same way. If the schedule is on, ask the person, and then run `pdt secrets APP save`, so that the scheduled runs use the new value.
+To renew a value later, the person pastes the new value over the old one in the same way. If the schedule is on at a cloud provider, ask the person, and then run `pdt secrets APP save`, so that the scheduled runs use the new value. The Windows provider needs no such step.
 
 ## Check
 
