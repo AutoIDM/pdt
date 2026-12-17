@@ -68,6 +68,10 @@ pdt alert license:waste-over-limit "Monthly license waste is over the limit" --l
 
 The message names the app, shows the text, shows one labelled line for each field, and shows the link as an **Open** button in Slack and Teams. pdt sends it through the same `alerts:` list and webhooks as its own events, in a deployed job and in a local `pdt run`.
 
+The text must hold at least one character other than a space. An empty text stops the alert: `alerts.send` raises `ValueError`, `pdt alert` exits with code 1, and pdt sends nothing. So a run that reads only empty data cannot post a blank message.
+
+When a post to Slack or Teams fails, pdt prints a warning that names the problem, such as an HTTP status, and never the webhook URL. pdt then prints the alert on the console, marked `not delivered to teams` or `not delivered to slack`. A failed post does not raise and does not change the exit code of `pdt alert` or of the run.
+
 No entry receives your alert until you select it. Add its name, or a pattern such as `"license:*"`, to `events`. `all` also selects it. When no entry selects it, the alert goes to the entries that list `unhandled`, which is the console when you list none.
 
 ```yaml
@@ -76,7 +80,12 @@ alerts:
   - type: teams
     webhook: 0123456789abcdef
     events: [job:run-failed, "license:*"]
+  - type: teams
+    webhook: fedcba9876543210
+    events: [license:waste-over-limit]
 ```
+
+The second entry gets only the `license:waste-over-limit` alert and none of pdt's own events.
 
 A job that runs every hour can find the same problem every hour. To send at most one alert a day, keep the date of the last alert in `state/`:
 
