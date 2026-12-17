@@ -10,8 +10,11 @@ X-MS-CLIENT-PRINCIPAL-NAME to the visitor's name, and removes those headers
 from a request that carries them. `current_user` returns the first of the
 claims in SIGNIN_NAME_CLAIMS that the visitor has, and "" when the claims have
 none of them. It never returns the name header, which can hold the display
-name ("Bo Lee"): a display name is not unique. It never returns the `email`
-claim, which Microsoft Entra does not verify. `current_user` reads the claims
+name ("Bo Lee"): a display name is not unique. With Microsoft sign-in it never
+returns the `email` claim, which Microsoft Entra does not verify. With Google
+sign-in on Azure (`auth_typ` in the claims JSON is `google`) it returns the
+first of the claims in EMAIL_CLAIMS in their place: the address of the Google
+account. `current_user` reads the claims
 header only on Azure Container Apps, which sets CONTAINER_APP_NAME in each
 app, because Identity-Aware Proxy lets a visitor send them. A local `pdt run`
 has no gate, so `current_user` returns "" there.
@@ -32,6 +35,8 @@ AZURE_APP_ENV = "CONTAINER_APP_NAME"
 AZURE_CLAIMS_HEADER = "X-MS-CLIENT-PRINCIPAL"
 SIGNIN_NAME_CLAIMS = ("preferred_username", "upn",
                       "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn")
+GOOGLE_AUTH_TYPE = "google"
+EMAIL_CLAIMS = ("email", "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/emailaddress")
 
 
 def header(headers, name: str) -> str:
@@ -53,15 +58,18 @@ def current_user(headers) -> str:
         encoded = header(headers, AZURE_CLAIMS_HEADER)
         if not encoded:
             return ""
+        names = SIGNIN_NAME_CLAIMS
         try:
             principal = json.loads(base64.b64decode(encoded))
             listed = principal.get("claims") if isinstance(principal, dict) else None
+            if isinstance(principal, dict) and principal.get("auth_typ") == GOOGLE_AUTH_TYPE:
+                names = EMAIL_CLAIMS
         except ValueError:
             listed = None
         claims = {}
         for claim in listed if isinstance(listed, list) else []:
             if isinstance(claim, dict) and claim.get("val"):
                 claims.setdefault(claim.get("typ"), str(claim["val"]).strip())
-        return next((claims[name] for name in SIGNIN_NAME_CLAIMS if claims.get(name)), "")
+        return next((claims[name] for name in names if claims.get(name)), "")
     text = header(headers, IAP_EMAIL_HEADER)
     return text.split(":", 1)[1] if text.startswith("accounts.google.com:") else text

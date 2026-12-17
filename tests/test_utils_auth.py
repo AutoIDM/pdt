@@ -89,3 +89,26 @@ def test_a_claim_that_cannot_be_read_leaves_the_others(monkeypatch):
     value = base64.b64encode(json.dumps({"claims": [
         "x", None, {"typ": "email"}, {"typ": "upn", "val": "bo@example.com"}]}).encode()).decode()
     assert current_user({AZURE_CLAIMS_HEADER: value}) == "bo@example.com"
+
+
+def test_the_google_email_claim_names_the_visitor_behind_the_azure_gate(monkeypatch):
+    monkeypatch.setenv(AZURE_APP_ENV, "pdt-site-0a1b2c3")
+
+    def google(*claims):
+        return base64.b64encode(json.dumps({"auth_typ": "google", "claims": [
+            {"typ": typ, "val": val} for typ, val in claims]}).encode()).decode()
+
+    assert current_user({AZURE_CLAIMS_HEADER: google((EMAIL, " bo@example.com "))}) \
+        == "bo@example.com"
+    assert current_user({AZURE_CLAIMS_HEADER: google(("name", "Bo Lee"),
+                                                     ("email", "cy@example.com"))}) \
+        == "cy@example.com"
+    assert current_user({AZURE_CLAIMS_HEADER: google(("name", "Bo Lee")),
+                         NAME_HEADER: "Bo Lee"}) == ""
+
+
+def test_an_email_claim_of_a_microsoft_sign_in_names_no_one(monkeypatch):
+    monkeypatch.setenv(AZURE_APP_ENV, "pdt-site-0a1b2c3")
+    microsoft = base64.b64encode(json.dumps({"auth_typ": "aad", "claims": [
+        {"typ": "email", "val": "admin@example.com"}]}).encode()).decode()
+    assert current_user({AZURE_CLAIMS_HEADER: microsoft}) == ""

@@ -25,7 +25,7 @@ A web app runs an HTTP server in your cloud account behind the platform's own si
 | | Azure | Google Cloud |
 | --- | --- | --- |
 | **Compute** | Container Apps | Cloud Run services |
-| **Sign-in** | [Container Apps built-in authentication](https://learn.microsoft.com/en-us/azure/container-apps/authentication) (Microsoft accounts) | [Identity-Aware Proxy](https://cloud.google.com/iap/docs/concepts-overview) (Google accounts) |
+| **Sign-in** | [Container Apps built-in authentication](https://learn.microsoft.com/en-us/azure/container-apps/authentication) (Microsoft or Google accounts) | [Identity-Aware Proxy](https://cloud.google.com/iap/docs/concepts-overview) (Google accounts) |
 | **Secrets** | Key Vault | Secret Manager |
 | **Storage** (app files) | Blob Storage | Cloud Storage |
 | **Logs** | Log Analytics | Cloud Logging |
@@ -56,7 +56,7 @@ sequenceDiagram
     S-->>B: 200, the page
 ```
 
-**Azure.** [Container Apps built-in authentication](https://learn.microsoft.com/en-us/azure/container-apps/authentication) runs Microsoft's sign-in code as a sidecar container alongside each instance of your app, outside your image. During deploy, pdt registers an application in [Microsoft Entra](https://learn.microsoft.com/en-us/azure/container-apps/authentication-entra) and saves a client secret for it in Key Vault. When a visitor signs in, the sidecar exchanges the authorization code with Entra, checks group membership, returns HTTP 403 to unauthorized accounts, and forwards approved requests to your container with the `X-MS-CLIENT-PRINCIPAL` claims header.
+**Azure (`provider: microsoft`).** [Container Apps built-in authentication](https://learn.microsoft.com/en-us/azure/container-apps/authentication) runs Microsoft's sign-in code as a sidecar container alongside each instance of your app, outside your image. During deploy, pdt registers an application in [Microsoft Entra](https://learn.microsoft.com/en-us/azure/container-apps/authentication-entra) and saves a client secret for it in Key Vault. When a visitor signs in, the sidecar exchanges the authorization code with Entra, checks group membership, returns HTTP 403 to unauthorized accounts, and forwards approved requests to your container with the `X-MS-CLIENT-PRINCIPAL` claims header.
 
 All apps and jobs in the same Container Apps environment share one network. If you run untrusted workloads in the same subscription, see [Azure environment trust boundary](platforms.md#azure-environment-trust-boundary).
 
@@ -77,5 +77,28 @@ sequenceDiagram
     A-->>B: 302 to / with a session cookie
     B->>A: GET / with the cookie
     A->>S: GET / + X-MS-CLIENT-PRINCIPAL (the visitor's claims)
+    S-->>B: 200, the page
+```
+
+**Azure (`provider: google`).** Built-in authentication uses the same sidecar container, but sends visitors to Google instead of Microsoft Entra. Because the sidecar checks neither domains nor groups for Google sign-in, Google's Internal audience setting on your Google OAuth client controls who can enter. The sidecar verifies the ID token with the client secret stored in Key Vault and forwards approved requests to your container with `X-MS-CLIENT-PRINCIPAL`.
+
+```mermaid
+sequenceDiagram
+    participant B as Browser (the visitor)
+    participant A as Sign-in container (Microsoft's code)
+    participant G as Google sign-in (Google's service)
+    participant S as Your server (your container)
+    B->>A: GET / (no session)
+    A-->>B: 302 to the Google sign-in page (401 if not a browser)
+    B->>G: The visitor signs in
+    Note over G: Audience check: the account must be in your Google organization. If not: Google shows an error
+    G-->>B: 302 to /.auth/login/google/callback with a code
+    B->>A: GET /.auth/login/google/callback with the code
+    A->>G: Exchange the code, with the client secret from Key Vault
+    G-->>A: An ID token
+    Note over A: Token check: signature and client ID. No domain check, no group check
+    A-->>B: 302 to / with a session cookie
+    B->>A: GET / with the cookie
+    A->>S: GET / + X-MS-CLIENT-PRINCIPAL (the claims, with the email)
     S-->>B: 200, the page
 ```
