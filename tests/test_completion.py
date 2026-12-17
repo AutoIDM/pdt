@@ -153,7 +153,7 @@ def test_typed_dash_offers_options(project, tmp_path):
     add_app(project, "daily-report")
 
     assert _complete("pdt deploy -", tmp_path) == ["-h", "--help", "-y", "--yes", "--all", "--skip-failures", "--run",
-                                                   "--rebuild", "--force", "--plan"]
+                                                   "--rebuild", "--force", "--plan", "--old-place"]
 
 
 @pytest.mark.parametrize("line", ["pdt ", "pdt deploy ", "pdt logs --"])

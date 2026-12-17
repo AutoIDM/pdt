@@ -546,7 +546,8 @@ def choose_subscription(app: dict, requested: str, can_ask: bool) -> dict:
         console.error(f"{console.value(app['name'])} is deployed to Azure subscription "
                       f"{console.value(requested)}. This Azure login cannot use it.")
         console.next_steps([("pdt az login", "log in with an account that can use it"),
-                            (f"pdt destroy {app['name']}", "")])
+                            (f"pdt deploy {app['name']} --old-place forget",
+                             "the record is wrong: forget it and deploy where pdt.yml says")])
         raise SystemExit(1)
     if config.read_only():
         who = ((az_json("account", "show") or {}).get("user") or {}).get("name") or "unknown"

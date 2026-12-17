@@ -340,12 +340,15 @@ def cmd_deploy(args) -> int:
         if args.app is not None:
             console.error("pick an app or --all, not both")
             return 1
+        if args.old_place:
+            console.error("--old-place works with one app; leave out --all")
+            return 1
         return deploy_all(args.yes, args.skip_failures, args.run, args.rebuild, args.force)
     name = choose_app(args.app, "deploy")
     if name is None:
         return 1
     return deploy.deploy(name, assume_yes=args.yes, run=args.run or None, rebuild=args.rebuild,
-                         plan_only=args.plan, force=args.force)
+                         plan_only=args.plan, force=args.force, old_place=args.old_place)
 
 
 ALL_WORDS = {"deploy": ("Deploying", "deployed"), "destroy": ("Destroying", "destroyed")}
@@ -775,6 +778,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--plan", action="store_true",
                    help="show the plan and the monthly cost estimate, then stop; "
                         "deploys nothing and saves no config file")
+    p.add_argument("--old-place", choices=("remove", "forget"), default="",
+                   help="when .pdt/state records the app at another place: remove it there "
+                        "first, or forget the record when it is wrong; --yes never removes it")
     p.set_defaults(func=cmd_deploy)
     p = add_parser("login", help="sign in again to an app's platform")
     app = p.add_argument("app", nargs="?", help=APP_HELP)

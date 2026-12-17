@@ -38,7 +38,7 @@ Exit codes: `0` success, `1` operational/validation/health error, `2` CLI usage 
 - **Respect app profiles:**
   - `app_profile: job` (default) runs on a `schedule:` (under `job:`) and exits. Supports `aws`, `azure`, `google-cloud`, and `windows`.
   - `app_profile: web` runs an HTTP server on `0.0.0.0` at `PDT_PORT`. Omit `schedule:`, deploy only to `google-cloud` or `azure`, and configure `web.auth` (`provider: google` on Google Cloud or `provider: microsoft` on Azure, plus `allowed_domains`, `allowed_groups`, or both). The cloud platform handles sign-in. Neither pdt nor your image runs sign-in code. See [Web apps](types-of-apps.md#web-apps) and [Who can sign in](settings.md#who-can-sign-in).
-- **Never edit `.pdt/state`:** pdt manages `.pdt/state` to know where each app is deployed. To move an app to another provider or region, destroy it first (`pdt destroy APP`) or run `pdt init` in the project root.
+- **Never edit `.pdt/state`:** pdt manages `.pdt/state` to know where each app is deployed. To move an app to another provider or region, destroy it first (`pdt destroy APP`) or run `pdt init` in the project root. When `.pdt/state` names a place where the app does not run, run `pdt deploy APP --old-place forget`.
 - **Keep `pdt.yml` clean:** App-level settings go in `<app>/pdt.yml` (the deprecated `config.yml` name should be renamed to `pdt.yml`). Never set `name:` inside an example or unless it matches the app folder name.
 - **Build a Meltano app the standard way:** Follow [Meltano apps](platforms.md#meltano-apps) for the connectors, `run.py`, the `Dockerfile`, bookmarks, and `PDT_STEPS`.
 - **No pdt server:** Standalone pdt needs no external server—everything runs locally or inside the user's own cloud account.
