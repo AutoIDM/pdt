@@ -47,7 +47,7 @@ This writes `requirements.psd1` (which replaces module auto-detection; `pdt vali
 
 ## Web apps
 
-A web app runs an HTTP server in your cloud account behind the platform's sign-in. Set `app_profile: web` in the app's `pdt.yml`, leave out `schedule`, and deploy to Google Cloud Run (`provider: google`) or Azure Container Apps (`provider: microsoft`). For how sign-in and access rules work on each cloud, see [How sign-in works](types-of-apps.md#how-sign-in-works) and [Who can sign in](settings.md#who-can-sign-in).
+A web app runs an HTTP server in your cloud account behind the platform's sign-in. Set `app_profile: web` in the app's `pdt.yml`, leave out `schedule`, and deploy to Google Cloud Run (`provider: google` or `provider: microsoft`) or Azure Container Apps (`provider: microsoft`). For how sign-in and access rules work on each cloud, see [How sign-in works](types-of-apps.md#how-sign-in-works) and [Who can sign in](settings.md#who-can-sign-in).
 
 ```yaml
 app_profile: web

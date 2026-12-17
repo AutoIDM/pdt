@@ -251,11 +251,13 @@ Every web app requires a sign-in. Set `provider`, and set `allowed_domains`, `al
 
 | Key | Allowed values | Default | What it does |
 | --- | --- | --- | --- |
-| `provider` | `google` on Google Cloud. `microsoft` on Azure. | No default. Required. | Chooses the platform sign-in: Identity-Aware Proxy on Google Cloud, or Container Apps built-in authentication on Azure. |
-| `allowed_domains` | Verified domains for your organization, for example `[example.com]`. | Empty. | Lets accounts from those domains enter on Google Cloud, or tenant accounts on Azure. See [Who can sign in](#who-can-sign-in). |
-| `allowed_groups` | Group email addresses, for example `[sales@example.com]`. Azure also accepts a group display name or object ID. | Empty. | Lets every member of each listed group enter. See [Who can sign in](#who-can-sign-in). |
+| `provider` | `google` on Google Cloud. `microsoft` on Google Cloud and Azure. | No default. Required. | Chooses the platform sign-in: Identity-Aware Proxy on Google Cloud (with Google or Microsoft accounts), or Container Apps built-in authentication on Azure. |
+| `allowed_domains` | Verified domains for your organization, for example `[example.com]`. | Empty. | Lets accounts from those domains enter with `google`, or tenant accounts with `microsoft`. See [Who can sign in](#who-can-sign-in). |
+| `allowed_groups` | Group email addresses, for example `[sales@example.com]`. With `microsoft`, a group display name or object ID also works. | Empty. | Lets every member of each listed group enter. See [Who can sign in](#who-can-sign-in). |
 
-**Google Cloud.** Identity-Aware Proxy uses a Google-managed OAuth client tied to your project's Google Cloud organization, so accounts outside that organization cannot sign in. `pdt deploy` stops before changing anything if the project has no organization or if a domain in `allowed_domains` does not belong to it. To list every domain in the organization, the deploying account needs Google Workspace admin access with the `admin.directory.domain.readonly` scope. Otherwise, pdt accepts the organization's primary domain and your own domain, and warns about any other domain you list. After sign-in, Identity-Aware Proxy sends the visitor's email in `X-Goog-Authenticated-User-Email` as `accounts.google.com:<email>`.
+**Google Cloud (`provider: google`).** Identity-Aware Proxy uses a Google-managed OAuth client tied to your project's Google Cloud organization, so accounts outside that organization cannot sign in. `pdt deploy` stops before changing anything if the project has no organization or if a domain in `allowed_domains` does not belong to it. To list every domain in the organization, the deploying account needs Google Workspace admin access with the `admin.directory.domain.readonly` scope. Otherwise, pdt accepts the organization's primary domain and your own domain, and warns about any other domain you list. After sign-in, Identity-Aware Proxy sends the visitor's email in `X-Goog-Authenticated-User-Email` as `accounts.google.com:<email>`.
+
+**Google Cloud (`provider: microsoft`).** Identity-Aware Proxy signs visitors in through Workforce Identity Federation using an application that `pdt deploy` registers in Microsoft Entra, and names the visitor in the `email` claim of the signed JWT in `X-Goog-IAP-JWT-Assertion` (`identity_source: WORKFORCE_IDENTITY`). `pdt.utils.auth.current_user` reads that claim automatically.
 
 **Azure.** `pdt deploy` registers a Microsoft Entra application named `pdt-<app>-<hash>` in your tenant, so your Azure account needs a role that can register apps, such as Application Developer. Built-in authentication strips incoming `X-MS-CLIENT-PRINCIPAL*` headers on external requests and passes the signed-in visitor's claims in `X-MS-CLIENT-PRINCIPAL` as base64 JSON. `pdt.utils.auth.current_user` returns the visitor's sign-in name (`preferred_username`, else `upn`), or `""` if neither claim is present. Never rely on `X-MS-CLIENT-PRINCIPAL-NAME` or the `email` claim for access decisions: display names are not unique, and Microsoft Entra does not verify the `email` claim. If you run other workloads in `pdt-shared`, read [Azure environment trust boundary](platforms.md#azure-environment-trust-boundary).
 
@@ -263,11 +265,11 @@ Every web app requires a sign-in. Set `provider`, and set `allowed_domains`, `al
 
 On both clouds, `allowed_domains` and `allowed_groups` add to each other. Anyone who matches a listed domain or belongs to a listed group can enter. Listing a group does not narrow `allowed_domains`.
 
-| Setting | Google Cloud (Identity-Aware Proxy) | Azure (built-in authentication) |
-| --- | --- | --- |
-| Account scope | Accounts in your project's Google Cloud organization. | Accounts in your deploying Azure account's Microsoft Entra tenant. |
-| `allowed_domains` | Lets Google accounts in the listed domains enter. | With Entra ID P1 or P2, lets tenant member accounts whose sign-in name (`userPrincipalName`) ends in a listed domain enter, excluding guests. Without P1 or P2, lets every account in the tenant enter across all domains, including guests. Every listed domain must belong to the tenant, or `pdt deploy` stops. |
-| `allowed_groups` | Lets members of the listed Google groups enter. | Lets members of the listed Entra security groups enter, except when `allowed_domains` runs without a P1 or P2 license. Non-security-enabled Microsoft 365 groups and distribution lists never appear in the sign-in token, so `pdt deploy` rejects them. |
+| Setting | Google Cloud with `provider: google` (Identity-Aware Proxy) | Google Cloud with `provider: microsoft` | Azure (built-in authentication) |
+| --- | --- | --- | --- |
+| Account scope | Accounts in your project's Google Cloud organization. | Accounts in one Microsoft Entra tenant: the tenant holding `allowed_domains`, or the tenant of your Microsoft sign-in when listing only `allowed_groups`. | Accounts in your deploying Azure account's Microsoft Entra tenant. |
+| `allowed_domains` | Lets Google accounts in the listed domains enter. | Lets tenant member accounts enter across every domain in the tenant, excluding guests. Every listed domain must be a verified domain of that tenant, or `pdt deploy` stops. | With Entra ID P1 or P2, lets tenant member accounts whose sign-in name (`userPrincipalName`) ends in a listed domain enter, excluding guests. Without P1 or P2, lets every account in the tenant enter across all domains, including guests. Every listed domain must belong to the tenant, or `pdt deploy` stops. |
+| `allowed_groups` | Lets members of the listed Google groups enter. | Lets members of the listed Entra security groups enter, including guests. | Lets members of the listed Entra security groups enter, except when `allowed_domains` runs without a P1 or P2 license. Non-security-enabled Microsoft 365 groups and distribution lists never appear in the sign-in token, so `pdt deploy` rejects them. |
 
 #### How `allowed_domains` works on Azure
 
@@ -301,6 +303,25 @@ Because client secrets rotate only during a deploy, redeploy each Azure web app 
 | Tenant policy limits secret lifetime | If Entra's error names the allowed limit (days, months, or years), pdt retries with that limit minus one day to avoid clock-skew errors. | Nothing extra. For caps under 180 days, pdt starts the renewal window at one third of the lifetime before expiry. |
 | Tenant policy forbids client secrets | `pdt deploy` warns and keeps an unexpired secret if one exists, or deploys without one. Without a secret, unauthorized users see HTTP 500 instead of HTTP 403, and users in more than 6 groups cannot sign in. | Allow client secrets for the app in Entra, or keep visitors in 6 or fewer groups. |
 | Deployer cannot grant tenant-wide consent | `pdt deploy` warns and continues. Visitors see a consent prompt on first sign-in, or get blocked if the tenant restricts user consent. | Sign in as a Cloud Application Administrator, Application Administrator, or Global Administrator and run `pdt deploy APP --force`. |
+
+#### Google Cloud with `provider: microsoft`
+
+Identity-Aware Proxy uses [Workforce Identity Federation](https://cloud.google.com/iap/docs/use-workforce-identity-federation) to accept sign-in from one Microsoft Entra tenant. The visitor signs in at Microsoft Entra, which returns a signed ID token to Google Cloud. Identity-Aware Proxy then checks the visitor against your `web.auth` rules and returns HTTP 403 if neither check matches:
+
+- **Tenant scope.** pdt uses the tenant that owns the domains in `allowed_domains` (every listed domain must be verified in that same tenant), or the tenant of your Microsoft sign-in when you list only `allowed_groups`. The Entra app pdt registers accepts only accounts from that tenant.
+- **`allowed_domains`.** Identity-Aware Proxy checks the Entra `acct` claim (`0` for tenant members, `1` for guests) rather than matching the visitor's email domain. Every member account in the tenant can enter across all of the tenant's domains, and guests cannot enter through `allowed_domains`.
+- **`allowed_groups`.** `pdt deploy` resolves each email address, display name, or object ID to a single Entra security group and checks membership from the ID token, including guests.
+
+`pdt deploy` wires up both clouds for you. On the first deploy, it asks for a Microsoft sign-in (the same session as `pdt az login`), registers an Entra app named "pdt Google Cloud <project>", and creates a Google Cloud workforce pool in the project's organization, a provider for your tenant, and an OAuth client (`pdt-iap`) in the project. The Entra client secret is stored only in Google Cloud's workforce provider and rotates automatically when you deploy within 30 days of expiry.
+
+| Scenario | What happens | What to do |
+| --- | --- | --- |
+| Project has no Google Cloud organization | `pdt deploy` stops before changing anything because workforce pools belong to an organization. | Use a project inside a Google Cloud organization. |
+| Missing Microsoft or Google role | `pdt deploy` stops and prints the command an admin can run. | Sign in with an Entra role that can register apps (such as Application Developer) and `roles/iam.workforcePoolAdmin` on the Google Cloud organization. |
+| Visitor belongs to more than 150 Entra groups | Microsoft Entra omits group claims from the ID token, so `allowed_groups` cannot admit that visitor. | Keep visitors in 150 or fewer groups, or grant access through `allowed_domains`. |
+| You run `pdt destroy` on the last app using it | pdt removes the workforce pool, provider, OAuth client, and Entra app. Google Cloud soft-deletes pools and OAuth clients for 30 days. | Redeploying within 30 days restores the deleted pool and OAuth client automatically. |
+
+Note: Identity-Aware Proxy with Workforce Identity Federation on Cloud Run is a Google Cloud Preview feature.
 
 ### `web.resources:` keys
 
