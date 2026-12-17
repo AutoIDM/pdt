@@ -85,7 +85,7 @@ Levels are `debug`, `info`, `warning`, and `error`. Output is human-readable tex
 
 ### Alerts (`pdt.utils.alerts`)
 
-- `alerts.send("license:waste-over-limit", "summary text", link=url, name=value)` — Send an alert of the app's own to each `alerts:` entry that selects its name. An empty or blank text raises `ValueError` and sends nothing. `pdt alert` does the same from PowerShell or any other program. See [Send your own alert](alerts.md#send-your-own-alert).
+- `alerts.send("reports:over-limit", "summary text", link=url, name=value)` — Send an alert of the app's own to each `alerts:` entry that selects its name. An empty or blank text raises `ValueError` and sends nothing. `pdt alert` does the same from PowerShell or any other program. See [Send your own alert](alerts.md#send-your-own-alert).
 
 ### Storage (`pdt.utils.storage`)
 

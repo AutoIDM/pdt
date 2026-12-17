@@ -591,7 +591,7 @@ def cmd_alert(args) -> int:
         key, equals, value = field.partition("=")
         if not equals or not key:
             console.error(f"--field {console.escape(field)}: use NAME=VALUE, for example "
-                          "--field monthly_waste=1250")
+                          "--field total=1250")
             return 1
         fields[key] = value
     try:
@@ -856,7 +856,7 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=HelpFormatter)
     p.set_defaults(func=cmd_alerts)
     p = add_parser("alert", help="send an alert of your app's own to the alerts that select it")
-    p.add_argument("name", help="the event name, <group>:<name>, for example license:waste-over-limit")
+    p.add_argument("name", help="the event name, <group>:<name>, for example reports:over-limit")
     p.add_argument("text", help="the summary line of the message")
     p.add_argument("--link", help="a URL that the message shows as an Open button")
     p.add_argument("--field", action="append", metavar="NAME=VALUE",

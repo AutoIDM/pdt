@@ -422,25 +422,25 @@ def test_pdt_run_names_the_configured_provider(project, monkeypatch):
 
 @pytest.mark.parametrize(("name", "error"), [
     ("job:run-failed", "in a group that pdt keeps for its own events (app:, job:)"),
-    ("app:license-waste", "in a group that pdt keeps for its own events (app:, job:)"),
-    ("waste-over-limit", "is not an event name; use <group>:<name>"),
-    ("License:Waste", "is not an event name; use <group>:<name>"),
+    ("app:over-limit", "in a group that pdt keeps for its own events (app:, job:)"),
+    ("over-limit", "is not an event name; use <group>:<name>"),
+    ("Reports:Over", "is not an event name; use <group>:<name>"),
 ])
 def test_an_app_sends_no_event_without_a_group_or_in_a_group_of_pdt(project, monkeypatch,
                                                                      name, error):
-    monkeypatch.chdir(add_app(project, "license-findings"))
+    monkeypatch.chdir(add_app(project, "app1"))
     seen = record(monkeypatch)
     with pytest.raises(ValueError, match=re.escape(error)):
-        alerts.send(name, "Monthly license waste is over the limit")
+        alerts.send(name, "Two reports are over the limit")
     assert seen == []
 
 
 def test_with_no_alerts_entry_a_local_send_prints_the_alert_and_its_text(project, monkeypatch):
-    monkeypatch.chdir(add_app(project, "license-findings"))
+    monkeypatch.chdir(add_app(project, "app1"))
     out = io.StringIO()
     monkeypatch.setattr(console, "_console", Console(file=out, width=200))
-    alerts.send("license:waste-over-limit", "Monthly license waste is over the limit")
-    assert ("Waste over limit: license-findings: Monthly license waste is over the limit"
+    alerts.send("reports:over-limit", "Two reports are over the limit")
+    assert ("Over limit: app1: Two reports are over the limit"
             in out.getvalue())
 
 

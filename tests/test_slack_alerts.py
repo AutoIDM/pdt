@@ -479,18 +479,18 @@ def test_pdt_alert_posts_the_app_text_fields_and_link_to_each_entry_that_selects
     monkeypatch.setenv("SLACK_WEBHOOK_B2", url)
     (project / "pdt.yml").write_text(
         "platform:\n  provider: aws\nalerts:\n"
-        "  - {type: slack, webhook: B1, events: ['license:*']}\n"
+        "  - {type: slack, webhook: B1, events: ['reports:*']}\n"
         "  - {type: slack, webhook: B2, events: ['job:*']}\n")
-    monkeypatch.chdir(add_app(project, "license-findings"))
+    monkeypatch.chdir(add_app(project, "app1"))
     monkeypatch.setattr("sys.argv", [
-        "pdt", "alert", "license:waste-over-limit", "Monthly license waste is over the limit",
-        "--link", "https://example.com/licenses", "--field", "monthly_waste=$1,250.00"])
+        "pdt", "alert", "reports:over-limit", "Two reports are over the limit",
+        "--link", "https://example.com/reports", "--field", "total=$1,250.00"])
     assert cli.main() == 0
     [payload] = seen
     blocks = payload["attachments"][0]["blocks"]
-    assert blocks[0]["text"]["text"] == ":large_blue_circle: Waste over limit: license-findings"
+    assert blocks[0]["text"]["text"] == ":large_blue_circle: Over limit: app1"
     assert {"type": "section", "text": {
-        "type": "mrkdwn", "text": "Monthly license waste is over the limit"}} in blocks
+        "type": "mrkdwn", "text": "Two reports are over the limit"}} in blocks
     fields = [field["text"] for block in blocks for field in block.get("fields", [])]
-    assert "*App*\nlicense-findings" in fields and "*Monthly waste*\n$1,250.00" in fields
-    assert blocks[-2]["elements"][0]["url"] == "https://example.com/licenses"
+    assert "*App*\napp1" in fields and "*Total*\n$1,250.00" in fields
+    assert blocks[-2]["elements"][0]["url"] == "https://example.com/reports"

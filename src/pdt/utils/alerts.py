@@ -2,14 +2,14 @@
 
 Used as a library (`from pdt.utils import alerts`):
 
-    alerts.send("license:waste-over-limit", "Monthly license waste is over the limit",
-                link="https://example.com/licenses", monthly_waste="$1,250.00")
+    alerts.send("reports:over-limit", "Two reports are over the limit",
+                link="https://example.com/reports", total="$1,250.00")
 
 The name is `<group>:<name>` in lowercase letters, digits, and hyphens. The
 groups `app` and `job` hold pdt's own events, so a name in them raises
 ValueError. An empty or blank text also raises ValueError, so a run that
 found nothing to say sends nothing. Each `alerts:` entry whose `events`
-selects the name, by the exact name, a pattern such as `license:*`, or `all`,
+selects the name, by the exact name, a pattern such as `reports:*`, or `all`,
 gets the alert; with no such entry it goes to each entry that lists
 `unhandled`. The message names the app, shows the text, one labelled line for
 each keyword field, and an Open button for `link`. `send` returns when each
