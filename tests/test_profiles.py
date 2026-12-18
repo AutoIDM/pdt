@@ -71,30 +71,40 @@ def test_a_web_app_is_never_open_to_everyone(project):
                for p in validate_app("dashboard"))
 
 
-def test_web_resources_are_checked(project):
+def test_a_web_apps_size_and_scale_are_checked(project):
     (project / "pdt.yml").write_text(GOOGLE_CLOUD)
     add_app(project, "warehouse", "schedule: hourly\n")
-    base = CLOUD_WEB_APP.replace("web:\n", "web:\n  resources:\n    RES\n", 1)
-    add_app(project, "dashboard", base.replace("RES", "cpu: 2\n    memory: 4GiB\n    timeout: 900"))
-    assert validate_app("dashboard") == []
-    resources = web_app.resources(merged_app("dashboard"), "google-cloud")
-    assert (resources.size, resources.timeout, resources.max_instances) == (
-        Size(Decimal(2), 4096), 900, 3)
-    add_app(project, "dashboard", base.replace("RES", "cpu: 1\n    memory: 8GiB"))
-    assert any("web.resources: 1 vCPU cannot have 8GiB on Google Cloud; it takes 1 vCPU with "
-               "512MiB to 4GiB" in p for p in validate_app("dashboard"))
-    add_app(project, "dashboard", base.replace("RES", "cpu: 4"))
-    assert validate_app("dashboard") == []
-    assert web_app.resources(merged_app("dashboard"), "google-cloud").size == Size(Decimal(4), 2048)
-    add_app(project, "dashboard", base.replace("RES", "cpu: 3\n    disk: 9"))
-    problems = validate_app("dashboard")
-    assert any("web.resources.cpu must be one of 1, 2, 4, 6, or 8" in p for p in problems)
+
+    def app(resources="", web=""):
+        text = CLOUD_WEB_APP.replace("web:\n", f"web:\n{web}", 1)
+        add_app(project, "dashboard", text + (f"resources:\n{resources}" if resources else ""))
+        return validate_app("dashboard")
+
+    assert app("  cpu: 2\n  memory: 4GiB\n", "  timeout: 900\n") == []
+    service = web_app.service(merged_app("dashboard"), "google-cloud")
+    assert (service.size, service.timeout, service.max_instances) == (Size(Decimal(2), 4096), 900, 3)
+    assert any("resources: 1 vCPU cannot have 8GiB on Google Cloud; it takes 1 vCPU with "
+               "512MiB to 4GiB" in p for p in app("  cpu: 1\n  memory: 8GiB\n"))
+    assert app("  cpu: 4\n") == []
+    assert web_app.service(merged_app("dashboard"), "google-cloud").size == Size(Decimal(4), 2048)
+    problems = app("  cpu: 3\n  disk: 9\n")
+    assert any("resources.cpu must be one of 1, 2, 4, 6, or 8" in p for p in problems)
     assert any("disk" in p for p in problems)
-    add_app(project, "dashboard", base.replace("RES", "memory: 1TB"))
-    assert any("web.resources.memory must be a size" in p for p in validate_app("dashboard"))
-    add_app(project, "dashboard", base.replace("RES", "min_instances: 4\n    max_instances: 2"))
-    assert any("min_instances must not be more than max_instances" in p
-               for p in validate_app("dashboard"))
+    assert any("resources.memory must be a size" in p for p in app("  memory: 1TB\n"))
+    assert any("web.min_instances must not be more than max_instances" in p
+               for p in app(web="  min_instances: 4\n  max_instances: 2\n"))
+    assert any("web.timeout must be a whole number from 1 to 3600" in p
+               for p in app(web="  timeout: 0\n"))
+
+
+def test_web_resources_says_where_its_keys_went(project):
+    (project / "pdt.yml").write_text(GOOGLE_CLOUD)
+    add_app(project, "warehouse", "schedule: hourly\n")
+    add_app(project, "dashboard", CLOUD_WEB_APP.replace("web:\n", "web:\n  resources:\n    cpu: 2\n", 1))
+    assert validate_app("dashboard") == [
+        "dashboard/pdt.yml: web.resources: cpu and memory moved to resources: at the top level of "
+        "the app, and timeout, min_instances, max_instances, and concurrency into web: itself; "
+        "run `pdt validate` and pdt moves them for you"]
 
 
 def test_each_cloud_gate_is_a_known_pair(project):

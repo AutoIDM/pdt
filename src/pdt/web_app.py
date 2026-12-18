@@ -12,12 +12,11 @@ app may ignore it.
 
 `web.auth.allowed_domains` and `web.auth.allowed_groups` say who may enter.
 
-`web.resources` sizes the deployed app: cpu, memory, timeout (seconds a request
-may take), min_instances, max_instances, and concurrency (requests one instance
-serves at once). cpu and memory are read as a job's are (pdt.sizes), against the sizes the
-cloud gives a web app (pdt.providers); timeout takes the cloud's default and the scale keys
-SCALE_DEFAULTS when not set. Azure Container Apps gives each vCPU 2 GiB and stops a request
-after 240 seconds, so there `memory` and `timeout` take those values and no others.
+The app's `resources:` sizes each instance, as it sizes a job (pdt.sizes). `web.timeout` (seconds
+a request may take), `web.min_instances`, `web.max_instances`, and `web.concurrency` (requests
+one instance serves at once) are what only a web app has: timeout takes the cloud's default
+(pdt.providers) and the others SCALE_DEFAULTS when not set. Azure Container Apps stops a
+request after 240 seconds, so there `timeout` takes that value and no other.
 
 `storage.read` names the apps whose files this app may read. The deployed app
 finds each one's folder read-only under STORAGE_READ_DIR/<app>/, the way the
@@ -33,20 +32,23 @@ import os
 from dataclasses import dataclass
 
 from pdt import providers, sizes
-from pdt.providers.cloud import WebLimits
+from pdt.providers.cloud import Web
 from pdt.sizes import Size
 
-WEB_KEYS = {"port", "health_path", "auth", "resources"}
+# How a deployed web app scales when web: does not say. Its timeout, when not set, is the
+# cloud's (pdt.providers).
+SCALE_DEFAULTS = {"min_instances": 0, "max_instances": 3, "concurrency": 80}
+WEB_KEYS = {"port", "health_path", "auth", "timeout", *SCALE_DEFAULTS}
 AUTH_KEYS = {"provider", "allowed_domains", "allowed_groups", "allowed_users", "external_accounts"}
 # The deployer's own OAuth client for IAP on Google Cloud, never given to the app.
 # Its id lives in platform.oauth_client_id (or PDT_GOOGLE_OAUTH_CLIENT_ID in .env),
 # and its secret lives strictly in .env as PDT_GOOGLE_OAUTH_CLIENT_SECRET.
 ENV_OAUTH_CLIENT_ID = "PDT_GOOGLE_OAUTH_CLIENT_ID"
 ENV_OAUTH_CLIENT_SECRET = "PDT_GOOGLE_OAUTH_CLIENT_SECRET"
-# How a deployed web app scales when web.resources does not say. Its size and timeout, when
-# not set, are the cloud's (pdt.providers).
-SCALE_DEFAULTS = {"min_instances": 0, "max_instances": 3, "concurrency": 80}
-RESOURCE_KEYS = {"cpu", "memory", "timeout", *SCALE_DEFAULTS}
+# Where each key of web.resources, which pdt 0.1.19 and older read, went (pdt.migrations).
+WEB_RESOURCES_MOVED = ("web.resources: cpu and memory moved to resources: at the top level of "
+                       "the app, and timeout, min_instances, max_instances, and concurrency into "
+                       "web: itself; run `pdt validate` and pdt moves them for you")
 CONCURRENCY_MAX = 1000
 AUTH_PROVIDERS = ("google", "microsoft")
 DEFAULT_PORT = 8080
@@ -131,8 +133,9 @@ def oauth_problems(app: dict) -> list[str]:
 
 
 @dataclass(frozen=True)
-class WebResources:
-    """web.resources of a web app, with each key it does not set filled in."""
+class Service:
+    """How a deployed web app runs: the size of each instance, and the web: keys of its scale
+    and timeout, with each key it does not set filled in."""
 
     size: Size
     timeout: int
@@ -141,64 +144,54 @@ class WebResources:
     concurrency: int
 
 
-def limits(provider: str) -> WebLimits | None:
-    """What a web app may have on `provider`; None where pdt runs no web app yet."""
+def limits(provider: str) -> Web | None:
+    """What only a web app has on `provider`; None where pdt runs no web app yet."""
     cloud = providers.CLOUDS.get(provider)
     return cloud.web if cloud else None
 
 
-def resources(app: dict, provider: str) -> WebResources:
-    """web.resources of the app on `provider`, a cloud in PROVIDERS. The size comes from
-    pdt.sizes, as a job's does, and the timeout the cloud gives when the key is not set."""
-    from pdt import config
+def _scale(app: dict, web: Web) -> dict:
+    return {**SCALE_DEFAULTS, "timeout": web.default_timeout,
+            **{key: app["web"][key] for key in ("timeout", *SCALE_DEFAULTS) if key in app["web"]}}
 
+
+def service(app: dict, provider: str) -> Service:
+    """How the app runs on `provider`, a cloud in PROVIDERS."""
     web = limits(provider)
     assert web, f"no web app runs on the {provider} provider"
-    value = app["web"].get("resources") or {}
-    merged = {**SCALE_DEFAULTS, "timeout": web.default_timeout, **value}
-    return WebResources(
-        size=sizes.pick(web.sizes, value, "web.resources", config.STORE_NAMES[provider]),
-        timeout=merged["timeout"], min_instances=merged["min_instances"],
-        max_instances=merged["max_instances"], concurrency=merged["concurrency"])
+    scale = _scale(app, web)
+    return Service(size=sizes.size(app, provider), timeout=scale["timeout"],
+                   min_instances=scale["min_instances"], max_instances=scale["max_instances"],
+                   concurrency=scale["concurrency"])
 
 
-def resource_problems(value, where: str, provider: str) -> list[str]:
+def scale_problems(app: dict, where: str, provider: str) -> list[str]:
+    """The problems of web.timeout and the web: keys of the app's scale on `provider`."""
     from pdt import config
 
-    if value is None:
-        return []
-    if not isinstance(value, dict):
-        return [f"{where}: web.resources must be a mapping"]
-    problems = config.key_problems(f"{where}: web.resources", value, RESOURCE_KEYS)
     web = limits(provider)
     if web is None:
-        return problems
-    cloud = config.STORE_NAMES[provider]
-    try:
-        sizes.pick(web.sizes, value, "web.resources", cloud)
-    except config.ConfigError as e:
-        problems.append(f"{where}: {e}")
-    merged = {**SCALE_DEFAULTS, "timeout": web.default_timeout, **value}
+        return []
+    scale, problems = _scale(app, web), []
 
     def whole(key: str, low: int, high: int) -> bool:
-        number = merged[key]
+        number = scale[key]
         if isinstance(number, bool) or not isinstance(number, int) or not low <= number <= high:
-            problems.append(f"{where}: web.resources.{key} must be a whole number from {low} "
-                            f"to {high}")
+            problems.append(f"{where}: web.{key} must be a whole number from {low} to {high}")
             return False
         return True
 
     if len(web.timeout) == 1:
-        if merged["timeout"] != web.timeout[0]:
-            problems.append(f"{where}: web.resources.timeout: on {cloud} a request may take "
-                            f"{web.timeout[0]} seconds, and no setting changes that; remove the key")
+        if scale["timeout"] != web.timeout[0]:
+            problems.append(f"{where}: web.timeout: on {config.STORE_NAMES[provider]} a request "
+                            f"may take {web.timeout[0]} seconds, and no setting changes that; "
+                            "remove the key")
     else:
         whole("timeout", web.timeout[0], web.timeout[-1])
     whole("concurrency", 1, CONCURRENCY_MAX)
     if whole("max_instances", 1, web.max_instances) & whole("min_instances", 0, web.max_instances):
-        if merged["min_instances"] > merged["max_instances"]:
-            problems.append(f"{where}: web.resources.min_instances must not be more than "
-                            "max_instances")
+        if scale["min_instances"] > scale["max_instances"]:
+            problems.append(f"{where}: web.min_instances must not be more than max_instances")
     return problems
 
 
@@ -233,7 +226,9 @@ def problems(app: dict, provider: str) -> list[str]:
         problems.append(f"{name}: job: only an app with app_profile: job uses this section; "
                         "remove it")
     web, auth = app["web"], app["auth"]
-    problems.extend(config.key_problems(f"{where}: web", web, WEB_KEYS))
+    problems.extend(config.key_problems(f"{where}: web", web, WEB_KEYS | {"resources"}))
+    if "resources" in web:
+        problems.append(f"{where}: {WEB_RESOURCES_MOVED}")
     problems.extend(config.key_problems(f"{where}: web.auth", auth, AUTH_KEYS))
     port = web.get("port", DEFAULT_PORT)
     if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
@@ -261,5 +256,5 @@ def problems(app: dict, provider: str) -> list[str]:
             and not auth.get("allowed_users")):
         problems.append(f"{where}: web.auth: list who may enter in allowed_domains, "
                         "allowed_groups, or allowed_users")
-    problems.extend(resource_problems(web.get("resources"), where, provider))
+    problems.extend(scale_problems(app, where, provider))
     return problems

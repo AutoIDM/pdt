@@ -13,25 +13,19 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 
-
-@dataclass(frozen=True)
-class Sizes:
-    """The vCPU and memory pairs a container may have."""
-
-    # Each vCPU count and the memory sizes, in MiB, it may have, fewest vCPU first. A range
-    # stands for any size in it; a tuple for the only sizes there are.
-    memory: Mapping[Decimal, Sequence[int]]
-    # The vCPU of a container whose settings name none; it gets its least memory.
-    default_cpu: Decimal
+# Each vCPU count a container may have and the memory sizes, in MiB, it may have with it,
+# fewest vCPU first. A range stands for any size in it; a tuple for the only sizes there are.
+SizeTable = Mapping[Decimal, Sequence[int]]
 
 
 @dataclass(frozen=True)
-class WebLimits:
-    """What a web app may have: its sizes, how long a request may take, and how many
-    instances may run."""
+class Web:
+    """What only a web app has: its default size, how long a request may take, and how many
+    instances may run. A job serves no requests and runs one container."""
 
-    sizes: Sizes
-    # The seconds a request may take, and what it gets when web.resources.timeout is not set.
+    # The vCPU of a web app whose `resources:` names none; it gets its least memory.
+    cpu: Decimal
+    # The seconds a request may take, and what it gets when web.timeout is not set.
     timeout: range
     default_timeout: int
     max_instances: int
@@ -39,9 +33,12 @@ class WebLimits:
 
 @dataclass(frozen=True)
 class Cloud:
-    job: Sizes
+    # The sizes of every container on this cloud, a job's and a web app's alike.
+    sizes: SizeTable
+    # The vCPU of a job whose `resources:` names none; it gets its least memory.
+    job_cpu: Decimal
     # None when pdt cannot run a web app on this cloud yet.
-    web: WebLimits | None
+    web: Web | None
     # The problems of the merged `platform:` values only this cloud takes, each starting with
     # the key, for example "platform.account: ...".
     platform_problems: Callable[[Mapping[str, object]], list[str]]

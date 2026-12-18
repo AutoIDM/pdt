@@ -21,8 +21,8 @@ Resources per app, in the configured project and region:
                          and PDT_GOOGLE_OAUTH_CLIENT_SECRET are set, the service's IAP
                          settings sign visitors in with that client instead of the
                          Google-managed one
-web.resources sets the instance size and scale; web_app.resources fills in each key it
-does not set.
+resources: sets the instance size, and web: its scale and timeout; web_app.service fills in
+each key they do not set.
 Shared with the project's jobs: the Artifact Registry repo and the bucket
 pdt-data-<suffix>. A web app runs as its own account, as each job does, so a flaw
 in it cannot reach a job's secret or write a job's files.
@@ -579,7 +579,7 @@ def deploy_args(app: dict, project: str, region: str, sa: str, image: str, url: 
     """The `gcloud run deploy` arguments for the service and its one container."""
     service = service_name(app["name"])
     port = str(web_app.port(app))
-    size = web_app.resources(app, "google-cloud")
+    size = web_app.service(app, "google-cloud")
     args = ["run", "deploy", service, "--region", region, "--project", project,
             "--service-account", sa, "--platform", "managed", "--execution-environment", "gen2",
             "--ingress", "all", "--scaling", "0" if app["pause"] else "auto",
@@ -746,8 +746,8 @@ def cost_estimate(app: dict, project: str, region: str, use: Use | None = None,
                                      "reading: prices from the Cloud Billing catalog")
         return amount
 
-    resources = web_app.resources(app, "google-cloud")
-    vcpu, gib = float(resources.size.cpu), resources.size.memory_mib / 1024
+    service = web_app.service(app, "google-cloud")
+    vcpu, gib = float(service.size.cpu), service.size.memory_mib / 1024
     seconds, requests, source = monthly_use(use)
     for wait in (0, *CATALOG_WAITS):
         time.sleep(wait)
@@ -758,8 +758,8 @@ def cost_estimate(app: dict, project: str, region: str, use: Use | None = None,
                 request = price("Cloud Run", REQUESTS_SKU, in_currency)
                 stored = price("Artifact Registry", REGISTRY_SKU, in_currency)
                 idle = 0.0
-                if resources.min_instances:
-                    idle = resources.min_instances * MONTH_SECONDS * (
+                if service.min_instances:
+                    idle = service.min_instances * MONTH_SECONDS * (
                         vcpu * price("Cloud Run", MIN_CPU_SKU, in_currency)
                         + gib * price("Cloud Run", MIN_MEMORY_SKU, in_currency))
             except Exception as exc:  # the billing catalog is a nicety; the deploy goes on
@@ -767,8 +767,8 @@ def cost_estimate(app: dict, project: str, region: str, use: Use | None = None,
                 continue
             items = [(f"Cloud Run: {seconds / 60:,.0f} min a month ({source})",
                       seconds * (vcpu * cpu + gib * memory))]
-            if resources.min_instances:
-                items.append((f"{resources.min_instances} idle instance(s) kept running", idle))
+            if service.min_instances:
+                items.append((f"{service.min_instances} idle instance(s) kept running", idle))
             items.append((f"Requests: {requests:,.0f} a month (2 million free)",
                           max(0.0, requests - FREE_REQUESTS) * request))
             items.append(("Identity-Aware Proxy", 0.0))
@@ -962,7 +962,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if stale_folder:
         actions.append(console.Markup(f"remove {console.value(sa)} write access to "
                                       f"{console.value(f'{bucket}/{name}/')}"))
-    size = web_app.resources(app, "google-cloud")
+    size = web_app.service(app, "google-cloud")
     actions.append(console.Markup(
         ("update" if service_exists else "create")
         + f" Cloud Run service {console.value(service)}: {console.value(size.size.describe())}, "

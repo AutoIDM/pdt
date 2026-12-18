@@ -27,12 +27,15 @@ from pdt import completion, config, watch
 from pdt.config import ConfigError
 
 if not completion.COMPLETING:
-    from pdt import (alerts_cli, console, deploy, gui_cli, lifecycle, powershell, pwsh,
-                     runs_cli, scaffold, storage_cli, upgrade)
+    from pdt import (alerts_cli, console, deploy, gui_cli, lifecycle, migrations, powershell,
+                     pwsh, runs_cli, scaffold, storage_cli, upgrade)
     from pdt.utils import alerts
     from pdt.utils.email_auth import can_prompt
     from pdt.utils.send_email import auth_env_file, email_problems, prepare_email_auth
 
+# The commands that need no project. `pdt upgrade` runs the migrations itself, after it raises
+# the app pins.
+NO_PROJECT_COMMANDS = {"init", "examples", "upgrade", "completion"}
 CLOUD_CLIS = {
     "aws": "deploy_aws.py",
     "az": "deploy_azure.py",
@@ -1002,6 +1005,10 @@ def run() -> int:
             return 0
         if getattr(args, "json", False):
             console.to_stderr()
+        # `pdt deploy --plan` changes no config file, so it leaves the migrations to the next
+        # command; pdt validate names what they would move.
+        if args.command not in NO_PROJECT_COMMANDS and not getattr(args, "plan", False):
+            migrate_project()
         return args.func(args)
     except ConfigError as e:
         console.error(console.escape(str(e)))
@@ -1011,6 +1018,15 @@ def run() -> int:
         return 130
     finally:
         lifecycle.flush()
+
+
+def migrate_project() -> None:
+    """Move the project's config files to the shape this pdt reads (pdt.migrations)."""
+    try:
+        project = config.find_project()
+    except ConfigError:
+        return  # the command says there is no project
+    migrations.migrate(project)
 
 
 def main() -> int:
