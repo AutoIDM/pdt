@@ -51,7 +51,7 @@ pdt runs my-report
 pdt health
 ```
 
-Each run's log starts with a line such as `pdt: version 0.1.20`. It is the pdt the app itself runs with, as that pdt's own `pdt --version` reports it: for a Python app, the version its `run.py` pins in `pdt-cli[apps]==...`; for a PowerShell app, the version of the pdt that deployed it. So when a run behaves differently from your computer, you can see at a glance whether the deployed app is on an older pdt. `pdt upgrade` raises the pin, and the next `pdt deploy` ships it.
+Each run's log starts with a line such as `pdt: version 0.1.20`. It is the pdt the app itself runs with, as that pdt's own `pdt --version` reports it: for a Python app, the version its `run.py` pins in `pdt-cli[apps]==...`; for a PowerShell app, the version of the pdt that deployed it. So when a run behaves differently from your computer, you can see at a glance whether the deployed app is on an older pdt. When the run cannot find the app's pdt, the line says `pdt: version not found`, which can happen on the first run of a Windows task before uv has installed the app's packages. `pdt upgrade` raises the pin, and the next `pdt deploy` ships it.
 
 To compare or update a deployed app's secrets without running a full deploy:
 

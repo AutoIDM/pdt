@@ -66,7 +66,7 @@ the run's log. `main` starts that log with `pdt: version X`, which `pdt --versio
 app's own pdt prints (`app_pdt`): for an app with a run.py, the pdt in the environment uv
 keeps for that run.py, which its pin chose; for a PowerShell app with no run.py, the pdt on
 the PATH, which a cloud image installs at the deploying pdt's release. With no such pdt, or
-before uv has made the run.py's environment, the log has no such line. A SIGKILL, a Windows task that Task Scheduler ends, or a
+before uv has made the run.py's environment, the line is `pdt: version not found`. A SIGKILL, a Windows task that Task Scheduler ends, or a
 power loss stops pdt at once, so no event fires.
 """
 
@@ -433,8 +433,8 @@ def main(argv: list[str]) -> int:
         provider, server = merged["platform"].get("provider", ""), merged["app_profile"] == "web"
     except config.ConfigError:
         provider, server = "", False
-    if found := app_version():
-        console.say(f"pdt: version {console.value(found)}")
+    found = app_version()
+    console.say(f"pdt: version {console.value(found) if found else 'not found'}")
     return run_job(app, provider, argv[1:], Path.cwd(), deployed=True, server=server)
 
 

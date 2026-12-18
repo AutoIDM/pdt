@@ -470,7 +470,7 @@ def test_pdt_alert_with_no_text_or_no_name_exits_1_and_sends_nothing(project, mo
 
 @pytest.mark.parametrize(("found", "line"), [
     ("0.1.17", "pdt: version 0.1.17\n"),
-    ("", ""),
+    ("", "pdt: version not found\n"),
 ])
 def test_a_deployed_run_starts_its_log_with_the_version_of_the_apps_own_pdt(
         project, monkeypatch, capsys, found, line):
