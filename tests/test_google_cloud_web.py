@@ -7,6 +7,7 @@ import urllib.error
 from datetime import datetime, timezone
 
 import pytest
+from rich.text import Text
 
 from conftest import add_app, built_image
 from pdt import config, deploy_google_cloud as gc, deploy_google_cloud_web as gweb
@@ -1081,3 +1082,208 @@ def test_setup_asks_google_until_the_client_lists_the_iap_redirect_uri(monkeypat
     monkeypatch.setattr(gweb.console, "done", done.append)
     gweb.wait_for_redirect(CLIENT_ID, gweb.oauth_redirect(CLIENT_ID))
     assert len(prompts) == 2 and done == ["Google lists the redirect URI on the client."]
+
+
+DOMAIN = "dashboards.example.com"
+DOMAIN_APP = WEB_APP.replace("web:\n", f"web:\n  domain: {DOMAIN}\n", 1)
+MAPPINGS = f"/projects/{PROJECT}/locations/{REGION}/domainmappings"
+WAITING = ("Waiting for certificate provisioning. You must configure your DNS records for "
+           "certificate issuance to begin.")
+
+
+def mapping(name=DOMAIN, route="pdt-dashboard", managed=True, ready=False):
+    return {"metadata": {"name": name, "labels": {"managed-by": "pdt"} if managed else {}},
+            "spec": {"routeName": route},
+            "status": {"conditions": [{"type": "Ready", "status": "True" if ready else "Unknown"}]}}
+
+
+class FakeDomains:
+    """The Cloud Run Admin API of domain mappings; any other API read fails, as in conftest."""
+
+    def __init__(self, mappings=(), verified=("example.com",), refuse=""):
+        self.mappings = {gweb.mapping_name(item): item for item in mappings}
+        self.verified = list(verified)
+        self.refuse = refuse
+        self.writes = []
+
+    def api(self, url, data=None, method=None):
+        if not url.startswith(gweb.RUN_V1):
+            raise gc.ApiReadError(url)
+        path = url[len(gweb.RUN_V1):]
+        if "/authorizeddomains" in path:
+            return {"domains": [{"id": item} for item in self.verified]}
+        if path == MAPPINGS and data is None:
+            return {"items": list(self.mappings.values())}
+        if path == MAPPINGS:
+            body = json.loads(data)
+            self.writes.append(("create", body))
+            ready = ({"type": "Ready", "status": "False", "reason": "MappingAlreadyExists",
+                      "message": self.refuse} if self.refuse else
+                     {"type": "Ready", "status": "Unknown"})
+            self.mappings[body["metadata"]["name"]] = {**body, "status": {
+                "conditions": [ready, {"type": "CertificateProvisioned", "status": "Unknown",
+                                       "message": WAITING}],
+                "resourceRecords": [] if self.refuse else [
+                    {"name": "dashboards", "rrdata": "ghs.googlehosted.com.", "type": "CNAME"}]}}
+            return body
+        name = path[len(MAPPINGS) + 1:]
+        if method == "DELETE":
+            self.writes.append(("delete", name))
+            self.mappings.pop(name, None)
+            return {}
+        return self.mappings.get(name)
+
+
+def planned(monkeypatch) -> list[str]:
+    """The plan lines the deploy or destroy asked about, as plain text."""
+    lines = []
+    monkeypatch.setattr(gweb, "confirm", lambda actions, assume_yes, cost=None:
+                        lines.extend(" ".join(Text.from_markup(str(item)).plain.split())
+                                     for item in actions) or True)
+    return lines
+
+
+def domains_api(monkeypatch, domains: FakeDomains) -> FakeDomains:
+    monkeypatch.setattr(gc, "api_json", domains.api)
+    monkeypatch.setattr(gweb, "MAPPING_WAITS", ())
+    return domains
+
+
+def test_web_domain_maps_the_domain_after_the_service_and_prints_its_dns_record(
+        google, monkeypatch, capsys):
+    fake = fake_cloud(monkeypatch, FakeCloud())
+    domains = domains_api(monkeypatch, FakeDomains())
+    plan = planned(monkeypatch)
+    assert gweb.deploy(web_app(google, DOMAIN_APP), True) == 0
+    assert any(f"serve the app at https://{DOMAIN}/ too: map {DOMAIN} to pdt-dashboard" in line
+               for line in plan)
+    [(kind, body)] = domains.writes
+    assert kind == "create"
+    assert body["metadata"]["name"] == DOMAIN and body["spec"]["routeName"] == "pdt-dashboard"
+    assert body["metadata"]["labels"] == {"managed-by": "pdt"}
+    assert body["metadata"]["annotations"] == {gweb.LAUNCH_STAGE: "BETA"}
+    [deploy] = fake.ran("run", "deploy")
+    assert env_of(flag(deploy, "--set-env-vars"))["PDT_URL"] == f"https://{DOMAIN}/"
+    out = " ".join(capsys.readouterr().out.split())
+    assert f"Deployed dashboard: https://{DOMAIN}/" in out
+    assert "CNAME record, name dashboards, value ghs.googlehosted.com." in out
+    assert f"Google: {WAITING}" in out
+    assert f"Until then the app is at https://pdt-dashboard-{NUMBER}.{REGION}.run.app/" in out
+
+
+def test_the_plan_of_a_web_domain_maps_nothing(google, monkeypatch, capsys):
+    fake = fake_cloud(monkeypatch, FakeCloud())
+    domains = domains_api(monkeypatch, FakeDomains(verified=()))
+    assert gweb.deploy(web_app(google, DOMAIN_APP), True, plan_only=True) == 0
+    assert domains.writes == [] and fake.ran("run", "deploy") == []
+    out = " ".join(capsys.readouterr().out.split())
+    assert f"map {DOMAIN} to pdt-dashboard (Cloud Run domain mapping, a Preview feature" in out
+    assert "the deploy asks you to verify it first" in out
+
+
+def test_a_domain_that_already_serves_the_app_is_kept(google, monkeypatch, capsys):
+    fake_cloud(monkeypatch, FakeCloud())
+    domains = domains_api(monkeypatch, FakeDomains([mapping(ready=True)], verified=()))
+    plan = planned(monkeypatch)
+    assert gweb.deploy(web_app(google, DOMAIN_APP), True) == 0
+    assert domains.writes == []
+    assert f"use existing domain mapping {DOMAIN}" in plan
+    out = " ".join(capsys.readouterr().out.split())
+    assert f"{DOMAIN} serves the app." in out and "CNAME" not in out
+
+
+@pytest.mark.parametrize("found, why", [
+    (mapping(route="pdt-other"), "already mapped to Cloud Run service pdt-other"),
+    (mapping(managed=False), "which pdt did not map"),
+])
+def test_a_domain_mapped_elsewhere_stops_the_deploy_before_any_change(
+        google, monkeypatch, capsys, found, why):
+    fake = fake_cloud(monkeypatch, FakeCloud())
+    domains = domains_api(monkeypatch, FakeDomains([found]))
+    with pytest.raises(SystemExit):
+        gweb.deploy(web_app(google, DOMAIN_APP), True)
+    assert domains.writes == [] and fake.ran("run", "deploy") == []
+    assert why in " ".join(capsys.readouterr().out.split())
+
+
+def test_an_unverified_domain_stops_a_deploy_no_one_can_answer(google, monkeypatch, capsys):
+    fake = fake_cloud(monkeypatch, FakeCloud())
+    domains = domains_api(monkeypatch, FakeDomains(verified=("example.org",)))
+    with pytest.raises(SystemExit):
+        gweb.deploy(web_app(google, DOMAIN_APP), True)
+    assert domains.writes == [] and fake.ran("run", "deploy") == []
+    out = " ".join(capsys.readouterr().out.split())
+    assert f"{DOMAIN} is not verified for the Google account that deploys" in out
+    assert gweb.SEARCH_CONSOLE in out and "domain property example.com" in out
+
+
+def test_the_deploy_waits_while_you_verify_the_domain(google, monkeypatch, capsys):
+    fake_cloud(monkeypatch, FakeCloud())
+    domains = domains_api(monkeypatch, FakeDomains(verified=()))
+    monkeypatch.setattr(gc, "can_ask", lambda: True)
+    monkeypatch.setattr(gweb.console, "confirm", lambda *args, **kwargs: False)
+    monkeypatch.setattr(gweb.console, "read", lambda prompt: domains.verified.append("example.com"))
+    assert gweb.deploy(web_app(google, DOMAIN_APP), False) == 0
+    assert [kind for kind, _ in domains.writes] == ["create"]
+    out = " ".join(capsys.readouterr().out.split())
+    assert "Verify that you own example.com" in out and "Google lists example.com as yours." in out
+
+
+def test_a_domain_is_verified_by_itself_or_a_domain_it_belongs_to():
+    assert gweb.verified("dashboards.example.com", ["example.com"])
+    assert gweb.verified("example.com", ["example.com"])
+    assert not gweb.verified("dashboards.badexample.com", ["example.com"])
+    assert not gweb.verified("example.com", ["dashboards.example.com"])
+    assert gweb.parent_domain("a.b.example.com") == "example.com"
+
+
+def test_a_mapping_google_refuses_is_removed_and_stops_the_deploy(google, monkeypatch, capsys):
+    fake_cloud(monkeypatch, FakeCloud())
+    domains = domains_api(monkeypatch, FakeDomains(refuse="The domain is already mapped."))
+    with pytest.raises(SystemExit):
+        gweb.deploy(web_app(google, DOMAIN_APP), True)
+    assert [kind for kind, _ in domains.writes] == ["create", "delete"]
+    assert domains.mappings == {}
+    out = " ".join(capsys.readouterr().out.split())
+    assert f"Google did not map {DOMAIN}: The domain is already mapped." in out
+
+
+def test_a_domain_the_config_no_longer_names_is_unmapped(google, monkeypatch, capsys):
+    fake = fake_cloud(monkeypatch, FakeCloud())
+    domains = domains_api(monkeypatch, FakeDomains([
+        mapping("old.example.com", ready=True), mapping("hand.example.com", managed=False),
+        mapping("other.example.com", route="pdt-other")]))
+    plan = planned(monkeypatch)
+    assert gweb.deploy(web_app(google), True) == 0
+    assert domains.writes == [("delete", "old.example.com")]
+    [deploy] = fake.ran("run", "deploy")
+    assert env_of(flag(deploy, "--set-env-vars"))["PDT_URL"] == \
+        f"https://pdt-dashboard-{NUMBER}.{REGION}.run.app/"
+    assert "remove domain mapping old.example.com" in plan
+
+
+def test_a_region_whose_mappings_cannot_be_read_still_deploys(google, monkeypatch, capsys):
+    fake = fake_cloud(monkeypatch, FakeCloud())
+    assert gweb.deploy(web_app(google), True) == 0
+    assert fake.ran("run", "deploy")
+    assert "could not read the domain mappings" in " ".join(capsys.readouterr().out.split())
+
+
+def test_destroy_removes_the_domain_mappings_of_the_app(google, monkeypatch, capsys):
+    domains = domains_api(monkeypatch, FakeDomains([
+        mapping(ready=True), mapping("other.example.com", route="pdt-other")]))
+    region_destroy(google, monkeypatch)
+    assert domains.writes == [("delete", DOMAIN)]
+    assert f"removing domain mapping {DOMAIN}" in " ".join(capsys.readouterr().out.split())
+
+
+def test_the_service_run_has_the_custom_domain_once_it_serves_the_app(monkeypatch):
+    service = {"metadata": {"creationTimestamp": "2026-11-01T10:00:00Z"},
+               "status": {"urls": [f"https://pdt-dashboard-{NUMBER}.{REGION}.run.app"]}}
+    monkeypatch.setattr(gc, "read_json_or_none", lambda *args: service)
+    domains = domains_api(monkeypatch, FakeDomains([mapping()]))
+    [run] = gweb.deployed_runs(PROJECT, REGION, "pdt-dashboard", DOMAIN)
+    assert run.url == gweb.service_url("dashboard", NUMBER, REGION)
+    domains.mappings[DOMAIN] = mapping(ready=True)
+    [run] = gweb.deployed_runs(PROJECT, REGION, "pdt-dashboard", DOMAIN)
+    assert run.url == f"https://{DOMAIN}/"
