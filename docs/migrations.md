@@ -34,7 +34,7 @@ When a migration finds a setting it cannot move, such as `web:` written on one l
 
 ## A file from an older branch
 
-A branch made before a migration can bring an old setting back after `pdt_migration` moved on, for example a new app with `web.resources`. pdt reads only the newest settings, so `pdt validate` reports such a key as unknown or in the wrong place. Run every migration again:
+You never need to run a migration yourself: every pdt command does it first. The one exception is a branch made before a migration, which can bring an old setting back after `pdt_migration` moved on, for example a new app with `web.resources`. pdt reads only the newest settings, so `pdt validate` reports such a key as unknown or in the wrong place. Run every migration again with this command, which `pdt --help` does not list:
 
 ```sh
 pdt migrate
