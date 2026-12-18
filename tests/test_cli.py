@@ -41,6 +41,22 @@ def test_help_points_to_the_discord_and_hides_welcome(monkeypatch, capsys, flag)
     assert "welcome" not in out
 
 
+@pytest.mark.parametrize("opened", [True, False])
+def test_help_opens_the_help_page_with_the_version_and_the_system(tmp_path, monkeypatch,
+                                                                   capsys, opened):
+    monkeypatch.chdir(tmp_path)
+    urls = []
+    monkeypatch.setattr("webbrowser.open", lambda url: urls.append(url) or opened)
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    monkeypatch.setattr("platform.release", lambda: "11")
+    monkeypatch.setattr("sys.platform", "win32")
+    assert run_cli(monkeypatch, "help") == 0
+    from pdt import __version__
+    assert urls == [f"https://www.autoidm.com/help?utm_source=pdt_cli&utm_medium=referral"
+                    f"&utm_campaign=pdt&version={__version__}&os=Windows+11"]
+    assert urls[0] in "".join(capsys.readouterr().out.split())
+
+
 def test_welcome_with_a_command_prints_the_welcome_then_an_error(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     with pytest.raises(SystemExit) as raised:

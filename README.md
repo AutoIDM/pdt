@@ -153,8 +153,9 @@ A web app (`app_profile: web`) that greets the person who signed in.
 
 [AutoIDM](https://www.autoidm.com/service?utm_source=pdt_readme&utm_medium=referral&utm_campaign=pdt) makes pdt. Any issues, questions, ideas, or concerns? Use any of these methods to get a hold of us:
 
-1. [Discord](https://autoidm.com/discord)
-2. Report a problem at https://github.com/AutoIDM/pdt/issues.
+1. Run `pdt help` to book a call, ask on Discord, or send us a message.
+2. [Discord](https://autoidm.com/discord)
+3. Report a problem at https://github.com/AutoIDM/pdt/issues.
 
 ## Documentation
 
