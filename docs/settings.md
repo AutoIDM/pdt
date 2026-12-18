@@ -254,8 +254,6 @@ resources:
   memory: 2GiB
 ```
 
-pdt 0.1.19 and older read the size of a web app from `web.resources`. pdt moves `cpu` and `memory` from there to `resources:` in the same file, and the other keys of `web.resources` into `web:`, before any command; see [Migrations](migrations.md).
-
 ### `storage:` keys
 
 `storage: true` is the same as `storage: {enabled: true}`, and `storage: false` is the same as `storage: {enabled: false}`.
