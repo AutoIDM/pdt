@@ -97,16 +97,6 @@ def test_a_web_apps_size_and_scale_are_checked(project):
                for p in app(web="  timeout: 0\n"))
 
 
-def test_web_resources_says_where_its_keys_went(project):
-    (project / "pdt.yml").write_text(GOOGLE_CLOUD)
-    add_app(project, "warehouse", "schedule: hourly\n")
-    add_app(project, "dashboard", CLOUD_WEB_APP.replace("web:\n", "web:\n  resources:\n    cpu: 2\n", 1))
-    assert validate_app("dashboard") == [
-        "dashboard/pdt.yml: web.resources: cpu and memory moved to resources: at the top level of "
-        "the app, and timeout, min_instances, max_instances, and concurrency into web: itself; "
-        "run `pdt migrate --from 0.1.19` and pdt moves them for you"]
-
-
 def test_each_cloud_gate_is_a_known_pair(project):
     (project / "pdt.yml").write_text(GOOGLE_CLOUD)
     add_app(project, "warehouse", "schedule: hourly\n")

@@ -30,11 +30,11 @@ A migration edits the text of each file, so comments and the order of the other 
 
 ## When pdt cannot move a setting
 
-When a migration finds a setting it cannot move, such as `web:` written on one line, pdt warns, leaves that file as it is, and stops there without saving a newer `pdt_version`. `pdt validate` says where the setting goes now. Move it by hand; the next command runs the migration again and goes on.
+When a migration finds a setting it cannot move, such as `web:` written on one line, pdt warns, leaves that file as it is, and stops there without saving a newer `pdt_version`. The warning and the table below say where the setting goes now. Move it by hand; the next command runs the migration again and goes on.
 
 ## A file from an older branch
 
-A branch made before a migration can bring an old setting back after `pdt_version` moved on, for example a new app with `web.resources`. `pdt validate` names the old setting. Run the migrations again from the release before it:
+A branch made before a migration can bring an old setting back after `pdt_version` moved on, for example a new app with `web.resources`. pdt reads only the newest settings, so `pdt validate` calls such a key unknown. Run the migrations again from the release before it:
 
 ```sh
 pdt migrate --from 0.1.19
