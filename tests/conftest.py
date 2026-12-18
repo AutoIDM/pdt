@@ -53,6 +53,19 @@ def google_reads_through_gcloud(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def google_audit_logs_already_on(monkeypatch):
+    """Each Google Cloud deploy test runs in a project that already holds pdt's audit logs, so
+    it reads and writes only what the test is about; tests/test_audit_logs.py covers them."""
+    def held(project):
+        audit = deploy_google_cloud.Audit(project, [], {}, None)
+        audit.bucket = {"retentionDays": deploy_common.AUDIT_RETENTION_DAYS}
+        audit.sink = {"destination": audit.destination, "filter": deploy_google_cloud.AUDIT_FILTER}
+        return audit
+
+    monkeypatch.setattr(deploy_google_cloud, "audit_state", held)
+
+
+@pytest.fixture(autouse=True)
 def error_watch_env(monkeypatch):
     for name in ("CI", watch.OFF_ENV, *watch.AGENT_ENVS):
         monkeypatch.delenv(name, raising=False)

@@ -78,7 +78,8 @@ from pdt import config, console, lifecycle, regions, runs_cli, web_app
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_azure import (
     COMMON_PROVIDERS, JOBS_API_VERSION, MANAGEMENT_API, READ_ROLES, SECRET_ROLE, STORAGE_RESOURCE,
-    STORE_ROLE, VAULT_RESOURCE, access_token, arm_get, arm_list, arm_url, assign_role, az, az_json,
+    STORE_ROLE, VAULT_RESOURCE, access_token, arm_get, arm_list, arm_url, assign_role, audit_check,
+    audit_kept, az, az_json,
     azure_settings, check_condition_size, check_shared_names, clean_name, cli_credential_store,
     cost_estimate, deleted_vault, destroy_group, disable_secret_version, ensure_group_and_vault,
     ensure_secret, ensure_store, exchange_rate, group_can_be_deleted, held_token_store,
@@ -98,7 +99,8 @@ from pdt.deploy_azure_container_apps import (
     release_actions, release_environment, shared_locks, without_target,
 )
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, FORCE_ENV, CostEstimate, build_in_cloud, convert_from_usd, ensure_image, fail, gather_secrets,
+    BUILD_TAG, DEPLOY_TAG, FORCE_ENV, CostEstimate, build_in_cloud, convert_from_usd, ensure_image,
+    exclude_audit, fail, gather_secrets,
     image_action, report_cloud_name, report_url, run_secrets, skip_unchanged, store_cost_label, target_labels,
     warn_if_locked)
 
@@ -866,7 +868,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     vault_token = access_token(VAULT_RESOURCE)
     state = read_state(settings, name, bool(values), vault_token, locks, store,
                        held_token_store(settings, name, access_token(STORAGE_RESOURCE))
-                       if has_own_store else None, regions.local_currency())
+                       if has_own_store else None, regions.local_currency(),
+                       audit=app.get("audit_logs", True))
+    audit = state.get("audit")
+    audit_check(audit)
     with console.waiting("reading: Microsoft Entra"):
         verified = tenant_domains()
         stops, _ = audience_problems(app, verified)
@@ -1035,7 +1040,12 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             actions.append(console.Markup(f"let the members of {console.value(group_name)} enter"))
         for user_name in app["auth"].get("allowed_users") or []:
             actions.append(console.Markup(f"let {console.value(user_name)} enter"))
+    if audit is not None:
+        audit.store_coming = bool(store)
+        actions += audit.actions()
     cost = web_cost(app, settings, state["price_read"], usage, 1 if values else 0)
+    if audit is not None:
+        exclude_audit(cost)
     if plan_only:
         return show_plan(actions, cost)
     if not confirm(actions, assume_yes, cost):
@@ -1081,6 +1091,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     assign_role(vault_id, principal_id, "Key Vault Secrets User")
     if store:
         ensure_store(settings, store, store_present)
+    # After the Key Vault and the data store exist, so their settings have a resource to go on.
+    if audit is not None:
+        audit.apply()
     if not arm_auth_enabled:
         console.step(f"enabling ACR authentication-as-arm on {console.value(settings['registry'])}")
         enable_acr_arm_auth(settings["registry"])
@@ -1396,8 +1409,10 @@ def destroy(app: dict, assume_yes: bool) -> int:
         others = other_pdt_apps(resources_read.result() or [], name)
         deletable = not group_exists or group_can_be_deleted(
             group_read.result(), resources_read.result(), others)
+        audit_read = None
         if deletable:
             release_read = pool.submit(environment_release, settings)
+            audit_read = pool.submit(audit_kept, settings)
             if not group_exists:
                 vault_read = pool.submit(deleted_vault, settings)
         else:
@@ -1528,6 +1543,9 @@ def destroy(app: dict, assume_yes: bool) -> int:
             report_shared_kept(rg, others)
     if deployer:
         console.say(kept_line(store, deployer, name))
+    audit_line = audit_read.result() if audit_read else None
+    if audit_line:
+        console.say(audit_line)
     return 0
 
 

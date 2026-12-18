@@ -15,6 +15,7 @@ CALLER = f"arn:aws:iam::{ACCOUNT}:user/operator"
 UNSCOPED = {
     "batch:DescribeComputeEnvironments", "batch:DescribeJobDefinitions",
     "batch:DescribeJobQueues", "batch:DescribeJobs", "batch:ListJobs",
+    "cloudtrail:DescribeTrails",
     "ec2:DescribeSecurityGroups", "ec2:DescribeSubnets", "ec2:DescribeVpcs",
     "ecr:GetAuthorizationToken", "ecs:DeregisterTaskDefinition",
     "ecs:ListTaskDefinitionFamilies", "ecs:ListTaskDefinitions", "ecs:ListTasks",

@@ -57,6 +57,7 @@ Each kind of setting merges in its own way:
 | `docker-build` | `auto`, `local`, or `cloud`. | `auto` | Sets where a deploy builds the image. See [`docker-build`](#app-keys). |
 | `alerts` | A list of [alert entries](#alerts-entries), or `false`. | No list. | Sets where pdt sends events. An app can replace the list. |
 | `error-watch` | `true` or `false`. | `true` | After a command fails at a terminal, pdt prints one line with a link to the AutoIDM help page. `false` turns off that line. pdt sends nothing anywhere. |
+| `audit-logs` | `true` or `false`. | `true` | Each deploy keeps a record of who read or wrote an app's stored data, who read its secrets, and who changed its cloud resources, for 400 days. `false` makes deploys leave the audit logs as they are. See [Audit logs](deploy.md#audit-logs). |
 | `pdt_migration` | The id of a pdt migration, such as `1797609708`. | No migration. | Records the newest pdt migration the project went through. pdt writes it and moves it forward; see [Migrations](migrations.md). |
 
 This `pdt.yml` shows every key at the top level:
@@ -73,6 +74,7 @@ platform:
 
 docker-build: auto
 error-watch: true
+audit-logs: true
 
 alerts:
   - type: slack

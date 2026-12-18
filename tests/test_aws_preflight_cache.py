@@ -12,6 +12,7 @@ from pdt.deploy_aws import PREFLIGHT_PASSES, PREFLIGHT_VALID_SECONDS, preflight
 from pdt.deploy_aws_batch import DEPLOYER_ACTIONS
 from test_aws_deployer_policy import ACCOUNT, BROAD_POLICY, CALLER, REGION, PolicyIam
 from test_aws_security_group import FakeBatch, FakeEc2
+from test_aws_audit_logs import held_audit
 
 
 class Sts:
@@ -135,6 +136,7 @@ def deploy_events(monkeypatch):
         "aws_settings": lambda app, session: (ACCOUNT, REGION),
         "preflight": lambda *args: (ACCOUNT, wait_for_permissions),
         "gather_secrets": lambda app: {},
+        "audit_state": held_audit,
         "target_labels": lambda *args: {DEPLOY_TAG: "0" * 32},
         "resource_exists": lambda *args, **kwargs: events.append("state read") or False,
         "cost_estimate_for": lambda *args: events.append("prices fetched"),

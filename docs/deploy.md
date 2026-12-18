@@ -39,6 +39,30 @@ At a terminal without `--yes`, `pdt deploy --all` deploys the apps one after the
 
 `pdt deploy --all` does not offer a run per app; adding `--run` starts and follows a run of each deployed job one at a time after all deploys finish.
 
+## Audit logs
+
+Every deploy to AWS, Azure, or Google Cloud keeps audit logs for the place the app runs: a record of each read and write of the [data store](storage.md), each read of an app's secret, and each change to a cloud resource, with who did it and when. Each record is kept 400 days. The deploy plan lists what it sets up, and the cost estimate names the audit logs among what it leaves out, because their size depends on how often your apps read their data. One place holds the audit logs of every pdt app in the account, project, or subscription.
+
+| Cloud | What a deploy sets up | Where to read the records |
+| --- | --- | --- |
+| Google Cloud | Data Access audit logs for Cloud Storage and Secret Manager in the project, and a log sink `pdt-audit` that sends every audit log of the project to the log bucket `pdt-audit`. | Logs Explorer, with the log bucket `pdt-audit` as the scope, or `pdt gcloud logging read 'LOG_ID("cloudaudit.googleapis.com/data_access")' --bucket=pdt-audit --location=global --view=_AllLogs --limit 20` |
+| AWS | A CloudTrail trail `pdt-audit` for every region: each management event (each read of a Secrets Manager secret among them) and each read and write of an object in the data store. It writes to the S3 bucket `pdt-audit-<suffix>`, which deletes each file after 400 days. | The files under `AWSLogs/` in the bucket `pdt-audit-<suffix>`. The CloudTrail console's Event history also shows the last 90 days of changes and secret reads. |
+| Azure | A Log Analytics workspace `pdt-audit` in the resource group `pdt-data`, and diagnostic settings `pdt-audit` that send it the Key Vault's audit log, the read, write, and delete logs of the data store's blobs, and the subscription's Activity Log. | The workspace's Logs page: the tables `AzureDiagnostics` (Key Vault), `StorageBlobLogs`, and `AzureActivity`. |
+
+Audit logs record what the cloud itself sees. A visit to a web app is not among them on Google Cloud: Identity-Aware Proxy on Cloud Run writes no audit record per visit. On Azure, each sign-in to a web app is in the Microsoft Entra sign-in log of its application.
+
+The deploy needs permission to set these up: on Google Cloud, `resourcemanager.projects.setIamPolicy` on the project (the role Project IAM Admin); on AWS, the CloudTrail and S3 actions that the permission message lists; on Azure, Monitoring Contributor or Contributor on the subscription. When a deploy cannot set them up, it says which role is missing.
+
+`pdt destroy` keeps the audit logs, as it keeps the data store, and says so when it removes the last app: they are the record of who touched the data. Each record still goes after 400 days.
+
+To leave the audit logs out, add this line at the top level of the project's `pdt.yml`:
+
+```yaml
+audit-logs: false
+```
+
+With `audit-logs: false`, a deploy neither creates nor changes the audit logs, and it does not remove ones an earlier deploy set up.
+
 ## Run, inspect, and manage secrets
 
 To start one run of a deployed job now (or open a deployed web app in your browser), and read logs:

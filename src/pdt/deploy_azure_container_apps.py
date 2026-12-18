@@ -69,7 +69,7 @@ from pdt.deploy_azure import (
     COMMON_PROVIDERS, ENVIRONMENT_TYPE, JOBS_API_VERSION, MANAGEMENT_API, READ_OPENER, RECENT_RUNS,
     SECRET_ROLE, ReadError,
     STORAGE_RESOURCE, STORE_ROLE, VAULT_RESOURCE, access_token, arm_get, arm_list, arm_url,
-    assign_role, az, az_json, az_tsv,
+    assign_role, audit_check, audit_kept, audit_reads, az, az_json, az_tsv,
     azure_settings, check_condition_size, check_shared_names, clean_name, cli_credential_store, cost_estimate,
     deleted_vault, delete_unless_locked,
     destroy_group, disable_secret_version, exchange_rate, ensure_group, ensure_group_and_vault,
@@ -84,6 +84,7 @@ from pdt.deploy_azure import (
 )
 from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, convert_from_usd,
+    exclude_audit,
     ensure_image, fail, gather_secrets, image_action, only_secrets_changed, report_cloud_name,
     report_job_page, run_build, run_secrets, secret_contents, skip_unchanged, ssh_build_args,
     store_cost_label, store_kept_line, target_labels, warn_if_locked)
@@ -1154,10 +1155,11 @@ READ_THREADS = 16
 
 def read_state(settings: dict, name: str, wanted_secret: bool, vault_token: str,
                locks: list[Lock], store: dict | None, deployer, currency: str,
-               job: tuple[str, str, dict | None] | None = None) -> dict:
+               job: tuple[str, str, dict | None] | None = None, audit: bool = False) -> dict:
     """The reads a deploy plans from, at the same time. `vault_token` reads the app's Key Vault
     secret; the caller gets it on the main thread, because `az` runs in this process. `job` is
-    (job name, legacy name, the job as read) for a job, and None for a web app."""
+    (job name, legacy name, the job as read) for a job, and None for a web app. `audit` reads
+    the audit logs (state["audit"], else None)."""
     token = settings["token"]
     rg = settings["resource_group"]
     environment = settings["environment"]
@@ -1185,8 +1187,10 @@ def read_state(settings: dict, name: str, wanted_secret: bool, vault_token: str,
         reads["secret"] = pool.submit(secret_reads, settings, vault_token, name, wanted_secret)
         if store:
             reads["store"] = pool.submit(store_state, token, store, deployer)
+        if audit:
+            reads["audit"] = pool.submit(audit_reads, settings)
         missing_locks = [lock for lock, fut in lock_reads if not fut.result()]
-    return {**{key: read.result() for key, read in reads.items()},
+    return {"audit": None, **{key: read.result() for key, read in reads.items()},
             "missing_locks": missing_locks, "price_read": price_read}
 
 
@@ -1317,8 +1321,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                        access_token(VAULT_RESOURCE) if values else "", locks, store,
                        held_token_store(settings, name, access_token(STORAGE_RESOURCE))
                        if has_own_store else None, regions.local_currency(),
-                       (job, legacy, current_job))
+                       (job, legacy, current_job), audit=app.get("audit_logs", True))
     check_shared_names(settings, state["resources"])
+    audit = state.get("audit")
+    audit_check(audit)
     refuse_profile_change(state["resources"], name, "job")
     group = state["group"]
     require_managed(group, f"resource group {console.value(rg)}")
@@ -1401,8 +1407,13 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                                   f'({console.value(size.describe())}): '
                                   f'"{console.value(cron)}" (UTC)'
                                   + (" (paused)" if app["pause"] else "")))
+    if audit is not None:
+        audit.store_coming = bool(store)
+        actions += audit.actions()
     cost = cost_estimate_for(settings["region"], cron, average_run_seconds(executions),
                              1 if values else 0, usage, state["price_read"], size)
+    if audit is not None:
+        exclude_audit(cost)
     if plan_only:
         return show_plan(actions, cost)
     if not confirm(actions, assume_yes, cost):
@@ -1451,6 +1462,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     assign_role(vault_id, principal_id, "Key Vault Secrets User")
     if store:
         ensure_store(settings, store, store_present)
+    # After the Key Vault and the data store exist, so their settings have a resource to go on.
+    if audit is not None:
+        audit.apply()
     if not arm_auth_enabled:
         console.step(f"enabling ACR authentication-as-arm on {console.value(settings['registry'])}")
         enable_acr_arm_auth(settings["registry"])
@@ -1652,6 +1666,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
             group_read.result(), resources_read.result(), others)
         if deletable:
             release_read = pool.submit(environment_release, settings)
+            audit_read = pool.submit(audit_kept, settings)
             if not group_exists:
                 vault_read = pool.submit(deleted_vault, settings)
         else:
@@ -1721,6 +1736,9 @@ def destroy(app: dict, assume_yes: bool) -> int:
             release_environment(settings, release)
         if deployer:
             console.say(kept_line(store, deployer, name))
+        audit_line = audit_read.result()
+        if audit_line:
+            console.say(audit_line)
         return 0
     actions = unlock[:]
     if grant:

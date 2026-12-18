@@ -8,6 +8,7 @@ import yaml
 from botocore.exceptions import ClientError
 
 from conftest import add_app, plain
+from test_aws_audit_logs import held_audit
 from pdt import deploy_aws_batch as batch_deploy
 from pdt.deploy_aws import store_read_statements
 from pdt.deploy_common import BUILD_TAG, DEPLOY_TAG, FORCE_ENV, REBUILD_ENV, SECRET_TAG, store_name
@@ -199,6 +200,7 @@ def deploy(project, monkeypatch):
         "aws_settings": lambda app, session: (ACCOUNT, REGION),
         "preflight": lambda *args: (ACCOUNT, lambda: None),
         "gather_secrets": lambda app: {},
+        "audit_state": held_audit,
         "cost_estimate_for": lambda *args: None,
         "confirm": lambda actions, assume_yes, estimate=None: True,
         "default_network": lambda ec2: ("vpc-1", ["subnet-a"]),

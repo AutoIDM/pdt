@@ -96,8 +96,8 @@ from dotenv import set_key
 from pdt import config, console, deploy_google_cloud as gc, regions, runs_cli
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, SECRET_HASH_ITERATIONS, STORE_TAGS, CostEstimate, build_in_cloud,
-    cached_price, ensure_image, fail, fetch_json, gather_secrets, image_action, report_url,
+    AUDIT_NAME, BUILD_TAG, DEPLOY_TAG, SECRET_HASH_ITERATIONS, STORE_TAGS, CostEstimate,
+    audit_kept_line, build_in_cloud, cached_price, ensure_image, exclude_audit, fail, fetch_json, gather_secrets, image_action, report_url,
     secret_contents, skip_unchanged, store_kept_line, store_plan_lines, target_labels,
     warn_if_locked)
 from pdt import google_oauth, local_signin, web_app
@@ -1347,6 +1347,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         maps_read = gc.submit(pool, held_mappings, project, region, service)
         domains_read = (gc.submit(pool, authorized_domains, project, region)
                         if domain else None)
+        audit_read = (gc.submit(pool, gc.audit_state, project)
+                      if app.get("audit_logs", True) else None)
         repository = repository_read()
         gc.require_managed(repository, f"Artifact Registry repository {console.value(repo)}")
         repo_exists = repository is not None
@@ -1400,6 +1402,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         owned = True
         if new_mapping:
             owned = verified(domain, domains_read())
+        audit = audit_read() if audit_read else None
 
     if mapping is not None and (not gc.managed_by_pdt(mapping)
                                 or (mapping.get("spec") or {}).get("routeName") != service):
@@ -1497,7 +1500,11 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             stored = registry_bytes(project, region, repo)
         except Exception:  # the repository's size is a nicety; the estimate shows 0
             pass
+    if audit is not None:
+        actions += audit.actions()
     cost = cost_estimate(app, project, region, use, stored)
+    if audit is not None:
+        exclude_audit(cost)
 
     if plan_only:
         return show_plan(actions, cost)
@@ -1509,6 +1516,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             "services", service, current, region, project, {}):
         fail(f"removing label {console.value(DEPLOY_TAG)} from Cloud Run service "
              f"{console.value(service)} failed; nothing was changed. Run the deploy again.")
+    if audit is not None:
+        audit.apply()
     if not repo_exists:
         console.step(f"creating Artifact Registry repo {console.value(repo)}")
         gc.run_quiet("artifacts", "repositories", "create", repo,
@@ -1679,6 +1688,10 @@ def destroy(app: dict, assume_yes: bool) -> int:
         delete_image = any(gc.image_name(item) == name for item in images) and not delete_repo
         # The builder and the build bucket go with the last of the project's jobs and web apps.
         last_app = not jobs and not services and not incomplete
+        # The audit logs stay after the last app, as the data store does.
+        audit_bucket = (gc.describe_json("logging", "buckets", "describe", AUDIT_NAME,
+                                         f"--location={gc.AUDIT_LOCATION}", "--project", project)
+                        if last_app else None)
         builder = gc.builder_email(project)
         builder_account = gc.service_account_or_none(project, builder)
         builds = gc.build_bucket(project)
@@ -1762,6 +1775,8 @@ def destroy(app: dict, assume_yes: bool) -> int:
         kept.append(f"bucket {console.value(builds)}")
     if bucket_present and store is not None:
         kept.append(store_kept_line(f"bucket {console.value(bucket)}", store.usage()[0], name))
+    if audit_bucket is not None:
+        kept.append(audit_kept_line(f"log bucket {console.value(AUDIT_NAME)}"))
     if not actions:
         console.done(f"Nothing to remove for {console.value(name)} in project "
                      f"{console.value(project)}.")

@@ -61,8 +61,8 @@ if "pdt" not in sys.modules:
     _spec.loader.exec_module(sys.modules["pdt"])
 from pdt import config, console, storage_cli
 from pdt.deploy_common import (
-    STORE_PREFIX, STORE_TAGS, CostEstimate, cached_price, convert_from_usd, fail, fetch_json,
-    run_main, store_cost_label, store_name)
+    AUDIT_NAME, AUDIT_RETENTION_DAYS, STORE_PREFIX, STORE_TAGS, CostEstimate, cached_price,
+    convert_from_usd, fail, fetch_json, run_main, store_cost_label, store_name, store_suffix)
 from pdt.utils import email_auth
 from pdt.utils.env_secret import private_file
 from pdt.utils.storage import Store
@@ -135,8 +135,33 @@ COMMON_ACTIONS = [
     "s3:PutBucketPublicAccessBlock",
     "s3:PutBucketTagging",
 ]
+# The audit logs (deploy_common.AUDIT_NAME): a CloudTrail trail and the S3 bucket it writes to.
+AUDIT_ACTIONS = [
+    "cloudtrail:AddTags",
+    "cloudtrail:CreateTrail",
+    "cloudtrail:DescribeTrails",
+    "cloudtrail:GetEventSelectors",
+    "cloudtrail:GetTrailStatus",
+    "cloudtrail:ListTags",
+    "cloudtrail:PutEventSelectors",
+    "cloudtrail:StartLogging",
+    "cloudtrail:UpdateTrail",
+    "s3:CreateBucket",
+    "s3:GetBucketPolicy",
+    "s3:GetBucketTagging",
+    "s3:GetLifecycleConfiguration",
+    "s3:ListBucket",
+    "s3:PutBucketPolicy",
+    "s3:PutBucketPublicAccessBlock",
+    "s3:PutBucketTagging",
+    "s3:PutEncryptionConfiguration",
+    "s3:PutLifecycleConfiguration",
+]
 
 ROLE_ARN = "arn:aws:iam::{account}:role/pdt-*"
+# The trail logs every region, and its home is the region of the deploy that created it, so its
+# ARN may name any region.
+AUDIT_TRAIL_ARN = f"arn:aws:cloudtrail:*:{{account}}:trail/{AUDIT_NAME}"
 LOG_GROUP_ARNS = [
     "arn:aws:logs:{region}:{account}:log-group:/pdt/*",
     "arn:aws:logs:{region}:{account}:log-group:/pdt/*:*",
@@ -195,6 +220,15 @@ POLICY_SCOPES = [
                 "s3:PutBucketPublicAccessBlock", "s3:PutBucketTagging"],
      "Resource": [f"arn:aws:s3:::{STORE_PREFIX}-*"]},
     {"Action": ["s3:GetObject"], "Resource": [f"arn:aws:s3:::{STORE_PREFIX}-*/*"]},
+    {"Action": ["cloudtrail:AddTags", "cloudtrail:CreateTrail", "cloudtrail:GetEventSelectors",
+                "cloudtrail:GetTrailStatus", "cloudtrail:ListTags", "cloudtrail:PutEventSelectors",
+                "cloudtrail:StartLogging", "cloudtrail:UpdateTrail"],
+     "Resource": [AUDIT_TRAIL_ARN]},
+    {"Action": ["s3:CreateBucket", "s3:GetBucketPolicy", "s3:GetBucketTagging",
+                "s3:GetLifecycleConfiguration", "s3:ListBucket", "s3:PutBucketPolicy",
+                "s3:PutBucketPublicAccessBlock", "s3:PutBucketTagging",
+                "s3:PutEncryptionConfiguration", "s3:PutLifecycleConfiguration"],
+     "Resource": [f"arn:aws:s3:::{AUDIT_NAME}-*"]},
     {"Action": ["s3:CreateBucket", "s3:DeleteBucket", "s3:GetBucketTagging", "s3:ListBucket",
                 "s3:PutBucketPublicAccessBlock", "s3:PutBucketTagging",
                 "s3:PutLifecycleConfiguration"],
@@ -247,6 +281,8 @@ POLICY_SCOPES = [
         "batch:DescribeJobQueues",
         "batch:DescribeJobs",
         "batch:ListJobs",
+        # It lists the trails of the region it is sent to, and pdt filters them by name.
+        "cloudtrail:DescribeTrails",
         "ec2:DescribeSecurityGroups",  # EC2 Describe calls take no resource ARN.
         "ec2:DescribeSubnets",
         "ec2:DescribeVpcs",
@@ -1101,6 +1137,234 @@ def store_cost(usage: tuple[int, int], region: str) -> tuple[str, float]:
     return store_cost_label(count, size), size / 1024 ** 3 * price
 
 
+# Audit logs (deploy_common.AUDIT_NAME). The CloudTrail trail pdt-audit logs every region, so
+# one trail serves each pdt app in the account wherever it runs, as the one data store does. It
+# records each management event, the read of a Secrets Manager secret among them, and each read
+# and write of an object in the data store, and writes them to the bucket pdt-audit-<suffix>,
+# which deletes each after AUDIT_RETENTION_DAYS. Destroy keeps both.
+AUDIT_EXPIRY_RULE = "pdt-audit-expiry"
+CLOUDTRAIL = "cloudtrail.amazonaws.com"
+
+
+def audit_bucket(account: str) -> str:
+    return f"{AUDIT_NAME}-{store_suffix(account)}"
+
+
+def audit_selectors(store: str) -> list[dict]:
+    """The events the trail records: every management event, and the object reads and writes
+    of the data store `store` only."""
+    return [
+        {"Name": "Management events",
+         "FieldSelectors": [{"Field": "eventCategory", "Equals": ["Management"]}]},
+        {"Name": f"Object reads and writes in {store}",
+         "FieldSelectors": [
+             {"Field": "eventCategory", "Equals": ["Data"]},
+             {"Field": "resources.type", "Equals": ["AWS::S3::Object"]},
+             {"Field": "resources.ARN", "StartsWith": [f"arn:aws:s3:::{store}/"]}]},
+    ]
+
+
+def selector_key(selectors: list[dict]) -> set:
+    """`selectors` without their names and with every list sorted, so two that select the same
+    events compare equal however AWS orders them."""
+    return {frozenset((field["Field"], key, tuple(sorted(values)))
+                      for field in selector.get("FieldSelectors") or []
+                      for key, values in field.items() if key != "Field" and values)
+            for selector in selectors}
+
+
+def audit_bucket_policy(bucket: str, account: str) -> dict:
+    """What CloudTrail needs to write to `bucket`, granted only to the account's trail pdt-audit."""
+    trail = {"aws:SourceArn": AUDIT_TRAIL_ARN.format(account=account)}
+    return {"Version": "2012-10-17", "Statement": [
+        {"Sid": "CloudTrailAclCheck", "Effect": "Allow", "Principal": {"Service": CLOUDTRAIL},
+         "Action": "s3:GetBucketAcl", "Resource": f"arn:aws:s3:::{bucket}",
+         "Condition": {"ArnLike": trail}},
+        {"Sid": "CloudTrailWrite", "Effect": "Allow", "Principal": {"Service": CLOUDTRAIL},
+         "Action": "s3:PutObject", "Resource": f"arn:aws:s3:::{bucket}/AWSLogs/{account}/*",
+         "Condition": {"StringEquals": {"s3:x-amz-acl": "bucket-owner-full-control"},
+                       "ArnLike": trail}},
+    ]}
+
+
+AUDIT_LIFECYCLE = {"Rules": [{"ID": AUDIT_EXPIRY_RULE, "Status": "Enabled",
+                              "Filter": {"Prefix": ""},
+                              "Expiration": {"Days": AUDIT_RETENTION_DAYS}}]}
+
+
+def bucket_policy(s3, name: str) -> dict | None:
+    try:
+        return json.loads(s3.get_bucket_policy(Bucket=name)["Policy"])
+    except ClientError as exc:
+        if error_code(exc) == "NoSuchBucketPolicy":
+            return None
+        raise
+
+
+def expiry_days(s3, name: str) -> int | None:
+    """The days after which the bucket's pdt-audit-expiry rule deletes an object, or None."""
+    try:
+        rules = s3.get_bucket_lifecycle_configuration(Bucket=name).get("Rules", [])
+    except ClientError as exc:
+        if error_code(exc) == "NoSuchLifecycleConfiguration":
+            return None
+        raise
+    rule = next((rule for rule in rules
+                 if rule.get("ID") == AUDIT_EXPIRY_RULE and rule.get("Status") == "Enabled"), {})
+    return (rule.get("Expiration") or {}).get("Days")
+
+
+class Audit:
+    """What the account holds of pdt's audit logs, read by `audit_state`, and the changes that
+    make it hold all of them."""
+
+    def __init__(self, session, account: str, region: str, store: str):
+        self.session = session
+        self.account = account
+        self.region = region
+        self.store = store
+        self.bucket = audit_bucket(account)
+        self.trail: dict | None = None
+        self.trail_tags: list[dict] = []
+        self.logging = False
+        self.selectors: list[dict] = []
+        self.bucket_present = False
+        self.bucket_tags: list[dict] = []
+        self.policy: dict | None = None
+        self.expiry: int | None = None
+
+    def client(self, region: str):
+        with CLIENT_LOCK:
+            return self.session.client("cloudtrail", region_name=region, config=RETRIES)
+
+    @property
+    def home(self) -> str:
+        """The region the trail was created in, which takes each change to it."""
+        return (self.trail or {}).get("HomeRegion") or self.region
+
+    @property
+    def set_policy(self) -> bool:
+        return self.policy != audit_bucket_policy(self.bucket, self.account)
+
+    @property
+    def set_expiry(self) -> bool:
+        return self.expiry != AUDIT_RETENTION_DAYS
+
+    @property
+    def update_trail(self) -> bool:
+        return self.trail is not None and (self.trail.get("S3BucketName") != self.bucket
+                                           or not self.trail.get("IsMultiRegionTrail"))
+
+    @property
+    def set_selectors(self) -> bool:
+        return selector_key(self.selectors) != selector_key(audit_selectors(self.store))
+
+    def check_owned(self) -> None:
+        """Stops the deploy when the trail or the bucket by pdt's name is not pdt's."""
+        if self.trail is not None and not has_managed_tag(self.trail_tags, "Key", "Value"):
+            fail(f"CloudTrail trail {console.value(AUDIT_NAME)} exists but is not managed by "
+                 f"PDT; rename it, or set {console.value('audit-logs: false')} in pdt.yml")
+        if self.bucket_present and not has_managed_tag(self.bucket_tags, "Key", "Value"):
+            fail(f"S3 bucket {console.value(self.bucket)} exists but is not managed by PDT; "
+                 f"rename it, or set {console.value('audit-logs: false')} in pdt.yml")
+
+    def actions(self) -> list[console.Markup]:
+        lines = []
+        if not self.bucket_present:
+            lines.append(console.Markup(
+                f"create private S3 bucket {console.value(self.bucket)} for the audit logs "
+                f"(each is deleted after {console.value(f'{AUDIT_RETENTION_DAYS} days')})"))
+        elif self.set_expiry:
+            lines.append(console.Markup(
+                f"delete each audit log in S3 bucket {console.value(self.bucket)} after "
+                f"{console.value(f'{AUDIT_RETENTION_DAYS} days')}"))
+        if self.set_policy:
+            lines.append(console.Markup(
+                f"let CloudTrail trail {console.value(AUDIT_NAME)} write to S3 bucket "
+                f"{console.value(self.bucket)}"))
+        if self.trail is None or self.update_trail or self.set_selectors:
+            lines.append(console.Markup(
+                ("create" if self.trail is None else "update")
+                + f" CloudTrail trail {console.value(AUDIT_NAME)} (all regions) to S3 bucket "
+                f"{console.value(self.bucket)}: each change in account "
+                f"{console.value(self.account)}, each read of a secret, and each read and write "
+                f"in bucket {console.value(self.store)}"))
+        if self.trail is not None and not self.logging:
+            lines.append(console.Markup(
+                f"start logging of CloudTrail trail {console.value(AUDIT_NAME)}"))
+        return lines
+
+    def apply(self) -> None:
+        if not self.actions():
+            return
+        s3 = self.session.client("s3", config=RETRIES)
+        if not self.bucket_present:
+            console.step(f"creating S3 bucket {console.value(self.bucket)}")
+            ensure_store(s3, self.bucket, self.region)
+            s3.put_bucket_encryption(Bucket=self.bucket, ServerSideEncryptionConfiguration={
+                "Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]})
+        if self.set_expiry:
+            s3.put_bucket_lifecycle_configuration(Bucket=self.bucket,
+                                                  LifecycleConfiguration=AUDIT_LIFECYCLE)
+        if self.set_policy:
+            s3.put_bucket_policy(Bucket=self.bucket, Policy=json.dumps(
+                audit_bucket_policy(self.bucket, self.account)))
+        trail_done = not (self.trail is None or self.update_trail or self.set_selectors
+                          or not self.logging)
+        if trail_done:
+            return
+        cloudtrail = self.client(self.home)
+        settings = {"S3BucketName": self.bucket, "IsMultiRegionTrail": True,
+                    "IncludeGlobalServiceEvents": True, "EnableLogFileValidation": True}
+        if self.trail is None:
+            console.step(f"creating CloudTrail trail {console.value(AUDIT_NAME)}")
+            try:
+                # The retain tag says the trail outlives the apps, as the data store does.
+                trail = cloudtrail.create_trail(Name=AUDIT_NAME, TagsList=iam_tags(STORE_TAGS),
+                                                **settings)
+            except ClientError as exc:
+                if error_code(exc) != "MaximumNumberOfTrailsExceededException":
+                    raise
+                fail(f"AWS allows no more trails in {console.value(self.region)}, so pdt cannot "
+                     f"create {console.value(AUDIT_NAME)}; delete a trail you no longer use, or "
+                     f"set {console.value('audit-logs: false')} in pdt.yml")
+            arn = trail["TrailARN"]
+        else:
+            arn = self.trail["TrailARN"]
+            if self.update_trail:
+                console.step(f"updating CloudTrail trail {console.value(AUDIT_NAME)}")
+                cloudtrail.update_trail(Name=arn, **settings)
+        if self.trail is None or self.set_selectors:
+            cloudtrail.put_event_selectors(TrailName=arn,
+                                           AdvancedEventSelectors=audit_selectors(self.store))
+        if not self.logging:
+            cloudtrail.start_logging(Name=arn)
+
+
+def audit_state(session, account: str, region: str, store: str) -> Audit:
+    """What the account holds of pdt's audit logs. Reads only; check_owned judges them."""
+    audit = Audit(session, account, region, store)
+    found = audit.client(region).describe_trails(trailNameList=[AUDIT_NAME],
+                                                 includeShadowTrails=True).get("trailList", [])
+    audit.trail = next((trail for trail in found if trail.get("Name") == AUDIT_NAME), None)
+    if audit.trail is not None:
+        cloudtrail = audit.client(audit.home)
+        arn = audit.trail["TrailARN"]
+        tagged = cloudtrail.list_tags(ResourceIdList=[arn]).get("ResourceTagList") or [{}]
+        audit.trail_tags = tagged[0].get("TagsList") or []
+        audit.logging = bool(cloudtrail.get_trail_status(Name=arn).get("IsLogging"))
+        audit.selectors = (cloudtrail.get_event_selectors(TrailName=arn)
+                           .get("AdvancedEventSelectors") or [])
+    with CLIENT_LOCK:
+        s3 = session.client("s3", config=RETRIES)
+    audit.bucket_present = store_exists(s3, audit.bucket)
+    if audit.bucket_present:
+        audit.bucket_tags = bucket_tags(s3, audit.bucket)
+        audit.policy = bucket_policy(s3, audit.bucket)
+        audit.expiry = expiry_days(s3, audit.bucket)
+    return audit
+
+
 def deployer_store(app: dict, session, account: str) -> Store:
     return Store(store_url(store_name(account), app["name"]), session)
 
@@ -1447,7 +1711,8 @@ def main() -> int:
                 identity = session.client("sts", config=RETRIES).get_caller_identity()["Arn"]
             except Exception:  # noqa: BLE001,S110 - retain the original permission error
                 pass
-            print_permission_help(identity, str(exc), batch.DEPLOYER_ACTIONS, account, region)
+            print_permission_help(identity, str(exc), batch.deployer_actions(app), account,
+                                  region)
             return 1
         fail(f"AWS returned {console.escape(error_code(exc) or 'an error')}: "
              f"{console.escape(str(exc))}")
