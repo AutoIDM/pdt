@@ -24,5 +24,5 @@
 
 - [Commands](docs/commands.md): Full CLI command reference, flags, `--json` behavior, and exit codes
 - [Settings](docs/settings.md): Complete `pdt.yml` schema, env vars, merge order, `.env`, and `.pdt/` files
-- [Migrations](docs/migrations.md): `pdt_version`, how pdt moves a project's settings to a new release, and every migration
+- [Migrations](docs/migrations.md): `pdt_migration`, how pdt moves a project's settings to the shape it reads, how to write a migration, and every migration
 - [Using pdt with AI agents](docs/agents.md): Non-interactive workflow, JSON schemas (including web app URLs), and guardrails for LLMs

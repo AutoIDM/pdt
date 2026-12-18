@@ -55,7 +55,7 @@ SCHEDULE_SHORTHAND = {
     "monthly": "0 0 1 * *",
     "yearly": "0 0 1 1 *",
 }
-ROOT_KEYS = {"platform", "apps", "docker-build", "alerts", "error-watch", "pdt_version"}
+ROOT_KEYS = {"platform", "apps", "docker-build", "alerts", "error-watch", "pdt_migration"}
 APP_KEYS = {"name", "app_profile", "schedule", "timezone", "platform", "config", "env", "storage",
             "enabled", "run_scripts", "continue_on_error", "pause", "docker-build", "alerts",
             "web", "job", "resources"}
@@ -107,7 +107,7 @@ KEY_HOME = {
     "docker-build": f"the top level of {PROJECT_FILE}, or {APP_LEVEL}",
     "alerts": f"the top level of {PROJECT_FILE}, or {APP_LEVEL}",
     "error-watch": f"the top level of {PROJECT_FILE}",
-    "pdt_version": f"the top level of the project's {PROJECT_FILE}",
+    "pdt_migration": f"the top level of the project's {PROJECT_FILE}",
     **{key: "the platform: section" for key in PLATFORM_KEYS},
     "timezone": f"the platform: section, or {APP_LEVEL}",
     **{key: "the env: section" for key in ENV_KEYS},
@@ -1196,9 +1196,9 @@ def validate_by_app(names: list[str] | None = None) -> list[tuple[str | None, st
     except ConfigError as e:
         return [(None, str(e))]
     problems.extend(key_problems(PROJECT_FILE, root_cfg, ROOT_KEYS))
-    if "pdt_version" in root_cfg:
+    if "pdt_migration" in root_cfg:
         from pdt import migrations
-        problem = migrations.version_problem(root_cfg["pdt_version"])
+        problem = migrations.stamp_problem(root_cfg["pdt_migration"])
         if problem:
             problems.append(f"{PROJECT_FILE}: {problem}")
     if not isinstance(root_cfg.get("error-watch", True), bool):

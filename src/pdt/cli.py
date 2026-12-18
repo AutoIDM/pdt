@@ -964,11 +964,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_gui)
     add_parser("upgrade", help="move pdt, and the pdt version each app pins, to the newest "
                                "release").set_defaults(func=cmd_upgrade)
-    p = add_parser("migrate", help="move the project's settings to those this pdt reads")
-    p.add_argument("--from", dest="since", metavar="VERSION",
-                   help="run every migration after this pdt release again, for a file that a "
-                        "branch made before a migration brought back")
-    p.set_defaults(func=cmd_migrate)
+    add_parser("migrate", help="move the project's settings to those this pdt reads, running "
+                               "every migration again").set_defaults(func=cmd_migrate)
     p = add_parser("completion", help="turn on tab completion in your shell")
     p.add_argument("shell", nargs="?", choices=completion.SHELLS,
                    help="which shell; pdt works it out when left off")
@@ -1036,16 +1033,14 @@ def migrate_project(plan: bool = False) -> None:
 
 
 def cmd_migrate(args) -> int:
-    project = config.find_project()
-    if args.since is not None and migrations.version_problem(args.since):
-        raise ConfigError(f"--from must be a pdt release such as {migrations.BASE_VERSION}")
-    todo = migrations.pending(project, args.since)
-    if not todo:
-        console.done(f"This project has the settings of pdt "
-                     f"{console.value(migrations.project_version(project))}, the newest this pdt "
-                     "reads.")
-        return 0
-    return 0 if len(migrations.run(project, since=args.since)) == len(todo) else 1
+    """Run every migration, not only those newer than the project: each leaves a file without
+    its old shape as it is, so this moves only what a branch made before a migration brought
+    back."""
+    finished = migrations.run(config.find_project(), everything=True)
+    if len(finished) < len(migrations.MIGRATIONS):
+        return 1
+    console.done("This project has the settings this pdt reads.")
+    return 0
 
 
 def main() -> int:

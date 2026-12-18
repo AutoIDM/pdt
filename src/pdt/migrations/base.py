@@ -1,9 +1,8 @@
 """What a migration is, and the helper most of them use to edit config files.
 
-A migration module defines one `MIGRATION`: the pdt release whose settings it moves the project
-to, a summary, and `run(project, write)`, which changes the project's files and says what it
-changed. With write False it changes nothing and says what it would change, for
-`pdt deploy --plan`.
+A migration module defines one `MIGRATION`: its id, the time it was written, a summary, and
+`run(project, write)`, which changes the project's files and says what it changed. With write
+False it changes nothing and says what it would change, for `pdt deploy --plan`.
 """
 
 from __future__ import annotations
@@ -25,8 +24,10 @@ class Done:
 
 @dataclass(frozen=True)
 class Migration:
-    # The pdt release whose settings the project has after this migration, such as "0.1.20".
-    version: str
+    # When it was written, in seconds since 1970-01-01 UTC, and the number in its module's name.
+    # Migrations run in this order, and the project's pdt_migration holds the newest it went
+    # through. A whole number below 2**63, so any 64-bit reader holds it.
+    id: int
     # What it moved, for the line that names each changed file.
     summary: str
     run: Callable[[Path, bool], Done]
