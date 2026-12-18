@@ -42,7 +42,7 @@ ALLOWED = {
                     "side", "len(lines)", "total", "store", "local_text(run.ended, '%H:%M:%S')",
                     "minutes_text(delay)", "local_text(settled, '%H:%M:%S')", "run.status",
                     "after", "exit_part", "result_text", "kind", "note"},
-    "scaffold.py": {"question", "len(labels)", "watch.COMMUNITY"},
+    "scaffold.py": {"question", "len(labels)", "watch.SUPPORT"},
     "storage_cli.py": {"len(objects)"},
 }
 

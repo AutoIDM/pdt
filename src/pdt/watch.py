@@ -1,4 +1,4 @@
-"""Point a person at the pdt community after a pdt command fails at a terminal.
+"""Point a person at the AutoIDM help page after a pdt command fails at a terminal.
 
 It sends nothing anywhere.
 """
@@ -12,8 +12,8 @@ from typing import Callable
 
 from pdt import config
 
-SUPPORT_URL = "https://autoidm.com/discord"
-COMMUNITY = "Get help and share ideas in the pdt community on Discord:"
+SUPPORT_URL = "https://www.autoidm.com/help"
+SUPPORT = "Get help from AutoIDM:"
 OFF_ENV = "PDT_ERROR_WATCH"
 SETTING = "error-watch"
 AGENT_ENVS = ("CLAUDECODE", "CURSOR_AGENT", "CODEX_SANDBOX", "GEMINI_CLI")

@@ -33,11 +33,11 @@ def test_no_command_prints_help(monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("flag", ["--help", "-h"])
-def test_help_points_to_the_discord_and_hides_welcome(monkeypatch, capsys, flag):
+def test_help_points_to_the_help_page_and_hides_welcome(monkeypatch, capsys, flag):
     with pytest.raises(SystemExit):
         run_cli(monkeypatch, flag)
     out = capsys.readouterr().out
-    assert f"{watch.COMMUNITY} {watch.SUPPORT_URL}" in " ".join(out.split())
+    assert f"{watch.SUPPORT} {watch.SUPPORT_URL}" in " ".join(out.split())
     assert "welcome" not in out
 
 

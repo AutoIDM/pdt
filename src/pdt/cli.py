@@ -775,7 +775,7 @@ def build_parser() -> argparse.ArgumentParser:
     summary, _, note = __doc__.strip().partition("\n\n")
     parser = Parser(
         prog="pdt", description=summary,
-        epilog=f"{note}\n\n{watch.COMMUNITY} {watch.SUPPORT_URL}",
+        epilog=f"{note}\n\n{watch.SUPPORT} {watch.SUPPORT_URL}",
         usage="pdt [-h] [--version] <command> ...",
         formatter_class=HelpFormatter)
     parser.add_argument("--version", action="version")
