@@ -69,14 +69,19 @@ def test_the_context_carries_this_pdts_lifecycle_outside_the_app_folder(project)
     vendored = stage_build_context(app) / ".pdt-lifecycle" / "pdt"
     for module in LIFECYCLE_MODULES:
         assert (vendored / module).read_bytes() == (Path(pdt.__file__).parent / module).read_bytes()
-    assert (vendored / "VERSION").read_text() == pdt.__version__
 
 
 def test_a_newer_pdt_builds_a_new_image_so_the_log_names_it(project, monkeypatch):
     app = app_in(project)
-    first = fingerprint_of(app)
+
+    def image():
+        stage = stage_build_context(app)
+        deploy_common.write_dockerfile(stage, app)
+        return context_fingerprint(stage, "linux/amd64")
+
+    first = image()
     monkeypatch.setattr(pdt, "__version__", "0.0.0-other")
-    assert fingerprint_of(app) != first
+    assert image() != first
 
 
 def fingerprint_of(app, image_platform="linux/amd64"):

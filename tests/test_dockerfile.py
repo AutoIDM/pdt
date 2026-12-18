@@ -7,6 +7,7 @@ import time
 
 import pytest
 
+import pdt
 from conftest import add_app, plain
 from pdt import powershell
 from pdt.version import release
@@ -30,7 +31,8 @@ def staged(tmp_path, name, own=None):
 def test_an_app_without_a_dockerfile_gets_the_generated_one(tmp_path):
     app, stage = staged(tmp_path, "my-report")
     write_dockerfile(stage, app)
-    assert (stage / "Dockerfile").read_text() == DOCKERFILE.format(app="my-report")
+    assert (stage / "Dockerfile").read_text() == DOCKERFILE.format(
+        app="my-report", pdt_version=pdt.__version__)
     assert not (stage / ".dockerignore").exists()
     assert image_action(app, "build image x") == "build image x with Docker on this computer"
     assert plain([image_action(app, "build image x", "Cloud Build")]) == [
@@ -91,7 +93,7 @@ def test_an_app_dockerignore_is_moved_to_the_context_root(tmp_path):
 def test_the_entrypoint_runs_the_app_in_lifecycle_and_ends_the_log_with_the_exit_code(tmp_path):
     (tmp_path / "uv").write_text("#!/bin/sh\necho \"uv $*\"\nexit 3\n")
     (tmp_path / "uv").chmod(0o755)
-    line = next(line for line in DOCKERFILE.format(app="report").splitlines()
+    line = next(line for line in DOCKERFILE.format(app="report", pdt_version="0.1.20").splitlines()
                 if line.startswith("ENTRYPOINT "))
     command = json.loads(line.removeprefix("ENTRYPOINT "))
     proc = subprocess.run(command, capture_output=True, text=True,
@@ -108,7 +110,7 @@ def test_the_entrypoint_passes_sigterm_on_and_still_ends_the_log_with_the_exit_c
     (tmp_path / "uv").write_text(
         f"#!/bin/sh\ntrap 'echo stopped; exit 143' TERM\ntouch {ready}\nwhile :; do sleep 0.1; done\n")
     (tmp_path / "uv").chmod(0o755)
-    line = next(line for line in DOCKERFILE.format(app="report").splitlines()
+    line = next(line for line in DOCKERFILE.format(app="report", pdt_version="0.1.20").splitlines()
                 if line.startswith("ENTRYPOINT "))
     proc = subprocess.Popen(json.loads(line.removeprefix("ENTRYPOINT ")), stdout=subprocess.PIPE,
                             text=True, env={"PATH": f"{tmp_path}:/usr/bin:/bin"})
@@ -144,7 +146,7 @@ def test_a_powershell_app_gets_the_powershell_dockerfile_with_its_modules(powers
     command = powershell.install_command(app["modules"])
     install = f'RUN {json.dumps(["pwsh", "-NoProfile", "-Command", command])}\n'
     assert text == POWERSHELL_DOCKERFILE.format(
-        app="my-report", version=release(), modules=install, sync="",
+        app="my-report", version=release(), pdt_version=pdt.__version__, modules=install, sync="",
         start="/opt/pdt/bin/python -m pdt.run_powershell .")
     assert scans == ["aws"]
     pdt_line = f'RUN uv venv /opt/pdt && uv pip install --python /opt/pdt "pdt-cli[apps]=={release()}" && ln -s /opt/pdt/bin/pdt /usr/local/bin/pdt\n'
@@ -170,7 +172,8 @@ def test_a_powershell_app_with_its_own_run_py_runs_it_after_installing_its_modul
     write_dockerfile(stage, app)
     text = (stage / "Dockerfile").read_text()
     tail = ("WORKDIR /workspace/my-report\nCOPY --chown=pdt:pdt .pdt-script .\nRUN uv sync --script run.py"
-            ' && rm -rf "$(uv python dir)"/*/lib/python*/site-packages/pip*\nCOPY --chown=pdt:pdt . /workspace\n' + ENTRYPOINT.replace("{start}", "uv run --script run.py").format())
+            ' && rm -rf "$(uv python dir)"/*/lib/python*/site-packages/pip*\nCOPY --chown=pdt:pdt . /workspace\n'
+            f"ENV PDT_CLI_VERSION={pdt.__version__}\n" + ENTRYPOINT.replace("{start}", "uv run --script run.py").format())
     assert text.endswith(tail)
     assert text.index("Install-PSResource") < text.index("RUN uv sync")
     assert "pdt.run_powershell" not in text
@@ -240,3 +243,13 @@ def test_two_docker_logins_at_once_run_one_after_the_other(monkeypatch):
     for thread in logins:
         thread.join()
     assert overlapped == [False, False]
+
+
+def test_the_generated_dockerfile_names_this_pdt_in_its_last_step(tmp_path, powershell_app):
+    python_app, python_stage = staged(tmp_path / "python", "my-report")
+    ps_app, ps_stage, _scans = powershell_app
+    for app, stage in [(python_app, python_stage), (ps_app, ps_stage)]:
+        write_dockerfile(stage, app)
+        lines = (stage / "Dockerfile").read_text().splitlines()
+        assert lines[-2] == f"ENV PDT_CLI_VERSION={pdt.__version__}"
+        assert lines[-1].startswith("ENTRYPOINT ")

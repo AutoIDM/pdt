@@ -41,7 +41,8 @@ same way. An app's own
 meaning paths inside the app directory. The generated image ends every
 run's output with the line `pdt: exit N`, which `pdt runs` reads for the
 run's status. lifecycle.py starts it with `pdt: version X`, the pdt that
-deployed the app, from the VERSION file next to it in .pdt-lifecycle.
+deployed the app, which the generated Dockerfile sets in PDT_CLI_VERSION as
+its last step, so a newer pdt changes only that layer.
 
 Every cloud provider builds the image from the same staged context, the
 same Dockerfile, the same pinned BASE_IMAGE, and the same target platform,
@@ -129,6 +130,7 @@ ENV PDT_PROJECT=/workspace NO_COLOR=1 DBT_USE_COLORS=false PYTHONUNBUFFERED=1
 COPY --chown={APP_USER}:{APP_USER} .pdt-script .
 RUN uv sync --script run.py && rm -rf "$(uv python dir)"/*/lib/python*/site-packages/pip*
 COPY --chown={APP_USER}:{APP_USER} . /workspace
+ENV {version.VERSION_ENV}={{pdt_version}}
 """ + ENTRYPOINT.replace("{start}", "uv run --script run.py")
 POWERSHELL_DOCKERFILE = f"FROM {BASE_IMAGE}\n" + """\
 RUN pip uninstall -y --root-user-action=ignore pip
@@ -141,6 +143,7 @@ COPY --chown={APP_USER}:{APP_USER} .pdt-lifecycle /opt/pdt-lifecycle
 RUN uv sync --script /opt/pdt-lifecycle/pdt/lifecycle.py
 WORKDIR /workspace/{{app}}
 {{sync}}COPY --chown={APP_USER}:{APP_USER} . /workspace
+ENV {version.VERSION_ENV}={{pdt_version}}
 """ + ENTRYPOINT
 # The PEP 723 script block, with the reference regex of the PEP.
 SCRIPT_HEADER = re.compile(r"(?m)^# /// script$\s(?:^#(?:| .*)$\s)+^# ///$")
@@ -195,7 +198,7 @@ def powershell_dockerfile(app: dict) -> str:
                 ' && rm -rf "$(uv python dir)"/*/lib/python*/site-packages/pip*\n')
         start = "uv run --script run.py"
     return POWERSHELL_DOCKERFILE.format(
-        app=app["name"], version=version.release(), modules=f"RUN {command}\n" if modules else "",
+        app=app["name"], version=version.release(), pdt_version=pdt.__version__, modules=f"RUN {command}\n" if modules else "",
         sync=sync, start=start)
 
 
@@ -213,7 +216,8 @@ def write_dockerfile(stage: Path, app: dict) -> None:
     elif config.powershell_scripts(app["dir"]):
         (stage / "Dockerfile").write_text(powershell_dockerfile(app))
     else:
-        (stage / "Dockerfile").write_text(DOCKERFILE.format(app=app["name"]))
+        (stage / "Dockerfile").write_text(
+            DOCKERFILE.format(app=app["name"], pdt_version=pdt.__version__))
     if own is None and (Path(app["dir"]) / "run.py").is_file():
         stage_script_header(stage, Path(app["dir"]))
     ignore = Path(app["dir"]) / ".dockerignore"
@@ -998,7 +1002,6 @@ def stage_build_context(app: dict, note: bool = True) -> Path:
             target = stage / ".pdt-lifecycle" / "pdt" / module
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(Path(__file__).parent / module, target)
-        (stage / ".pdt-lifecycle" / "pdt" / version.VERSION_FILE).write_text(pdt.__version__)
     except BaseException:
         shutil.rmtree(stage, ignore_errors=True)
         raise

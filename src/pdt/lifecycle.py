@@ -63,8 +63,8 @@ it, and the Windows task and every cloud image (a copy at
 /opt/pdt-lifecycle, deploy_common.LIFECYCLE_MODULES) run this file as a
 script around the app's command, from the app folder, so the events land in
 the run's log. `main` starts that log with `pdt: version X`, the pdt that runs the
-lifecycle: the one that deployed a cloud image (the VERSION file that
-deploy_common.stage_build_context writes), or the one installed on the computer of a Windows task. The app's own `import pdt` is the version its run.py pins. A SIGKILL, a Windows task that Task Scheduler ends, or a
+lifecycle: the one that deployed a cloud image (PDT_CLI_VERSION, which the generated Dockerfile
+sets), or the one installed on the computer of a Windows task. The app's own `import pdt` is the version its run.py pins. A SIGKILL, a Windows task that Task Scheduler ends, or a
 power loss stops pdt at once, so no event fires.
 """
 
