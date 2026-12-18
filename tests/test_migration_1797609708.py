@@ -1,10 +1,14 @@
+import importlib
+
 import pytest
 import yaml
 
 from conftest import add_app
 from pdt import migrations
 from pdt.config import validate_app
-from pdt.migrations.m1797609708_web_resources_moved import move_web_resources
+
+# A module name that starts with a digit takes import_module, not an import statement.
+move_web_resources = importlib.import_module("pdt.migrations.1797609708").move_web_resources
 
 APP = """\
 app_profile: web
@@ -133,7 +137,7 @@ def test_the_migration_rewrites_each_app_file_with_its_own_line_endings(project,
     assert [m.id for m in migrations.run(project)] == [1797609708]
     assert (project / "dashboard" / "pdt.yml").read_bytes() == moved(APP).replace("\n", "\r\n").encode()
     out = " ".join(capsys.readouterr().out.split())
-    assert ("Migrated dashboard/pdt.yml: moved cpu and memory of web.resources to "
+    assert ("Migrated dashboard/pdt.yml: Moved cpu and memory of web.resources to "
             "resources:, and its other keys into web:") in out
     assert validate_app("dashboard") == []
     assert (project / "pdt.yml").read_bytes() == (

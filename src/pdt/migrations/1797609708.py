@@ -1,4 +1,4 @@
-"""Retire `web.resources`: its keys moved out of it.
+"""Moved cpu and memory of web.resources to resources:, and its other keys into web:.
 
 Old shape (pdt 0.1.19 and older): a web app's size, request timeout, and scale sit in
 `web.resources`:
@@ -30,13 +30,14 @@ from pathlib import Path
 
 import yaml
 
-from pdt.migrations.base import Done, Migration, edit_config_files
+from pdt.migrations.base import Done, edit_config_files
 
 # A list of (first line, line after the last, new lines) to put in place of those lines.
 Edits = list[tuple[int, int, list[str]]]
 
 
 def run(project: Path, write: bool) -> Done:
+    """Retire web.resources in each config file of the project (pdt.migrations.base)."""
     return edit_config_files(project, move_web_resources, write)
 
 
@@ -156,6 +157,3 @@ def _source(text: str, node: yaml.Node) -> str:
 def _dedent(chunk: list[str], width: int) -> list[str]:
     return [line[min(width, len(line) - len(line.lstrip(" "))):] for line in chunk]
 
-
-MIGRATION = Migration(1797609708, "moved cpu and memory of web.resources to resources:, and its "
-                                   "other keys into web:", run)
