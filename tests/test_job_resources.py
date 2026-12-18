@@ -13,23 +13,23 @@ def test_a_job_with_no_resources_keeps_the_size_pdt_always_deployed(provider):
 
 
 @pytest.mark.parametrize("provider, memory, expected", [
-    ("google-cloud", "2GiB", Size(1, 2048)),
-    ("google-cloud", "6GiB", Size(2, 6144)),
-    ("aws", "2GiB", Size(0.25, 2048)),
-    ("aws", "3GiB", Size(0.5, 3072)),
-    ("azure", "2GiB", Size(1, 2048)),
-    ("azure", "3GiB", Size(1.5, 3072)),
+    ("google-cloud", "2GiB", Size(1000, 2048)),
+    ("google-cloud", "6GiB", Size(2000, 6144)),
+    ("aws", "2GiB", Size(250, 2048)),
+    ("aws", "3GiB", Size(500, 3072)),
+    ("azure", "2GiB", Size(1000, 2048)),
+    ("azure", "3GiB", Size(1500, 3072)),
 ])
 def test_memory_alone_gets_the_fewest_vcpu_that_can_hold_it(provider, memory, expected):
     assert fill({"memory": memory}, provider) == expected
 
 
 @pytest.mark.parametrize("provider, cpu, expected", [
-    ("google-cloud", 4, Size(4, 2048)),
-    ("aws", 1, Size(1, 2048)),
-    ("aws", 0.5, Size(0.5, 1024)),
-    ("azure", 0.25, Size(0.25, 512)),
-    ("azure", 2, Size(2, 4096)),
+    ("google-cloud", 4, Size(4000, 2048)),
+    ("aws", 1, Size(1000, 2048)),
+    ("aws", 0.5, Size(500, 1024)),
+    ("azure", 0.25, Size(250, 512)),
+    ("azure", 2, Size(2000, 4096)),
 ])
 def test_cpu_alone_gets_the_least_memory_that_cpu_allows(provider, cpu, expected):
     assert fill({"cpu": cpu}, provider) == expected
@@ -88,7 +88,7 @@ def test_size_reads_job_resources_from_the_app(project):
     (project / "pdt.yml").write_text("platform:\n  provider: google-cloud\n")
     add_app(project, "warehouse", "job:\n  resources:\n    memory: 2GiB\n")
     assert validate_app("warehouse") == []
-    assert job_resources.size(merged_app("warehouse"), "google-cloud") == Size(1, 2048)
+    assert job_resources.size(merged_app("warehouse"), "google-cloud") == Size(1000, 2048)
 
 
 # Google Cloud
@@ -107,7 +107,7 @@ def limits(body):
 
 
 def test_a_cloud_run_job_gets_the_size_as_limits():
-    assert limits(google_body(size=Size(2, 4096))) == {"cpu": "2000m", "memory": "4096Mi"}
+    assert limits(google_body(size=Size(2000, 4096))) == {"cpu": "2000m", "memory": "4096Mi"}
 
 
 def test_a_cloud_run_job_that_cloud_run_describes_at_the_same_size_is_not_written():
@@ -119,7 +119,7 @@ def test_a_cloud_run_job_that_cloud_run_describes_at_the_same_size_is_not_writte
 def test_a_new_size_rewrites_the_cloud_run_job_and_keeps_its_other_limits():
     current = google_body()
     limits(current)["nvidia.com/gpu"] = "1"
-    body = google_body(current, Size(1, 2048))
+    body = google_body(current, Size(1000, 2048))
     assert limits(body) == {"cpu": "1000m", "memory": "2048Mi", "nvidia.com/gpu": "1"}
 
 
@@ -134,7 +134,7 @@ def test_a_size_set_by_hand_on_the_cloud_run_job_goes_back_to_the_config():
 def test_the_batch_job_definition_asks_fargate_for_the_size():
     definition = deploy_aws_batch.desired_job_definition(
         deploy_aws_batch.resource_names("warehouse"), "image", "us-east-1", "arn:execution",
-        "arn:job", "arn:secret", {}, Size(0.5, 3072))
+        "arn:job", "arn:secret", {}, Size(500, 3072))
     assert {item["type"]: item["value"]
             for item in definition["containerProperties"]["resourceRequirements"]} == {
         "VCPU": "0.5", "MEMORY": "3072"}
@@ -149,21 +149,21 @@ def azure_body(size):
 
 
 def test_the_container_apps_job_gets_the_size_in_the_form_az_takes():
-    container = azure_body(Size(1.5, 3072))["properties"]["template"]["containers"][0]
+    container = azure_body(Size(1500, 3072))["properties"]["template"]["containers"][0]
     assert container["resources"] == {"cpu": 1.5, "memory": "3.0Gi"}
 
 
 def test_a_container_apps_job_azure_describes_at_the_same_size_compares_equal():
-    body = azure_body(Size(1, 2048))
-    described = azure_body(Size(1, 2048))
+    body = azure_body(Size(1000, 2048))
+    described = azure_body(Size(1000, 2048))
     described["properties"]["template"]["containers"][0]["resources"] = {
         "cpu": 1, "memory": "2Gi", "ephemeralStorage": ""}
     normalized = deploy_azure_container_apps.normalized_job
     assert normalized(described) == normalized(body)
-    assert normalized(described) != normalized(azure_body(Size(2, 4096)))
+    assert normalized(described) != normalized(azure_body(Size(2000, 4096)))
 
 
 def test_the_azure_estimate_prices_the_size():
     prices = {"vCPU": 1.0, "memory": 10.0, "registry": 0.0, "Key Vault": 0.0, "storage": 0.0}
-    items = deploy_azure_container_apps.priced_items(1, 1, "1 s", 0, None, prices, Size(2, 4096))
+    items = deploy_azure_container_apps.priced_items(1, 1, "1 s", 0, None, prices, Size(2000, 4096))
     assert items[0] == ("Container Apps job: ~1 runs x 1 s x 2 vCPU / 4 GiB", 42.0)

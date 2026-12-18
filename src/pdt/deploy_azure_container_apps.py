@@ -59,6 +59,7 @@ import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import Future, ThreadPoolExecutor
+from decimal import Decimal
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -353,7 +354,7 @@ def set_job_secret(job: str, rg: str, secret_uri: str, identity_id: str) -> None
 
 def azure_memory(size: job_resources.Size) -> str:
     """"1.0Gi" for 1024 MiB, as `az containerapp` takes it."""
-    return f"{size.memory_gib:.1f}Gi"
+    return f"{Decimal(size.memory_mib) / 1024:.1f}Gi"
 
 
 def job_body(registry: str, job: str, image: str, cron: str, identity_id: str,
@@ -384,7 +385,8 @@ def job_body(registry: str, job: str, image: str, cron: str, identity_id: str,
             },
             "template": {"containers": [{
                 "name": job, "image": image, "env": env,
-                "resources": {"cpu": size.cpu, "memory": azure_memory(size)},
+                # The resource manager API takes the vCPU count as a JSON number.
+                "resources": {"cpu": size.cpu_millicores / 1000, "memory": azure_memory(size)},
             }]},
         },
     }
@@ -446,7 +448,7 @@ def reconcile_job(settings: dict[str, str], job: str, image: str, cron: str,
         args = [
             "containerapp", "job", "create",
             "--name", job, "--resource-group", rg, "--image", image,
-            "--cron-expression", cron, "--cpu", f"{size.cpu:g}", "--memory", azure_memory(size),
+            "--cron-expression", cron, "--cpu", size.cpu_text(), "--memory", azure_memory(size),
             "--replica-timeout", "1800", "--replica-retry-limit", "0",
             "--parallelism", "1", "--replica-completion-count", "1",
             "--tags", "managed-by=pdt", f"pdt-app={app_name}", f"{BUILD_TAG}={fingerprint}",
@@ -776,7 +778,7 @@ def start(app: dict, settings: dict, follow: bool = False) -> int:
     output = run_quiet("containerapp", "job", "start", "--name", job,
                        "--resource-group", settings["resource_group"],
                        "--container-name", container["name"], "--image", container["image"],
-                       "--cpu", str(resources.get("cpu", default.cpu)),
+                       "--cpu", str(resources.get("cpu", default.cpu_text())),
                        "--memory", resources.get("memory", azure_memory(default)),
                        "--env-vars", *env, f"{lifecycle.TRIGGER_ENV}=manual", "--output", "json",
                        slow=f"starting: Container Apps Job {console.value(job)}")
@@ -858,7 +860,8 @@ def cost_estimate_for(region: str, cron: str, run_seconds: float | None, num_sec
 def priced_items(runs: float, seconds: float, basis: str, num_secrets: int,
                  usage: tuple[int, int] | None, prices: dict[str, float],
                  size: job_resources.Size) -> list[tuple[str, float]]:
-    run_cost = runs * seconds * (size.cpu * prices["vCPU"] + size.memory_gib * prices["memory"])
+    run_cost = runs * seconds * (size.cpu_millicores / 1000 * prices["vCPU"]
+                                 + size.memory_mib / 1024 * prices["memory"])
     items = [
         (f"Container Apps job: ~{runs:.0f} runs x {basis} x {size.describe()}", run_cost),
         ("Container Registry (Basic, shared)", prices["registry"] * 30.44),

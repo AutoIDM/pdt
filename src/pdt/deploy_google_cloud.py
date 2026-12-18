@@ -564,7 +564,7 @@ def run_job_body(current: dict | None, job: str, project: str, image: str, sa: s
                     if key not in (DEPLOY_TAG, SECRET_TAG)}
     template_labels = (template.get("metadata") or {}).get("labels") or {}
     # In the form Cloud Run describes a job in, so a job at this size compares equal.
-    size_limits = {"cpu": f"{round(size.cpu * 1000)}m", "memory": f"{size.memory_mib}Mi"}
+    size_limits = {"cpu": f"{size.cpu_millicores}m", "memory": f"{size.memory_mib}Mi"}
     limits = (container.get("resources") or {}).get("limits") or {}
     new_labels = {**{key: value for key, value in found_labels.items() if SYSTEM_KEY.match(key)},
                   **labels}
@@ -1692,7 +1692,8 @@ def cost_estimate(project: str, region: str, cron: str, job: str, size: job_reso
 
         cpu_price, _ = price("Cloud Run", "Jobs CPU")
         mem_price, _ = price("Cloud Run", "Jobs Memory")
-        run_cost = runs * seconds * (size.cpu * cpu_price + size.memory_gib * mem_price)
+        run_cost = runs * seconds * (size.cpu_millicores / 1000 * cpu_price
+                                     + size.memory_mib / 1024 * mem_price)
         sched_price, sched_unit = price("Cloud Scheduler", "Job")
         sched_cost = sched_price * per_month(sched_unit)
         items = [
@@ -2135,7 +2136,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     def deploy_through_gcloud() -> None:
         args = ["run", "jobs", "deploy", job, "--image", pinned, "--region", region,
                 "--project", project, "--service-account", sa, "--max-retries", "0",
-                "--cpu", f"{size.cpu:g}", "--memory", f"{size.memory_mib}Mi",
+                "--cpu", size.cpu_text(), "--memory", f"{size.memory_mib}Mi",
                 "--labels", ",".join(f"{key}={value}" for key, value in labels.items())]
         if values:
             args += ["--set-secrets", f"PDT_ENV_JSON={sid}:latest"]
