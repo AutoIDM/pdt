@@ -13,7 +13,7 @@ def test_redeploy_estimate_reads_recent_runs_from_the_logs_client(monkeypatch, w
     fake_logs = object()
 
     deploy_aws_batch.cost_estimate_for(
-        fake_logs, {"log_group": "/pdt/app"}, "us-east-1", "0 0 * * *", True, None, "USD")
+        fake_logs, {"log_group": "/pdt/app"}, "us-east-1", "0 0 * * *", True, None, "USD", (0.25, 512))
 
     assert seen == [(fake_logs,
                      ["reading: past runs in CloudWatch log group [bold not dim]/pdt/app[/]"])]

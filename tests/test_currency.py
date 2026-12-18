@@ -117,7 +117,7 @@ def azure_estimate(monkeypatch, gbp_prices: bool):
 
     monkeypatch.setattr(deploy_azure_container_apps, "retail_price", retail_price)
     return deploy_azure_container_apps.cost_estimate_for(
-        "uksouth", "0 6 * * *", None, 0, None,
+        "uksouth", "0 6 * * *", None, 0, None, (0.5, 1024),
         ThreadPoolExecutor(1).submit(deploy_azure_container_apps.price_list, "uksouth", "GBP", False, False))
 
 
@@ -171,7 +171,7 @@ def test_each_past_run_read_and_the_ecb_read_is_inside_its_own_wait(monkeypatch,
                         lambda *args: seen.append(list(waits)) or 60.0)
     monkeypatch.setattr(deploy_common, "ecb_xml", lambda: seen.append(list(waits)) or ECB)
     estimate = deploy_google_cloud.cost_estimate(
-        "my-project", "europe-west2", "0 6 * * *", "job", True, 0, True, currency="GBP")
+        "my-project", "europe-west2", "0 6 * * *", "job", True, 0, (1, 512), True, currency="GBP")
     assert estimate.currency == "GBP"
     assert "converted from USD at the ECB rate of 2026-10-08" in estimate.prices
     past_runs = "reading: past runs of Cloud Run job [bold not dim]job[/]"

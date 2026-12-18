@@ -204,19 +204,34 @@ A cron value that starts with `*` must be in quotes, for example `"*/15 * * * *"
 
 ### `job:` keys
 
-These keys apply only to a job. Each one also works at the top level of the app's `pdt.yml`, where older apps have it. New apps put them in `job:`. When both places set a key, `job:` wins.
+These keys apply only to a job. `schedule` and `timezone` also work at the top level of the app's `pdt.yml`, where older apps have them. New apps put them in `job:`. When both places set a key, `job:` wins.
 
 | Key | Allowed values | Default | What it does |
 | --- | --- | --- | --- |
 | `schedule` | `hourly`, `daily`, `weekly`, `monthly`, `yearly`, or a 5-field cron expression in quotes. | No schedule. The first deploy asks for one and saves it. With `--yes`, the deploy uses `daily`. | Sets when the job runs. The `windows` provider accepts fewer forms. See [Windows Task Scheduler](platforms.md#windows-task-scheduler). |
 | `timezone` | A time zone name, for example `America/Chicago`. | `platform.timezone`, then `Etc/UTC`. | Sets the time zone of the schedule. The `windows` provider ignores it. |
+| `resources` | A block of [`job.resources:` keys](#jobresources-keys). | Each key's default. | Sets the CPU and memory of each run. The `windows` provider ignores it. |
 
 ```yaml
 # my-report/pdt.yml
 job:
   schedule: "0 6 * * 1-5"
   timezone: America/Chicago
+  resources:
+    cpu: 1
+    memory: 4g
 ```
+
+### `job.resources:` keys
+
+These keys set the size of the container that runs the job. A bigger size costs more for each minute of a run, and the deploy's cost estimate shows the size it prices. Run `pdt deploy APP` after a change. Each cloud provider allows only some sizes, so `pdt validate` names the values that the app's provider allows.
+
+| Key | Allowed values | Default | What it does |
+| --- | --- | --- | --- |
+| `cpu` | AWS: `0.25`, `0.5`, `1`, `2`, `4`, `8`, or `16`. Azure: `0.25` to `2` in steps of `0.25`. Google Cloud: `1`, `2`, `4`, `6`, or `8`. | AWS: `0.25`. Azure: `0.5`. Google Cloud: `1`. | Sets the vCPU count of each run. |
+| `memory` | A size such as `512MiB`, `512m`, `2GiB`, or `2g`, in any case. AWS: one of the [Fargate sizes for the vCPU count](https://docs.aws.amazon.com/batch/latest/APIReference/API_ResourceRequirement.html). Azure: `2GiB` for each vCPU. Google Cloud: the [range for the vCPU count](https://docs.cloud.google.com/run/docs/configuring/jobs/memory-limits), from `512MiB` (`2GiB` for 4 vCPU, `4GiB` for 6 or 8 vCPU) to `4GiB` for each vCPU. | The least memory that the vCPU count allows. | Sets the memory of each run. |
+
+On Azure, each vCPU always comes with `2GiB` of memory. Leave `memory` out on Azure, or set it to that exact value. pdt's Azure environment has no workload profiles, so a job there gets at most 2 vCPU ([Azure limits](https://learn.microsoft.com/en-us/azure/container-apps/containers)).
 
 ### `storage:` keys
 
@@ -309,7 +324,7 @@ These keys set the compute size and instance limits of a web app.
 | Key | Allowed values | Default | What it does |
 | --- | --- | --- | --- |
 | `cpu` | `1`, `2`, `4`, `6`, or `8` on Google Cloud. `1` or `2` on Azure. | `1` | Sets the vCPU count of each instance. |
-| `memory` | A size in `MiB` or `GiB`. Google Cloud: at least `512MiB` (`2GiB` for 4 vCPU, `4GiB` for 6 or 8 vCPU) and at most `4GiB` per vCPU. Azure: `2GiB` for 1 vCPU or `4GiB` for 2 vCPU. | `512MiB` on Google Cloud. `2GiB` per vCPU on Azure. | Sets the memory of each instance. |
+| `memory` | A size such as `512MiB`, `512m`, `2GiB`, or `2g`, in any case. Google Cloud: at least `512MiB` (`2GiB` for 4 vCPU, `4GiB` for 6 or 8 vCPU) and at most `4GiB` per vCPU. Azure: `2GiB` for 1 vCPU or `4GiB` for 2 vCPU. | `512MiB` on Google Cloud. `2GiB` per vCPU on Azure. | Sets the memory of each instance. |
 | `timeout` | A whole number of seconds from 1 to 3600 on Google Cloud. `240` on Azure. | `300` on Google Cloud. `240` on Azure. | Sets the maximum duration of one HTTP request. |
 | `min_instances` | A whole number from 0 to `max_instances`. | `0` | Sets the minimum running instances. Running instances bill continuously. Setting `0` scales to zero when idle and cold-starts on the next request. |
 | `max_instances` | A whole number from 1 to 1000 on Google Cloud. 1 to 300 on Azure. | `3` | Sets the maximum concurrent instances. |

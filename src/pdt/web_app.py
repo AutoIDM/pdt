@@ -28,6 +28,8 @@ app has no such folder: it reads each file with `pdt storage <app> ls|get` or
 
 from __future__ import annotations
 
+import re
+
 WEB_KEYS = {"port", "health_path", "auth", "resources"}
 AUTH_KEYS = {"provider", "allowed_domains", "allowed_groups"}
 # What a deployed web app gets when web.resources does not say.
@@ -94,12 +96,14 @@ def gate(app: dict, provider: str) -> str:
 
 
 def memory_mib(text: str) -> int | None:
-    """512 for "512MiB", 2048 for "2GiB"; None for any other text."""
-    for unit, size in (("MiB", 1), ("GiB", 1024)):
-        number = text[:-len(unit)] if isinstance(text, str) and text.endswith(unit) else ""
-        if number.isdigit():
-            return int(number) * size
-    return None
+    """512 for "512MiB", "512m", or "0.5Gi"; 2048 for "2GiB", "2g", or "2GB". Every unit counts
+    in steps of 1024, whatever its case. None for any other text, and for a size that is not
+    a whole number of MiB."""
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([mg])(?:i?b|i)?", str(text).strip(), re.IGNORECASE)
+    if not match:
+        return None
+    mib = float(match.group(1)) * (1024 if match.group(2).lower() == "g" else 1)
+    return int(mib) if mib.is_integer() else None
 
 
 def resources(app: dict, provider: str = "") -> dict:
@@ -150,7 +154,7 @@ def resource_problems(value, where: str, provider: str = "") -> list[str]:
                             + ", ".join(str(count) for count in CPU_MEMORY))
         memory = memory_mib(merged["memory"])
         if memory is None:
-            problems.append(f"{where}: web.resources.memory must be a size such as 512MiB or 2GiB")
+            problems.append(f"{where}: web.resources.memory must be a size such as 512MiB, 512m, or 2g")
         elif cpu_ok and not CPU_MEMORY[cpu][0] <= memory <= CPU_MEMORY[cpu][1]:
             low, high = CPU_MEMORY[cpu]
             problems.append(f"{where}: web.resources.memory: {cpu} vCPU needs from "

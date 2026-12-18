@@ -139,3 +139,53 @@ def test_a_job_takes_its_schedule_from_the_job_section_or_the_top_level(project)
     assert merged_app("old")["schedule"] == "daily" and validate_app("old") == []
     add_app(project, "report", "job:\n  schedule: hourly\n  retries: 3\n")
     assert any("unknown key 'retries'" in p for p in validate_app("report"))
+
+
+def test_memory_takes_any_case_and_short_units():
+    for text in ("512MiB", "512mib", "512Mi", "512m", "512MB", "0.5g", "0.5GiB"):
+        assert web_app.memory_mib(text) == 512, text
+    for text in ("2GiB", "2g", "2G", "2gb", "2048M"):
+        assert web_app.memory_mib(text) == 2048, text
+    for text in ("512", "1.5m", "2TB", "lots", 512, None):
+        assert web_app.memory_mib(text) is None, text
+
+
+def test_job_resources_take_each_providers_default_and_the_least_memory_of_the_cpu(project):
+    add_app(project, "report", "schedule: daily\n")
+    app = merged_app("report")
+    assert config.job_resources(app, "aws") == (0.25, 512)
+    assert config.job_resources(app, "azure") == (0.5, 1024)
+    assert config.job_resources(app, "google-cloud") == (1, 512)
+    add_app(project, "report", "job:\n  resources:\n    cpu: 2\n")
+    app = merged_app("report")
+    assert config.job_resources(app, "aws") == (2, 4096)
+    assert config.job_resources(app, "azure") == (2, 4096)
+    add_app(project, "report", "job:\n  resources:\n    cpu: 1\n    memory: 3g\n")
+    assert config.job_resources(merged_app("report"), "aws") == (1, 3072)
+
+
+def test_job_resources_are_checked_for_the_provider(project):
+    def problems(provider: str, resources: str) -> list[str]:
+        (project / "pdt.yml").write_text(f"platform:\n  provider: {provider}\n")
+        add_app(project, "report", f"schedule: daily\njob:\n  resources:\n    {resources}\n")
+        return validate_app("report")
+
+    assert problems("aws", "cpu: 1\n    memory: 4g") == []
+    assert problems("azure", "cpu: 1.5") == []
+    assert problems("google-cloud", "cpu: 2\n    memory: 8GiB") == []
+    assert problems("windows", "cpu: 64") == []
+    assert any("1 vCPU on the aws provider takes 2048MiB, 3072MiB" in p
+               for p in problems("aws", "cpu: 1\n    memory: 1g"))
+    assert any("job.resources.cpu must be one of 0.25, 0.5, 1, 2, 4, 8, 16 on the aws provider"
+               in p for p in problems("aws", "cpu: 3"))
+    assert any("on the azure provider 1 vCPU always gets 2GiB; remove the key" in p
+               for p in problems("azure", "cpu: 1\n    memory: 1g"))
+    assert any("job.resources.cpu must be one of 0.25, 0.5," in p
+               for p in problems("azure", "cpu: 4"))
+    assert any("job.resources.cpu must be one of 1, 2, 4, 6, 8 on the google-cloud provider" in p
+               for p in problems("google-cloud", "cpu: 0.5"))
+    assert any("4 vCPU on the google-cloud provider needs from 2GiB to 16GiB" in p
+               for p in problems("google-cloud", "cpu: 4\n    memory: 1g"))
+    assert any("job.resources.memory must be a size" in p
+               for p in problems("google-cloud", "memory: 512"))
+    assert any("unknown key 'disk'" in p for p in problems("aws", "disk: 9"))

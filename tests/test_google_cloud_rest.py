@@ -9,6 +9,7 @@ MEMBER = f"serviceAccount:{SA}"
 FOLDER = f"{google.STORAGE_API}/b/pdt-data-abc/managedFolders/report%2F"
 LABELS = {"managed-by": "pdt", google.BUILD_TAG: "abc"}
 ENV = [("PDT_STORAGE_URL", "gs://pdt-data-abc/report/")]
+SIZE = (1, 512)
 
 
 def fake_api(monkeypatch, answer):
@@ -25,7 +26,7 @@ def fake_api(monkeypatch, answer):
 
 def deployed_job():
     body = google.run_job_body(None, "pdt-report", "my-project", "image@sha256:1", SA, LABELS,
-                               ENV, "")
+                               ENV, "", SIZE)
     body["metadata"]["labels"]["run.googleapis.com/satisfiesPzs"] = "true"
     body["metadata"]["labels"][google.DEPLOY_TAG] = "old"
     body["status"] = {"observedGeneration": 1}
@@ -34,16 +35,28 @@ def deployed_job():
 
 def test_a_job_that_already_matches_the_deploy_is_not_written():
     assert google.run_job_body(deployed_job(), "pdt-report", "my-project", "image@sha256:1", SA,
-                               LABELS, ENV, "") is None
+                               LABELS, ENV, "", SIZE) is None
 
 
 def test_a_new_image_rewrites_the_job_and_keeps_the_labels_of_cloud_run():
     body = google.run_job_body(deployed_job(), "pdt-report", "my-project", "image@sha256:2", SA,
-                               LABELS, ENV, "")
+                               LABELS, ENV, "", SIZE)
     container = body["spec"]["template"]["spec"]["template"]["spec"]["containers"][0]
     assert container["image"] == "image@sha256:2"
     assert body["metadata"]["labels"] == {**LABELS, "run.googleapis.com/satisfiesPzs": "true"}
     assert "status" not in body
+
+
+def test_a_job_is_rewritten_only_when_its_size_changes():
+    current = deployed_job()
+    container = current["spec"]["template"]["spec"]["template"]["spec"]["containers"][0]
+    container["resources"] = {"limits": {"cpu": "1000m", "memory": "512Mi"}}
+    assert google.run_job_body(current, "pdt-report", "my-project", "image@sha256:1", SA,
+                               LABELS, ENV, "", SIZE) is None
+    body = google.run_job_body(current, "pdt-report", "my-project", "image@sha256:1", SA,
+                               LABELS, ENV, "", (2, 4096))
+    container = body["spec"]["template"]["spec"]["template"]["spec"]["containers"][0]
+    assert container["resources"]["limits"] == {"cpu": "2", "memory": "4096Mi"}
 
 
 def test_a_policy_that_already_holds_the_member_is_not_written(monkeypatch):

@@ -146,7 +146,7 @@ def deploy_events(monkeypatch):
         monkeypatch.setattr(batch_deploy, name, value)
     monkeypatch.setattr(batch_deploy.console, "warn", lambda message: None)
     app = {"name": "my-app", "storage": False, "storage_read": [], "schedule": "0 6 * * *",
-           "timezone": "UTC", "dir": ".", "pause": False}
+           "timezone": "UTC", "dir": ".", "pause": False, "job": {}}
     return events, lambda: batch_deploy.deploy(app, assume_yes=False)
 
 

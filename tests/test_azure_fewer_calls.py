@@ -10,7 +10,7 @@ from pdt.deploy_common import CLOUD_NAME_ENV, DEPLOY_TAG, FORCE_ENV, REBUILD_ENV
 
 SUBSCRIPTION = "11111111-1111-1111-1111-111111111111"
 SHARED = deploy_azure.Environment("pdt-shared", "pdt-eastus2", True)
-APP = {"name": "report", "schedule": "0 0 * * *", "storage": False, "storage_read": [],
+APP = {"name": "report", "schedule": "0 0 * * *", "storage": False, "storage_read": [], "job": {},
        "platform": {}, "pause": False}
 MANAGED = {"tags": {"managed-by": "pdt"}}
 GROUP = MANAGED | {"location": "eastus2"}
@@ -108,7 +108,7 @@ def test_a_job_with_no_store_of_its_own_gets_read_access_and_the_folder_urls(mon
     calls = deploy(monkeypatch, answers, app=APP | {"storage_read": ["client1"]},
                    reconcile=lambda *args: reconciled.append(args) or JOB)
     [args] = reconciled
-    storage_url, read_urls = args[6], args[10]
+    storage_url, read_urls = args[6], args[11]
     assert storage_url is None
     assert read_urls == {"client1": deploy_azure.store_url(store, "client1")}
     conditions = [json.loads(call[4])["condition"]

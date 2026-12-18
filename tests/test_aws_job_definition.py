@@ -18,7 +18,7 @@ def desired(environment=None):
     return desired_job_definition(
         NAMES, "1.dkr.ecr.us-east-1.amazonaws.com/pdt:my-app-latest", "us-east-1",
         "arn:execution", "arn:job", "arn:secret",
-        environment or {"PDT_ENV_SECRET_RESOURCE": "arn:secret"})
+        environment or {"PDT_ENV_SECRET_RESOURCE": "arn:secret"}, (0.25, 512))
 
 
 def described(definition, revision=1, digest=DIGEST, tags=None, fingerprint=FINGERPRINT):

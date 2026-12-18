@@ -24,6 +24,7 @@ import os
 import re
 import sys
 import tempfile
+from collections.abc import Sequence
 from contextlib import contextmanager
 from datetime import date, timedelta
 from pathlib import Path
@@ -59,8 +60,29 @@ ROOT_KEYS = {"platform", "apps", "docker-build", "alerts", "error-watch"}
 APP_KEYS = {"name", "app_profile", "schedule", "timezone", "platform", "config", "env", "storage",
             "enabled", "run_scripts", "continue_on_error", "pause", "docker-build", "alerts",
             "web", "job"}
-# The keys of a job's `job:` section. Each one also works at the top level of the app.
-JOB_KEYS = {"schedule", "timezone"}
+# The keys of a job's `job:` section. Each one but resources also works at the top level of
+# the app.
+JOB_KEYS = {"schedule", "timezone", "resources"}
+JOB_RESOURCE_KEYS = {"cpu", "memory"}
+JOB_CPU_DEFAULTS = {"aws": 0.25, "azure": 0.5, "google-cloud": 1}
+# Each vCPU count a Fargate job may have, and the memory sizes in MiB that go with it
+# (https://docs.aws.amazon.com/batch/latest/APIReference/API_ResourceRequirement.html).
+# Fargate also takes 32 vCPU, but pdt's compute environment has at most 16.
+FARGATE_MEMORY = {
+    0.25: (512, 1024, 2048),
+    0.5: tuple(range(1024, 4097, 1024)),
+    1: tuple(range(2048, 8193, 1024)),
+    2: tuple(range(4096, 16385, 1024)),
+    4: tuple(range(8192, 30721, 1024)),
+    8: tuple(range(16384, 61441, 4096)),
+    16: tuple(range(32768, 122881, 8192)),
+}
+# A Container Apps job in an environment with no workload profiles takes 0.25 to 2 vCPU in
+# steps of 0.25, each with 2 GiB for each vCPU
+# (https://learn.microsoft.com/en-us/azure/container-apps/containers). A Cloud Run job takes
+# the vCPU counts and memory of web_app.CPU_MEMORY
+# (https://docs.cloud.google.com/run/docs/configuring/jobs/memory-limits).
+AZURE_JOB_CPUS = tuple(step / 4 for step in range(1, 9))
 # `storage:` is `true`, `false`, or a mapping with these keys.
 STORAGE_KEYS = {"enabled", "read"}
 # Where a cloud provider builds the image: with Docker on this computer when
@@ -95,6 +117,7 @@ KEY_HOME = {
     "web": APP_LEVEL,
     "job": APP_LEVEL,
     "auth": "the web: section, as web.auth",
+    "resources": "the web: section of a web app or the job: section of a job",
     "config": APP_LEVEL,
     "env": APP_LEVEL,
     "storage": APP_LEVEL,
@@ -1373,10 +1396,71 @@ def storage_problems(app: dict, storage) -> list[str]:
     return problems
 
 
+def job_memory_choices(cpu: float, provider: str) -> Sequence[int]:
+    """The memory sizes in MiB a job with `cpu` vCPU may have on `provider`, least first;
+    empty when the provider does not allow that count."""
+    from pdt import web_app
+
+    if provider == "aws":
+        return FARGATE_MEMORY.get(cpu, ())
+    if provider == "azure":
+        return (int(cpu * web_app.AZURE_MIB_A_CPU),) if cpu in AZURE_JOB_CPUS else ()
+    low, high = web_app.CPU_MEMORY.get(cpu, (0, -1))
+    return range(low, high + 1)
+
+
+def job_resources(app: dict, provider: str) -> tuple[float, int]:
+    """The vCPU count and the memory in MiB of the job: job.resources, else the provider's
+    defaults. Call it on a validated app."""
+    from pdt import web_app
+
+    value = app["job"].get("resources") or {}
+    cpu = value.get("cpu", JOB_CPU_DEFAULTS[provider])
+    memory = web_app.memory_mib(value["memory"]) if "memory" in value else None
+    return cpu, memory or job_memory_choices(cpu, provider)[0]
+
+
+def job_resource_problems(value, where: str, provider: str) -> list[str]:
+    from pdt import web_app
+
+    if value is None or provider not in JOB_CPU_DEFAULTS:
+        return []
+    if not isinstance(value, dict):
+        return [f"{where}: job.resources must be a mapping"]
+    problems = key_problems(f"{where}: job.resources", value, JOB_RESOURCE_KEYS)
+    cpu = value.get("cpu", JOB_CPU_DEFAULTS[provider])
+    counts = (FARGATE_MEMORY if provider == "aws" else AZURE_JOB_CPUS if provider == "azure"
+              else web_app.CPU_MEMORY)
+    if isinstance(cpu, bool) or not isinstance(cpu, (int, float)) or cpu not in counts:
+        return problems + [f"{where}: job.resources.cpu must be one of "
+                           + ", ".join(f"{count:g}" for count in counts)
+                           + f" on the {provider} provider"]
+    if "memory" not in value:
+        return problems
+    memory = web_app.memory_mib(value["memory"])
+    choices = job_memory_choices(cpu, provider)
+    if memory is None:
+        problems.append(f"{where}: job.resources.memory must be a size such as 512MiB, 512m, "
+                        "or 2g")
+    elif provider == "azure" and memory not in choices:
+        problems.append(f"{where}: job.resources.memory: on the azure provider {cpu:g} vCPU "
+                        f"always gets {choices[0] / 1024:g}GiB; remove the key")
+    elif provider == "aws" and memory not in choices:
+        problems.append(f"{where}: job.resources.memory: {cpu:g} vCPU on the aws provider takes "
+                        + ", ".join(f"{size}MiB" for size in choices))
+    elif memory not in choices:
+        low = f"{choices[0]}MiB" if choices[0] < 1024 else f"{choices[0] // 1024}GiB"
+        problems.append(f"{where}: job.resources.memory: {cpu:g} vCPU on the {provider} "
+                        f"provider needs from {low} to {choices[-1] // 1024}GiB")
+    return problems
+
+
 def job_problems(app: dict, provider: str) -> list[str]:
     """The checks of a job's `job:` section and schedule."""
     name = app["name"]
     problems = key_problems(f"{name}/{APP_FILE}: job", app["job"], JOB_KEYS)
+    problems.extend(job_resource_problems(app["job"].get("resources"), f"{name}/{APP_FILE}",
+                                          provider))
     if app["schedule"] is not None:
         try:
             cron = cron_expression(app["schedule"])

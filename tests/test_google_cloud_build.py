@@ -122,7 +122,7 @@ def deploy_app(project, monkeypatch, fake, cloud):
     monkeypatch.delenv("PDT_ARTIFACT_REGISTRY_REPO", raising=False)
     monkeypatch.delenv("PDT_CLOUD_RUN_SERVICE_ACCOUNT", raising=False)
     return {"name": "report", "dir": folder, "schedule": "daily", "timezone": "Etc/UTC",
-            "pause": False, "storage": False, "storage_read": [],
+            "pause": False, "storage": False, "storage_read": [], "job": {},
             "platform": {"project": "my-project", "region": "us-central1"}}
 
 
