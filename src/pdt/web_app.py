@@ -14,9 +14,10 @@ app may ignore it.
 
 `web.resources` sizes the deployed app: cpu, memory, timeout (seconds a request
 may take), min_instances, max_instances, and concurrency (requests one instance
-serves at once). Each key that is not set takes RESOURCE_DEFAULTS. Azure Container Apps
-gives each vCPU 2 GiB and stops a request after 240 seconds, so there `memory` and
-`timeout` take those values and no others.
+serves at once). cpu and memory are read as a job's are (pdt.sizes), against the sizes the
+cloud gives a web app (pdt.providers); timeout takes the cloud's default and the scale keys
+SCALE_DEFAULTS when not set. Azure Container Apps gives each vCPU 2 GiB and stops a request
+after 240 seconds, so there `memory` and `timeout` take those values and no others.
 
 `storage.read` names the apps whose files this app may read. The deployed app
 finds each one's folder read-only under STORAGE_READ_DIR/<app>/, the way the
@@ -28,20 +29,25 @@ app has no such folder: it reads each file with `pdt storage <app> ls|get` or
 
 from __future__ import annotations
 
-from pdt.providers import azure, google_cloud
+from dataclasses import dataclass
+
+from pdt import providers, sizes
+from pdt.providers.cloud import WebLimits
+from pdt.sizes import Size
 
 WEB_KEYS = {"port", "health_path", "auth", "resources"}
 AUTH_KEYS = {"provider", "allowed_domains", "allowed_groups"}
-# What a deployed web app gets when web.resources does not say.
-RESOURCE_DEFAULTS = {"cpu": 1, "memory": "512MiB", "timeout": 300, "min_instances": 0,
-                     "max_instances": 3, "concurrency": 80}
+# How a deployed web app scales when web.resources does not say. Its size and timeout, when
+# not set, are the cloud's (pdt.providers).
+SCALE_DEFAULTS = {"min_instances": 0, "max_instances": 3, "concurrency": 80}
+RESOURCE_KEYS = {"cpu", "memory", "timeout", *SCALE_DEFAULTS}
 CONCURRENCY_MAX = 1000
 AUTH_PROVIDERS = ("google", "microsoft")
 DEFAULT_PORT = 8080
 DEFAULT_HEALTH_PATH = "/"
 # The providers that can run this profile today. The others are refused at validation
 # time, so a deploy never gets as far as the cloud.
-PROVIDERS = ("google-cloud", "azure")
+PROVIDERS = tuple(provider for provider, cloud in providers.CLOUDS.items() if cloud.web)
 # Which sign-in gate each (provider, web.auth.provider) pair gets.
 GATES = {
     ("google-cloud", "google"): "Identity-Aware Proxy",
@@ -76,34 +82,55 @@ def gate(app: dict, provider: str) -> str:
     return GATES.get((provider, auth_provider(app)), "")
 
 
-def memory_mib(text: str) -> int | None:
-    """512 for "512MiB", 2048 for "2GiB"; None for any other text."""
-    for unit, size in (("MiB", 1), ("GiB", 1024)):
-        number = text[:-len(unit)] if isinstance(text, str) and text.endswith(unit) else ""
-        if number.isdigit():
-            return int(number) * size
-    return None
+@dataclass(frozen=True)
+class WebResources:
+    """web.resources of a web app, with each key it does not set filled in."""
+
+    size: Size
+    timeout: int
+    min_instances: int
+    max_instances: int
+    concurrency: int
 
 
-def resources(app: dict, provider: str = "") -> dict:
-    """web.resources with RESOURCE_DEFAULTS filled in. On Azure, `memory` and `timeout` are
-    the values Azure gives the cpu count."""
-    merged = {**RESOURCE_DEFAULTS, **(app["web"].get("resources") or {})}
-    if provider == "azure":
-        merged |= {"memory": f"{merged['cpu'] * azure.MIB_A_CPU // 1024}GiB",
-                   "timeout": azure.WEB_TIMEOUT}
-    return merged
+def limits(provider: str) -> WebLimits | None:
+    """What a web app may have on `provider`; None where pdt runs no web app yet."""
+    cloud = providers.CLOUDS.get(provider)
+    return cloud.web if cloud else None
 
 
-def resource_problems(value, where: str, provider: str = "") -> list[str]:
+def resources(app: dict, provider: str) -> WebResources:
+    """web.resources of the app on `provider`, a cloud in PROVIDERS. The size comes from
+    pdt.sizes, as a job's does, and the timeout the cloud gives when the key is not set."""
+    from pdt import config
+
+    web = limits(provider)
+    assert web, f"no web app runs on the {provider} provider"
+    value = app["web"].get("resources") or {}
+    merged = {**SCALE_DEFAULTS, "timeout": web.default_timeout, **value}
+    return WebResources(
+        size=sizes.pick(web.sizes, value, "web.resources", config.STORE_NAMES[provider]),
+        timeout=merged["timeout"], min_instances=merged["min_instances"],
+        max_instances=merged["max_instances"], concurrency=merged["concurrency"])
+
+
+def resource_problems(value, where: str, provider: str) -> list[str]:
     from pdt import config
 
     if value is None:
         return []
     if not isinstance(value, dict):
         return [f"{where}: web.resources must be a mapping"]
-    problems = config.key_problems(f"{where}: web.resources", value, set(RESOURCE_DEFAULTS))
-    merged = {**RESOURCE_DEFAULTS, **value}
+    problems = config.key_problems(f"{where}: web.resources", value, RESOURCE_KEYS)
+    web = limits(provider)
+    if web is None:
+        return problems
+    cloud = config.STORE_NAMES[provider]
+    try:
+        sizes.pick(web.sizes, value, "web.resources", cloud)
+    except config.ConfigError as e:
+        problems.append(f"{where}: {e}")
+    merged = {**SCALE_DEFAULTS, "timeout": web.default_timeout, **value}
 
     def whole(key: str, low: int, high: int) -> bool:
         number = merged[key]
@@ -113,38 +140,14 @@ def resource_problems(value, where: str, provider: str = "") -> list[str]:
             return False
         return True
 
-    cpu = merged["cpu"]
-    if provider == "azure":
-        if cpu not in azure.WEB_CPUS or isinstance(cpu, bool):
-            problems.append(f"{where}: web.resources.cpu must be one of "
-                            + ", ".join(str(count) for count in azure.WEB_CPUS)
-                            + " on the azure provider")
-        elif "memory" in value and memory_mib(value["memory"]) != cpu * azure.MIB_A_CPU:
-            problems.append(f"{where}: web.resources.memory: on the azure provider {cpu} vCPU "
-                            f"always gets {cpu * azure.MIB_A_CPU // 1024}GiB; remove the key")
-        if "timeout" in value and value["timeout"] != azure.WEB_TIMEOUT:
-            problems.append(f"{where}: web.resources.timeout: on the azure provider a request "
-                            f"may take {azure.WEB_TIMEOUT} seconds, and no setting changes that; "
-                            "remove the key")
+    if len(web.timeout) == 1:
+        if merged["timeout"] != web.timeout[0]:
+            problems.append(f"{where}: web.resources.timeout: on {cloud} a request may take "
+                            f"{web.timeout[0]} seconds, and no setting changes that; remove the key")
     else:
-        cpu_memory = google_cloud.CPU_MEMORY
-        cpu_ok = cpu in cpu_memory and not isinstance(cpu, bool)
-        if not cpu_ok:
-            problems.append(f"{where}: web.resources.cpu must be one of "
-                            + ", ".join(str(count) for count in cpu_memory))
-        memory = memory_mib(merged["memory"])
-        if memory is None:
-            problems.append(f"{where}: web.resources.memory must be a size such as 512MiB or 2GiB")
-        elif cpu_ok and not cpu_memory[cpu][0] <= memory <= cpu_memory[cpu][1]:
-            low, high = cpu_memory[cpu]
-            problems.append(f"{where}: web.resources.memory: {cpu} vCPU needs from "
-                            f"{low if low < 1024 else low // 1024}{'MiB' if low < 1024 else 'GiB'} "
-                            f"to {high // 1024}GiB")
-        whole("timeout", 1, google_cloud.WEB_TIMEOUT_MAX)
+        whole("timeout", web.timeout[0], web.timeout[-1])
     whole("concurrency", 1, CONCURRENCY_MAX)
-    most = (azure.WEB_INSTANCES_MAX if provider == "azure"
-            else google_cloud.WEB_INSTANCES_MAX)
-    if whole("max_instances", 1, most) & whole("min_instances", 0, most):
+    if whole("max_instances", 1, web.max_instances) & whole("min_instances", 0, web.max_instances):
         if merged["min_instances"] > merged["max_instances"]:
             problems.append(f"{where}: web.resources.min_instances must not be more than "
                             "max_instances")

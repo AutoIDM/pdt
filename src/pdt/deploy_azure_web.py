@@ -75,7 +75,6 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 from pdt import config, console, lifecycle, regions, runs_cli, web_app
-from pdt.providers import azure as azure_facts
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_azure import (
     COMMON_PROVIDERS, JOBS_API_VERSION, MANAGEMENT_API, READ_ROLES, SECRET_ROLE, STORAGE_RESOURCE,
@@ -91,7 +90,8 @@ from pdt.deploy_azure import (
     store_reads, store_settings, store_url,
 )
 from pdt.deploy_azure_container_apps import (
-    PROVIDERS, READ_THREADS, NoRedirect, acr_arm_auth_enabled, build_image, check_environment,
+    PROVIDERS, READ_THREADS, NoRedirect, acr_arm_auth_enabled, azure_memory, build_image,
+    check_environment,
     enable_acr_arm_auth, ensure_environment, environment_actions, environment_release,
     environment_resource, has_image, job_name, job_tags, kept_line, lock_owner, log_query,
     place_values, pushed_image, read_held_roles, read_state, registry_reader, registry_resource,
@@ -124,6 +124,9 @@ DOMAIN_GROUP_HINT = ("The sign-in can restrict allowed_domains to member account
                      "or P2 license. To keep guests out with no such license, remove "
                      "allowed_domains and list who may enter in allowed_groups.")
 FREE_REQUESTS = 2_000_000
+# Azure removes the last instance 300 seconds after the last request, and bills it until then
+# (https://learn.microsoft.com/en-us/azure/container-apps/scale-app).
+COOL_DOWN = 300
 # The name the Azure portal gives the Container App secret that holds the client secret.
 SIGNIN_SECRET = "microsoft-provider-authentication-secret"
 SIGNIN_CREDENTIAL = "pdt-signin"
@@ -160,10 +163,6 @@ def site_url(name: str, domain: str) -> str:
 
 def redirect_uri(url: str) -> str:
     return url + ".auth/login/aad/callback"
-
-
-def memory_gib(app: dict) -> int:
-    return web_app.resources(app, "azure")["cpu"] * azure_facts.MIB_A_CPU // 1024
 
 
 def signin_secret_name(app_name: str) -> str:
@@ -219,15 +218,16 @@ def app_body(settings: dict, app: dict, image: str, identity_id: str, secret_uri
             "template": {
                 "containers": [{
                     "name": APP_CONTAINER, "image": image, "env": env,
-                    "resources": {"cpu": float(size["cpu"]), "memory": f"{memory_gib(app)}Gi"},
+                    "resources": {"cpu": float(size.size.cpu),
+                                  "memory": azure_memory(size.size)},
                     "probes": [{"type": "Startup", "periodSeconds": PROBE_PERIOD,
                                 "timeoutSeconds": PROBE_PERIOD, "failureThreshold": PROBE_FAILURES,
                                 "httpGet": {"path": web_app.health_path(app), "port": port}}],
                 }],
-                "scale": {"minReplicas": size["min_instances"],
-                          "maxReplicas": size["max_instances"],
+                "scale": {"minReplicas": size.min_instances,
+                          "maxReplicas": size.max_instances,
                           "rules": [{"name": "http", "http": {"metadata": {
-                              "concurrentRequests": str(size["concurrency"])}}}]},
+                              "concurrentRequests": str(size.concurrency)}}}]},
             },
         },
     }
@@ -751,10 +751,10 @@ def web_cost(app: dict, settings: dict, price_read: Future, usage: tuple[int, in
     An instance that `min_instances` keeps running bills the active rate while it serves and
     the idle rate the rest of the month; any other instance bills only while it runs."""
     size = web_app.resources(app, "azure")
-    cpu, gib = size["cpu"], memory_gib(app)
+    cpu, gib = float(size.size.cpu), size.size.memory_mib / 1024
     visits = (web_app.VISITS_A_WEEKDAY * web_app.WEEKDAYS_A_MONTH
               + web_app.VISITS_A_WEEKEND_DAY * web_app.WEEKEND_DAYS_A_MONTH)
-    kept = size["min_instances"]
+    kept = size.min_instances
     requests = visits * web_app.REQUESTS_A_VISIT
     try:
         unit, shown, converted = price_read.result()
@@ -763,9 +763,9 @@ def web_cost(app: dict, settings: dict, price_read: Future, usage: tuple[int, in
             label = (f"Container App: {seconds / 3600:,.0f} h a month of requests (new app; at "
                      "the active rate)")
         else:
-            seconds = visits * (web_app.SECONDS_A_VISIT + azure_facts.WEB_COOL_DOWN)
+            seconds = visits * (web_app.SECONDS_A_VISIT + COOL_DOWN)
             label = (f"Container App: {seconds / 3600:,.0f} h a month (new app; an instance runs "
-                     f"{azure_facts.WEB_COOL_DOWN} s more after its last request)")
+                     f"{COOL_DOWN} s more after its last request)")
         items = [(label, seconds * (cpu * unit["vCPU"] + gib * unit["memory"]))]
         if kept or requests > FREE_REQUESTS:
             extra = web_prices(settings["region"], shown)
@@ -966,11 +966,11 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     size = web_app.resources(app, "azure")
     actions.append(console.Markup(
         ("update" if current else "create")
-        + f" Container App {console.value(resource_name)}: {console.value(str(size['cpu']))} vCPU, "
-        f"{console.value(size['memory'])}, {console.value(str(size['min_instances']))} to "
-        f"{console.value(str(size['max_instances']))} instances, "
-        f"{console.value(str(size['concurrency']))} requests each, "
-        f"{console.value(str(size['timeout']))} s timeout, port "
+        + f" Container App {console.value(resource_name)}: {console.value(size.size.describe())}, "
+        f"{console.value(str(size.min_instances))} to "
+        f"{console.value(str(size.max_instances))} instances, "
+        f"{console.value(str(size.concurrency))} requests each, "
+        f"{console.value(str(size.timeout))} s timeout, port "
         f"{console.value(str(web_app.port(app)))}, health check on "
         f"{console.value(web_app.health_path(app))}"
         + (" (paused)" if app["pause"] else "")))

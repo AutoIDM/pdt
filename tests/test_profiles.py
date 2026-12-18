@@ -1,6 +1,9 @@
+from decimal import Decimal
+
 from conftest import add_app
 from pdt import config, web_app
 from pdt.config import merged_app, validate_app
+from pdt.sizes import Size
 
 GOOGLE_CLOUD = "platform:\n  provider: google-cloud\n"
 CLOUD_WEB_APP = """\
@@ -74,16 +77,21 @@ def test_web_resources_are_checked(project):
     base = CLOUD_WEB_APP.replace("web:\n", "web:\n  resources:\n    RES\n", 1)
     add_app(project, "dashboard", base.replace("RES", "cpu: 2\n    memory: 4GiB\n    timeout: 900"))
     assert validate_app("dashboard") == []
-    assert web_app.resources(merged_app("dashboard"))["max_instances"] == 3
+    resources = web_app.resources(merged_app("dashboard"), "google-cloud")
+    assert (resources.size, resources.timeout, resources.max_instances) == (
+        Size(Decimal(2), 4096), 900, 3)
     add_app(project, "dashboard", base.replace("RES", "cpu: 1\n    memory: 8GiB"))
-    assert any("1 vCPU needs from 512MiB to 4GiB" in p for p in validate_app("dashboard"))
+    assert any("web.resources: 1 vCPU cannot have 8GiB on Google Cloud; it takes 1 vCPU with "
+               "512MiB to 4GiB" in p for p in validate_app("dashboard"))
     add_app(project, "dashboard", base.replace("RES", "cpu: 4"))
-    assert any("4 vCPU needs from 2GiB to 16GiB" in p for p in validate_app("dashboard"))
-    add_app(project, "dashboard", base.replace("RES", "cpu: 3\n    memory: 1TB\n    disk: 9"))
+    assert validate_app("dashboard") == []
+    assert web_app.resources(merged_app("dashboard"), "google-cloud").size == Size(Decimal(4), 2048)
+    add_app(project, "dashboard", base.replace("RES", "cpu: 3\n    disk: 9"))
     problems = validate_app("dashboard")
-    assert any("web.resources.cpu must be one of 1, 2, 4, 6, 8" in p for p in problems)
-    assert any("web.resources.memory must be a size" in p for p in problems)
+    assert any("web.resources.cpu must be one of 1, 2, 4, 6, or 8" in p for p in problems)
     assert any("disk" in p for p in problems)
+    add_app(project, "dashboard", base.replace("RES", "memory: 1TB"))
+    assert any("web.resources.memory must be a size" in p for p in validate_app("dashboard"))
     add_app(project, "dashboard", base.replace("RES", "min_instances: 4\n    max_instances: 2"))
     assert any("min_instances must not be more than max_instances" in p
                for p in validate_app("dashboard"))

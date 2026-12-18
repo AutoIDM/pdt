@@ -1271,15 +1271,9 @@ def validate_app(name: str) -> list[str]:
         problems.append(
             f"{name}: platform.provider must be one of: {', '.join(PROVIDERS)}. "
             f"Set it under platform: in the project's {PROJECT_FILE}, or in {where}.")
-    if provider == "aws":
-        problem = providers.aws.account_problem(str(app["platform"].get("account") or ""))
-        if problem != "":
-            problems.append(f"{name}: platform.account: {problem}")
-    if provider == "azure":
-        problem = providers.azure.environment_problem(
-            str(app["platform"].get("environment") or ""))
-        if problem != "":
-            problems.append(f"{name}: platform.environment: {problem}")
+    if provider in providers.CLOUDS:
+        problems.extend(f"{name}: {problem}" for problem in
+                        providers.CLOUDS[provider].platform_problems(app["platform"]))
     if app["app_profile"] == "web":
         from pdt import web_app
         problems.extend(web_app.problems(app, provider))

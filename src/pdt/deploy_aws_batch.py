@@ -45,7 +45,7 @@ from typing import Callable, Iterator
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from pdt import config, console, job_resources, lifecycle, regions, runs_cli
+from pdt import config, console, job_resources, lifecycle, regions, runs_cli, sizes
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_aws import (
     BUILD_BUCKET_PREFIX, COMMON_ACTIONS, MANAGED_TAGS, RETRIES, SCHEDULE_GROUP,
@@ -456,7 +456,7 @@ def submit_job_resources(names: dict[str, str], account: str, region: str) -> li
 
 def desired_job_definition(names: dict[str, str], image: str, region: str,
                            execution_role: str, job_role: str, secret_arn: str,
-                           environment: dict[str, str], size: job_resources.Size) -> dict:
+                           environment: dict[str, str], size: sizes.Size) -> dict:
     return {
         "jobDefinitionName": names["job_definition"],
         "type": "container",
@@ -773,7 +773,7 @@ def delete_build_bucket(s3, name: str) -> None:
 
 def cost_estimate_for(logs, names: dict[str, str], region: str, cron: str,
                       schedule_exists: bool, usage: tuple[int, int] | None,
-                      local_currency: str, size: job_resources.Size) -> CostEstimate:
+                      local_currency: str, size: sizes.Size) -> CostEstimate:
     try:
         runs = config.runs_per_month(cron)
         recent = None
@@ -785,7 +785,7 @@ def cost_estimate_for(logs, names: dict[str, str], region: str, cron: str,
         seconds = max(seconds, FARGATE_MIN_SECONDS)
         vcpu_hour = list_price("AmazonECS", region, "Fargate-ARM-vCPU-Hours:perCPU")
         gib_hour = list_price("AmazonECS", region, "Fargate-ARM-GB-Hours")
-        compute = runs * seconds / 3600 * (size.cpu_millicores / 1000 * vcpu_hour
+        compute = runs * seconds / 3600 * (float(size.cpu) * vcpu_hour
                                            + size.memory_mib / 1024 * gib_hour)
         secret = list_price("AWSSecretsManager", region, "AWSSecretsManager-Secrets")
         items = [

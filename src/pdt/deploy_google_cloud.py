@@ -96,6 +96,7 @@ from pdt import config
 from pdt import console
 from pdt import gcloud_sdk
 from pdt import job_resources
+from pdt import sizes
 from pdt import lifecycle
 from pdt import regions
 from pdt.deploy import DECLINED, confirm, show_plan
@@ -521,7 +522,7 @@ def run_labels(resource: dict | None) -> dict:
 
 def run_job_body(current: dict | None, job: str, project: str, image: str, sa: str,
                  labels: dict[str, str], env_vars: list[tuple[str, str]], sid: str,
-                 size: job_resources.Size) -> dict | None:
+                 size: sizes.Size) -> dict | None:
     """The Cloud Run job that `gcloud run jobs deploy` makes from `current` (None for a new job)
     with these flags and the vCPU and memory of `size`, or None when `current` already is that
     job. As with gcloud, the env vars that hold a value, or those from secret `sid`, stay as
@@ -549,8 +550,9 @@ def run_job_body(current: dict | None, job: str, project: str, image: str, sa: s
     found_labels = {key: value for key, value in (metadata.get("labels") or {}).items()
                     if key not in (DEPLOY_TAG, SECRET_TAG)}
     template_labels = (template.get("metadata") or {}).get("labels") or {}
-    # In the form Cloud Run describes a job in, so a job at this size compares equal.
-    size_limits = {"cpu": f"{size.cpu_millicores}m", "memory": f"{size.memory_mib}Mi"}
+    # As Cloud Run writes a size: vCPU in thousandths ("1000m"), memory in MiB ("512Mi"); so a
+    # job already at this size compares equal as text.
+    size_limits = {"cpu": f"{int(size.cpu * 1000)}m", "memory": f"{size.memory_mib}Mi"}
     limits = (container.get("resources") or {}).get("limits") or {}
     new_labels = {**{key: value for key, value in found_labels.items() if SYSTEM_KEY.match(key)},
                   **labels}
@@ -1633,7 +1635,7 @@ def billing_detail(exc: Exception) -> str:
     return ""
 
 
-def cost_estimate(project: str, region: str, cron: str, job: str, size: job_resources.Size,
+def cost_estimate(project: str, region: str, cron: str, job: str, size: sizes.Size,
                         job_exists: bool, num_secrets: int,
                         assume_yes: bool, billing_confirmed: bool = False,
                         attempt: int = 0, store_usage: tuple[int, int] | None = None,
@@ -1678,7 +1680,7 @@ def cost_estimate(project: str, region: str, cron: str, job: str, size: job_reso
 
         cpu_price, _ = price("Cloud Run", "Jobs CPU")
         mem_price, _ = price("Cloud Run", "Jobs Memory")
-        run_cost = runs * seconds * (size.cpu_millicores / 1000 * cpu_price
+        run_cost = runs * seconds * (float(size.cpu) * cpu_price
                                      + size.memory_mib / 1024 * mem_price)
         sched_price, sched_unit = price("Cloud Scheduler", "Job")
         sched_cost = sched_price * per_month(sched_unit)

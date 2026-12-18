@@ -63,7 +63,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Callable, Iterator
 
-from pdt import config, console, job_resources, lifecycle, regions, runs_cli
+from pdt import config, console, job_resources, lifecycle, regions, runs_cli, sizes
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_azure import (
     COMMON_PROVIDERS, ENVIRONMENT_TYPE, JOBS_API_VERSION, MANAGEMENT_API, RECENT_RUNS, SECRET_ROLE,
@@ -352,14 +352,14 @@ def set_job_secret(job: str, rg: str, secret_uri: str, identity_id: str) -> None
         retry_access=True)
 
 
-def azure_memory(size: job_resources.Size) -> str:
+def azure_memory(size: sizes.Size) -> str:
     """"1.0Gi" for 1024 MiB, as `az containerapp` takes it."""
     return f"{Decimal(size.memory_mib) / 1024:.1f}Gi"
 
 
 def job_body(registry: str, job: str, image: str, cron: str, identity_id: str,
              secret_uri: str | None, storage_url: str | None, app_name: str,
-             fingerprint: str, size: job_resources.Size,
+             fingerprint: str, size: sizes.Size,
              read_urls: dict[str, str] | None = None) -> dict:
     """The parts of the job resource that deploy sets, as the resource manager API takes them."""
     env = []
@@ -386,7 +386,7 @@ def job_body(registry: str, job: str, image: str, cron: str, identity_id: str,
             "template": {"containers": [{
                 "name": job, "image": image, "env": env,
                 # The resource manager API takes the vCPU count as a JSON number.
-                "resources": {"cpu": size.cpu_millicores / 1000, "memory": azure_memory(size)},
+                "resources": {"cpu": float(size.cpu), "memory": azure_memory(size)},
             }]},
         },
     }
@@ -437,7 +437,7 @@ def normalized_job(resource: dict) -> dict:
 def reconcile_job(settings: dict[str, str], job: str, image: str, cron: str,
                   identity_id: str, secret_uri: str | None, storage_url: str | None,
                   current: dict | None, app_name: str, fingerprint: str,
-                  size: job_resources.Size,
+                  size: sizes.Size,
                   read_urls: dict[str, str] | None = None) -> dict | None:
     """Create or update the job. Return it as Azure now holds it, or None after a create."""
     rg = settings["resource_group"]
@@ -844,7 +844,7 @@ def price_list(region: str, currency: str, secrets: bool,
 def cost_estimate_for(region: str, cron: str, run_seconds: float | None, num_secrets: int,
                       usage: tuple[int, int] | None,
                       price_read: Future[tuple[dict[str, float], str, str]],
-                      size: job_resources.Size) -> CostEstimate:
+                      size: sizes.Size) -> CostEstimate:
     try:
         unit, shown, converted = price_read.result()
         items = priced_items(config.runs_per_month(cron), *run_basis(run_seconds), num_secrets,
@@ -859,8 +859,8 @@ def cost_estimate_for(region: str, cron: str, run_seconds: float | None, num_sec
 
 def priced_items(runs: float, seconds: float, basis: str, num_secrets: int,
                  usage: tuple[int, int] | None, prices: dict[str, float],
-                 size: job_resources.Size) -> list[tuple[str, float]]:
-    run_cost = runs * seconds * (size.cpu_millicores / 1000 * prices["vCPU"]
+                 size: sizes.Size) -> list[tuple[str, float]]:
+    run_cost = runs * seconds * (float(size.cpu) * prices["vCPU"]
                                  + size.memory_mib / 1024 * prices["memory"])
     items = [
         (f"Container Apps job: ~{runs:.0f} runs x {basis} x {size.describe()}", run_cost),
