@@ -11,14 +11,14 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 | `pdt new APP [--from EXAMPLE \| --from-scripts]` | Add an app from an example, or scaffold `run.py` and `requirements.psd1` for PowerShell scripts |
 | `pdt list [--names \| --json]` | Show every app with its profile, schedule, platform, enabled, and paused state |
 | `pdt validate [APP \| --all] [--json]` | Check project/app config files, PowerShell modules, and required env vars |
-| `pdt run APP [--deployed [--follow]]` | Run an app locally, or trigger/open a deployed app |
+| `pdt run APP [--deployed [--no-follow]]` | Run an app locally, or trigger/open a deployed app |
 | `pdt deploy APP [--plan \| --yes \| --run \| --rebuild \| --force]` | Preview or deploy an app (`--all [--skip-failures]` for all enabled apps) |
 | `pdt destroy APP [--yes]` | Remove all deployed resources for an app (`--all [--skip-failures]` for all deployed apps) |
 | `pdt login APP` | Sign in again to the app's cloud provider |
 | `pdt pause APP` / `pdt unpause APP` | Pause or resume a job's schedule, or stop/start a web app |
 | `pdt health [APP \| --all] [--json]` | Check whether each deployed app's last run succeeded (exits 1 on failure) |
 | `pdt runs APP [--since ...] [--span ...] [--count N] [--open \| --json]` | List a deployed app's recent runs and exit codes |
-| `pdt logs APP [N] [--failed] [--id ID] [--errors] [--follow] [--json]` | Read or tail logs for a deployed app (or `--list` to list run logs) |
+| `pdt logs APP [N] [--failed] [--id ID] [--errors] [--follow \| --no-follow] [--json]` | Read or tail logs for a deployed app (or `--list` to list run logs) |
 | `pdt alerts setup` / `pdt alerts test` | Configure or test Slack and Microsoft Teams notifications |
 | `pdt gui [--port N] [--background] [--no-browser] [--stop]` | Open the local browser dashboard and DuckDB SQL workbench |
 | `pdt secrets APP [diff \| save \| get \| set NAME] [--yes]` | Compare, push, fetch, or set a deployed app's secrets |
@@ -39,7 +39,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 
 - **`pdt list [--names | --json]`** — Show every app in the project with its profile, schedule, platform, `enabled`, and `paused` status. `--names` prints only enabled app names (one per line). `--json` prints a JSON array of objects with `name`, `profile`, `schedule`, `platform`, `enabled`, `paused`, `error` (string or `null`), and `url`. `url` is the address of a web app that a deploy or `pdt health` on this computer recorded, and `null` for a job or an app with no record.
 - **`pdt validate [APP] [--all] [--json]`** — Validate `pdt.yml` files, scan PowerShell scripts and modules, verify required env vars, and check email config. Exits `1` if any problem is found. With `APP`, checks the project `pdt.yml` and only that app. Inside an app folder, checks only that app unless `--all` is passed. `--json` prints `{"ok": true|false, "problems": [{"app": "..."|null, "message": "..."}]}`.
-- **`pdt run APP [--deployed [--follow]]`** — Run `APP` locally using the project's config, `.env`, and `.pdt/storage/APP/`. For a web app, serves locally on `http://127.0.0.1:<port>/` and opens the browser. With `--deployed`, starts one run of a deployed job immediately (or opens a deployed web app's URL). Add `--follow` with `--deployed` on a job to stream its log until completion and exit with the run's exit code (`0` on success, `1` on failure).
+- **`pdt run APP [--deployed [--follow | --no-follow]]`** — Run `APP` locally using the project's config, `.env`, and `.pdt/storage/APP/`. For a web app, serves locally on `http://127.0.0.1:<port>/` and opens the browser. With `--deployed`, starts one run of a deployed job immediately (or opens a deployed web app's URL). At a terminal, `--deployed` on a job then streams the run's log until it ends and exits with the run's exit code (`0` on success, `1` on failure), as the run a deploy offers does; press `Ctrl+C` to stop watching, and the run keeps going. `--no-follow` only starts the run. With no terminal (a build server, a script, or an AI agent), it only starts the run unless you add `--follow`.
 
 ## Deploy
 
@@ -59,10 +59,10 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 
 - **`pdt health [APP] [--all] [--json]`** — Show whether each deployed app's last run succeeded (or whether a web app is healthy); exits `1` when any checked app failed. A web app also shows its URL, read from the app that this project deployed. `--json` gives `url` for a web app and `null` for a job. Inside an app folder, checks only that app unless `--all` is passed.
 - **`pdt runs APP [--since WINDOW] [--span DURATION] [--count N] [--open] [--json]`** — List recent runs of a deployed app with exit codes. Defaults to the 10 newest runs. `--since` accepts `12h`, `3d`, `2w`, `2026-09-20`, or `2026-09-20T14:00`; `--span` limits runs to a duration after `--since` (`12h`, `3d`, `2w`); `--count N` keeps at most `N` newest runs. Run numbers stay stable across filters. `--open` opens the runs view in Task Scheduler or the cloud console.
-- **`pdt logs APP [N] [--id ID] [--failed] [--errors] [--since ...] [--span ...] [--count N] [--lines N] [--head] [--full] [--follow] [--list] [--open] [--json]`** — Read the log of run `N` as `pdt runs` numbers it (default `1`, the newest).
+- **`pdt logs APP [N] [--id ID] [--failed] [--errors] [--since ...] [--span ...] [--count N] [--lines N] [--head] [--full] [--follow | --no-follow] [--list] [--open] [--json]`** — Read the log of run `N` as `pdt runs` numbers it (default `1`, the newest).
   - Selection: `--failed` picks the newest failed run; `--id ID` picks by run ID (repeatable; `--json` returns an object keyed by ID); `--list` lists available run logs with the same window flags as `pdt runs`.
   - Filtering & paging: `--errors` omits `DEBUG` and `INFO` lines; defaults to the last 20 lines (`--lines N`, `--head` for first lines, `--full` for all lines).
-  - Live tailing: `--follow` streams lines in time order until the run finishes (using Azure container log stream, Cloud Logging tail, or CloudWatch Logs Live Tail while running).
+  - Live tailing: `--follow` streams lines in time order until the run finishes (using Azure container log stream, Cloud Logging tail, or CloudWatch Logs Live Tail while running). At a terminal, reading one run that is still running follows it without `--follow`, so you see it to the end; `--no-follow` prints only the lines written so far. `--json`, `--head`, and several `--id` never follow.
   - Opening: `--open` opens the logs folder on Windows or the cloud console (for the app, or for a specific run when given `N`, `--failed`, or `--id`).
 - **`pdt alerts setup` / `pdt alerts test`** — Interactively configure Slack or Microsoft Teams alert entries in `pdt.yml` and save webhook URLs in `.env`, or send a test notification to every configured alert. See [Alerts](alerts.md).
 - **`pdt gui [--port N] [--background] [--no-browser] [--stop]`** — Start the local browser dashboard (`--background` leaves it running; `--stop` ends a background server). See [The dashboard](dashboard.md).
