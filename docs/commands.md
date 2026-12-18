@@ -26,7 +26,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 | `pdt aws ...` / `pdt az ...` / `pdt gcloud ...` | Run the managed AWS, Azure, or Google Cloud CLI (installs if missing) |
 | `pdt upgrade` | Upgrade `pdt-cli` and raise the `pdt-cli` pin in every app's `run.py` |
 | `pdt completion [SHELL] [--script]` | Install or print shell tab-completion scripts |
-| `pdt help` | Open the AutoIDM help page: book a call, ask on Discord, or send a message |
+| `pdt help` | Get help from AutoIDM |
 
 ## Get started
 
@@ -35,7 +35,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 - **`pdt new APP [--from EXAMPLE | --from-scripts]`** — Copy an example (default `hello-world`) into `APP/`. With `--from-scripts`, scans existing `.ps1` files in `APP/` and writes pinned `requirements.psd1` and `run.py` files so you can customize module versions or execution.
 - **`pdt upgrade`** — Upgrade `pdt-cli` to the newest PyPI release (when installed via `uv tool`, the MSI, or winget) and raise the `pdt-cli` version pinned in each app's `run.py`, then [migrates](migrations.md) the project's settings. On Windows the upgrade finishes in a new window once the command exits. Deployed apps pick up the new version on their next `pdt deploy`.
 - **`pdt completion [SHELL] [--script]`** — Enable tab completion for your shell (auto-detected when `SHELL` is omitted). Add `--script` to print the completion script instead of editing shell config files.
-- **`pdt help`** — Open the AutoIDM help page in your browser. From it you can book a 15-minute call, join the pdt Discord, or send a message to the AutoIDM team. With no browser, pdt prints the link.
+- **`pdt help`** — Open the AutoIDM help page, where you can book a call, join the Discord, or send us a message.
 
 ## Run and validate
 
