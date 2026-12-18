@@ -58,10 +58,10 @@ SCHEDULE_SHORTHAND = {
 ROOT_KEYS = {"platform", "apps", "docker-build", "alerts", "error-watch"}
 APP_KEYS = {"name", "app_profile", "schedule", "timezone", "platform", "config", "env", "storage",
             "enabled", "run_scripts", "continue_on_error", "pause", "docker-build", "alerts",
-            "web", "job"}
+            "web", "job", "resources"}
 # The keys of a job's `job:` section. `schedule` and `timezone` also work at the top level of
-# the app, where older apps have them; `resources` works only in `job:`, as in `web:`.
-JOB_KEYS = {"schedule", "timezone", "resources"}
+# the app, where older apps have them.
+JOB_KEYS = {"schedule", "timezone"}
 # `storage:` is `true`, `false`, or a mapping with these keys.
 STORAGE_KEYS = {"enabled", "read"}
 # Where a cloud provider builds the image: with Docker on this computer when
@@ -96,7 +96,7 @@ KEY_HOME = {
     "web": APP_LEVEL,
     "job": APP_LEVEL,
     "auth": "the web: section, as web.auth",
-    "resources": "the job: section, as job.resources (or the web: section, as web.resources)",
+    "resources": APP_LEVEL,
     "config": APP_LEVEL,
     "env": APP_LEVEL,
     "storage": APP_LEVEL,
@@ -396,6 +396,8 @@ def merged_app(name: str) -> dict:
         "storage": storage,
         "storage_read": storage_read,
         "web": mapping(own, "web", own_where) or mapping(entry, "web", entry_where),
+        "resources": (mapping(own, "resources", own_where)
+                      or mapping(entry, "resources", entry_where)),
         "auth": (auth_section(mapping(own, "web", own_where), own_where)
                  or auth_section(mapping(entry, "web", entry_where), entry_where)),
         "enabled": own.get("enabled", entry.get("enabled", True)),
@@ -1274,6 +1276,9 @@ def validate_app(name: str) -> list[str]:
     if provider in providers.CLOUDS:
         problems.extend(f"{name}: {problem}" for problem in
                         providers.CLOUDS[provider].platform_problems(app["platform"]))
+    from pdt import sizes
+    problems.extend(sizes.problems(app, provider, where if "resources" in own
+                                   else f"{PROJECT_FILE}: apps entry {name!r}"))
     if provider == "google-cloud":
         oauth_id = app["platform"].get("oauth_client_id")
         if oauth_id is not None and (not isinstance(oauth_id, str) or not oauth_id.strip()):
@@ -1358,11 +1363,8 @@ def storage_problems(app: dict, storage) -> list[str]:
 
 def job_problems(app: dict, provider: str) -> list[str]:
     """The checks of a job's `job:` section and schedule."""
-    from pdt import job_resources
-
     name = app["name"]
     problems = key_problems(f"{name}/{APP_FILE}: job", app["job"], JOB_KEYS)
-    problems.extend(job_resources.problems(app, provider, f"{name}/{APP_FILE}"))
     if app["schedule"] is not None:
         try:
             cron = cron_expression(app["schedule"])

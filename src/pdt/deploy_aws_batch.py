@@ -5,7 +5,7 @@ Batch compute environment `pdt` (managed, Fargate, on demand), one job queue
 `pdt`, the security group `pdt` in the default VPC (no inbound rules, all
 outbound), the ECR repository `pdt`, the schedule group `pdt`, and the store
 bucket. Per app: one job definition `pdt-<app>` (the app's image, arm64,
-the job_resources size, the env secret through containerProperties.secrets,
+the size of resources:, the env secret through containerProperties.secrets,
 an execution role and a job role; its newest revision carries the tags
 DEPLOY_TAG and SECRET_TAG, see deploy_common), one log group `/pdt/<app>`,
 and one schedule `pdt-<app>` whose target is the universal target
@@ -45,7 +45,7 @@ from typing import Callable, Iterator
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from pdt import config, console, job_resources, lifecycle, regions, runs_cli, sizes
+from pdt import config, console, lifecycle, regions, runs_cli, sizes
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_aws import (
     BUILD_BUCKET_PREFIX, COMMON_ACTIONS, MANAGED_TAGS, RETRIES, SCHEDULE_GROUP,
@@ -885,7 +885,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     account, wait_for_permissions = preflight(
         clients["sts"], clients["iam"], expected_account, region, DEPLOYER_ACTIONS)
     cron = config.cron_expression(app["schedule"])
-    size = job_resources.size(app, "aws")
+    size = sizes.size(app, "aws")
     expression = aws_schedule_expression(cron)
     payload = json.dumps(secrets, sort_keys=True)
     image = f"{account}.dkr.ecr.{region}.amazonaws.com/{REPOSITORY}:{names['image_tag']}"

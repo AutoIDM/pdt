@@ -1,4 +1,4 @@
-from pdt import deploy_aws_batch, job_resources
+from pdt import deploy_aws_batch, sizes
 
 
 def test_redeploy_estimate_reads_recent_runs_from_the_logs_client(monkeypatch, waits):
@@ -14,7 +14,7 @@ def test_redeploy_estimate_reads_recent_runs_from_the_logs_client(monkeypatch, w
 
     deploy_aws_batch.cost_estimate_for(
         fake_logs, {"log_group": "/pdt/app"}, "us-east-1", "0 0 * * *", True, None, "USD",
-        job_resources.DEFAULTS["aws"])
+        sizes.default("aws"))
 
     assert seen == [(fake_logs,
                      ["reading: past runs in CloudWatch log group [bold not dim]/pdt/app[/]"])]

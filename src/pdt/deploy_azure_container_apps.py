@@ -63,7 +63,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Callable, Iterator
 
-from pdt import config, console, job_resources, lifecycle, regions, runs_cli, sizes
+from pdt import config, console, lifecycle, regions, runs_cli, sizes
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_azure import (
     COMMON_PROVIDERS, ENVIRONMENT_TYPE, JOBS_API_VERSION, MANAGEMENT_API, RECENT_RUNS, SECRET_ROLE,
@@ -774,7 +774,7 @@ def start(app: dict, settings: dict, follow: bool = False) -> int:
            else f"{var['name']}={var.get('value', '')}"
            for var in container.get("env") or [] if var["name"] != lifecycle.TRIGGER_ENV]
     resources = container.get("resources") or {}
-    default = job_resources.DEFAULTS["azure"]
+    default = sizes.default("azure")
     output = run_quiet("containerapp", "job", "start", "--name", job,
                        "--resource-group", settings["resource_group"],
                        "--container-name", container["name"], "--image", container["image"],
@@ -1247,7 +1247,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                              assume_yes, plan_only)
     cloud = build_in_cloud(app, "ACR Tasks", "linux/amd64")
     cron = config.cron_expression(app["schedule"])
-    size = job_resources.size(app, "azure")
+    size = sizes.size(app, "azure")
     payload = json.dumps(values, sort_keys=True)
     sid = secret_name(name)
     rg = settings["resource_group"]
