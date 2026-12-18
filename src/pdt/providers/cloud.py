@@ -13,9 +13,9 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 
-# Each vCPU count a container may have and the memory sizes, in MiB, it may have with it,
-# fewest vCPU first. A range stands for any size in it; a tuple for the only sizes there are.
-SizeTable = Mapping[Decimal, Sequence[int]]
+# vCPU count -> the memory sizes, in MiB, a container with that many vCPU may have; fewest vCPU
+# first. A range stands for any size in it; a tuple for the only sizes there are.
+MemoryMibByVcpu = Mapping[Decimal, Sequence[int]]
 
 
 @dataclass(frozen=True)
@@ -34,7 +34,7 @@ class Web:
 @dataclass(frozen=True)
 class Cloud:
     # The sizes of every container on this cloud, a job's and a web app's alike.
-    sizes: SizeTable
+    memory_mib_by_vcpu: MemoryMibByVcpu
     # The vCPU of a job whose `resources:` names none; it gets its least memory.
     job_cpu: Decimal
     # None when pdt cannot run a web app on this cloud yet.

@@ -33,11 +33,11 @@ def test_every_cloud_provider_has_a_cloud():
 @pytest.mark.parametrize("name", list(providers.CLOUDS))
 def test_a_size_table_is_exact_sorted_and_holds_each_default(name):
     cloud = providers.CLOUDS[name]
-    assert all(isinstance(cpu, Decimal) for cpu in cloud.sizes)
-    assert list(cloud.sizes) == sorted(cloud.sizes)
-    assert all(len(allowed) and list(allowed) == sorted(allowed) for allowed in cloud.sizes.values())
-    assert cloud.job_cpu in cloud.sizes
-    assert cloud.web is None or cloud.web.cpu in cloud.sizes
+    assert all(isinstance(cpu, Decimal) for cpu in cloud.memory_mib_by_vcpu)
+    assert list(cloud.memory_mib_by_vcpu) == sorted(cloud.memory_mib_by_vcpu)
+    assert all(len(allowed) and list(allowed) == sorted(allowed) for allowed in cloud.memory_mib_by_vcpu.values())
+    assert cloud.job_cpu in cloud.memory_mib_by_vcpu
+    assert cloud.web is None or cloud.web.cpu in cloud.memory_mib_by_vcpu
 
 
 @pytest.mark.parametrize("name", [name for name, cloud in providers.CLOUDS.items() if cloud.web])
