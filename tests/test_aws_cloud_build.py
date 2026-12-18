@@ -10,8 +10,7 @@ from botocore.exceptions import ClientError
 from conftest import add_app, plain
 from pdt import deploy_aws_batch as batch_deploy
 from pdt.deploy_aws import store_read_statements
-from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, FORCE_ENV, REBUILD_ENV, SECRET_TAG, store_name, version_env)
+from pdt.deploy_common import BUILD_TAG, DEPLOY_TAG, FORCE_ENV, REBUILD_ENV, SECRET_TAG, store_name
 from pdt.deploy_aws_batch import (
     BUILD_LOG_GROUP, BUILD_PROJECT, BUILD_ROLE, REPOSITORY,
     build_bucket,
@@ -358,7 +357,6 @@ def test_a_job_with_no_store_of_its_own_gets_read_access_and_the_folder_urls(dep
     environment = {item["name"]: item["value"]
                    for item in desired["containerProperties"]["environment"]}
     assert "PDT_STORAGE_URL" not in environment
-    assert environment.items() >= version_env().items()
     assert json.loads(environment["PDT_STORAGE_READ_URLS"]) == {
         "client1": f"s3://{store}/client1/"}
     assert roles["grants"] == store_read_statements(store, ["client1"])

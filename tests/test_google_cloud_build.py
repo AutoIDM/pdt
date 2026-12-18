@@ -10,7 +10,7 @@ from conftest import add_app, plain
 from pdt import deploy_google_cloud as google
 from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, FORCE_ENV, LIFECYCLE_MODULES, REBUILD_ENV, CostEstimate,
-    store_suffix, target_labels, version_env)
+    store_suffix, target_labels)
 
 IMAGE = "us-central1-docker.pkg.dev/my-project/pdt/report:latest"
 BUILDER = "pdt-builder@my-project.iam.gserviceaccount.com"
@@ -150,7 +150,7 @@ def test_the_cloud_path_submits_the_staged_context_to_cloud_build_and_runs_no_do
     }
     assert fake.uploaded == sorted([
         ".gcloudignore", "Dockerfile", "cloudbuild.json", "pdt.yml", "report/data.csv",
-        ".pdt-script/run.py", "report/run.py",
+        ".pdt-script/run.py", "report/run.py", ".pdt-lifecycle/pdt/VERSION",
         *(f".pdt-lifecycle/pdt/{module}" for module in LIFECYCLE_MODULES)])
     assert fake.ignore == "/.gcloudignore\n/cloudbuild.json\n"
     assert not Path(submit[2]).exists()
@@ -286,8 +286,7 @@ def test_a_job_with_no_store_of_its_own_gets_read_access_and_the_folder_urls(pro
     assert fake.ran("storage", "buckets", "create", f"gs://{bucket}")
     [deploy] = fake.ran("run", "jobs", "deploy")
     assert deploy[deploy.index("--set-env-vars") + 1] == (
-        f'^|^PDT_STORAGE_READ_URLS={{"client1": "gs://{bucket}/client1/"}}'
-        + "".join(f"|{name}={value}" for name, value in version_env().items()))
+        f'^|^PDT_STORAGE_READ_URLS={{"client1": "gs://{bucket}/client1/"}}')
     out = " ".join(capsys.readouterr().out.split())
     assert f"read access to {bucket}/client1/" in out
     assert "write access" not in out

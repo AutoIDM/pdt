@@ -87,6 +87,14 @@ def test_a_copy_with_no_metadata_takes_the_version_the_deploy_set(no_metadata, m
                                                       "0.1.20.dev3+gabc1234")
 
 
+def test_lifecycle_in_an_image_reads_the_version_the_deploy_wrote_beside_it(no_metadata, tmp_path,
+                                                                          monkeypatch):
+    (tmp_path / "pdt").mkdir()
+    (tmp_path / "pdt" / version.VERSION_FILE).write_text("0.1.20.dev3+gabc1234\n")
+    monkeypatch.setattr(version, "__file__", str(tmp_path / "pdt" / "version.py"))
+    assert version.current() == "0.1.20.dev3+gabc1234"
+
+
 def test_a_script_run_from_the_installed_package_reads_the_metadata_beside_it(
         no_metadata, tmp_path, monkeypatch):
     info = tmp_path / "pdt_cli-0.1.21.dist-info"

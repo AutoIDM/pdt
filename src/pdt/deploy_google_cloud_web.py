@@ -99,7 +99,7 @@ from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, SECRET_HASH_ITERATIONS, STORE_TAGS, CostEstimate, build_in_cloud,
     cached_price, ensure_image, fail, fetch_json, gather_secrets, image_action, report_url,
     secret_contents, skip_unchanged, store_kept_line, store_plan_lines, target_labels,
-    version_env, warn_if_locked)
+    warn_if_locked)
 from pdt import google_oauth, local_signin, web_app
 from pdt.utils.env_secret import private_file
 from pdt.web_app import (
@@ -1061,7 +1061,6 @@ def deploy_args(app: dict, project: str, region: str, sa: str, image: str, url: 
         env.append(("PDT_ENV_SECRET_RESOURCE", f"projects/{project}/secrets/{sid}"))
     if store_url:
         env.append(("PDT_STORAGE_URL", store_url))
-    env += version_env().items()
     args += ["--set-env-vars", gc.env_flag(env)]
     # With no secret, a binding from an earlier deploy must go, or the app keeps old values.
     args += ["--set-secrets", f"PDT_ENV_JSON={sid}:latest"] if sid else ["--clear-secrets"]

@@ -10,10 +10,11 @@ exactly on a release tag with no changes is that release.
 A dev version is on no package index, so whatever pins pdt (a new app's run.py, the image of a
 PowerShell app) pins `release()`, the release the folder's code came from.
 
-A copy of pdt's modules that runs with no package metadata of its own (a provider script that
-uv runs, lifecycle.py in a cloud image) reads its version from VERSION_ENV, which the deploy
-sets. lifecycle.py that a Windows task runs from the installed package finds the package's
-metadata in the folder that holds the package.
+A copy of pdt's modules that runs with no package metadata of its own reads its version from
+VERSION_ENV, which deploy.provider_env sets for a provider script; else from the VERSION_FILE
+next to it, which deploy_common.stage_build_context writes next to lifecycle.py in an image;
+else from the metadata of the installed package next to its folder, as lifecycle.py does when
+a Windows task runs it from the installed package.
 """
 
 from __future__ import annotations
@@ -31,10 +32,10 @@ from urllib.request import url2pathname
 # `git describe --tags --long --dirty --match v[0-9]*` in a pdt folder.
 DESCRIBE = re.compile(r"v(\d+)\.(\d+)\.(\d+)-(\d+)-g([0-9a-f]+)(-dirty)?")
 # A provider script run from a clone imports pdt from src/, which holds no package metadata;
-# deploy.provider_env passes the parent's versions down in these. Every cloud deploy sets
-# VERSION_ENV on the job or service too (deploy_common.version_env), for its lifecycle.py.
+# deploy.provider_env passes the parent's versions down in these.
 VERSION_ENV = "PDT_CLI_VERSION"
 RELEASE_ENV = "PDT_CLI_RELEASE"
+VERSION_FILE = "VERSION"
 UNKNOWN = "0.0.0.dev0"
 
 
@@ -103,6 +104,12 @@ def _versions() -> tuple[str, str]:
 
 
 def _beside_package() -> str:
-    """The version in the pdt-cli metadata next to the folder of this package, or ""."""
-    found = distributions(name="pdt-cli", path=[str(Path(__file__).resolve().parent.parent)])
+    """The version in VERSION_FILE next to this module, else in the pdt-cli metadata next to
+    the folder of this package, or ""."""
+    here = Path(__file__).resolve()
+    try:
+        return here.with_name(VERSION_FILE).read_text().strip()
+    except OSError:
+        pass
+    found = distributions(name="pdt-cli", path=[str(here.parent.parent)])
     return next((dist.version for dist in found), "")

@@ -41,7 +41,7 @@ same way. An app's own
 meaning paths inside the app directory. The generated image ends every
 run's output with the line `pdt: exit N`, which `pdt runs` reads for the
 run's status. lifecycle.py starts it with `pdt: version X`, the pdt that
-deployed the app, from the env var of `version_env` on the job or service.
+deployed the app, from the VERSION file next to it in .pdt-lifecycle.
 
 Every cloud provider builds the image from the same staged context, the
 same Dockerfile, the same pinned BASE_IMAGE, and the same target platform,
@@ -93,6 +93,7 @@ from typing import Any, Callable
 
 import backoff
 
+import pdt
 from pdt import config, console, lifecycle, version
 from pdt.utils.email_auth import can_prompt
 from pdt.utils.env_secret import private_file
@@ -970,14 +971,6 @@ def runtime_config(cfg: dict, app_name: str) -> dict:
     return kept
 
 
-def version_env() -> dict[str, str]:
-    """The env var that tells lifecycle.py in the image which pdt deployed it, so each run's
-    log starts with `pdt: version X`. It is set on the job or service, not written into the
-    image, so a newer pdt builds no new image by itself; DEPLOY_TAG already hashes pdt's
-    version, so a newer pdt does the full deploy that sets it."""
-    return {version.VERSION_ENV: version.current()}
-
-
 def stage_build_context(app: dict, note: bool = True) -> Path:
     import yaml
     app_dir = Path(app["dir"]).resolve()
@@ -1005,6 +998,7 @@ def stage_build_context(app: dict, note: bool = True) -> Path:
             target = stage / ".pdt-lifecycle" / "pdt" / module
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(Path(__file__).parent / module, target)
+        (stage / ".pdt-lifecycle" / "pdt" / version.VERSION_FILE).write_text(pdt.__version__)
     except BaseException:
         shutil.rmtree(stage, ignore_errors=True)
         raise
