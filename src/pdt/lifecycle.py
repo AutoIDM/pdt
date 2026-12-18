@@ -62,7 +62,11 @@ each start of the app and then once a day, while the app serves on. `pdt run` ca
 it, and the Windows task and every cloud image (a copy at
 /opt/pdt-lifecycle, deploy_common.LIFECYCLE_MODULES) run this file as a
 script around the app's command, from the app folder, so the events land in
-the run's log. A SIGKILL, a Windows task that Task Scheduler ends, or a
+the run's log. `main` starts that log with `pdt: version X`, which `pdt --version` of the
+app's own pdt prints (`app_pdt`): for an app with a run.py, the pdt in the environment uv
+keeps for that run.py, which its pin chose; for a PowerShell app with no run.py, the pdt on
+the PATH, which a cloud image installs at the deploying pdt's release. With no such pdt, or
+before uv has made the run.py's environment, the line is `pdt: version not found`. A SIGKILL, a Windows task that Task Scheduler ends, or a
 power loss stops pdt at once, so no event fires.
 """
 
@@ -72,6 +76,7 @@ import importlib.util
 import os
 import queue
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -114,6 +119,7 @@ TRIGGER_ENV = "PDT_TRIGGER"
 SIGNIN_ENDS_ENV = "PDT_SIGNIN_ENDS"
 SIGNIN_WARN_DAYS = 14
 DAY_SECONDS = 24 * 3600
+VERSION_SECONDS = 30
 
 
 @dataclass(frozen=True)
@@ -389,6 +395,34 @@ def run_job(app: str, provider: str, command: list[str], cwd: Path,
     return code
 
 
+def app_pdt() -> str:
+    """The `pdt` command of the app in the current folder, or "" when there is none yet."""
+    if not Path("run.py").is_file():
+        return shutil.which("pdt") or ""
+    uv = os.environ.get("UV") or "uv"
+    found = subprocess.run([uv, "python", "find", "--script", "run.py"], capture_output=True,
+                           text=True, timeout=VERSION_SECONDS)
+    python = Path(found.stdout.strip())
+    # A Python that is not a virtual environment is uv's base Python: the run.py's own
+    # environment does not exist yet, and another pdt next to it is not the app's.
+    if found.returncode != 0 or not (python.parent.parent / "pyvenv.cfg").is_file():
+        return ""
+    return shutil.which("pdt", path=str(python.parent)) or ""
+
+
+def app_version() -> str:
+    """What `pdt --version` of the app's own pdt prints, or "" when it cannot tell."""
+    try:
+        pdt = app_pdt()
+        if not pdt:
+            return ""
+        done = subprocess.run([pdt, "--version"], capture_output=True, text=True,
+                              timeout=VERSION_SECONDS)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
 def main(argv: list[str]) -> int:
     if argv[:1] != ["--"] or len(argv) < 2:
         sys.stderr.write("usage: lifecycle.py -- <command...>\n")
@@ -399,6 +433,8 @@ def main(argv: list[str]) -> int:
         provider, server = merged["platform"].get("provider", ""), merged["app_profile"] == "web"
     except config.ConfigError:
         provider, server = "", False
+    found = app_version()
+    console.say(f"pdt: version {console.value(found) if found else 'not found'}")
     return run_job(app, provider, argv[1:], Path.cwd(), deployed=True, server=server)
 
 
