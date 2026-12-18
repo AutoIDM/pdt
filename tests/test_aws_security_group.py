@@ -1,6 +1,7 @@
 import pytest
 
 from conftest import plain
+from test_aws_audit_logs import held_audit
 from pdt.deploy import DECLINED
 from pdt.deploy_common import DEPLOY_TAG
 from pdt import deploy_aws_batch as batch_deploy
@@ -111,6 +112,7 @@ def plan(monkeypatch):
         "aws_settings": lambda app, session: ("123456789012", "us-east-1"),
         "preflight": lambda *args: ("123456789012", lambda: None),
         "gather_secrets": lambda app: {},
+        "audit_state": held_audit,
         "target_labels": lambda *args: {DEPLOY_TAG: "0" * 32},
         "cost_estimate_for": lambda *args: None,
         "resource_exists": lambda *args, **kwargs: False,

@@ -28,6 +28,11 @@ Shared across apps:
   Storage bucket         pdt-data-<suffix> (kept after destroy; one managed
                          folder per app, each job may list and write only
                          its own, and read the folders its storage.read names)
+Shared across apps, unless pdt.yml sets audit-logs: false (kept after destroy):
+  Data Access audit logs for Cloud Storage and Secret Manager, in the project's
+                         IAM policy
+  Log bucket             pdt-audit (global; keeps each entry 400 days)
+  Log sink               pdt-audit (every audit log of the project, to pdt-audit)
 Shared across apps, created only by a deploy that builds in the cloud:
   Service account        pdt-builder@<project>, the identity of each Cloud
                          Build build (Artifact Registry writer on the repo,
