@@ -1,102 +1,26 @@
-"""Move a project's config files from the shape an older pdt read to the shape this pdt reads.
+"""pdt 0.1.20: `resources:` sizes any app, and a web app's request and scale keys sit in `web:`.
 
-Each `Migration` names the pdt release that changed the shape, and edits the text of one config
-file: the project's pdt.yml (its `apps:` entries) or an app's own pdt.yml (or config.yml). It
-edits the text, as config.save_platform_key does, so comments and the order of keys survive, and
-it moves a value to the same file and the same app it was in.
-
-A migration finds the old shape in the file alone, and leaves a file without it as it is. pdt
-keeps no record of which migrations ran: the files are the record, so a file from an old branch
-or from a teammate who still runs an older pdt is moved too, and running every migration again
-changes nothing.
-
-`migrate` runs them before each command that works on a project (cli.run), except
-`pdt deploy --plan`, which changes no config file, and at the end of `pdt upgrade`. It prints
-each file it changed, and warns about a value it found but could not move, which `pdt validate`
-then names too.
+pdt 0.1.19 and older read a web app's size, request timeout, and scale from `web.resources`.
+This moves `cpu` and `memory` of each `web.resources` to a `resources:` next to that `web:`, in
+the same file and the same app, and its other keys (timeout, min_instances, max_instances,
+concurrency) into the `web:` itself.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
 
-from pdt import config, console
+from pdt.migrations.base import Done, Migration, edit_config_files
 
 # A list of (first line, line after the last, new lines) to put in place of those lines.
 Edits = list[tuple[int, int, list[str]]]
 
 
-@dataclass(frozen=True)
-class Migration:
-    # The pdt release that reads the new shape.
-    version: str
-    # What moved, for the line that names a changed file.
-    summary: str
-    # The new text of a file, and what it found but could not move.
-    edit: Callable[[str], tuple[str, list[str]]]
+def run(project: Path, write: bool) -> Done:
+    return edit_config_files(project, move_web_resources, write)
 
-
-def migrate(project: Path | None = None) -> list[Path]:
-    """Run every migration on every config file of the project, and return the files changed."""
-    project = project or config.find_project()
-    changed = []
-    for path in config_files(project):
-        shown = path.relative_to(project).as_posix()
-        try:
-            text, done, notes = _migrated(path.read_bytes())
-            if done:
-                # Read again under the lock, so a file another pdt changed meanwhile is not lost.
-                with config.locked(path):
-                    raw = path.read_bytes()
-                    text, done, notes = _migrated(raw)
-                    if done:
-                        # The file's own line endings, also on Windows, where the default
-                        # would turn \n into \r\n.
-                        config.write_text_atomically(
-                            path, text, newline="\r\n" if b"\r\n" in raw else "\n")
-        except (OSError, UnicodeError) as e:
-            console.warn(f"could not migrate {console.value(shown)}: {console.escape(str(e))}")
-            continue
-        for note in notes:
-            console.warn(f"{console.value(shown)}: {console.escape(note)}")
-        for migration in done:
-            console.done(f"Migrated {console.value(shown)} to pdt "
-                         f"{console.value(migration.version)}: {console.escape(migration.summary)}")
-        if done:
-            changed.append(path)
-    return changed
-
-
-def _migrated(raw: bytes) -> tuple[str, list[Migration], list[str]]:
-    """The text of a file after every migration, the migrations that changed it, and what they
-    found but could not move."""
-    text = raw.decode("utf-8-sig").replace("\r\n", "\n")
-    done, notes = [], []
-    for migration in MIGRATIONS:
-        before = text
-        text, found = migration.edit(text)
-        notes += found
-        if text != before:
-            done.append(migration)
-    return text, done, notes
-
-
-def config_files(project: Path) -> list[Path]:
-    """The project's pdt.yml and the settings file of each app folder that has one."""
-    files = [project / config.PROJECT_FILE]
-    for name in config.app_folders():
-        path = config.app_file(project / name)
-        if path.is_file():
-            files.append(path)
-    return files
-
-
-# pdt 0.1.20: `resources:` sizes any app, and the request and scale keys of a web app sit in
-# `web:` itself.
 
 SIZE_KEYS = ("cpu", "memory")
 
@@ -142,12 +66,6 @@ def move_web_resources(text: str) -> tuple[str, list[str]]:
     for start, end, new in sorted(edits, key=lambda edit: (edit[0], edit[1]), reverse=True):
         lines[start:end] = new
     return "\n".join(lines), notes
-
-
-MIGRATIONS = (
-    Migration("0.1.20", "moved cpu and memory of web.resources to resources:, and its other keys "
-                        "into web:", move_web_resources),
-)
 
 
 def _move_resources(text: str, lines: list[str], web_key: yaml.Node, web: yaml.MappingNode,
@@ -219,3 +137,7 @@ def _source(text: str, node: yaml.Node) -> str:
 
 def _dedent(chunk: list[str], width: int) -> list[str]:
     return [line[min(width, len(line) - len(line.lstrip(" "))):] for line in chunk]
+
+
+MIGRATION = Migration("0.1.20", "moved cpu and memory of web.resources to resources:, and its "
+                                "other keys into web:", run)

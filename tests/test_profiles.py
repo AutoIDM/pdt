@@ -104,7 +104,7 @@ def test_web_resources_says_where_its_keys_went(project):
     assert validate_app("dashboard") == [
         "dashboard/pdt.yml: web.resources: cpu and memory moved to resources: at the top level of "
         "the app, and timeout, min_instances, max_instances, and concurrency into web: itself; "
-        "run `pdt validate` and pdt moves them for you"]
+        "run `pdt migrate --from 0.1.19` and pdt moves them for you"]
 
 
 def test_each_cloud_gate_is_a_known_pair(project):

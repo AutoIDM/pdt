@@ -119,7 +119,7 @@ def main() -> int:
         return 0
     changed, failed = raise_pins(latest)
     from pdt import migrations
-    migrations.migrate()
+    migrations.run(config.find_project())
     deployed = [name for name in changed if config.is_deployed(name)]
     if deployed:
         console.next_steps([(f"pdt deploy {name}", "ship the new pdt to the deployed job")

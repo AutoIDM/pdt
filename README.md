@@ -180,4 +180,5 @@ A web app (`app_profile: web`) that greets the person who signed in.
 
 - [Commands](docs/commands.md): every `pdt` command, its flags, exit codes, and `--json` output
 - [Settings](docs/settings.md): every key in the project and app `pdt.yml` files, every env var, precedence rules, and `.pdt/` files
+- [Migrations](docs/migrations.md): how pdt moves a project's settings when a release changes them, and every migration
 - [Using pdt with AI agents](docs/agents.md): safe non-interactive workflow, JSON schemas, guardrails, and project `AGENTS.md` (see also [llms.txt](llms.txt))

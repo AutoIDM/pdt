@@ -34,8 +34,9 @@ if not completion.COMPLETING:
     from pdt.utils.send_email import auth_env_file, email_problems, prepare_email_auth
 
 # The commands that need no project. `pdt upgrade` runs the migrations itself, after it raises
-# the app pins.
+# the app pins, and `pdt migrate` is the migrations.
 NO_PROJECT_COMMANDS = {"init", "examples", "upgrade", "completion"}
+OWN_MIGRATIONS = {"upgrade", "migrate"}
 CLOUD_CLIS = {
     "aws": "deploy_aws.py",
     "az": "deploy_azure.py",
@@ -754,7 +755,7 @@ class HelpFormatter(rich_argparse.RawDescriptionRichHelpFormatter):
 
 
 COMMAND_GROUPS = {
-    "Get started": ["init", "examples", "new", "upgrade", "completion"],
+    "Get started": ["init", "examples", "new", "upgrade", "migrate", "completion"],
     "Run and validate": ["list", "validate", "run"],
     "Deploy": ["deploy", "destroy", "login", "pause", "unpause"],
     "Check a deployed app": ["health", "runs", "logs", "alerts", "alert", "gui"],
@@ -963,6 +964,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_gui)
     add_parser("upgrade", help="move pdt, and the pdt version each app pins, to the newest "
                                "release").set_defaults(func=cmd_upgrade)
+    p = add_parser("migrate", help="move the project's settings to those this pdt reads")
+    p.add_argument("--from", dest="since", metavar="VERSION",
+                   help="run every migration after this pdt release again, for a file that a "
+                        "branch made before a migration brought back")
+    p.set_defaults(func=cmd_migrate)
     p = add_parser("completion", help="turn on tab completion in your shell")
     p.add_argument("shell", nargs="?", choices=completion.SHELLS,
                    help="which shell; pdt works it out when left off")
@@ -1005,10 +1011,10 @@ def run() -> int:
             return 0
         if getattr(args, "json", False):
             console.to_stderr()
-        # `pdt deploy --plan` changes no config file, so it leaves the migrations to the next
-        # command; pdt validate names what they would move.
-        if args.command not in NO_PROJECT_COMMANDS and not getattr(args, "plan", False):
-            migrate_project()
+        # Every command reads the settings in the shape of this pdt, so the project moves to it
+        # first. `pdt deploy --plan` changes no file, so it stops instead when a move is due.
+        if args.command not in NO_PROJECT_COMMANDS | OWN_MIGRATIONS:
+            migrate_project(plan=getattr(args, "plan", False))
         return args.func(args)
     except ConfigError as e:
         console.error(console.escape(str(e)))
@@ -1020,13 +1026,26 @@ def run() -> int:
         lifecycle.flush()
 
 
-def migrate_project() -> None:
-    """Move the project's config files to the shape this pdt reads (pdt.migrations)."""
+def migrate_project(plan: bool = False) -> None:
+    """Move the project's settings to those this pdt reads (pdt.migrations)."""
     try:
         project = config.find_project()
     except ConfigError:
         return  # the command says there is no project
-    migrations.migrate(project)
+    migrations.run(project, plan=plan)
+
+
+def cmd_migrate(args) -> int:
+    project = config.find_project()
+    if args.since is not None and migrations.version_problem(args.since):
+        raise ConfigError(f"--from must be a pdt release such as {migrations.BASE_VERSION}")
+    todo = migrations.pending(project, args.since)
+    if not todo:
+        console.done(f"This project has the settings of pdt "
+                     f"{console.value(migrations.project_version(project))}, the newest this pdt "
+                     "reads.")
+        return 0
+    return 0 if len(migrations.run(project, since=args.since)) == len(todo) else 1
 
 
 def main() -> int:
