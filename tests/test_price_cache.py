@@ -4,6 +4,7 @@ import threading
 import pytest
 
 from pdt import console, deploy_aws, deploy_azure, deploy_common, deploy_google_cloud
+from pdt import job_resources
 
 MAX_AGE = deploy_common.PRICE_MAX_AGE_SECONDS
 
@@ -249,6 +250,7 @@ def test_google_cloud_reads_the_catalog_once(monkeypatch):
     monkeypatch.setattr(deploy_google_cloud, "billing_list", billing_list)
     for _ in range(2):
         estimate = deploy_google_cloud.cost_estimate(
-            "my-project", "europe-west2", "0 6 * * *", "job", False, 0, True)
+            "my-project", "europe-west2", "0 6 * * *", "job",
+            job_resources.DEFAULTS["google-cloud"], False, 0, True)
     assert paths == ["services", "services/Cloud Run/skus", "services/Cloud Scheduler/skus"]
     assert estimate.prices == "europe-west2 list prices, before free tiers"

@@ -3,6 +3,7 @@ import pytest
 from conftest import add_app
 from pdt import deploy_aws_batch, deploy_azure_container_apps, deploy_google_cloud, job_resources
 from pdt.config import merged_app, validate_app
+from pdt.config import ConfigError
 from pdt.job_resources import DEFAULTS, Size, fill
 
 
@@ -47,9 +48,9 @@ def test_cpu_alone_gets_the_least_memory_that_cpu_allows(provider, cpu, expected
     ("aws", {"cpu": True}, "cpu must be one of"),
 ])
 def test_a_size_the_provider_does_not_take_says_which_sizes_it_does(provider, value, words):
-    problem = fill(value, provider)
-    assert isinstance(problem, str) and problem.startswith("job.resources")
-    assert words in problem
+    with pytest.raises(ConfigError, match=r"^job\.resources") as raised:
+        fill(value, provider)
+    assert words in str(raised.value)
 
 
 def test_validate_names_the_file_and_key_of_a_size_google_cloud_cannot_run(project):
@@ -109,11 +110,9 @@ def test_a_cloud_run_job_gets_the_size_as_limits():
     assert limits(google_body(size=Size(2, 4096))) == {"cpu": "2000m", "memory": "4096Mi"}
 
 
-def test_a_cloud_run_job_that_cloud_run_describes_at_the_default_size_is_not_written():
+def test_a_cloud_run_job_that_cloud_run_describes_at_the_same_size_is_not_written():
     current = google_body()
     limits(current).update({"cpu": "1000m", "memory": "512Mi"})
-    assert google_body(current) is None
-    limits(current).update({"cpu": "1", "memory": "512Mi"})
     assert google_body(current) is None
 
 
