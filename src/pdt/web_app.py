@@ -45,10 +45,11 @@ AUTH_KEYS = {"provider", "allowed_domains", "allowed_groups", "allowed_users", "
 # and its secret lives strictly in .env as PDT_GOOGLE_OAUTH_CLIENT_SECRET.
 ENV_OAUTH_CLIENT_ID = "PDT_GOOGLE_OAUTH_CLIENT_ID"
 ENV_OAUTH_CLIENT_SECRET = "PDT_GOOGLE_OAUTH_CLIENT_SECRET"
-# Where each key of web.resources, which pdt 0.1.19 and older read, went (pdt.migrations).
+# Where each key of web.resources, which pdt 0.1.19 and older read, went. pdt reads it nowhere:
+# pdt.migrations.v0_1_20_web_resources moves it.
 WEB_RESOURCES_MOVED = ("web.resources: cpu and memory moved to resources: at the top level of "
                        "the app, and timeout, min_instances, max_instances, and concurrency into "
-                       "web: itself; run `pdt validate` and pdt moves them for you")
+                       "web: itself; run `pdt migrate --from 0.1.19` and pdt moves them for you")
 CONCURRENCY_MAX = 1000
 AUTH_PROVIDERS = ("google", "microsoft")
 DEFAULT_PORT = 8080

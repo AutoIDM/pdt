@@ -57,11 +57,14 @@ Each kind of setting merges in its own way:
 | `docker-build` | `auto`, `local`, or `cloud`. | `auto` | Sets where a deploy builds the image. See [`docker-build`](#app-keys). |
 | `alerts` | A list of [alert entries](#alerts-entries), or `false`. | No list. | Sets where pdt sends events. An app can replace the list. |
 | `error-watch` | `true` or `false`. | `true` | After a command fails at a terminal, pdt prints one line with a link to the pdt community. `false` turns off that line. pdt sends nothing anywhere. |
+| `pdt_version` | A pdt release in quotes, such as `"0.1.20"`. | `"0.1.19"` | Records the pdt release whose settings the project has. pdt writes it and moves it forward; see [Migrations](migrations.md). |
 
 This `pdt.yml` shows every key at the top level:
 
 ```yaml
 # pdt.yml
+pdt_version: "0.1.20"
+
 platform:
   provider: aws
   region: us-east-1
@@ -251,7 +254,7 @@ resources:
   memory: 2GiB
 ```
 
-pdt 0.1.19 and older read the size of a web app from `web.resources`. pdt moves `cpu` and `memory` from there to `resources:` in the same file, and the other keys of `web.resources` into `web:`, before any command; see [Migrations](#migrations).
+pdt 0.1.19 and older read the size of a web app from `web.resources`. pdt moves `cpu` and `memory` from there to `resources:` in the same file, and the other keys of `web.resources` into `web:`, before any command; see [Migrations](migrations.md).
 
 ### `storage:` keys
 
@@ -708,18 +711,6 @@ On a cloud provider, the job does not read your `.env` file. A deploy, or `pdt s
 ### `.env.<provider>` files
 
 `pdt secrets APP get` copies the deployed values into a file in the app folder. The default name is `.env.aws`, `.env.azure`, or `.env.google-cloud`. pdt writes this file and never reads it. To use a value from it, copy that value into `.env`.
-
-## Migrations
-
-When a pdt release moves or renames a setting, pdt moves it in your files for you. Before any command that works on a project, pdt checks the project's `pdt.yml` and each app's `pdt.yml` for settings in an older shape, and rewrites them in place. It prints one `Migrated` line for each file it changed. It keeps comments and the order of the other keys, and it moves a value to the same file and the same app it was in. Commit the changed files, so your teammates get them too.
-
-`pdt deploy --plan` changes no file, so it does not migrate; `pdt validate` names a setting in an older shape until a command migrates it. `pdt upgrade` migrates after it raises the app pins. When pdt finds a setting it cannot move, such as `web:` written on one line, it warns, leaves the file as it is, and `pdt validate` says where the setting goes now.
-
-pdt keeps no record of which migrations ran: it reads the shape of each file. A file from an old branch, or from a teammate on an older pdt, is migrated the next time you run pdt, and a file already migrated is left as it is.
-
-| pdt version | What moves |
-| --- | --- |
-| 0.1.20 | `web.resources.cpu` and `web.resources.memory` move to [`resources:`](#resources-keys). `web.resources.timeout`, `min_instances`, `max_instances`, and `concurrency` move into [`web:`](#web-keys). |
 
 ## The `.pdt` folder
 
