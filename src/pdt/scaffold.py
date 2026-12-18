@@ -375,7 +375,7 @@ def replace_platform(text: str, platform: dict) -> str:
 def merged_platform(root_cfg: dict, root_platform: dict, app_dir: Path) -> dict:
     return {**root_platform,
             **(config.root_app_entry(root_cfg, app_dir.name).get("platform") or {}),
-            **(config.load_yaml(config.app_file(app_dir)).get("platform") or {})}
+            **(config.load_yaml(app_dir / config.APP_FILE).get("platform") or {})}
 
 
 def pin_problem(path: Path, shown: str) -> str:
@@ -457,7 +457,7 @@ def change_provider(target: Path) -> int:
                     **{key: str(value) for key, value in extra.items() if value}}
         pins[name] = {key: value for key, value in settings.items()
                       if str(deploy.resolved(after[name]).get(key) or "") != value}
-        own_file = config.app_file(target / name)
+        own_file = target / name / config.APP_FILE
         problem = pin_problem(own_file, f"{name}/{own_file.name}")
         if pins[name].keys() - {"timezone"} and problem != "":
             raise ConfigError(problem)
@@ -500,7 +500,7 @@ def change_provider(target: Path) -> int:
     for name in deployed:
         if name in removed or not pins[name].keys() - {"timezone"}:
             continue
-        own_file = config.app_file(target / name)
+        own_file = target / name / config.APP_FILE
         for key, value in pins[name].items():
             config.save_platform_key(apps[name], key, value, path=own_file)
         pinned.append(name)
@@ -518,7 +518,7 @@ def change_provider(target: Path) -> int:
     for name in removed:
         if config.place(recorded[name]).get("provider") == provider:
             continue
-        own_file = config.app_file(target / name)
+        own_file = target / name / config.APP_FILE
         for shown, section in ((f"{name}/{own_file.name}", config.load_yaml(own_file)),
                                (f"{PROJECT_FILE} apps entry {name}",
                                 config.root_app_entry(root_cfg, name))):

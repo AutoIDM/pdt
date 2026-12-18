@@ -4,8 +4,6 @@
 
 A project is a folder holding `pdt.yml`. Each app is a folder inside it that contains its own `pdt.yml` plus a `run.py`, the `.ps1` scripts of a PowerShell job, or a `Dockerfile` (for a web app). Every command except `init` finds the project by looking in the current folder, then each folder above it; a folder that holds an app's `pdt.yml` is skipped so the walk reaches the project root.
 
-`config.yml` is the deprecated name of an app's `pdt.yml`. pdt still reads an app's `config.yml` when its folder has no `pdt.yml`. Rename the file to `pdt.yml`.
-
 ```
 pdt init my-jobs
 ```
