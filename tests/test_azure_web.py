@@ -85,7 +85,7 @@ def test_the_app_body_sets_ingress_size_scale_and_probe(site):
     assert env == {"PDT_PORT": "8050", "PDT_URL": URL, "PDT_ENV_JSON": "secret:pdt-env",
                    "PDT_ENV_SECRET_RESOURCE": "https://vault/secrets/pdt-site-env",
                    "PDT_STORAGE_URL": "abfs://store/site"}
-    assert container["resources"] == {"cpu": 2.0, "memory": "4Gi"}
+    assert container["resources"] == {"cpu": 2.0, "memory": "4.0Gi"}
     assert container["probes"][0]["httpGet"] == {"path": "/health", "port": 8050}
     assert props["template"]["scale"] == {
         "minReplicas": 1, "maxReplicas": 4,
@@ -97,7 +97,7 @@ def test_an_app_with_no_env_values_and_no_storage_gets_no_secret(site):
     assert body["properties"]["configuration"]["secrets"] == []
     container, = body["properties"]["template"]["containers"]
     assert [var["name"] for var in container["env"]] == ["PDT_PORT", "PDT_URL"]
-    assert container["resources"] == {"cpu": 1.0, "memory": "2Gi"}
+    assert container["resources"] == {"cpu": 1.0, "memory": "2.0Gi"}
 
 
 def test_the_gate_sends_each_visitor_to_the_microsoft_sign_in_of_the_tenant():
@@ -669,11 +669,13 @@ def test_an_instance_kept_running_bills_the_idle_rate_only_when_it_serves_no_req
     (("provider: microsoft", "provider: google"),
      "web.auth.provider: google sign-in is not yet available on the azure provider"),
     (("  port: 8050", "  port: 8050\n  resources: {memory: 512MiB}"),
-     "web.resources.memory: on the azure provider 1 vCPU always gets 2GiB; remove the key"),
+     "web.resources.memory: Azure has no size with 512MiB; it takes 1 vCPU with 2GiB; "
+     "2 vCPU with 4GiB"),
     (("  port: 8050", "  port: 8050\n  resources: {cpu: 4}"),
-     "web.resources.cpu must be one of 1, 2 on the azure provider"),
+     "web.resources.cpu must be one of 1 or 2"),
     (("  port: 8050", "  port: 8050\n  resources: {timeout: 600}"),
-     "web.resources.timeout: on the azure provider a request may take 240 seconds"),
+     "web.resources.timeout: on Azure a request may take 240 seconds, and no setting changes "
+     "that; remove the key"),
 ))
 def test_validate_names_what_azure_does_not_take(site, change, problem):
     add_app(site, "other", "schedule: hourly\n")

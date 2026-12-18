@@ -1,23 +1,33 @@
-"""Google Cloud facts: the sizes and limits of Cloud Run jobs and services.
+"""Google Cloud: jobs run as Cloud Run jobs and web apps as Cloud Run services.
 
 Imports only the standard library; see pdt.providers.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping
+from decimal import Decimal
 
-# The vCPU counts a Cloud Run job or service can have, and the least and the most memory, in
-# MiB, each allows (https://docs.cloud.google.com/run/docs/configuring/services/memory-limits,
+from pdt.providers.cloud import Cloud, Sizes, WebLimits
+
+# The vCPU counts a Cloud Run job or service can have, and any MiB from the least to the most
+# memory each allows (https://docs.cloud.google.com/run/docs/configuring/services/memory-limits,
 # the same for jobs: https://docs.cloud.google.com/run/docs/configuring/jobs/memory-limits).
-CPU_MEMORY = {1: (512, 4096), 2: (512, 8192), 4: (2048, 16384), 6: (4096, 24576),
-              8: (4096, 32768)}
-# The memory sizes, in MiB, that each vCPU count, in millicores, may have in a job: any MiB in
-# the range of CPU_MEMORY.
-JOB_MEMORY: dict[int, Sequence[int]] = {
-    cpu * 1000: range(low, high + 1) for cpu, (low, high) in CPU_MEMORY.items()}
-# The vCPU, in millicores, of a job that sets no job.resources: Cloud Run's own default.
-JOB_DEFAULT_CPU = 1000
-# The most seconds a request to a web app may take, and the most instances it may have.
-WEB_TIMEOUT_MAX = 3600
-WEB_INSTANCES_MAX = 1000
+# A container that sets no size gets 1 vCPU, Cloud Run's own default.
+SIZES = Sizes(
+    memory={Decimal(cpu): range(low, high + 1)
+            for cpu, (low, high) in ((1, (512, 4096)), (2, (512, 8192)), (4, (2048, 16384)),
+                                     (6, (4096, 24576)), (8, (4096, 32768)))},
+    default_cpu=Decimal(1),
+)
+# A request may take up to an hour, and a service may have 1000 instances
+# (https://docs.cloud.google.com/run/docs/configuring/request-timeout).
+WEB = WebLimits(sizes=SIZES, timeout=range(1, 3601), default_timeout=300, max_instances=1000)
+
+
+def platform_problems(platform: Mapping[str, object]) -> list[str]:
+    """Google Cloud takes any project and region name; the deploy checks them."""
+    return []
+
+
+CLOUD = Cloud(job=SIZES, web=WEB, platform_problems=platform_problems)

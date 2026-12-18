@@ -393,14 +393,14 @@ These keys set the compute size and instance limits of a web app.
 
 | Key | Allowed values | Default | What it does |
 | --- | --- | --- | --- |
-| `cpu` | `1`, `2`, `4`, `6`, or `8` on Google Cloud. `1` or `2` on Azure. | `1` | Sets the vCPU count of each instance. |
-| `memory` | A size in `MiB` or `GiB`. Google Cloud: at least `512MiB` (`2GiB` for 4 vCPU, `4GiB` for 6 or 8 vCPU) and at most `4GiB` per vCPU. Azure: `2GiB` for 1 vCPU or `4GiB` for 2 vCPU. | `512MiB` on Google Cloud. `2GiB` per vCPU on Azure. | Sets the memory of each instance. |
+| `cpu` | `1`, `2`, `4`, `6`, or `8` on Google Cloud. `1` or `2` on Azure. | The fewest vCPU that can hold `memory`. Without `memory`: `1`. | Sets the vCPU count of each instance. |
+| `memory` | A size in `MiB` or `GiB`. Google Cloud: at least `512MiB` (`2GiB` for 4 vCPU, `4GiB` for 6 or 8 vCPU) and at most `4GiB` per vCPU. Azure: `2GiB` for 1 vCPU or `4GiB` for 2 vCPU. | The least memory the vCPU count takes: `512MiB` for 1 vCPU on Google Cloud, `2GiB` per vCPU on Azure. | Sets the memory of each instance. |
 | `timeout` | A whole number of seconds from 1 to 3600 on Google Cloud. `240` on Azure. | `300` on Google Cloud. `240` on Azure. | Sets the maximum duration of one HTTP request. |
 | `min_instances` | A whole number from 0 to `max_instances`. | `0` | Sets the minimum running instances. Running instances bill continuously. Setting `0` scales to zero when idle and cold-starts on the next request. |
 | `max_instances` | A whole number from 1 to 1000 on Google Cloud. 1 to 300 on Azure. | `3` | Sets the maximum concurrent instances. |
 | `concurrency` | A whole number from 1 to 1000. | `80` | Sets the maximum concurrent requests per instance. |
 
-On Azure, each vCPU always comes with `2GiB` of memory and HTTP requests time out at 240 seconds. Leave `memory` and `timeout` out on Azure, or set them to those exact values.
+`cpu` and `memory` are read the same way as [`job.resources:`](#jobresources-keys): setting only one is enough, and `pdt validate` names the sizes a provider takes when a value does not fit. On Azure, each vCPU always comes with `2GiB` of memory and HTTP requests time out at 240 seconds. Leave `memory` and `timeout` out on Azure, or set them to those exact values.
 
 ```yaml
 # dashboard/pdt.yml
