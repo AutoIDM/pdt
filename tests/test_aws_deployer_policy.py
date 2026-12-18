@@ -6,7 +6,7 @@ import pytest
 
 import pdt
 from pdt.deploy_aws import SECURITY_GROUP_ARN, deployer_policy, preflight
-from pdt.deploy_aws_batch import DEPLOYER_ACTIONS
+from pdt.deploy_aws_batch import DEPLOYER_ACTIONS, OPTIONAL_ACTIONS
 
 ACCOUNT = "123456789012"
 REGION = "us-east-1"
@@ -139,7 +139,7 @@ class PolicyIam:
 
 
 def checked(iam) -> str:
-    account, wait = preflight(Sts(), iam, ACCOUNT, REGION, DEPLOYER_ACTIONS)
+    account, wait = preflight(Sts(), iam, ACCOUNT, REGION, DEPLOYER_ACTIONS, OPTIONAL_ACTIONS)
     wait()
     return account
 
@@ -161,6 +161,13 @@ def test_a_login_missing_a_scoped_grant_is_shown_the_policy(project, capsys):
     out = capsys.readouterr().out
     assert "secretsmanager:CreateSecret" in out
     assert f"arn:aws:secretsmanager:{REGION}:{ACCOUNT}:secret:pdt-*" in out
+
+
+def test_a_login_missing_only_the_optional_actions_passes_preflight(project):
+    granted = policy()
+    for statement in granted["Statement"]:
+        statement["Action"] = [a for a in listed(statement["Action"]) if a not in OPTIONAL_ACTIONS]
+    assert checked(PolicyIam(granted)) == ACCOUNT
 
 
 def test_the_policy_holds_every_iam_call_pdt_makes():

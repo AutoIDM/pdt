@@ -200,10 +200,24 @@ def test_the_repository_gets_the_lifecycle_policy_only_when_it_differs(stored, w
     assert ecr.writes == written
 
 
-def test_a_failed_read_of_the_lifecycle_policy_stops_the_deploy():
+def refuse(code):
+    def call(**kwargs):
+        raise client_error(code)
+    return call
+
+
+@pytest.mark.parametrize("call", ["get_lifecycle_policy", "put_lifecycle_policy"])
+def test_a_login_that_may_not_set_the_lifecycle_policy_still_deploys(call, capsys):
     ecr = FakeLifecycle(None)
-    ecr.get_lifecycle_policy = lambda repositoryName: (_ for _ in ()).throw(
-        client_error("AccessDeniedException"))
+    setattr(ecr, call, refuse("AccessDeniedException"))
+    batch_deploy.ensure_lifecycle_policy(ecr)
+    assert ecr.writes == []
+    assert "keeps its old images" in capsys.readouterr().out
+
+
+def test_another_failed_read_of_the_lifecycle_policy_stops_the_deploy():
+    ecr = FakeLifecycle(None)
+    ecr.get_lifecycle_policy = refuse("ServerException")
     with pytest.raises(ClientError):
         batch_deploy.ensure_lifecycle_policy(ecr)
     assert ecr.writes == []
