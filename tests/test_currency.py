@@ -4,7 +4,7 @@ import pytest
 
 from conftest import add_app
 from pdt import deploy_aws, deploy_azure, deploy_azure_container_apps, deploy_common
-from pdt import deploy_google_cloud, job_resources, regions
+from pdt import deploy_google_cloud, regions, sizes
 from pdt.config import validate_app
 from pdt.deploy_common import CostEstimate
 
@@ -119,7 +119,7 @@ def azure_estimate(monkeypatch, gbp_prices: bool):
     return deploy_azure_container_apps.cost_estimate_for(
         "uksouth", "0 6 * * *", None, 0, None,
         ThreadPoolExecutor(1).submit(deploy_azure_container_apps.price_list, "uksouth", "GBP", False, False),
-        job_resources.DEFAULTS["azure"])
+        sizes.default("azure"))
 
 
 def test_azure_takes_prices_in_the_local_currency(monkeypatch):
@@ -172,7 +172,7 @@ def test_each_past_run_read_and_the_ecb_read_is_inside_its_own_wait(monkeypatch,
                         lambda *args: seen.append(list(waits)) or 60.0)
     monkeypatch.setattr(deploy_common, "ecb_xml", lambda: seen.append(list(waits)) or ECB)
     estimate = deploy_google_cloud.cost_estimate(
-        "my-project", "europe-west2", "0 6 * * *", "job", job_resources.DEFAULTS["google-cloud"],
+        "my-project", "europe-west2", "0 6 * * *", "job", sizes.default("google-cloud"),
         True, 0, True, currency="GBP")
     assert estimate.currency == "GBP"
     assert "converted from USD at the ECB rate of 2026-10-08" in estimate.prices

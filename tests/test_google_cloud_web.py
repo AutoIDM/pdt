@@ -263,9 +263,9 @@ def test_a_service_with_the_old_sidecar_must_be_destroyed_first(google, monkeypa
 
 def test_web_resources_size_the_service(google, monkeypatch, capsys):
     fake = fake_cloud(monkeypatch, FakeCloud())
-    text = WEB_APP.replace("web:\n", "web:\n  resources:\n    cpu: 2\n    memory: 2GiB\n"
-                                     "    timeout: 900\n    min_instances: 1\n"
-                                     "    max_instances: 5\n    concurrency: 20\n", 1)
+    text = WEB_APP.replace("web:\n", "resources:\n  cpu: 2\n  memory: 2GiB\nweb:\n"
+                                     "  timeout: 900\n  min_instances: 1\n"
+                                     "  max_instances: 5\n  concurrency: 20\n", 1)
     assert gweb.deploy(web_app(google, text), True, plan_only=True) == 0
     assert gweb.deploy(web_app(google, text), True) == 0
     [deploy] = fake.ran("run", "deploy")
@@ -634,7 +634,7 @@ def test_a_new_app_is_priced_from_the_default_visits(monkeypatch):
 def test_a_deployed_app_is_priced_from_its_measured_use(monkeypatch):
     priced(monkeypatch)
     use = gweb.Use(weekday_seconds=83.5, weekday_requests=30, weekdays=1.0)
-    app = {"auth": {"provider": "google"}, "web": {"resources": {"min_instances": 1}}}
+    app = {"auth": {"provider": "google"}, "web": {"min_instances": 1}}
     cost = gweb.cost_estimate(app, "p", "us-central1", use)
     [(label, amount)] = [item for item in cost.items if item[0].startswith("Cloud Run:")]
     assert label == "Cloud Run: 31 min a month (measured)"

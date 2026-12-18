@@ -3,26 +3,33 @@ from decimal import Decimal
 import pytest
 
 from conftest import add_app
-from pdt import deploy_aws_batch, deploy_azure_container_apps, deploy_google_cloud, job_resources
+from pdt import deploy_aws_batch, deploy_azure_container_apps, deploy_google_cloud, sizes
 from pdt.config import merged_app, validate_app
 from pdt.config import ConfigError
-from pdt.job_resources import DEFAULTS
-from pdt.sizes import Size
+from pdt.sizes import Size, default
 
 
-def fill(value, provider):
-    return job_resources.size({"job": {"resources": value}}, provider)
+def fill(value, provider, app_profile="job"):
+    return sizes.size({"app_profile": app_profile, "resources": value}, provider)
 
 
 @pytest.mark.parametrize("provider", ["google-cloud", "aws", "azure"])
 def test_a_job_with_no_resources_keeps_the_size_pdt_always_deployed(provider):
-    assert fill({}, provider) == DEFAULTS[provider]
+    assert fill({}, provider) == default(provider)
 
 
 def test_the_defaults_are_the_sizes_pdt_deployed_before_the_key():
-    assert DEFAULTS == {"google-cloud": Size(Decimal(1), 512),
-                        "aws": Size(Decimal("0.25"), 512),
-                        "azure": Size(Decimal("0.5"), 1024)}
+    assert {provider: default(provider) for provider in ("google-cloud", "aws", "azure")} == {
+        "google-cloud": Size(Decimal(1), 512), "aws": Size(Decimal("0.25"), 512),
+        "azure": Size(Decimal("0.5"), 1024)}
+    assert default("google-cloud", "web") == Size(Decimal(1), 512)
+    assert default("azure", "web") == Size(Decimal(1), 2048)
+
+
+def test_a_web_app_and_a_job_take_the_same_sizes():
+    assert fill({"cpu": 0.5}, "azure", "web") == fill({"cpu": 0.5}, "azure") == Size(
+        Decimal("0.5"), 1024)
+    assert fill({"memory": "6GiB"}, "google-cloud", "web") == Size(Decimal(2), 6144)
 
 
 def test_a_cpu_count_is_read_exactly_and_printed_as_written():
@@ -68,47 +75,55 @@ def test_cpu_alone_gets_the_least_memory_that_cpu_allows(provider, cpu, expected
     ("aws", {"cpu": True}, "cpu must be one of"),
 ])
 def test_a_size_the_provider_does_not_take_says_which_sizes_it_does(provider, value, words):
-    with pytest.raises(ConfigError, match=r"^job\.resources") as raised:
+    with pytest.raises(ConfigError, match=r"^resources") as raised:
         fill(value, provider)
     assert words in str(raised.value)
 
 
 def test_validate_names_the_file_and_key_of_a_size_google_cloud_cannot_run(project):
     (project / "pdt.yml").write_text("platform:\n  provider: google-cloud\n")
-    add_app(project, "warehouse", "job:\n  schedule: daily\n  resources:\n    cpu: 1\n"
-                                  "    memory: 8GiB\n")
+    add_app(project, "warehouse", "job:\n  schedule: daily\nresources:\n  cpu: 1\n"
+                                  "  memory: 8GiB\n")
     assert validate_app("warehouse") == [
-        "warehouse/pdt.yml: job.resources: 1 vCPU cannot have 8GiB on Google Cloud; "
+        "warehouse/pdt.yml: resources: 1 vCPU cannot have 8GiB on Google Cloud; "
         "it takes 1 vCPU with 512MiB to 4GiB"]
 
 
 def test_validate_refuses_an_unknown_resources_key(project):
     (project / "pdt.yml").write_text("platform:\n  provider: aws\n")
-    add_app(project, "warehouse", "job:\n  resources:\n    memory: 2GiB\n    disk: 10GiB\n")
+    add_app(project, "warehouse", "resources:\n  memory: 2GiB\n  disk: 10GiB\n")
     assert validate_app("warehouse") == [
-        "warehouse/pdt.yml: job.resources: unknown key 'disk'"]
+        "warehouse/pdt.yml: resources: unknown key 'disk'"]
 
 
 def test_a_job_on_windows_is_told_to_remove_resources(project):
     (project / "pdt.yml").write_text("platform:\n  provider: windows\n")
-    add_app(project, "warehouse", "job:\n  resources:\n    memory: 2GiB\n")
-    assert validate_app("warehouse") == [
-        "warehouse/pdt.yml: job.resources sizes a job in the cloud, and the windows provider "
-        "runs it on this PC; remove the key"]
-
-
-def test_resources_at_the_top_level_is_pointed_to_job(project):
-    (project / "pdt.yml").write_text("platform:\n  provider: aws\n")
     add_app(project, "warehouse", "resources:\n  memory: 2GiB\n")
-    assert any("'resources' belongs in the job: section, as job.resources" in problem
+    assert validate_app("warehouse") == [
+        "warehouse/pdt.yml: resources sizes a container in the cloud, and the windows provider "
+        "runs the app on this PC; remove the key"]
+
+
+def test_resources_in_job_is_pointed_to_the_top_level(project):
+    (project / "pdt.yml").write_text("platform:\n  provider: aws\n")
+    add_app(project, "warehouse", "job:\n  resources:\n    memory: 2GiB\n")
+    assert any("job: 'resources' belongs in the top level of the app's pdt.yml" in problem
                for problem in validate_app("warehouse"))
 
 
-def test_size_reads_job_resources_from_the_app(project):
+def test_size_reads_resources_from_the_app(project):
     (project / "pdt.yml").write_text("platform:\n  provider: google-cloud\n")
-    add_app(project, "warehouse", "job:\n  resources:\n    memory: 2GiB\n")
+    add_app(project, "warehouse", "resources:\n  memory: 2GiB\n")
     assert validate_app("warehouse") == []
-    assert job_resources.size(merged_app("warehouse"), "google-cloud") == Size(Decimal(1), 2048)
+    assert sizes.size(merged_app("warehouse"), "google-cloud") == Size(Decimal(1), 2048)
+
+
+def test_resources_in_the_apps_entry_is_read_and_named_there(project):
+    (project / "pdt.yml").write_text("platform:\n  provider: google-cloud\napps:\n"
+                                     "  - name: warehouse\n    resources:\n      cpu: 3\n")
+    add_app(project, "warehouse", "job:\n  schedule: daily\n")
+    assert validate_app("warehouse") == [
+        "pdt.yml: apps entry 'warehouse': resources.cpu must be one of 1, 2, 4, 6, or 8"]
 
 
 # Google Cloud
@@ -116,7 +131,7 @@ def test_size_reads_job_resources_from_the_app(project):
 SA = "pdt-job-warehouse@my-project.iam.gserviceaccount.com"
 
 
-def google_body(current=None, size=DEFAULTS["google-cloud"]):
+def google_body(current=None, size=default("google-cloud")):
     return deploy_google_cloud.run_job_body(current, "pdt-warehouse", "my-project", "image@1",
                                             SA, {"managed-by": "pdt"}, [], "", size)
 

@@ -169,7 +169,8 @@ Put these keys at the top level of the app's `pdt.yml`, or in its entry in the `
 | `config` | A block of your own keys. See [`config:` keys](#config-keys). | Empty. | Holds the settings that your app reads. |
 | `env` | A block with [`env:` keys](#env-keys). | Empty. | Names the env vars that the app needs. |
 | `storage` | `true`, `false`, or a block of [`storage:` keys](#storage-keys). | `true` | Gives the app a storage folder. See [Keeping files between runs](storage.md). |
-| `web` | A block of [`web:` keys](#web-keys). | Empty. | Sets the port, the health check, the sign-in, and the size of a web app. Only a web app takes it. |
+| `web` | A block of [`web:` keys](#web-keys). | Empty. | Sets the port, the health check, the sign-in, the request timeout, and the instance limits of a web app. Only a web app takes it. |
+| `resources` | A block of [`resources:` keys](#resources-keys). | The provider's default size. | Sets the vCPU and memory of the app's container: each run of a job, or each instance of a web app. The `windows` provider refuses it. |
 | `enabled` | `true` or `false`. | `true` | With `false`, every command except `pdt list` acts as if the app is not there. `pdt destroy` still accepts the app while it is deployed. A deployed schedule keeps running. Run `pdt pause` or `pdt destroy` first. |
 | `pause` | `true` or `false`. | `false` | With `true`, the deployed schedule starts no runs. You can still start a run with `pdt run APP --deployed`. A paused web app is stopped. `pdt pause` and `pdt unpause` write this key. |
 | `docker-build` | `auto`, `local`, or `cloud`. | The top-level `pdt.yml` value, then `auto`. | Sets where a deploy builds the image. `auto` uses Docker on this computer when Docker answers, else the cloud. `local` uses only Docker. `cloud` uses only the cloud. `pdt validate` reports this key for the `windows` provider. |
@@ -204,13 +205,12 @@ A cron value that starts with `*` must be in quotes, for example `"*/15 * * * *"
 
 ### `job:` keys
 
-These keys apply only to a job. `schedule` and `timezone` also work at the top level of the app's `pdt.yml`, where older apps have them. New apps put them in `job:`. When both places set a key, `job:` wins. `resources` works only in `job:`.
+These keys apply only to a job. `schedule` and `timezone` also work at the top level of the app's `pdt.yml`, where older apps have them. New apps put them in `job:`. When both places set a key, `job:` wins.
 
 | Key | Allowed values | Default | What it does |
 | --- | --- | --- | --- |
 | `schedule` | `hourly`, `daily`, `weekly`, `monthly`, `yearly`, or a 5-field cron expression in quotes. | No schedule. The first deploy asks for one and saves it. With `--yes`, the deploy uses `daily`. | Sets when the job runs. The `windows` provider accepts fewer forms. See [Windows Task Scheduler](platforms.md#windows-task-scheduler). |
 | `timezone` | A time zone name, for example `America/Chicago`. | `platform.timezone`, then `Etc/UTC`. | Sets the time zone of the schedule. The `windows` provider ignores it. |
-| `resources` | A block of [`job.resources:` keys](#jobresources-keys). | The provider's default size. | Sets the vCPU and memory a run gets. The `windows` provider refuses it. |
 
 ```yaml
 # my-report/pdt.yml
@@ -219,24 +219,26 @@ job:
   timezone: America/Chicago
 ```
 
-### `job.resources:` keys
+### `resources:` keys
 
-These keys set the size of the container each run of a job gets. Raise `memory` when a run stops with no error of its own, or when the cloud's log says the container ran out of memory.
+These keys set the size of the app's container: what each run of a job gets, or each instance of a web app. Raise `memory` when a run stops with no error of its own, or when the cloud's log says the container ran out of memory. A job and a web app take the same sizes.
 
 | Key | Allowed values | Default | What it does |
 | --- | --- | --- | --- |
-| `cpu` | Google Cloud: `1`, `2`, `4`, `6`, or `8`. AWS: `0.25`, `0.5`, `1`, `2`, `4`, `8`, or `16`. Azure: `0.25` to `2` in steps of `0.25`. | The fewest vCPU that can hold `memory`. Without `memory`: `1` on Google Cloud, `0.25` on AWS, `0.5` on Azure. | Sets the vCPU count of a run. |
-| `memory` | A size in `MiB` or `GiB`. Google Cloud: `512MiB` to `4GiB` per vCPU (at least `2GiB` for 4 vCPU, `4GiB` for 6 or 8 vCPU). AWS: the sizes Fargate takes for the vCPU count, for example `512MiB`, `1GiB`, or `2GiB` for 0.25 vCPU and `2GiB` to `8GiB` for 1 vCPU. Azure: `2GiB` per vCPU. | The least memory the vCPU count takes. Without `cpu`: `512MiB` on Google Cloud and AWS, `1GiB` on Azure. | Sets the memory of a run. |
+| `cpu` | Google Cloud: `1`, `2`, `4`, `6`, or `8`. AWS: `0.25`, `0.5`, `1`, `2`, `4`, `8`, or `16`. Azure: `0.25` to `2` in steps of `0.25`. | The fewest vCPU that can hold `memory`. Without `memory`: `1` on Google Cloud; `0.25` on AWS; on Azure `0.5` for a job and `1` for a web app. | Sets the vCPU count of the container. |
+| `memory` | A size in `MiB` or `GiB`. Google Cloud: `512MiB` to `4GiB` per vCPU (at least `2GiB` for 4 vCPU, `4GiB` for 6 or 8 vCPU). AWS: the sizes Fargate takes for the vCPU count, for example `512MiB`, `1GiB`, or `2GiB` for 0.25 vCPU and `2GiB` to `8GiB` for 1 vCPU. Azure: `2GiB` per vCPU. | The least memory the vCPU count takes. | Sets the memory of the container. |
 
-Setting only `memory` is enough on every provider: pdt picks the fewest vCPU that can have it. `pdt validate` names the sizes a provider takes when a value does not fit. A larger size costs more per run, and the cost estimate of `pdt deploy` shows the size it priced. A size set by hand in the cloud console goes back to this size on the next deploy.
+Setting only `memory` is enough on every provider: pdt picks the fewest vCPU that can have it. `pdt validate` names the sizes a provider takes when a value does not fit. A larger size costs more per run or per hour, and the cost estimate of `pdt deploy` shows the size it priced. A size set by hand in the cloud console goes back to this size on the next deploy.
 
 ```yaml
 # my-warehouse/pdt.yml
 job:
   schedule: daily
-  resources:
-    memory: 2GiB
+resources:
+  memory: 2GiB
 ```
+
+pdt 0.1.19 and older read the size of a web app from `web.resources`. pdt moves `cpu` and `memory` from there to `resources:` in the same file, and the other keys of `web.resources` into `web:`, before any command; see [Migrations](#migrations).
 
 ### `storage:` keys
 
@@ -263,7 +265,31 @@ These keys apply only to an app with `app_profile: web`.
 | `port` | A whole number from 1 to 65535. | `8080` | Sets the port your app listens on. pdt passes this number in `PDT_PORT`, and your app must listen on `0.0.0.0`. |
 | `health_path` | A URL path starting with `/`. | `/` | Sets the startup probe path. Your app must return a 2xx or 3xx status within 90 seconds of starting, or the deploy fails. |
 | `auth` | A block of [`web.auth:` keys](#webauth-keys). | No default. Required. | Controls who can sign in to the app. |
-| `resources` | A block of [`web.resources:` keys](#webresources-keys). | Each key's default. | Sets CPU, memory, request timeout, and instance limits. |
+| `timeout` | A whole number of seconds from 1 to 3600 on Google Cloud. `240` on Azure. | `300` on Google Cloud. `240` on Azure. | Sets the maximum duration of one HTTP request. Azure stops every request after 240 seconds, so leave `timeout` out on Azure or set it to `240`. |
+| `min_instances` | A whole number from 0 to `max_instances`. | `0` | Sets the minimum running instances. Running instances bill continuously. Setting `0` scales to zero when idle and cold-starts on the next request. |
+| `max_instances` | A whole number from 1 to 1000 on Google Cloud. 1 to 300 on Azure. | `3` | Sets the maximum concurrent instances. |
+| `concurrency` | A whole number from 1 to 1000. | `80` | Sets the maximum concurrent requests per instance. |
+
+The size of each instance is the app's [`resources:`](#resources-keys).
+
+```yaml
+# dashboard/pdt.yml
+app_profile: web
+web:
+  port: 8080
+  health_path: /
+  auth:
+    provider: google
+    allowed_domains: [example.com]
+    allowed_groups: [sales@example.com]
+  max_instances: 5
+resources:
+  cpu: 1
+  memory: 1GiB
+storage:
+  enabled: false
+  read: [github-data]
+```
 
 ### `web.auth:` keys
 
@@ -321,40 +347,6 @@ Because client secrets rotate only during a deploy, redeploy each Azure web app 
 | Tenant policy limits secret lifetime | If Entra's error names the allowed limit (days, months, or years), pdt retries with that limit minus one day to avoid clock-skew errors. | Nothing extra. For caps under 180 days, pdt starts the renewal window at one third of the lifetime before expiry. |
 | Tenant policy forbids client secrets | `pdt deploy` warns and keeps an unexpired secret if one exists, or deploys without one. Without a secret, unauthorized users see HTTP 500 instead of HTTP 403, and users in more than 6 groups cannot sign in. | Allow client secrets for the app in Entra, or keep visitors in 6 or fewer groups. |
 | Deployer cannot grant tenant-wide consent | `pdt deploy` warns and continues. Visitors see a consent prompt on first sign-in, or get blocked if the tenant restricts user consent. | Sign in as a Cloud Application Administrator, Application Administrator, or Global Administrator and run `pdt deploy APP --force`. |
-
-### `web.resources:` keys
-
-These keys set the compute size and instance limits of a web app.
-
-| Key | Allowed values | Default | What it does |
-| --- | --- | --- | --- |
-| `cpu` | `1`, `2`, `4`, `6`, or `8` on Google Cloud. `1` or `2` on Azure. | The fewest vCPU that can hold `memory`. Without `memory`: `1`. | Sets the vCPU count of each instance. |
-| `memory` | A size in `MiB` or `GiB`. Google Cloud: at least `512MiB` (`2GiB` for 4 vCPU, `4GiB` for 6 or 8 vCPU) and at most `4GiB` per vCPU. Azure: `2GiB` for 1 vCPU or `4GiB` for 2 vCPU. | The least memory the vCPU count takes: `512MiB` for 1 vCPU on Google Cloud, `2GiB` per vCPU on Azure. | Sets the memory of each instance. |
-| `timeout` | A whole number of seconds from 1 to 3600 on Google Cloud. `240` on Azure. | `300` on Google Cloud. `240` on Azure. | Sets the maximum duration of one HTTP request. |
-| `min_instances` | A whole number from 0 to `max_instances`. | `0` | Sets the minimum running instances. Running instances bill continuously. Setting `0` scales to zero when idle and cold-starts on the next request. |
-| `max_instances` | A whole number from 1 to 1000 on Google Cloud. 1 to 300 on Azure. | `3` | Sets the maximum concurrent instances. |
-| `concurrency` | A whole number from 1 to 1000. | `80` | Sets the maximum concurrent requests per instance. |
-
-`cpu` and `memory` are read the same way as [`job.resources:`](#jobresources-keys): setting only one is enough, and `pdt validate` names the sizes a provider takes when a value does not fit. On Azure, each vCPU always comes with `2GiB` of memory and HTTP requests time out at 240 seconds. Leave `memory` and `timeout` out on Azure, or set them to those exact values.
-
-```yaml
-# dashboard/pdt.yml
-app_profile: web
-web:
-  port: 8080
-  health_path: /
-  auth:
-    provider: google
-    allowed_domains: [example.com]
-    allowed_groups: [sales@example.com]
-  resources:
-    cpu: 1
-    memory: 1GiB
-    max_instances: 5
-storage:
-  enabled: false
-  read: [github-data]
-```
 
 ### `config:` keys
 
@@ -638,6 +630,18 @@ On a cloud provider, the job does not read your `.env` file. A deploy, or `pdt s
 ### `.env.<provider>` files
 
 `pdt secrets APP get` copies the deployed values into a file in the app folder. The default name is `.env.aws`, `.env.azure`, or `.env.google-cloud`. pdt writes this file and never reads it. To use a value from it, copy that value into `.env`.
+
+## Migrations
+
+When a pdt release moves or renames a setting, pdt moves it in your files for you. Before any command that works on a project, pdt checks the project's `pdt.yml` and each app's `pdt.yml` for settings in an older shape, and rewrites them in place. It prints one `Migrated` line for each file it changed. It keeps comments and the order of the other keys, and it moves a value to the same file and the same app it was in. Commit the changed files, so your teammates get them too.
+
+`pdt deploy --plan` changes no file, so it does not migrate; `pdt validate` names a setting in an older shape until a command migrates it. `pdt upgrade` migrates after it raises the app pins. When pdt finds a setting it cannot move, such as `web:` written on one line, it warns, leaves the file as it is, and `pdt validate` says where the setting goes now.
+
+pdt keeps no record of which migrations ran: it reads the shape of each file. A file from an old branch, or from a teammate on an older pdt, is migrated the next time you run pdt, and a file already migrated is left as it is.
+
+| pdt version | What moves |
+| --- | --- |
+| 0.1.20 | `web.resources.cpu` and `web.resources.memory` move to [`resources:`](#resources-keys). `web.resources.timeout`, `min_instances`, `max_instances`, and `concurrency` move into [`web:`](#web-keys). |
 
 ## The `.pdt` folder
 

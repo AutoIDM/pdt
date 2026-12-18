@@ -95,7 +95,6 @@ os.environ.setdefault("GRPC_ENABLE_FORK_SUPPORT", "0")
 from pdt import config
 from pdt import console
 from pdt import gcloud_sdk
-from pdt import job_resources
 from pdt import sizes
 from pdt import lifecycle
 from pdt import regions
@@ -1843,7 +1842,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
 
     cron = config.cron_expression(app["schedule"])
     timezone = app["timezone"]
-    size = job_resources.size(app, "google-cloud")
+    size = sizes.size(app, "google-cloud")
     image = f"{region}-docker.pkg.dev/{project}/{repo}/{name}:latest"
     sa = override or job_service_account(project, name)
     runner = f"{SHARED_RUNNER}@{project}.iam.gserviceaccount.com"
