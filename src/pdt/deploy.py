@@ -749,13 +749,48 @@ DEPLOY_PARALLEL = 4
 DEPLOY_STATUS_SECONDS = 60
 
 
-def first_alone(app_names: list[str]) -> str:
-    """The app that `pdt deploy --all` deploys before the others start in parallel: the first
-    that uses storage, so that every resource the apps share, the storage too, exists before
-    two deploys could create it at the same time."""
+def starts(app_names: list[str]) -> dict[str, list[str]]:
+    """The apps of `app_names` that each app may start (`permissions.start`): a deploy grants
+    that right on the job, so the job deploys first."""
+    found = {}
     for app_name in app_names:
         try:
-            if config.merged_app(app_name)["storage"]:
+            wanted = config.merged_app(app_name)["permissions_start"]
+        except ConfigError:
+            wanted = []
+        found[app_name] = [other for other in wanted if other in app_names and other != app_name]
+    return found
+
+
+def start_order(app_names: list[str]) -> list[str]:
+    """`app_names` with each job before the apps that may start it, else in the same order.
+    Apps that name each other keep their order."""
+    needs = starts(app_names)
+    ordered: list[str] = []
+    visiting: set[str] = set()
+
+    def place(app_name: str) -> None:
+        if app_name in ordered or app_name in visiting:
+            return
+        visiting.add(app_name)
+        for other in needs[app_name]:
+            place(other)
+        visiting.discard(app_name)
+        ordered.append(app_name)
+
+    for app_name in app_names:
+        place(app_name)
+    return ordered
+
+
+def first_alone(app_names: list[str]) -> str:
+    """The app that `pdt deploy --all` deploys before the others start in parallel: the first
+    that uses storage and may start no other app of the list, so that every resource the apps
+    share, the storage too, exists before two deploys could create it at the same time."""
+    needs = starts(app_names)
+    for app_name in app_names:
+        try:
+            if config.merged_app(app_name)["storage"] and not needs[app_name]:
                 return app_name
         except ConfigError:
             continue
@@ -799,11 +834,24 @@ def deploy_each(app_names: list[str], assume_yes: bool, rebuild: bool, force: bo
                    "its deploy ends.")
     waiting = list(app_names)
     running = {}
+    # An app that may start a job of the list waits for that job's deploy, which it grants on.
+    needs = starts(app_names)
+
+    def ready() -> str | None:
+        busy = set(waiting) | set(running.values())
+        found = next((app_name for app_name in waiting
+                      if not busy.intersection(needs[app_name])), None)
+        # Apps that name each other would wait for ever; the first goes.
+        return found if found is not None or running else waiting[0]
+
     with ThreadPoolExecutor(DEPLOY_PARALLEL) as pool:
         try:
             while waiting or running:
                 while waiting and len(running) < DEPLOY_PARALLEL:
-                    app_name = waiting.pop(0)
+                    app_name = ready()
+                    if app_name is None:
+                        break
+                    waiting.remove(app_name)
                     started[app_name] = monotonic()
                     running[pool.submit(deploy_process, app_name, args, env)] = app_name
                 done, _ = wait(running, DEPLOY_STATUS_SECONDS, FIRST_COMPLETED)

@@ -146,7 +146,7 @@ def test_the_image_gets_the_config_its_code_reads(project):
                     "apps": [{"name": "my-report", "config": {"days": 7}}]}
     assert yaml.safe_load((stage / "my-report" / "pdt.yml").read_text()) == {
         "storage": False, "config": {"a": 1}}
-    for key in ("platform", "config", "env", "storage", "storage_read", "alerts", "app_profile",
+    for key in ("platform", "config", "env", "storage", "storage_read", "permissions_start", "alerts", "app_profile",
                 "run_scripts", "continue_on_error", "web", "auth"):
         with chdir(stage):
             in_image = config.merged_app("my-report")[key]

@@ -123,7 +123,7 @@ def plan(monkeypatch):
         clients = {"ec2": ec2, "batch": batch, "logs": None, "scheduler": None,
                    "secretsmanager": None, "sts": None, "iam": None}
         monkeypatch.setattr(batch_deploy, "batch_clients", lambda session: clients)
-        app = {"name": "my-app", "storage": False, "storage_read": [], "schedule": "0 6 * * *",
+        app = {"name": "my-app", "storage": False, "storage_read": [], "permissions_start": [], "schedule": "0 6 * * *",
                "timezone": "UTC", "dir": ".", "pause": False}
         assert batch_deploy.deploy(app, assume_yes=False) == DECLINED
         return [line for line in shown if "security group" in line]

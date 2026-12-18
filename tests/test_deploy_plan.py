@@ -105,7 +105,7 @@ def test_a_google_cloud_plan_shows_the_plan_and_changes_nothing(project, monkeyp
     monkeypatch.setattr(module, "run_quiet", lambda *args, **kwargs: pytest.fail("changed"))
     monkeypatch.setattr(module, "confirm", lambda *args: pytest.fail("asked to proceed"))
     app = {"name": "report", "dir": project, "schedule": "0 6 * * *", "timezone": "UTC",
-           "storage": False, "storage_read": [], "pause": False,
+           "storage": False, "storage_read": [], "permissions_start": [], "pause": False,
            "platform": {"project": "demo-project", "region": "us-central1"}}
 
     assert module.deploy(app, True, plan_only=True) == 0
@@ -113,6 +113,32 @@ def test_a_google_cloud_plan_shows_the_plan_and_changes_nothing(project, monkeyp
     assert enabled == [True]
     out = capsys.readouterr().out
     assert "Plan:" in out and "create Cloud Run job pdt-report" in out
+
+
+def test_a_google_cloud_plan_shows_the_jobs_the_app_may_start(project, monkeypatch, capsys):
+    module = deploy_google_cloud
+    monkeypatch.setattr(module, "build_in_cloud", lambda app, builder, image_platform: False)
+    monkeypatch.setattr(module, "preflight", lambda app, project, assume_yes: project)
+    monkeypatch.setattr(module, "ensure_apis", lambda project, assume_yes, apis: False)
+    monkeypatch.setattr(module, "gather_secrets", lambda app: {})
+    monkeypatch.setattr(module, "read_json_or_none", lambda *args: None)
+    monkeypatch.setattr(module, "service_accounts", lambda project: [])
+    monkeypatch.setattr(module, "cost_estimate", lambda *args, **kwargs: None)
+    monkeypatch.setattr(module, "held_starts", lambda project, region, sa, required: (
+        {"warehouse"}, ["old"]))
+    monkeypatch.setattr(module, "run_quiet", lambda *args, **kwargs: pytest.fail("changed"))
+    monkeypatch.setattr(module, "confirm", lambda *args: pytest.fail("asked to proceed"))
+    app = {"name": "report", "dir": project, "schedule": "0 6 * * *", "timezone": "UTC",
+           "storage": False, "storage_read": [], "permissions_start": ["warehouse", "missing"],
+           "pause": False, "platform": {"project": "demo-project", "region": "us-central1"}}
+
+    assert module.deploy(app, True, plan_only=True) == 0
+
+    out = " ".join(capsys.readouterr().out.split())
+    assert ("permissions.start names missing, which has no Cloud Run job in us-central1 yet; "
+            "deploy it first with pdt deploy missing") in out
+    assert "to start Cloud Run job pdt-warehouse (roles/run.jobsExecutorWithOverrides)" in out
+    assert "access to start Cloud Run job pdt-old" in out
 
 
 def test_each_plan_starts_with_no_values_and_restores_the_previous_ones(plan_env, monkeypatch):

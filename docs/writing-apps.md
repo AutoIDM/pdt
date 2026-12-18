@@ -93,6 +93,20 @@ Levels are `debug`, `info`, `warning`, and `error`. Output is human-readable tex
 - `storage.sync(push_state_on_error=False)` — Context manager yielding `run.state` and `run.output` with locked state sync.
 - `storage.store(app="other-app")` / `storage.read_only("other-app").fetch(remote_path, local_path)` — Read another app's files declared in `storage.read`. See [Keeping files between runs](storage.md).
 
+### Starting another job (`pdt.utils.jobs`)
+
+`jobs.start("other-job")` starts one run of a job that the app's [`permissions.start`](settings.md#permissions-keys) lists, and returns the new run's ID, the ID that `pdt runs` and `pdt logs --id` show. It does not wait for the run to end. The run counts as a manual run, like one that `pdt run JOB --deployed` starts. It raises `jobs.StartError` when the job is not in the list, or the cloud refuses; the message names the key or the role to fix.
+
+```python
+from pdt.utils import jobs
+
+run_id = jobs.start("github-data")
+```
+
+A deployed app starts the deployed job as itself, with the right that `pdt deploy` gave it. During `pdt run`, `jobs.start` runs `pdt run JOB` on this computer in the background instead, so the run writes the same `.pdt/storage/JOB/` folder that [`storage.read`](storage.md#reading-another-apps-files) reads during `pdt run`. In a web app that `pdt run` serves in Docker, it raises `jobs.StartError` and names the `pdt run` command to start yourself.
+
+A PowerShell app, or any program in the app's container, runs `pdt run JOB --deployed` instead. Inside an app that may start `JOB`, that command does what `jobs.start` does and prints the run ID.
+
 ### Sending email (`pdt.utils.send_email`)
 
 ```python
