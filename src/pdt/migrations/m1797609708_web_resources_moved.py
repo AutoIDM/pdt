@@ -1,9 +1,27 @@
-"""pdt 0.1.20: `resources:` sizes any app, and a web app's request and scale keys sit in `web:`.
+"""Retire `web.resources`: its keys moved out of it.
 
-pdt 0.1.19 and older read a web app's size, request timeout, and scale from `web.resources`.
-This moves `cpu` and `memory` of each `web.resources` to a `resources:` next to that `web:`, in
-the same file and the same app, and its other keys (timeout, min_instances, max_instances,
-concurrency) into the `web:` itself.
+Old shape (pdt 0.1.19 and older): a web app's size, request timeout, and scale sit in
+`web.resources`:
+
+    web:
+      resources:
+        cpu: 2
+        memory: 4GiB
+        timeout: 60
+        max_instances: 5
+
+New shape: `resources:` sizes any app, so `cpu` and `memory` go to a `resources:` next to that
+`web:`, in the same file and the same app; the other keys (timeout, min_instances,
+max_instances, concurrency) go into the `web:` itself:
+
+    web:
+      timeout: 60
+      max_instances: 5
+    resources:
+      cpu: 2
+      memory: 4GiB
+
+pdt reads `web.resources` nowhere else, and keeps no message about it.
 """
 
 from __future__ import annotations
@@ -139,5 +157,5 @@ def _dedent(chunk: list[str], width: int) -> list[str]:
     return [line[min(width, len(line) - len(line.lstrip(" "))):] for line in chunk]
 
 
-MIGRATION = Migration("0.1.20", "moved cpu and memory of web.resources to resources:, and its "
-                                "other keys into web:", run)
+MIGRATION = Migration(1797609708, "moved cpu and memory of web.resources to resources:, and its "
+                                   "other keys into web:", run)

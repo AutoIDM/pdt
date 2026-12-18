@@ -4,7 +4,7 @@ import yaml
 from conftest import add_app
 from pdt import migrations
 from pdt.config import validate_app
-from pdt.migrations.v0_1_20_web_resources import move_web_resources
+from pdt.migrations.m1797609708_web_resources_moved import move_web_resources
 
 APP = """\
 app_profile: web
@@ -130,13 +130,13 @@ def test_the_migration_rewrites_each_app_file_with_its_own_line_endings(project,
     add_app(project, "warehouse", "schedule: hourly\n")
     add_app(project, "dashboard")
     (project / "dashboard" / "pdt.yml").write_bytes(APP.replace("\n", "\r\n").encode())
-    assert [m.version for m in migrations.run(project)] == ["0.1.20"]
+    assert [m.id for m in migrations.run(project)] == [1797609708]
     assert (project / "dashboard" / "pdt.yml").read_bytes() == moved(APP).replace("\n", "\r\n").encode()
     out = " ".join(capsys.readouterr().out.split())
-    assert ("Migrated dashboard/pdt.yml to pdt 0.1.20: moved cpu and memory of web.resources to "
+    assert ("Migrated dashboard/pdt.yml: moved cpu and memory of web.resources to "
             "resources:, and its other keys into web:") in out
     assert validate_app("dashboard") == []
     assert (project / "pdt.yml").read_bytes() == (
-        b'# The pdt release whose settings this project has. pdt moves it forward.\r\n'
-        b'pdt_version: "0.1.20"\r\n\r\nplatform:\r\n  provider: google-cloud\r\n')
+        migrations.COMMENT.encode() + b"\r\npdt_migration: 1797609708\r\n\r\n"
+        b"platform:\r\n  provider: google-cloud\r\n")
     assert not (project / "warehouse" / "pdt.yml.lock").exists()

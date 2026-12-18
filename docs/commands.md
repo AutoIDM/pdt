@@ -25,7 +25,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 | `pdt storage APP ls\|get\|query\|unlock\|destroy` | Browse, download, query with SQL, unlock state, or delete an app's stored files |
 | `pdt aws ...` / `pdt az ...` / `pdt gcloud ...` | Run the managed AWS, Azure, or Google Cloud CLI (installs if missing) |
 | `pdt upgrade` | Upgrade `pdt-cli` and raise the `pdt-cli` pin in every app's `run.py` |
-| `pdt migrate [--from VERSION]` | Move the project's settings to those this pdt reads |
+| `pdt migrate` | Run every migration again, for an old setting a branch brought back |
 | `pdt completion [SHELL] [--script]` | Install or print shell tab-completion scripts |
 
 ## Get started
@@ -34,7 +34,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 - **`pdt examples`** — List every example app bundled with pdt and its summary.
 - **`pdt new APP [--from EXAMPLE | --from-scripts]`** — Copy an example (default `hello-world`) into `APP/`. With `--from-scripts`, scans existing `.ps1` files in `APP/` and writes pinned `requirements.psd1` and `run.py` files so you can customize module versions or execution.
 - **`pdt upgrade`** — Upgrade `pdt-cli` to the newest PyPI release (when installed via `uv tool`, the MSI, or winget) and raise the `pdt-cli` version pinned in each app's `run.py`, then [migrates](migrations.md) the project's settings. On Windows the upgrade finishes in a new window once the command exits. Deployed apps pick up the new version on their next `pdt deploy`.
-- **`pdt migrate [--from VERSION]`** — Move the project's settings to those this pdt reads, and record the release in `pdt_version:` of `pdt.yml`. Every command that works on a project does this first, so you need it only with `--from`: it runs every migration after `VERSION` again, for an old setting that a branch made before a migration brought back. See [Migrations](migrations.md).
+- **`pdt migrate`** — Run every migration again, and record the newest in `pdt_migration:` of `pdt.yml`. Every command that works on a project already runs the migrations newer than the project, so you need this only for an old setting that a branch made before a migration brought back. See [Migrations](migrations.md).
 - **`pdt completion [SHELL] [--script]`** — Enable tab completion for your shell (auto-detected when `SHELL` is omitted). Add `--script` to print the completion script instead of editing shell config files.
 
 ## Run and validate

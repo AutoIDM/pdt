@@ -57,13 +57,13 @@ Each kind of setting merges in its own way:
 | `docker-build` | `auto`, `local`, or `cloud`. | `auto` | Sets where a deploy builds the image. See [`docker-build`](#app-keys). |
 | `alerts` | A list of [alert entries](#alerts-entries), or `false`. | No list. | Sets where pdt sends events. An app can replace the list. |
 | `error-watch` | `true` or `false`. | `true` | After a command fails at a terminal, pdt prints one line with a link to the pdt community. `false` turns off that line. pdt sends nothing anywhere. |
-| `pdt_version` | A pdt release in quotes, such as `"0.1.20"`. | `"0.1.19"` | Records the pdt release whose settings the project has. pdt writes it and moves it forward; see [Migrations](migrations.md). |
+| `pdt_migration` | The id of a pdt migration, such as `1797609708`. | No migration. | Records the newest pdt migration the project went through. pdt writes it and moves it forward; see [Migrations](migrations.md). |
 
 This `pdt.yml` shows every key at the top level:
 
 ```yaml
 # pdt.yml
-pdt_version: "0.1.20"
+pdt_migration: 1797609708
 
 platform:
   provider: aws

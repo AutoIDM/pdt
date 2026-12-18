@@ -101,7 +101,7 @@ This folder is a pdt project: a set of apps—scheduled jobs (`app_profile: job`
 
 - Start a new app with `pdt new <name> --from <example>`; `pdt examples` lists the starting points. Do not copy an app folder by hand.
 - An app declares its Python dependencies in the script header at the top of its `run.py`. Its `pdt-cli` pin is the pdt version the app runs with. Keep it at the newest pdt release with `pdt upgrade`, which also upgrades pdt itself, and run `pdt deploy <name>` after it raises the pin so the deployed app uses it too.
-- `pdt_version:` in the top `pdt.yml` is the pdt release whose settings the project has; never edit it. When a newer pdt moves or renames a setting, pdt rewrites the project's `pdt.yml` files itself before the next command and prints a `Migrated` line for each; commit those changes. Write settings only in the shape the docs show now.
+- `pdt_migration:` in the top `pdt.yml` is the id of the newest pdt migration the project went through; never edit it. When a newer pdt moves or renames a setting, pdt rewrites the project's `pdt.yml` files itself before the next command and prints a `Migrated` line for each; commit those changes. Write settings only in the shape the docs show now.
 - List the env vars an app reads under `env:` in its own `pdt.yml`. Their values go in `.env`, which is never committed; `pdt deploy` and `pdt secrets <name> save` upload the ones that are set as cloud secrets. Never print `.env` secret values; use `pdt secrets <name> diff` to inspect drift and pipe single values to `pdt secrets <name> set NAME`. Each `$env:NAME` a PowerShell job's scripts read is required even when `pdt.yml` does not list it; list it under `env: optional:` when the scripts work without it. The same holds for each `os.environ["NAME"]` a Python app's `.py` files read; `os.environ.get("NAME")` and `os.getenv("NAME")` make it optional. Names starting with `PDT_` are skipped by the scanner, so always list any `PDT_` env vars your app needs under `env:`.
 - Safe workflow: check apps with `pdt list --json` and `pdt validate [<name>] --json`, test locally with `pdt run <name>`, preview any deploy with `pdt deploy <name> --plan` and show the plan and monthly cost estimate before running `pdt deploy <name> --yes`. Never edit `.pdt/state`.
 - Respect app profiles: a scheduled job (`app_profile: job`, default) sets `job.schedule` and runs on AWS, Azure, Google Cloud, or Windows; a web app (`app_profile: web`) must not set `schedule`, requires `web.auth` (`provider: google` on Google Cloud, `provider: microsoft` on Azure, with `allowed_domains` and/or `allowed_groups`), listens on `0.0.0.0` at `PDT_PORT`, reads the signed-in visitor via `pdt.utils.auth.current_user(headers)`, links Sign out to `pdt.utils.auth.sign_out_url()` (see the `web-hello` example), and deploys to Google Cloud or Azure.
@@ -542,8 +542,8 @@ def project_yaml(platform: dict) -> str:
         "# This file marks the top of your pdt project.",
         "# Every app folder next to this file is a job pdt can run and deploy.",
         "",
-        "# The pdt release whose settings this project has. pdt moves it forward.",
-        f'{migrations.KEY}: "{migrations.LATEST}"',
+        migrations.COMMENT,
+        f"{migrations.KEY}: {migrations.NEWEST}",
         "",
     ]
     if platform:
