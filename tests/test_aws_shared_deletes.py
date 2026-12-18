@@ -2,6 +2,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 from conftest import plain
+from pdt import deploy_aws
 from pdt import deploy_aws_batch as batch_deploy
 from pdt.deploy_aws_batch import COMPUTE_ENVIRONMENT, JOB_QUEUE, LEGACY_CLUSTER, REPOSITORY
 
@@ -107,7 +108,11 @@ def destroy(monkeypatch):
     monkeypatch.setattr(batch_deploy, "aws_settings",
                         lambda app, session: ("123456789012", "us-east-1"))
     monkeypatch.setattr(batch_deploy, "preflight", lambda *args: ("123456789012", lambda: None))
-    monkeypatch.setattr(batch_deploy, "confirm", lambda actions, assume_yes: True)
+    monkeypatch.setattr(batch_deploy, "confirm", lambda actions, assume_yes, **_: True)
+    # Nothing is kept: tests/test_aws_destroy_everything.py covers what destroy keeps.
+    monkeypatch.setattr(batch_deploy, "retained_state",
+                        lambda session, s3, account, name, *args: deploy_aws.Retained(
+                            session, s3, account, name, False, 0, False))
 
     def run(clients):
         monkeypatch.setattr(batch_deploy, "batch_clients", lambda session: clients)

@@ -9,6 +9,7 @@ from botocore.exceptions import ClientError
 
 from conftest import add_app, plain
 from test_aws_audit_logs import held_audit
+from pdt import deploy_aws
 from pdt import deploy_aws_batch as batch_deploy
 from pdt.deploy_aws import store_read_statements
 from pdt.deploy_common import BUILD_TAG, DEPLOY_TAG, FORCE_ENV, REBUILD_ENV, SECRET_TAG, store_name
@@ -449,7 +450,11 @@ def destroy(monkeypatch):
     monkeypatch.setattr(batch_deploy, "console_url", lambda session, url: url)
     monkeypatch.setattr(batch_deploy, "aws_settings", lambda app, session: (ACCOUNT, REGION))
     monkeypatch.setattr(batch_deploy, "preflight", lambda *args: (ACCOUNT, lambda: None))
-    monkeypatch.setattr(batch_deploy, "confirm", lambda actions, assume_yes: True)
+    monkeypatch.setattr(batch_deploy, "confirm", lambda actions, assume_yes, **_: True)
+    # Nothing is kept: tests/test_aws_destroy_everything.py covers what destroy keeps.
+    monkeypatch.setattr(batch_deploy, "retained_state",
+                        lambda session, s3, account, name, *args: deploy_aws.Retained(
+                            session, s3, account, name, False, 0, False))
     monkeypatch.setattr(batch_deploy, "legacy_fargate_cleanup", lambda *args: [])
     monkeypatch.setattr(batch_deploy, "other_schedules", lambda scheduler, name: ["pdt-other"])
     monkeypatch.setattr(batch_deploy, "active_job_definitions", lambda batch, name=None: [])

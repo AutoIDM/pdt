@@ -37,7 +37,7 @@ Web apps (`app_profile: web`) run on Google Cloud Run with [Identity-Aware Proxy
 2. **Run it locally first** - `pdt run` runs the app the same way the cloud does, with the same config and storage.
 3. **You own everything** - Your apps live in your own git repo, and they run in your own cloud account. There is no pdt server.
 4. **Secrets stay secret** - Kept in `.env` on your computer and in the cloud's secret store, never in git or the image.
-5. **Nothing left behind** - Everything pdt makes is tagged `managed-by=pdt`, and `pdt destroy` removes all of it.
+5. **Nothing left behind** - Everything pdt makes is tagged `managed-by=pdt`, and `pdt destroy` removes all of it but the stored data and the audit logs, which it lists before it asks; `pdt destroy --everything` removes those too.
 6. **Cheapest by default** - Jobs run only when scheduled, and web apps scale to zero by default, on the lowest-cost option that works (for example arm64 on AWS).
 7. **One run at a time** - A job's saved state is locked during a run, so two runs never overwrite each other.
 

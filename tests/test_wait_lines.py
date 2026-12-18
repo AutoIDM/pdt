@@ -46,7 +46,7 @@ def destroy_with(monkeypatch, answers: dict) -> dict:
     fake_azure_reads(monkeypatch, read)
     monkeypatch.setattr(module, "az_json", az_json)
     monkeypatch.setattr(module, "confirm",
-                        lambda actions, *args: seen["plans"].append(plain(actions)) and False)
+                        lambda actions, *args, **_: seen["plans"].append(plain(actions)) and False)
     module.destroy({"name": "report", "storage": False}, True)
     return seen
 

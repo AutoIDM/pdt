@@ -122,7 +122,7 @@ def fake_cloud(monkeypatch, fake: FakeCloud, secrets=None):
     monkeypatch.setattr(gweb, "ensure_image", built_image)
     monkeypatch.setattr(gweb, "gather_secrets", lambda app: {"TOKEN": "secret"}
                         if secrets is None else secrets)
-    monkeypatch.setattr(gweb, "confirm", lambda actions, assume_yes, cost=None: True)
+    monkeypatch.setattr(gweb, "confirm", lambda actions, assume_yes, cost=None, **_: True)
     monkeypatch.setattr(gweb, "fetch_json", lambda request, open_url=None: {"email": AGENT})
     monkeypatch.setattr(gweb.regions, "local_currency", lambda: "USD")
     monkeypatch.setattr(gweb, "CATALOG_WAITS", ())
@@ -1141,7 +1141,7 @@ class FakeDomains:
 def planned(monkeypatch) -> list[str]:
     """The plan lines the deploy or destroy asked about, as plain text."""
     lines = []
-    monkeypatch.setattr(gweb, "confirm", lambda actions, assume_yes, cost=None:
+    monkeypatch.setattr(gweb, "confirm", lambda actions, assume_yes, cost=None, **_:
                         lines.extend(" ".join(Text.from_markup(str(item)).plain.split())
                                      for item in actions) or True)
     return lines

@@ -17,10 +17,11 @@ from pdt.deploy_azure_container_apps import Release
 def azure_audit_logs_already_on(monkeypatch):
     """The deploys here run where pdt's audit logs are already on, so they read and write only
     what the test is about; tests/test_azure_audit_logs.py covers the audit logs."""
-    from pdt import deploy_azure_container_apps as apps, deploy_azure_web as web
+    from pdt import deploy_azure_container_apps as apps
     monkeypatch.setattr(apps, "audit_reads", lambda settings: None)
-    monkeypatch.setattr(apps, "audit_kept", lambda settings: None)
-    monkeypatch.setattr(web, "audit_kept", lambda settings: None)
+    # Another pdt app in the subscription keeps the data store and the audit logs.
+    monkeypatch.setattr("pdt.deploy_azure.subscription_apps",
+                        lambda settings, name: ["another-app"])
 
 SETTINGS = {
     "subscription": "sub-1", "resource_group": "pdt", "region": "eastus", "suffix": "abc1234def",
@@ -139,7 +140,7 @@ def cloud(project, monkeypatch):
         "registration": lambda name: cloud.registered,
         "signin_stored": lambda settings, token, sid, name: cloud.signin_stored,
         "read_held_roles": lambda *args: cloud.record("read_roles", args[-1]),
-        "confirm": lambda actions, yes, cost=None: cloud.plan.extend(actions) or True,
+        "confirm": lambda actions, yes, cost=None, **_: cloud.plan.extend(actions) or True,
         "write_tags": lambda settings, name, tags: cloud.record("tags", tags) or True,
         "ensure_environment": lambda *args: None,
         "ensure_group_and_vault": lambda *args: "vault-id",

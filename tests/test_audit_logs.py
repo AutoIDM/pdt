@@ -184,15 +184,24 @@ def test_the_sink_routes_every_audit_log():
         assert f'LOG_ID("cloudaudit.googleapis.com/{log}")' in google.AUDIT_FILTER
 
 
-@pytest.mark.parametrize("resource, words", [
-    ({"description": "my own logs"}, "not managed by PDT"),
-    ({"description": google.AUDIT_DESCRIPTION, "lifecycleState": "DELETE_REQUESTED"},
-     "undelete"),
-])
-def test_a_bucket_that_is_not_pdts_or_was_deleted_stops_the_deploy(resource, words, capsys):
+def test_a_bucket_that_is_not_pdts_stops_the_deploy(capsys):
     with pytest.raises(SystemExit):
-        google.audit_owned(resource, "log bucket pdt-audit")
-    assert words in capsys.readouterr().out
+        google.audit_owned({"description": "my own logs"}, "log bucket pdt-audit")
+    assert "not managed by PDT" in capsys.readouterr().out
+
+
+def test_a_bucket_a_destroy_deleted_is_restored_before_the_sink(monkeypatch):
+    bucket = pdt_bucket(lifecycleState="DELETE_REQUESTED")
+    google.audit_owned(bucket, "log bucket pdt-audit")
+    state = audit(bucket)
+    assert [str(line).split(",")[0] for line in state.actions()][0].startswith(
+        "restore log bucket")
+    writes = []
+    monkeypatch.setattr(google, "rest_write",
+                        lambda url, body, fallback, method=None: writes.append(url))
+    state.apply()
+    assert writes[0].endswith(f"/buckets/{deploy_common.AUDIT_NAME}:undelete")
+    assert "/sinks" in writes[1]
 
 
 def test_apply_creates_the_bucket_before_the_sink(monkeypatch):

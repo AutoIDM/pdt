@@ -113,7 +113,7 @@ def deploy_app(project, monkeypatch, fake, cloud):
     monkeypatch.setattr(subprocess, "run", fake)
     monkeypatch.setattr(google, "build_in_cloud", lambda app, builder, platform: cloud)
     monkeypatch.setattr(google, "preflight", lambda app, project, assume_yes: "my-project")
-    monkeypatch.setattr(google, "confirm", lambda actions, assume_yes, cost=None: True)
+    monkeypatch.setattr(google, "confirm", lambda actions, assume_yes, cost=None, **_: True)
     monkeypatch.setattr(google, "cost_estimate", lambda *args, **kwargs: CostEstimate([], "", ""))
     monkeypatch.setattr(google, "gather_secrets", lambda app: {})
     monkeypatch.setattr(google.regions, "local_currency", lambda: "USD")
@@ -170,7 +170,7 @@ def test_the_cloud_path_plans_and_creates_the_builder_and_its_bucket_before_the_
     app = deploy_app(project, monkeypatch, fake, cloud=True)
     monkeypatch.setattr(subprocess, "run", run)
     plans = []
-    monkeypatch.setattr(google, "confirm", lambda actions, assume_yes, cost=None:
+    monkeypatch.setattr(google, "confirm", lambda actions, assume_yes, cost=None, **_:
                         plans.append([str(action) for action in actions]) or True)
     google.deploy(app, True)
     plan = " | ".join(plans[-1])
@@ -387,7 +387,7 @@ def test_a_job_whose_env_values_changed_gets_a_new_secret_version_and_no_other_w
     app = deploy_app(project, monkeypatch, fake, cloud=False)
     values = {"TOKEN": "new"}
     monkeypatch.setattr(google, "gather_secrets", lambda app: values)
-    monkeypatch.setattr(google, "confirm", lambda actions, assume_yes, cost=None: True)
+    monkeypatch.setattr(google, "confirm", lambda actions, assume_yes, cost=None, **_: True)
     monkeypatch.setattr(google, "build_in_cloud", lambda *args: pytest.fail("checked Docker"))
     deployed = {"managed-by": "pdt", **target_of(app, {"TOKEN": "old"})}
     puts = label_api(monkeypatch, fake, deployed)
@@ -446,7 +446,7 @@ def destroy_fake(builder=True, bucket=True, other_jobs=()):
 
 def destroy_app(project, monkeypatch, fake, unreachable=()):
     app = deploy_app(project, monkeypatch, fake, cloud=False)
-    monkeypatch.setattr(google, "confirm", lambda actions, assume_yes, cost=None: True)
+    monkeypatch.setattr(google, "confirm", lambda actions, assume_yes, cost=None, **_: True)
     monkeypatch.setattr(google, "cloud_run_list", lambda project, kind: (
         fake.found.get(("run", kind, "list"), []), list(unreachable), ""))
     list_json = google.list_json

@@ -103,10 +103,11 @@ from pdt import gcloud_sdk
 from pdt import sizes
 from pdt import lifecycle
 from pdt import regions
-from pdt.deploy import DECLINED, confirm, show_plan
+from pdt.deploy import DECLINED, confirm, show_kept, show_plan
 from pdt.deploy_common import (
     AUDIT_NAME, AUDIT_RETENTION_DAYS, BUILD_TAG, DEPLOY_TAG, SECRET_TAG, STORE_TAGS, CostEstimate,
-    audit_kept_line, build_in_cloud, cached_price, exclude_audit,
+    audit_kept_line, build_in_cloud, cached_price, data_store_kept_line, destroy_everything,
+    everything_hint, exclude_audit, store_delete_line,
     convert_from_usd, ensure_image, fail, fetch_json, gather_secrets, image_action,
     only_secrets_changed, report_job_page, run_build, run_main, run_secrets, secret_contents,
     skip_unchanged, ssh_build_args, store_cost_label, store_kept_line, store_name,
@@ -1823,6 +1824,12 @@ class Audit:
         return f"logging.googleapis.com/{self.bucket_path}"
 
     @property
+    def bucket_deleted(self) -> bool:
+        """Whether the bucket is one `pdt destroy --everything` deleted, which Cloud Logging
+        holds for 7 days under its name; a deploy restores it."""
+        return (self.bucket or {}).get("lifecycleState") == "DELETE_REQUESTED"
+
+    @property
     def bucket_changed(self) -> bool:
         return (self.bucket is not None
                 and self.bucket.get("retentionDays") != AUDIT_RETENTION_DAYS)
@@ -1839,7 +1846,10 @@ class Audit:
         if self.bucket is None:
             lines.append(console.Markup(f"create {label}, which keeps each audit log "
                                         f"{console.value(f'{AUDIT_RETENTION_DAYS} days')}"))
-        elif self.bucket_changed:
+        elif self.bucket_deleted:
+            lines.append(console.Markup(f"restore {label}, which a destroy deleted "
+                                        f"(Cloud Logging holds it {console.value('7 days')})"))
+        if self.bucket is not None and self.bucket_changed:
             lines.append(console.Markup(f"keep each audit log in {label} "
                                         f"{console.value(f'{AUDIT_RETENTION_DAYS} days')}"))
         if self.sink is None or self.sink_changed:
@@ -1866,7 +1876,12 @@ class Audit:
                                          f"--location={AUDIT_LOCATION}", "--project", project,
                                          f"--retention-days={AUDIT_RETENTION_DAYS}",
                                          f"--description={AUDIT_DESCRIPTION}"))
-        elif self.bucket_changed:
+        if self.bucket_deleted:
+            console.step(f"restoring log bucket {console.value(AUDIT_NAME)}")
+            rest_write(f"{LOGGING_API}/{self.bucket_path}:undelete", {},
+                       lambda: run_quiet("logging", "buckets", "undelete", AUDIT_NAME,
+                                         f"--location={AUDIT_LOCATION}", "--project", project))
+        if self.bucket is not None and self.bucket_changed:
             console.step(f"setting the retention of log bucket {console.value(AUDIT_NAME)}")
             rest_write(f"{LOGGING_API}/{self.bucket_path}?updateMask=retentionDays",
                        {"retentionDays": AUDIT_RETENTION_DAYS},
@@ -1904,11 +1919,6 @@ def audit_owned(resource: dict | None, label: str) -> None:
     if not (resource.get("description") or "").startswith("Managed by PDT"):
         fail(f"{label} exists but is not managed by PDT; rename it, "
              f"or set {console.value('audit-logs: false')} in pdt.yml")
-    if resource.get("lifecycleState") == "DELETE_REQUESTED":
-        fail(f"{label} was deleted, and Cloud Logging keeps its name "
-             "for 7 days; restore it with "
-             f"{console.value(f'pdt gcloud logging buckets undelete {AUDIT_NAME} --location={AUDIT_LOCATION}')}"
-             ", then deploy again")
 
 
 def audit_state(project: str) -> Audit:
@@ -1930,18 +1940,30 @@ def audit_state(project: str) -> Audit:
 
 
 def turn_on_audit_logs(project: str) -> None:
-    """Turns on the Data Access audit logs of AUDIT_SERVICES in the project's IAM policy. The
-    write changes only `auditConfigs`, never a role, and a write that meets a newer policy
-    reads it again and retries."""
+    """Turns on the Data Access audit logs of AUDIT_SERVICES in the project's IAM policy."""
+    write_audit_configs(project, lambda policy: with_audit_logs(policy, audit_missing(policy)),
+                        "turning on", "deploy")
+
+
+def turn_off_audit_logs(project: str) -> None:
+    """Turns off the Data Access audit logs of AUDIT_SERVICES in the project's IAM policy."""
+    write_audit_configs(project, without_audit_logs, "turning off", "destroy")
+
+
+def write_audit_configs(project: str, change: Callable[[dict], list[dict]], doing: str,
+                        command: str) -> None:
+    """Writes `change(policy)` as the project's `auditConfigs` when it differs. The write
+    changes only `auditConfigs`, never a role, and a write that meets a newer policy reads it
+    again and retries. On another failure it goes through gcloud, which waits out an API that
+    was enabled a moment ago and names the problem."""
     url = f"{RESOURCE_MANAGER_API}/projects/{project}"
     for seconds in (*POLICY_RETRY_WAITS, None):
         try:
             policy = api_json(f"{url}:getIamPolicy", POLICY_READ) or {}
-            missing = audit_missing(policy)
-            if not missing:
+            configs = change(policy)
+            if configs == (policy.get("auditConfigs") or []):
                 return
-            body = {"policy": {"auditConfigs": with_audit_logs(policy, missing),
-                               "etag": policy.get("etag", "")},
+            body = {"policy": {"auditConfigs": configs, "etag": policy.get("etag", "")},
                     "updateMask": "auditConfigs"}
             api_json(f"{url}:setIamPolicy", json.dumps(body).encode())
             return
@@ -1950,33 +1972,160 @@ def turn_on_audit_logs(project: str) -> None:
                 time.sleep(seconds)
                 continue
             if exc.status == 403:
-                fail(f"turning on Data Access audit logs in project {console.value(project)} "
-                     "needs permission resourcemanager.projects.setIamPolicy; add the role "
+                fail(f"{console.escape(doing)} Data Access audit logs in project "
+                     f"{console.value(project)} needs permission resourcemanager.projects.setIamPolicy; add the role "
                      f"{console.value('roles/resourcemanager.projectIamAdmin')} for your Google "
                      f"account on the project, or set {console.value('audit-logs: false')} in "
                      "pdt.yml")
-            turn_on_audit_logs_through_gcloud(project)
+            write_audit_configs_through_gcloud(project, change, command)
             return
 
 
-def turn_on_audit_logs_through_gcloud(project: str) -> None:
-    """turn_on_audit_logs through gcloud, which waits out an API that was enabled a moment ago
-    and names the problem. The policy it writes back holds the etag it read, so a change made
-    in between fails instead of being lost."""
+def write_audit_configs_through_gcloud(project: str, change: Callable[[dict], list[dict]],
+                                       command: str) -> None:
+    """write_audit_configs through gcloud. The policy it writes back holds the etag it read,
+    so a change made in between fails instead of being lost. gcloud writes `auditConfigs` only
+    when the file holds some, so a change that clears them all fails here with the REST error
+    above."""
     policy = describe_json("projects", "get-iam-policy", project)
     if policy is None:
         fail(f"{console.value('pdt gcloud projects get-iam-policy')} failed; fix the problem "
-             "above and re-run the deploy")
-    missing = audit_missing(policy)
-    if not missing:
+             f"above and re-run the {console.escape(command)}")
+    configs = change(policy)
+    if configs == (policy.get("auditConfigs") or []):
         return
-    policy["auditConfigs"] = with_audit_logs(policy, missing)
+    policy["auditConfigs"] = configs
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as file:
         json.dump(policy, file)
     try:
         run_quiet("projects", "set-iam-policy", project, file.name)
     finally:
         os.unlink(file.name)
+
+
+def without_audit_logs(policy: dict) -> list[dict]:
+    """The `auditConfigs` of `policy` with the Data Access audit logs of AUDIT_SERVICES off. An
+    entry of `allServices` stays as it is: pdt never writes one."""
+    configs = []
+    for entry in copy.deepcopy(policy.get("auditConfigs") or []):
+        if entry.get("service") in AUDIT_SERVICES:
+            entry["auditLogConfigs"] = [item for item in entry.get("auditLogConfigs") or []
+                                        if item.get("logType") not in AUDIT_LOG_TYPES]
+            if not entry["auditLogConfigs"]:
+                continue
+        configs.append(entry)
+    return configs
+
+
+class Retained:
+    """What destroy keeps by design in the project: the app's stored data and, after the last
+    app, the data store and the audit logs. `pdt destroy --everything` deletes them instead
+    (deploy_common.destroy_everything). Read by `retained_state`."""
+
+    def __init__(self, project: str, name: str, bucket: str, bucket_present: bool,
+                 objects: int, last_app: bool, audit_bucket: dict | None = None,
+                 audit_sink: dict | None = None, audit_on: bool = False):
+        self.project = project
+        self.name = name
+        self.bucket = bucket
+        self.bucket_present = bucket_present
+        self.objects = objects
+        self.last_app = last_app
+        # A bucket a destroy deleted already is gone for this purpose.
+        self.audit_bucket = (None if (audit_bucket or {}).get("lifecycleState")
+                             == "DELETE_REQUESTED" else audit_bucket)
+        self.audit_sink = audit_sink
+        self.audit_on = audit_on
+
+    @property
+    def audit_present(self) -> bool:
+        return bool(self.audit_bucket or self.audit_sink or self.audit_on)
+
+    def kept(self, everything: bool) -> list[console.Markup]:
+        label = console.Markup(f"bucket {console.value(self.bucket)}")
+        lines = []
+        if self.objects and not everything:
+            lines.append(store_kept_line(label, self.objects, self.name))
+        if not self.last_app:
+            return lines
+        if self.bucket_present and not everything:
+            lines.append(data_store_kept_line(label))
+        if self.audit_present and not everything:
+            lines.append(audit_kept_line(f"log bucket {console.value(AUDIT_NAME)}"))
+        return lines
+
+    def hint(self, everything: bool) -> tuple[str, str] | None:
+        return None if everything or not self.kept(False) else everything_hint(self.name,
+                                                                                self.last_app)
+
+    def actions(self, everything: bool) -> list[console.Markup]:
+        if not everything:
+            return []
+        label = console.Markup(f"bucket {console.value(self.bucket)}")
+        lines = []
+        if self.last_app and self.bucket_present:
+            lines.append(console.Markup(f"delete {label}, the data store, and everything in it"
+                                        + (f" ({console.value(self.objects)} objects of the "
+                                           "app's stored data among them)"
+                                           if self.objects else "")))
+        elif self.objects:
+            lines.append(store_delete_line(label, self.objects, self.name))
+        if self.last_app:
+            if self.audit_sink:
+                lines.append(console.Markup(f"delete log sink {console.value(AUDIT_NAME)}"))
+            if self.audit_bucket:
+                lines.append(console.Markup(
+                    f"delete log bucket {console.value(AUDIT_NAME)} and the audit logs in it "
+                    f"(Cloud Logging holds a deleted bucket {console.value('7 days')}, and a "
+                    "deploy then restores it)"))
+            if self.audit_on:
+                names = " and ".join(AUDIT_SERVICES.values())
+                lines.append(console.Markup(
+                    f"turn off Data Access audit logs for {console.escape(names)} in project "
+                    f"{console.value(self.project)}"))
+        return lines
+
+    def apply(self) -> None:
+        project = self.project
+        if self.last_app and self.bucket_present:
+            console.step(f"deleting bucket {console.value(self.bucket)}")
+            run_quiet("storage", "rm", "--recursive", f"gs://{self.bucket}", "--project",
+                      project, slow=f"deleting: bucket {console.value(self.bucket)}")
+        elif self.objects:
+            console.step(f"deleting the stored data of {console.value(self.name)}")
+            run_quiet("storage", "rm", "--recursive", f"gs://{self.bucket}/{self.name}/",
+                      "--project", project,
+                      slow=f"deleting: {console.value(f'{self.bucket}/{self.name}/')}")
+        if not self.last_app:
+            return
+        if self.audit_sink:
+            console.step(f"deleting log sink {console.value(AUDIT_NAME)}")
+            run_quiet("logging", "sinks", "delete", AUDIT_NAME, "--project", project, "--quiet")
+        if self.audit_bucket:
+            console.step(f"deleting log bucket {console.value(AUDIT_NAME)}")
+            run_quiet("logging", "buckets", "delete", AUDIT_NAME, f"--location={AUDIT_LOCATION}",
+                      "--project", project, "--quiet")
+        if self.audit_on:
+            console.step("turning off Data Access audit logs")
+            turn_off_audit_logs(project)
+
+
+def retained_state(project: str, name: str, bucket: str, bucket_present: bool,
+                   last_app: bool, store=None) -> Retained:
+    """What destroy keeps by design (Retained). The app's objects count when it uses storage
+    (`store`); the audit logs count only after the last app."""
+    objects = store.usage()[0] if store is not None and bucket_present else 0
+    if not last_app:
+        return Retained(project, name, bucket, bucket_present, objects, False)
+    audit_bucket = describe_json("logging", "buckets", "describe", AUDIT_NAME,
+                                 f"--location={AUDIT_LOCATION}", "--project", project)
+    audit_sink = describe_json("logging", "sinks", "describe", AUDIT_NAME, "--project", project)
+    policy = describe_json("projects", "get-iam-policy", project) or {}
+    audit_on = without_audit_logs(policy) != (policy.get("auditConfigs") or [])
+    owned = lambda item: (item or {}).get("description", "").startswith("Managed by PDT")
+    return Retained(project, name, bucket, bucket_present, objects, True,
+                    audit_bucket if owned(audit_bucket) else None,
+                    audit_sink if owned(audit_sink) else None, audit_on)
 
 
 def secret_grant(project: str, sid: str, sa: str, roles: tuple[str, ...],
@@ -2553,10 +2702,6 @@ def destroy(app: dict, assume_yes: bool) -> int:
         bucket_present = read_json_or_none(
             "storage", "buckets", "describe", f"gs://{bucket}") is not None
         store_present = store is not None and bucket_present
-        # The audit logs stay after the last app, as the data store does.
-        audit_bucket = (None if other_jobs or services else describe_json(
-            "logging", "buckets", "describe", AUDIT_NAME, f"--location={AUDIT_LOCATION}",
-            "--project", project))
         keep_grant = incomplete or secret_unread or (sa, name) in pairs
         revoke_folder = bucket_present and not keep_grant and folder_grant_exists(bucket, name, sa)
         revoke_bucket = bucket_present and not keep_grant and bucket_grant_exists(bucket, name, sa)
@@ -2595,6 +2740,8 @@ def destroy(app: dict, assume_yes: bool) -> int:
                     and not unmanaged_app_resource and not incomplete)
         delete_builder = last_app and builder_owned(builder_account)
         delete_builds = last_app and managed_by_pdt(builds_bucket)
+        everything = destroy_everything()
+        retained = retained_state(project, name, bucket, bucket_present, last_app, store)
 
     if incomplete:
         console.note(f"The list of Cloud Run jobs and services in other regions is incomplete "
@@ -2637,6 +2784,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
     if delete_builds:
         actions.append(console.Markup(f"delete bucket {console.value(builds)} and its objects "
                                       "(no other apps use it)"))
+    actions += retained.actions(everything)
     kept = []
     if scheduler is not None and not delete_scheduler:
         kept.append(f"Cloud Scheduler job {console.value(job)}")
@@ -2653,10 +2801,8 @@ def destroy(app: dict, assume_yes: bool) -> int:
         kept.append(f"service account {console.value(builder)}")
     if builds_bucket is not None and not delete_builds:
         kept.append(f"bucket {console.value(builds)}")
-    if store_present:
-        kept.append(store_kept_line(f"bucket {console.value(bucket)}", store.usage()[0], name))
-    if audit_bucket is not None:
-        kept.append(audit_kept_line(f"log bucket {console.value(AUDIT_NAME)}"))
+    kept += retained.kept(everything)
+    hint = retained.hint(everything)
     for item in other_project_jobs:
         if managed_by_pdt(item):
             continue
@@ -2674,14 +2820,11 @@ def destroy(app: dict, assume_yes: bool) -> int:
         if remaining:
             console.note(f"PDT apps still deployed: "
                          f"{', '.join(console.value(app) for app in remaining)}.")
-        if kept:
-            console.heading("Still present:")
-            for resource in kept:
-                console.bullet(resource)
+        show_kept(kept, hint)
         return 0
-    if revoke_grant and store is not None:
+    if (revoke_grant or (everything and retained.objects)) and store is not None:
         warn_if_locked(store, name)
-    if not confirm(actions, assume_yes):
+    if not confirm(actions, assume_yes, kept=kept, hint=hint):
         console.warn("Aborted; nothing was changed.")
         return DECLINED
 
@@ -2737,15 +2880,15 @@ def destroy(app: dict, assume_yes: bool) -> int:
         console.step(f"deleting bucket {console.value(builds)}")
         run_quiet("storage", "rm", "--recursive", f"gs://{builds}/", "--project", project,
                   slow=f"deleting: bucket {console.value(builds)}")
+    if everything:
+        retained.apply()
     console.done(f"Removed {console.value(name)} from project {console.value(project)}.")
     remaining = sorted(set(other_jobs))
     if remaining:
         console.note(f"PDT apps still deployed: "
                      f"{', '.join(console.value(app) for app in remaining)}.")
     if kept:
-        console.heading("Still present:")
-        for resource in kept:
-            console.bullet(resource)
+        show_kept(kept, hint)
     elif not remaining:
         console.done("Nothing remains.")
     return 0

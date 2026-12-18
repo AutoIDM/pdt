@@ -101,8 +101,8 @@ if "pdt" not in sys.modules:
 from pdt import config, console, storage_cli
 from pdt.deploy_common import (
     AUDIT_NAME, AUDIT_RETENTION_DAYS, STORE_TAGS, CostEstimate, FatalAPIError, RetriableAPIError,
-    audit_kept_line, cached_price, fail, fetch_json, run_main, secret_contents, store_plan_lines,
-    store_suffix)
+    audit_kept_line, cached_price, data_store_kept_line, everything_hint, fail, fetch_json,
+    run_main, secret_contents, store_delete_line, store_kept_line, store_plan_lines, store_suffix)
 from pdt.utils.email_auth import can_prompt
 from pdt.utils.storage import Store
 
@@ -1222,14 +1222,171 @@ def audit_check(audit: Audit | None) -> None:
                         "alone)")
 
 
-def audit_kept(settings: dict) -> console.Markup | None:
-    """The destroy line for the audit workspace, when it exists."""
-    workspace = arm_get(settings["token"], arm_url(audit_workspace_id(settings)),
+class Retained:
+    """What an Azure destroy keeps by design: the app's blobs under `<app>/` in the data store
+    and, after the last pdt app in the subscription, the data store's storage account and the
+    audit logs' workspace in resource group STORE_GROUP. `pdt destroy --everything` deletes them
+    instead (deploy_common.destroy_everything). Read by `retained_state`. `objects` is None when
+    this login cannot count the app's blobs."""
+
+    def __init__(self, settings: dict, name: str, objects: int | None, last_app: bool,
+                 deployer: Store | None = None, group: dict | None = None,
+                 group_resources: list | None = None, account: dict | None = None,
+                 workspace: dict | None = None, activity: dict | None = None):
+        self.settings = settings
+        self.name = name
+        self.store = store_settings(settings)
+        self.objects = objects
+        self.last_app = last_app
+        self.deployer = deployer
+        # pdt deletes only what it made: resources tagged managed-by=pdt, and the Activity Log
+        # setting named AUDIT_NAME that sends to pdt's workspace.
+        self.group = group if managed_by_pdt(group) else None
+        self.account = account if managed_by_pdt(account) else None
+        self.workspace = workspace if managed_by_pdt(workspace) else None
+        workspace_id = str(((activity or {}).get("properties") or {}).get("workspaceId") or "")
+        self.activity = (activity if workspace_id.lower()
+                         == audit_workspace_id(settings).lower() else None)
+        # The group goes whole when it holds nothing but what this destroy deletes.
+        self.group_whole = self.group is not None and group_resources is not None and all(
+            managed_by_pdt(resource) for resource in group_resources)
+
+    @property
+    def has_objects(self) -> bool:
+        return self.deployer is not None and self.objects != 0
+
+    @property
+    def audit_label(self) -> str:
+        return (f"Log Analytics workspace {console.value(AUDIT_NAME)} in resource group "
+                f"{console.value(STORE_GROUP)}")
+
+    @property
+    def account_label(self) -> console.Markup:
+        return console.Markup(f"storage account {console.value(self.store['account'])}")
+
+    def objects_line(self, kept: bool) -> console.Markup:
+        if self.objects is None:
+            return console.Markup(("" if kept else "delete ") + "the app's stored data under "
+                                  f"{console.value(f'{self.name}/')} in "
+                                  f"{store_description(self.store)}")
+        line = store_kept_line if kept else store_delete_line
+        return line(store_description(self.store), self.objects, self.name)
+
+    def kept(self, everything: bool) -> list[console.Markup]:
+        if everything:
+            return []
+        lines = [self.objects_line(True)] if self.has_objects else []
+        if not self.last_app:
+            return lines
+        if self.account is not None:
+            lines.append(data_store_kept_line(self.account_label))
+        if self.workspace is not None:
+            lines.append(audit_kept_line(self.audit_label))
+        return lines
+
+    def hint(self, everything: bool) -> tuple[str, str] | None:
+        return None if everything or not self.kept(False) else everything_hint(self.name,
+                                                                                self.last_app)
+
+    def actions(self, everything: bool) -> list[console.Markup]:
+        if not everything:
+            return []
+        lines = []
+        if self.last_app and self.account is not None:
+            lines.append(console.Markup(f"delete {self.account_label}, the data store, and "
+                                        "everything in it"))
+        elif self.has_objects:
+            lines.append(self.objects_line(False))
+        if not self.last_app:
+            return lines
+        if self.activity is not None:
+            lines.append(console.Markup(
+                f"stop sending the Activity Log of subscription "
+                f"{console.value(self.settings['subscription'])} to Log Analytics workspace "
+                f"{console.value(AUDIT_NAME)}"))
+        if self.workspace is not None:
+            lines.append(console.Markup(f"delete {self.audit_label} and the audit logs in it, "
+                                        "with no soft-delete to recover it from"))
+        if self.delete_group:
+            lines.append(console.Markup(f"delete resource group {console.value(STORE_GROUP)} "
+                                        "(nothing else is in it)"))
+        return lines
+
+    @property
+    def delete_group(self) -> bool:
+        return self.group_whole and (self.account is not None or self.workspace is not None)
+
+    def apply(self) -> None:
+        store = self.store
+        if self.has_objects and not (self.last_app and self.account is not None):
+            console.step(f"deleting the stored data of {console.value(self.name)}")
+            run_quiet("storage", "blob", "delete-batch", "--account-name", store["account"],
+                      "--source", store["container"], "--pattern", f"{self.name}/*",
+                      "--auth-mode", "login", retry_access=True,
+                      slow=f"deleting: {console.value(f'{self.name}/')}")
+        if not self.last_app:
+            return
+        if self.activity is not None:
+            path = f"/subscriptions/{self.settings['subscription']}/{DIAGNOSTICS}/{AUDIT_NAME}"
+            console.step("stopping the Activity Log audit logs")
+            run_quiet("rest", "--method", "delete", "--url", arm_url(path))
+        # Deleted with the group, the workspace would wait 14 days in soft-delete.
+        if self.workspace is not None:
+            console.step(f"deleting Log Analytics workspace {console.value(AUDIT_NAME)}")
+            run_quiet("monitor", "log-analytics", "workspace", "delete",
+                      "--resource-group", STORE_GROUP, "--workspace-name", AUDIT_NAME,
+                      "--force", "true", "--yes",
+                      slow=f"deleting: Log Analytics workspace {console.value(AUDIT_NAME)}")
+        if self.delete_group:
+            console.step(f"deleting resource group {console.value(STORE_GROUP)}")
+            run_quiet("group", "delete", "--name", STORE_GROUP, "--yes",
+                      slow=f"deleting: resource group {console.value(STORE_GROUP)}")
+        elif self.account is not None:
+            console.step(f"deleting {self.account_label}")
+            run_quiet("storage", "account", "delete", "--name", store["account"],
+                      "--resource-group", STORE_GROUP, "--yes",
+                      slow=f"deleting: {self.account_label}")
+
+
+def subscription_apps(settings: dict, exclude_app: str) -> list[str] | None:
+    """The other pdt apps deployed anywhere in the subscription, or None when pdt cannot list
+    them. Reads only, so it runs in a worker."""
+    query = urllib.parse.quote("tagName eq 'managed-by' and tagValue eq 'pdt'")
+    resources = arm_list(settings["token"],
+                         arm_url(f"/subscriptions/{settings['subscription']}/resources")
+                         + f"&$filter={query}",
+                         ("resource", "list", "--tag", "managed-by=pdt"))
+    return None if resources is None else other_pdt_apps(resources, exclude_app)
+
+
+def retained_state(settings: dict, name: str, deployer: Store | None,
+                   deletable: bool) -> Retained:
+    """What destroy keeps by design (Retained). `deployer` reads the app's blobs when it uses
+    the data store; `deletable` says the project's group goes, so the app may be the last in
+    the subscription. Reads only, so it runs in a worker."""
+    objects = 0
+    if deployer is not None:
+        usage = store_usage(deployer)
+        objects = None if usage is None else usage[0]
+    others = subscription_apps(settings, name) if deletable else None
+    if others is None or others:
+        return Retained(settings, name, objects, False, deployer)
+    token = settings["token"]
+    store = store_settings(settings)
+    group = arm_get(token, arm_url(store["group_id"]), ("group", "show", "--name", STORE_GROUP))
+    resources = (arm_list(token, arm_url(f"{store['group_id']}/resources"),
+                          ("resource", "list", "--resource-group", STORE_GROUP))
+                 if group is not None else None)
+    account = arm_get(token, arm_url(store["account_id"]),
+                      ("storage", "account", "show", "--name", store["account"]))
+    workspace = arm_get(token, arm_url(audit_workspace_id(settings)),
                         ("monitor", "log-analytics", "workspace", "show"))
-    if workspace is None:
-        return None
-    return audit_kept_line(f"Log Analytics workspace {console.value(AUDIT_NAME)} in resource "
-                           f"group {console.value(STORE_GROUP)}")
+    subscription = f"/subscriptions/{settings['subscription']}"
+    activity = arm_get(token, arm_url(f"{subscription}/{DIAGNOSTICS}/{AUDIT_NAME}"),
+                       ("monitor", "diagnostic-settings", "subscription", "show",
+                        "--name", AUDIT_NAME))
+    return Retained(settings, name, objects, True, deployer, group, resources, account,
+                    workspace, activity)
 
 
 def other_pdt_apps(resources: list, exclude_app: str) -> list[str]:

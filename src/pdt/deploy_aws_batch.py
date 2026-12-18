@@ -51,9 +51,10 @@ from typing import Callable, Iterator
 from botocore.exceptions import BotoCoreError, ClientError
 
 from pdt import config, console, lifecycle, regions, runs_cli, sizes
-from pdt.deploy import DECLINED, confirm, show_plan
+from pdt.deploy import DECLINED, confirm, show_kept, show_plan
 from pdt.deploy_aws import (
-    AUDIT_ACTIONS, BUILD_BUCKET_PREFIX, COMMON_ACTIONS, MANAGED_TAGS, RETRIES, SCHEDULE_GROUP,
+    AUDIT_ACTIONS, BUILD_BUCKET_PREFIX, COMMON_ACTIONS, EVERYTHING_ACTIONS, MANAGED_TAGS, RETRIES,
+    SCHEDULE_GROUP,
     aws_schedule_expression,
     aws_settings, clients_for, cost_estimate, delete_log_group, delete_role,
     delete_secret, list_price, recent_stream_seconds, run_basis,
@@ -64,13 +65,13 @@ from pdt.deploy_aws import (
     delete_schedule_group, other_schedules, preflight, resource_exists, retry, secret_statements,
     store_cost, store_exists, store_read_statements, store_statements, store_url,
     with_conflict_retry,
-    with_role_propagation_retry, audit_bucket, audit_state,
+    with_role_propagation_retry, audit_state, retained_state,
 )
 from pdt.deploy_common import (
-    AUDIT_NAME, BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, audit_kept_line, build_in_cloud,
+    BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, destroy_everything,
     ensure_image, exclude_audit, fail,
     gather_secrets, image_action, only_secrets_changed, report_job_page, run_build, run_secrets,
-    secret_contents, skip_unchanged, ssh_build_args, store_kept_line, store_name,
+    secret_contents, skip_unchanged, ssh_build_args, store_name,
     store_plan_lines, store_suffix, target_labels, warn_if_locked,
 )
 
@@ -165,7 +166,10 @@ DEPLOYER_ACTIONS = sorted(set(UNAUDITED_ACTIONS + AUDIT_ACTIONS))
 
 def deployer_actions(app: dict) -> list[str]:
     """The actions the deployer must hold for `app`: no audit-log action when the project's
-    pdt.yml turns the audit logs off."""
+    pdt.yml turns the audit logs off, and the deletes of the data store and the audit logs only
+    in `pdt destroy --everything`, which also reads the audit logs to delete them."""
+    if destroy_everything():
+        return sorted(set(DEPLOYER_ACTIONS + EVERYTHING_ACTIONS))
     return DEPLOYER_ACTIONS if app.get("audit_logs", True) else UNAUDITED_ACTIONS
 BUILD_PROJECT = "pdt"
 BUILD_ROLE = "pdt-codebuild"
@@ -1250,17 +1254,19 @@ def destroy(app: dict, assume_yes: bool) -> int:
                                               delete_if_present(
                              clients["ecr"].delete_repository, repositoryName=REPOSITORY,
                              force=True))))
-        bucket = store_name(account)
-        store = deployer_store(app, session, account) if app["storage"] else None
-        store_present = store_exists(clients["s3"], bucket) if store else False
-        if store_present:
-            warn_if_locked(store, app["name"])
-        # The audit logs stay after the last app, as the data store does.
-        audit_kept = (app.get("audit_logs", True)
-                      and not other_job_definitions(batch, names["job_definition"])
-                      and store_exists(clients["s3"], audit_bucket(account)))
+        # Destroy keeps the app's stored data and, after the last app, the data store and the
+        # audit logs; --everything deletes them too.
+        everything = destroy_everything()
+        retained = retained_state(session, clients["s3"], account, app["name"],
+                                  not other_job_definitions(batch, names["job_definition"]),
+                                  everything or app.get("audit_logs", True))
+        plan += retained.plan(everything)
+        kept = retained.kept(everything)
+        hint = retained.hint(everything)
+        if (app["storage"] and retained.store_present) or (everything and retained.objects):
+            warn_if_locked(deployer_store(app, session, account), app["name"])
     wait_for_permissions()
-    if not confirm([line for line, _action in plan], assume_yes):
+    if not confirm([line for line, _action in plan], assume_yes, kept=kept, hint=hint):
         console.warn("Aborted; nothing was changed.")
         return DECLINED
 
@@ -1268,13 +1274,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
         action()
     console.done(f"Removed {console.value(app['name'])} from account {console.value(account)} "
                  f"({console.value(region)}).")
-    if store_present:
-        console.say(store_kept_line(f"bucket {console.value(bucket)}", store.usage()[0],
-                                    app["name"]))
-    if audit_kept:
-        label = audit_kept_line(f"CloudTrail trail {console.value(AUDIT_NAME)} and S3 bucket "
-                                f"{console.value(audit_bucket(account))}")
-        console.say(label)
+    show_kept(kept, hint)
     return 0
 
 

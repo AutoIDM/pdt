@@ -68,8 +68,9 @@ if "pdt" not in sys.modules:
     _spec.loader.exec_module(sys.modules["pdt"])
 from pdt import config, console, regions, runs_cli
 from pdt import powershell as ps
-from pdt.deploy import DECLINED, confirm, show_plan
-from pdt.deploy_common import CostEstimate, run_main, warn_if_locked
+from pdt.deploy import DECLINED, confirm, show_kept, show_plan
+from pdt.deploy_common import (
+    CostEstimate, destroy_everything, everything_hint, run_main, warn_if_locked)
 from pdt.pwsh import ensure_pwsh
 from pdt.run_windows_task import EVENT_SOURCE, LINE_TIME, MANUAL_START
 
@@ -524,11 +525,16 @@ def destroy(app: dict, assume_yes: bool) -> int:
         return 1
     logs = logs_folder(app["name"])
     logs_exist = logs.is_dir()
-    if not exists and not logs_exist:
+    everything = destroy_everything()
+    folder = storage_folder(app["name"])
+    files = _stored_files(app["name"]) if app["storage"] or everything else 0
+    kept = [] if everything or not files else [_kept_storage_line(app["name"], files)]
+    hint = everything_hint(app["name"], False) if kept else None
+    delete_folder = everything and folder.is_dir()
+    if not exists and not logs_exist and not delete_folder:
         console.done(f"Nothing to remove for {console.value(app['name'])}; task "
                      f"{console.value(name)} does not exist.")
-        if app["storage"]:
-            console.say(_kept_storage_line(app["name"]))
+        show_kept(kept, hint)
         return 0
     actions = []
     script = ""
@@ -539,18 +545,23 @@ def destroy(app: dict, assume_yes: bool) -> int:
     if logs_exist:
         actions.append(console.Markup(f"delete run logs folder {console.value(logs)}"))
         script += f"Remove-Item -Recurse -Force -Path {_ps_string(str(logs))} -ErrorAction Stop; "
-    if app["storage"]:
-        actions.append(console.Markup(f"keep folder {console.value(storage_folder(app['name']))} "
-                                      "(the app's files)"))
+    if delete_folder:
+        actions.append(console.Markup(f"delete folder {console.value(folder)}, the app's stored "
+                                      f"data ({console.value(files)} files)"))
+    if app["storage"] or delete_folder:
         warn_if_locked(_store(app["name"]), app["name"])
-    if not confirm(actions, assume_yes):
+    if not confirm(actions, assume_yes, kept=kept, hint=hint):
         console.warn("Aborted; nothing was changed.")
         return DECLINED
     try:
-        with console.waiting(f"removing: Windows scheduled task {console.value(name)}" if exists
-                             else f"removing: {console.value(logs)}"):
-            _run(powershell, script, elevate=True)
-    except WindowsDeployError as exc:
+        if script:
+            with console.waiting(f"removing: Windows scheduled task {console.value(name)}"
+                                 if exists else f"removing: {console.value(logs)}"):
+                _run(powershell, script, elevate=True)
+        if delete_folder:
+            console.step(f"deleting folder {console.value(folder)}")
+            shutil.rmtree(folder)
+    except (WindowsDeployError, OSError) as exc:
         console.error(console.escape(str(exc)))
         return 1
     console.done(f"Removed Windows task {console.value(name)}." if exists
@@ -558,8 +569,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
                  f"{console.value(name)} does not exist.")
     if logs_exist:
         console.say(f"removed: run logs folder {console.value(logs)}")
-    if app["storage"]:
-        console.say(_kept_storage_line(app["name"]))
+    show_kept(kept, hint)
     return 0
 
 
@@ -636,10 +646,15 @@ def logs(app: dict, rest: list[str], new: Callable[[runs_cli.Run], bool] | None 
                                                  logs_folder(app["name"])))
 
 
-def _kept_storage_line(app_name: str) -> str:
+def _stored_files(app_name: str) -> int:
     folder = storage_folder(app_name)
-    count = sum(1 for file in folder.rglob("*") if file.is_file()) if folder.is_dir() else 0
-    return f"kept: folder {console.value(folder)} ({count} files)"
+    return sum(1 for file in folder.rglob("*") if file.is_file()) if folder.is_dir() else 0
+
+
+def _kept_storage_line(app_name: str, count: int) -> str:
+    """The "Not deleted:" line for the app's stored data, which destroy keeps by design."""
+    return (f"the app's stored data: {console.value(count)} files in folder "
+            f"{console.value(storage_folder(app_name))}")
 
 
 def _store(app_name: str):

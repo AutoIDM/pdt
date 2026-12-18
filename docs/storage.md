@@ -56,7 +56,7 @@ pdt storage my-report query "SELECT * FROM 'runs/*/report.csv' LIMIT 20"
 pdt storage my-report query "SELECT status, count(*) FROM 'report.csv' GROUP BY status"
 ```
 
-`pdt storage APP destroy` is the only command that deletes stored files, and it asks first. An app that needs no storage sets `storage: false` in its `pdt.yml`.
+`pdt storage APP destroy` deletes an app's stored files, and it asks first. `pdt destroy APP` keeps them unless you add `--everything`. An app that needs no storage sets `storage: false` in its `pdt.yml`.
 
 ## Reading another app's files
 

@@ -53,7 +53,7 @@ Audit logs record what the cloud itself sees. A visit to a web app is not among 
 
 The deploy needs permission to set these up: on Google Cloud, `resourcemanager.projects.setIamPolicy` on the project (the role Project IAM Admin); on AWS, the CloudTrail and S3 actions that the permission message lists; on Azure, Monitoring Contributor or Contributor on the subscription. When a deploy cannot set them up, it says which role is missing.
 
-`pdt destroy` keeps the audit logs, as it keeps the data store, and says so when it removes the last app: they are the record of who touched the data. Each record still goes after 400 days.
+`pdt destroy` keeps the audit logs, as it keeps the data store, and lists them under **Not deleted:** before it asks when it removes the last app: they are the record of who touched the data. Each record still goes after 400 days. `pdt destroy APP --everything` on the last app deletes them as well (on Google Cloud, Cloud Logging holds a deleted log bucket 7 days, and a deploy in that time restores it).
 
 To leave the audit logs out, add this line at the top level of the project's `pdt.yml`:
 
@@ -94,11 +94,23 @@ To sign in again, or to switch to a different cloud account:
 pdt login my-report
 ```
 
-To remove everything the deploy created (leaving stored files intact until you run `pdt storage my-report destroy`):
+To remove everything the deploy created:
 
 ```
 pdt destroy my-report
 pdt destroy --all
+```
+
+The plan ends with **Not deleted:**, what destroy keeps by design and why:
+
+- the app's stored data, so a later deploy picks up where the app left off;
+- after the last app, the data store itself, which the next deploy uses again;
+- after the last app, the [audit logs](#audit-logs).
+
+To delete those too, add `--everything`. It deletes only what pdt made, and it works after a plain destroy as well, so `pdt destroy my-report --everything` cleans up what an earlier destroy kept. On AWS and Azure the data store and the audit logs serve every app in the account or subscription, so they go only with the last pdt app there; an earlier app's `--everything` deletes only its own stored data.
+
+```
+pdt destroy my-report --everything
 ```
 
 ## Pausing or turning off an app

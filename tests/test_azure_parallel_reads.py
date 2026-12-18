@@ -19,10 +19,11 @@ from pdt import deploy_azure_container_apps as azure
 def azure_audit_logs_already_on(monkeypatch):
     """The deploys here run where pdt's audit logs are already on, so they read and write only
     what the test is about; tests/test_azure_audit_logs.py covers the audit logs."""
-    from pdt import deploy_azure_container_apps as apps, deploy_azure_web as web
+    from pdt import deploy_azure_container_apps as apps
     monkeypatch.setattr(apps, "audit_reads", lambda settings: None)
-    monkeypatch.setattr(apps, "audit_kept", lambda settings: None)
-    monkeypatch.setattr(web, "audit_kept", lambda settings: None)
+    # Another pdt app in the subscription keeps the data store and the audit logs.
+    monkeypatch.setattr("pdt.deploy_azure.subscription_apps",
+                        lambda settings, name: ["another-app"])
 
 SUBSCRIPTION = "11111111-1111-1111-1111-111111111111"
 SETTINGS = {
@@ -201,7 +202,7 @@ def destroy(monkeypatch, confirmed: bool) -> list:
     monkeypatch.setattr(azure, "azure_settings", lambda app: {})
     monkeypatch.setattr(azure, "az_json", lambda *args: None)
     monkeypatch.setattr(azure, "confirm",
-                        lambda actions, *args: plans.append(plain(actions)) or confirmed)
+                        lambda actions, *args, **_: plans.append(plain(actions)) or confirmed)
     assert azure.destroy({"name": "report", "storage": False}, True) == (0 if confirmed else azure.DECLINED)
     return plans
 
