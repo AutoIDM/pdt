@@ -228,8 +228,18 @@ These keys set the size of the app's container: what each run of a job gets, or 
 
 | Key | Allowed values | Default | What it does |
 | --- | --- | --- | --- |
-| `cpu` | Google Cloud: `1`, `2`, `4`, `6`, or `8`. AWS: `0.25`, `0.5`, `1`, `2`, `4`, `8`, or `16`. Azure: `0.25` to `2` in steps of `0.25`. | The fewest vCPU that can hold `memory`. Without `memory`: `1` on Google Cloud; `0.25` on AWS; on Azure `0.5` for a job and `1` for a web app. | Sets the vCPU count of the container. |
-| `memory` | A size in `MiB` or `GiB`. Google Cloud: `512MiB` to `4GiB` per vCPU (at least `2GiB` for 4 vCPU, `4GiB` for 6 or 8 vCPU). AWS: the sizes Fargate takes for the vCPU count, for example `512MiB`, `1GiB`, or `2GiB` for 0.25 vCPU and `2GiB` to `8GiB` for 1 vCPU. Azure: `2GiB` per vCPU. | The least memory the vCPU count takes. | Sets the memory of the container. |
+| `cpu` | A vCPU count the provider takes; see [Sizes each provider takes](#sizes-each-provider-takes). | The fewest vCPU that can hold `memory`. Without `memory`, the provider's default. | Sets the vCPU count of the container. |
+| `memory` | A size in `MiB` or `GiB` that the provider takes with that vCPU count. | The least memory the vCPU count takes. | Sets the memory of the container. |
+
+#### Sizes each provider takes
+
+| Provider | vCPU | Memory | Default size |
+| --- | --- | --- | --- |
+| Google Cloud | `1`, `2`, `4`, `6`, or `8` | Any size in this range:<br>1 vCPU: `512MiB` to `4GiB`<br>2 vCPU: `512MiB` to `8GiB`<br>4 vCPU: `2GiB` to `16GiB`<br>6 vCPU: `4GiB` to `24GiB`<br>8 vCPU: `4GiB` to `32GiB` | 1 vCPU / `512MiB` |
+| AWS | `0.25`, `0.5`, `1`, `2`, `4`, `8`, or `16` | The sizes Fargate takes:<br>0.25 vCPU: `512MiB`, `1GiB`, or `2GiB`<br>0.5 vCPU: `1GiB` to `4GiB`, in steps of `1GiB`<br>1 vCPU: `2GiB` to `8GiB`, in steps of `1GiB`<br>2 vCPU: `4GiB` to `16GiB`, in steps of `1GiB`<br>4 vCPU: `8GiB` to `30GiB`, in steps of `1GiB`<br>8 vCPU: `16GiB` to `60GiB`, in steps of `4GiB`<br>16 vCPU: `32GiB` to `120GiB`, in steps of `8GiB` | 0.25 vCPU / `512MiB` |
+| Azure | `0.25` to `2`, in steps of `0.25` | `2GiB` per vCPU, and nothing else: `512MiB` for 0.25 vCPU, up to `4GiB` for 2 vCPU | A job: 0.5 vCPU / `1GiB`<br>A web app: 1 vCPU / `2GiB` |
+
+pdt runs web apps only on Google Cloud and Azure. The default sizes are the sizes pdt deployed before `resources:` existed, so an app that sets no `resources:` keeps its size.
 
 Setting only `memory` is enough on every provider: pdt picks the fewest vCPU that can have it. `pdt validate` names the sizes a provider takes when a value does not fit. A larger size costs more per run or per hour, and the cost estimate of `pdt deploy` shows the size it priced. A size set by hand in the cloud console goes back to this size on the next deploy.
 
