@@ -835,8 +835,9 @@ def test_your_own_oauth_client_goes_on_before_the_members(google, monkeypatch, c
     assert f"sign visitors in with your OAuth client {CLIENT_ID}" in out
     assert gweb.deploy(web_app(google), True) == 0
     [(url, body, before)] = writes
-    assert url.endswith("?updateMask=accessSettings.oauthSettings.clientId,"
-                        "accessSettings.oauthSettings.clientSecret")
+    # The mask starts at the request's iapSettings field, or Google answers HTTP 400.
+    assert url.endswith("?updateMask=iapSettings.accessSettings.oauthSettings.clientId,"
+                        "iapSettings.accessSettings.oauthSettings.clientSecret")
     assert body == {"name": f"projects/{PROJECT}/iap_web/cloud_run-{REGION}/services/"
                             "pdt-dashboard",
                     "accessSettings": {"oauthSettings": {"clientId": CLIENT_ID,
