@@ -232,6 +232,13 @@ def parse_window(args: argparse.Namespace,
     return since, span, args.count
 
 
+def watching() -> bool:
+    """Whether a person sees this command's output at a terminal, so following a running run's
+    log helps them; a build server can give a command a terminal, so CI counts as no one."""
+    return (os.environ.get("CI", "").strip() == "" and console.isatty(sys.stdin)
+            and console.isatty(sys.stdout))
+
+
 def say_not_run(app_name: str, args: argparse.Namespace, since: datetime | None,
                 span: timedelta | None) -> None:
     if since is None:
@@ -337,7 +344,7 @@ def logs(list_runs: Callable[[], list[Run]],
     parser.add_argument("--lines", type=int)
     parser.add_argument("--head", action="store_true")
     parser.add_argument("--full", action="store_true")
-    parser.add_argument("--follow", action="store_true")
+    parser.add_argument("--follow", action=argparse.BooleanOptionalAction)
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--open", action="store_true")
     add_window_arguments(parser)
@@ -450,9 +457,14 @@ def logs(list_runs: Callable[[], list[Run]],
     now = datetime.now(UTC)
     output = {}
     results = []
+    # A person who reads a running run's log at a terminal sees it to the end, as a deploy's
+    # run does; --no-follow, --json, --head, or several --id print what is there now.
+    watch = (args.follow is None and len(chosen) == 1 and not args.json and not args.head
+             and watching())
     for run in chosen:
         raw = lines_by_id.get(run.id, [])
-        if args.follow and run.id not in live:
+        follows = args.follow or (watch and run.status == "running")
+        if follows and run.id not in live:
             raw = [line for line in raw if line.time is None or line.time <= now - hold]
         run = ended_by(run, last_exit_line(raw))
         results.append(run)
@@ -468,8 +480,8 @@ def logs(list_runs: Callable[[], list[Run]],
             continue
         finished = exit_code(raw) is not None
         settled = settles(run, finished, delay)
-        following = args.follow and (run.status == "running"
-                                     or (settled is not None and now < settled))
+        following = follows and (run.status == "running"
+                                 or (settled is not None and now < settled))
         console.heading(console.escape(run_heading(run, app_name, outcome=not following)))
         if following and run.status == "running":
             console.status(f"watching for log output for {console.value(app_name)}; "

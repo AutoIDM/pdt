@@ -656,8 +656,9 @@ def pause(app_name: str, paused: bool) -> int:
     return code
 
 
-def start(app_name: str, follow: bool = False) -> int:
-    """Start one run of the deployed job now."""
+def start(app_name: str, follow: bool | None = None) -> int:
+    """Start one run of the deployed job now. With `follow` None, follow its log when a person
+    is at the terminal, as a deploy does after its `Start a run now` question."""
     try:
         app, provider = _load(app_name)
     except ConfigError as e:
@@ -671,7 +672,7 @@ def start(app_name: str, follow: bool = False) -> int:
         # A web app has no run to start: the provider opens its deployed URL.
         return dispatch(provider, "start", app_name, False)
     config.load_env(app["dir"])
-    if follow:
+    if follow or (follow is None and can_prompt(None)):
         return dispatch(provider, "start", app_name, False, ["--", "--follow"])
     code = dispatch(provider, "start", app_name, False)
     if code == 0:

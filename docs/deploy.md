@@ -45,11 +45,12 @@ To start one run of a deployed job now (or open a deployed web app in your brows
 
 ```
 pdt run my-report --deployed
-pdt run my-report --deployed --follow
 pdt logs my-report
 pdt runs my-report
 pdt health
 ```
+
+At a terminal, `pdt run my-report --deployed` prints the run's log as it arrives and exits with the run's result, the same as the run a deploy offers; `--no-follow` only starts it. With no terminal, add `--follow` to wait for the result. `pdt logs my-report` on a run that is still running also keeps printing its lines until it ends.
 
 Each run's log starts with a line such as `pdt: version 0.1.20`. It is the pdt the app itself runs with, as that pdt's own `pdt --version` reports it: for a Python app, the version its `run.py` pins in `pdt-cli[apps]==...`; for a PowerShell app, the version of the pdt that deployed it. So when a run behaves differently from your computer, you can see at a glance whether the deployed app is on an older pdt. When the run cannot find the app's pdt, the line says `pdt: version not found`, which can happen on the first run of a Windows task before uv has installed the app's packages. `pdt upgrade` raises the pin, and the next `pdt deploy` ships it.
 
