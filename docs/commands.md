@@ -35,7 +35,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 - **`pdt new APP [--from EXAMPLE | --from-scripts]`** — Copy an example (default `hello-world`) into `APP/`. With `--from-scripts`, scans existing `.ps1` files in `APP/` and writes pinned `requirements.psd1` and `run.py` files so you can customize module versions or execution.
 - **`pdt upgrade`** — Upgrade `pdt-cli` to the newest PyPI release (when installed via `uv tool`, the MSI, or winget) and raise the `pdt-cli` version pinned in each app's `run.py`, then [migrates](migrations.md) the project's settings. On Windows the upgrade finishes in a new window once the command exits. Deployed apps pick up the new version on their next `pdt deploy`.
 - **`pdt completion [SHELL] [--script]`** — Enable tab completion for your shell (auto-detected when `SHELL` is omitted). Add `--script` to print the completion script instead of editing shell config files.
-- **`pdt help`** — Open the AutoIDM help page in your browser. From it you can book a 15-minute call, join the pdt Discord, or send a message to the AutoIDM team. The link carries your pdt version and operating system, so the page can show them for you to include in a message. With no browser, pdt prints the link.
+- **`pdt help`** — Open the AutoIDM help page in your browser. From it you can book a 15-minute call, join the pdt Discord, or send a message to the AutoIDM team. With no browser, pdt prints the link.
 
 ## Run and validate
 
