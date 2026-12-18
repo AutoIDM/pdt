@@ -566,7 +566,8 @@ def cmd_logs(args) -> int:
         return 1
     flags = [flag for flag, on in (("--failed", args.failed), ("--errors", args.errors),
                                    ("--head", args.head), ("--full", args.full),
-                                   ("--follow", args.follow), ("--list", args.list),
+                                   ("--follow", args.follow is True),
+                                   ("--no-follow", args.follow is False), ("--list", args.list),
                                    ("--open", args.open), ("--json", args.json)) if on]
     lines = [] if args.lines is None else ["--lines", str(args.lines)]
     number = [] if args.number is None and args.open else [str(1 if args.number is None else args.number)]
@@ -751,9 +752,10 @@ def build_parser() -> argparse.ArgumentParser:
     app.completer = completion.apps
     p.add_argument("--deployed", action="store_true",
                    help="start the deployed job now, instead of running the app on this machine")
-    p.add_argument("--follow", action="store_true",
-                   help="print the run's log until it ends and exit with the run's result; "
-                        "a run on this machine always does")
+    p.add_argument("--follow", action=argparse.BooleanOptionalAction,
+                   help="with --deployed, print the run's log until it ends and exit with the "
+                        "run's result; on when a person is at the terminal, and --no-follow "
+                        "turns it off; a run on this machine always does")
     p.set_defaults(func=cmd_run)
     p = add_parser("deploy", help="deploy an app")
     app = p.add_argument("app", nargs="?", help=APP_HELP)
@@ -849,8 +851,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="print the first lines, not the last")
     p.add_argument("--full", action="store_true",
                    help="print every line, not only the last 20")
-    p.add_argument("--follow", action="store_true",
-                   help="keep printing new lines until the run ends and its log is complete")
+    p.add_argument("--follow", action=argparse.BooleanOptionalAction,
+                   help="keep printing new lines until the run ends and its log is complete; "
+                        "on for a running run when a person is at the terminal, and "
+                        "--no-follow turns it off")
     p.add_argument("--list", action="store_true",
                    help="list each run log")
     p.add_argument("--open", action="store_true", help="open the logs page, or run N's log")

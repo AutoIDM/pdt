@@ -145,7 +145,7 @@ def test_pdt_run_deployed_ends_with_the_commands_to_follow_the_run(project, monk
     cloud = Cloud(monkeypatch)
     cloud.codes["start"] = start_code
     config.mark_deployed(APP, True)
-    assert deploy.start(APP) == start_code
+    assert deploy.start(APP, follow=False) == start_code
     assert cloud.commands() == ["start"]
     out = capsys.readouterr().out.splitlines()
     steps = [
@@ -189,3 +189,19 @@ def test_deploy_all_at_a_terminal_asks_nothing_and_starts_no_run(project, monkey
     assert cloud.asked == []
     assert cloud.commands() == ["deploy"]
     assert f"pdt run {APP} --deployed --follow" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("terminal, argv, started", [
+    (True, (), FOLLOW),
+    (True, ("--no-follow",), ("start",)),
+    (False, (), ("start",)),
+    (False, ("--follow",), FOLLOW),
+])
+def test_pdt_run_deployed_follows_the_run_at_a_terminal(project, monkeypatch, capsys,
+                                                         terminal, argv, started):
+    cloud = Cloud(monkeypatch, terminal=terminal)
+    config.mark_deployed(APP, True)
+    assert run_cli(monkeypatch, "run", APP, "--deployed", *argv) == 0
+    assert cloud.calls == [started]
+    assert cloud.asked == []
+    assert (f"pdt logs {APP} --follow" in capsys.readouterr().out) == (started != FOLLOW)

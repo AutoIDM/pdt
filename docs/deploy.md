@@ -45,11 +45,12 @@ To start one run of a deployed job now (or open a deployed web app in your brows
 
 ```
 pdt run my-report --deployed
-pdt run my-report --deployed --follow
 pdt logs my-report
 pdt runs my-report
 pdt health
 ```
+
+At a terminal, `pdt run my-report --deployed` prints the run's log as it arrives and exits with the run's result, the same as the run a deploy offers; `--no-follow` only starts it. With no terminal, add `--follow` to wait for the result. `pdt logs my-report` on a run that is still running also keeps printing its lines until it ends.
 
 To compare or update a deployed app's secrets without running a full deploy:
 

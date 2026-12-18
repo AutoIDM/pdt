@@ -489,6 +489,35 @@ def test_follow_of_a_running_run_says_so_once_and_ends_with_its_result(monkeypat
     ]
 
 
+
+@pytest.mark.parametrize("terminal, rest, follows", [
+    (True, [], True),
+    (True, ["--no-follow"], False),
+    (True, ["--json"], False),
+    (True, ["--head"], False),
+    (False, [], False),
+])
+def test_logs_of_a_running_run_at_a_terminal_follows_it_to_the_end(monkeypatch, capsys,
+                                                                   terminal, rest, follows):
+    started = Line(T0, "INFO", "started")
+    reads = iter([[started], [started, Line(T1, "", "pdt: exit 0")]])
+    ended = dataclasses.replace(RUNNING, ended=T1, status="succeeded", exit_code=0)
+    states = iter([[RUNNING], [ended]])
+    monkeypatch.setattr(runs_cli.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(runs_cli, "watching", lambda: terminal)
+    assert runs_cli.logs(lambda: next(states), lambda run, since: next(reads), "report",
+                         rest) == 0
+    out = capsys.readouterr().out
+    assert ("the run succeeded after 12s, exit 0" in out) == follows
+    assert ("pdt logs report 1 --follow" in out) == (not follows and "--json" not in rest)
+
+
+def test_logs_of_an_ended_run_at_a_terminal_does_not_wait(monkeypatch, capsys):
+    monkeypatch.setattr(runs_cli, "watching", lambda: True)
+    monkeypatch.setattr(runs_cli.time, "sleep", lambda seconds: pytest.fail("pdt logs waited"))
+    assert runs_cli.logs(list_two, read, "report", [], delay=timedelta(hours=1)) == 0
+
+
 def live_stream(snapshot, connections):
     opened = iter(connections)
 
