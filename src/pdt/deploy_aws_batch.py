@@ -78,6 +78,8 @@ LIFECYCLE_POLICY = {"rules": [{
                   "countUnit": "days", "countNumber": 7},
     "action": {"type": "expire"},
 }]}
+# A login without these still deploys and destroys: the repository then keeps its old images.
+OPTIONAL_ACTIONS = frozenset({"ecr:GetLifecyclePolicy", "ecr:PutLifecyclePolicy"})
 SECURITY_GROUP = "pdt"
 LEGACY_CLUSTER = "pdt"
 JOB_ARCHITECTURE = "ARM64"
@@ -299,12 +301,30 @@ def ensure_lifecycle_policy(ecr) -> None:
         current = json.loads(
             ecr.get_lifecycle_policy(repositoryName=REPOSITORY)["lifecyclePolicyText"])
     except Exception as exc:
+        if access_denied(exc):
+            return keep_old_images()
         if not not_found(exc):
             raise
         current = None
     if current != LIFECYCLE_POLICY:
-        ecr.put_lifecycle_policy(repositoryName=REPOSITORY,
-                                 lifecyclePolicyText=json.dumps(LIFECYCLE_POLICY))
+        try:
+            ecr.put_lifecycle_policy(repositoryName=REPOSITORY,
+                                     lifecyclePolicyText=json.dumps(LIFECYCLE_POLICY))
+        except ClientError as exc:
+            if not access_denied(exc):
+                raise
+            keep_old_images()
+
+
+def access_denied(exc: Exception) -> bool:
+    return error_code(exc) in {"AccessDenied", "AccessDeniedException"}
+
+
+def keep_old_images() -> None:
+    console.note(f"ECR repository {console.value(REPOSITORY)} keeps its old images, because this "
+                 "AWS login may not set its clean-up rule. To delete untagged images after 7 "
+                 f"days, allow {console.value(' and '.join(sorted(OPTIONAL_ACTIONS)))} on the "
+                 "repository for this login.")
 
 
 def ensure_repository(ecr) -> str:
@@ -844,7 +864,8 @@ def secrets(app: dict, action: str, assume_yes: bool, name: str | None = None) -
     expected_account, region = aws_settings(app, session)
     clients = batch_clients(session)
     _account, wait_for_permissions = preflight(
-        clients["sts"], clients["iam"], expected_account, region, DEPLOYER_ACTIONS)
+        clients["sts"], clients["iam"], expected_account, region, DEPLOYER_ACTIONS,
+        OPTIONAL_ACTIONS)
     wait_for_permissions()
     client = clients["secretsmanager"]
     name = resource_names(app["name"])["secret"]
@@ -913,7 +934,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                              assume_yes, plan_only)
     cloud = build_in_cloud(app, "CodeBuild", DOCKER_PLATFORM)
     account, wait_for_permissions = preflight(
-        clients["sts"], clients["iam"], expected_account, region, DEPLOYER_ACTIONS)
+        clients["sts"], clients["iam"], expected_account, region, DEPLOYER_ACTIONS,
+        OPTIONAL_ACTIONS)
     cron = config.cron_expression(app["schedule"])
     size = sizes.size(app, "aws")
     expression = aws_schedule_expression(cron)
@@ -1156,7 +1178,8 @@ def destroy(app: dict, assume_yes: bool) -> int:
     expected_account, region = aws_settings(app, session)
     clients = batch_clients(session)
     account, wait_for_permissions = preflight(
-        clients["sts"], clients["iam"], expected_account, region, DEPLOYER_ACTIONS)
+        clients["sts"], clients["iam"], expected_account, region, DEPLOYER_ACTIONS,
+        OPTIONAL_ACTIONS)
     names = resource_names(app["name"])
     batch, scheduler, iam = clients["batch"], clients["scheduler"], clients["iam"]
     plan: list[tuple[str, Callable]] = []

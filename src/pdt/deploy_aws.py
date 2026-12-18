@@ -905,8 +905,9 @@ def forget_preflight_passes() -> None:
             config.write_state(state)
 
 
-def preflight(sts, iam, expected_account: str, region: str,
-              actions: list[str]) -> tuple[str, Callable[[], None]]:
+def preflight(sts, iam, expected_account: str, region: str, actions: list[str],
+              optional: frozenset[str] = frozenset()) -> tuple[str, Callable[[], None]]:
+    """A login that lacks an action in `optional` passes: the caller continues without it."""
     try:
         with console.waiting("checking: AWS sign-in", once=True):
             identity = sts.get_caller_identity()
@@ -944,7 +945,7 @@ def preflight(sts, iam, expected_account: str, region: str,
             with console.waiting("verifying: AWS permissions"):
                 result.exception()
         try:
-            denied = result.result()
+            denied = result.result() - optional
         except ClientError as exc:
             if error_code(exc) in {"AccessDenied", "AccessDeniedException"}:
                 print_permission_help(identity_arn, str(exc), actions, account, region)
