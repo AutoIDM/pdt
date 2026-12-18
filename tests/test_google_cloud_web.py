@@ -279,7 +279,7 @@ def test_web_resources_size_the_service(google, monkeypatch, capsys):
     assert (flag(deploy, "--min-instances"), flag(deploy, "--max-instances"),
             flag(deploy, "--concurrency")) == ("1", "5", "20")
     out = " ".join(capsys.readouterr().out.split())
-    assert "2 vCPU, 2GiB, 1 to 5 instances, 20 requests each, 900 s timeout" in out
+    assert "2 vCPU / 2 GiB, 1 to 5 instances, 20 requests each, 900 s timeout" in out
 
 
 def test_a_second_deploy_fixes_the_members(google, monkeypatch, capsys):
