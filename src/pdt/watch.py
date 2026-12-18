@@ -13,7 +13,7 @@ from typing import Callable
 from pdt import config
 
 SUPPORT_URL = "https://www.autoidm.com/help"
-SUPPORT = "Get help from AutoIDM:"
+SUPPORT = "Get help with pdt:"
 OFF_ENV = "PDT_ERROR_WATCH"
 SETTING = "error-watch"
 AGENT_ENVS = ("CLAUDECODE", "CURSOR_AGENT", "CODEX_SANDBOX", "GEMINI_CLI")
