@@ -69,13 +69,13 @@ from pdt.deploy_common import (
 )
 
 REPOSITORY = "pdt"
-# ECR deletes an image that has no tag 1 day after its push. A deploy moves the tag of the app to
+# ECR deletes an image that has no tag 7 days after its push. A deploy moves the tag of the app to
 # the new image. Every app shares the repository, so ECR cannot keep a number of images for each app.
 LIFECYCLE_POLICY = {"rules": [{
     "rulePriority": 1,
-    "description": "delete untagged images after 1 day",
+    "description": "delete untagged images after 7 days",
     "selection": {"tagStatus": "untagged", "countType": "sinceImagePushed",
-                  "countUnit": "days", "countNumber": 1},
+                  "countUnit": "days", "countNumber": 7},
     "action": {"type": "expire"},
 }]}
 SECURITY_GROUP = "pdt"

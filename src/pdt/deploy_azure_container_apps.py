@@ -119,7 +119,7 @@ def build_image(stage: Path, settings: dict, image_name: str, cloud: bool) -> No
 
 # A Basic registry has no policy that deletes an old image, so each deploy deletes the manifests
 # with no tag that are this old. A new build takes the tag `latest` from the image before it.
-IMAGE_KEEP = datetime.timedelta(days=1)
+IMAGE_KEEP = datetime.timedelta(days=7)
 # What a manifest read accepts: an index, as a Docker build pushes, or one image's manifest.
 MANIFEST_TYPES = ", ".join((
     "application/vnd.oci.image.index.v1+json",
