@@ -391,6 +391,29 @@ def group_id(group: str) -> str:
     return str(found[0]["id"]).lower()
 
 
+def user_id(user: str) -> str:
+    """The object ID of the Microsoft Entra user with this sign-in name (UPN), email address,
+    or object ID."""
+    if GUID.fullmatch(user):
+        read = az_json("rest", "--method", "get",
+                       "--url", f"{GRAPH}/users/{user}?$select=id")
+        found = [read] if read else [{"id": user}]
+    else:
+        quoted = user.replace("'", "''")
+        query = urllib.parse.quote(f"userPrincipalName eq '{quoted}' or mail eq '{quoted}'")
+        answer = az_json("rest", "--method", "get",
+                         "--url", f"{GRAPH}/users?$filter={query}&$select=id")
+        if answer is None:
+            fail(f"web.auth.allowed_users: pdt could not read user {console.value(user)} from "
+                 "your Microsoft Entra tenant; write the user's object ID in its place")
+        found = answer.get("value") or []
+    if len(found) != 1:
+        fail(f"web.auth.allowed_users: {console.value(user)} names "
+             f"{'no user' if not found else f'{console.value(len(found))} users'} in your Microsoft "
+             "Entra tenant; write the sign-in name (UPN), email address, or object ID of one user")
+    return str(found[0]["id"]).lower()
+
+
 def domain_group_name(domain: str) -> str:
     """The Entra dynamic security group that holds member accounts of `domain`."""
     return f"{DOMAIN_GROUP_PREFIX}{domain.lower()}"
@@ -706,18 +729,25 @@ def ensure_consent(client_id: str) -> bool:
 
 
 def auth_body(settings: dict, client_id: str, groups: list[str] | None,
-              signin_secret: bool = False) -> dict:
+              signin_secret: bool = False, users: list[str] | None = None) -> dict:
     """Built-in authentication for the app: Microsoft sign-in for every request, and entry
-    for a member of one of `groups` alone (their object IDs). With None, every account of
-    the tenant enters. `signin_secret` says that the app holds the client secret."""
+    for a member of one of `groups` or one of `users` (their object IDs). When both are None,
+    every account of the tenant enters. `signin_secret` says that the app holds the client
+    secret."""
     provider = {"enabled": True, "registration": {
         "clientId": client_id,
         "openIdIssuer": f"https://login.microsoftonline.com/{settings['tenant']}/v2.0"}}
     if signin_secret:
         provider["registration"]["clientSecretSettingName"] = SIGNIN_SECRET
-    if groups is not None:
-        provider["validation"] = {
-            "defaultAuthorizationPolicy": {"allowedPrincipals": {"groups": groups}}}
+    if groups is not None or users:
+        principals: dict[str, list[str]] = {}
+        if groups:
+            principals["groups"] = groups
+        if users:
+            principals["identities"] = users
+        if principals:
+            provider["validation"] = {
+                "defaultAuthorizationPolicy": {"allowedPrincipals": principals}}
     return {"properties": {
         "platform": {"enabled": True},
         "globalValidation": {"unauthenticatedClientAction": "RedirectToLoginPage",
@@ -842,6 +872,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         if stops:
             fail("web.auth: " + "; ".join(console.escape(problem) for problem in stops))
         groups = [group_id(group) for group in app["auth"].get("allowed_groups") or []]
+        users = [user_id(user) for user in app["auth"].get("allowed_users") or []]
         wanted_domains = list(dict.fromkeys(
             domain.lower() for domain in app["auth"].get("allowed_domains") or []))
         existing_domains: dict[str, dict | None] = {}
@@ -1001,6 +1032,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if not whole_tenant:
         for group_name in app["auth"].get("allowed_groups") or []:
             actions.append(console.Markup(f"let the members of {console.value(group_name)} enter"))
+        for user_name in app["auth"].get("allowed_users") or []:
+            actions.append(console.Markup(f"let {console.value(user_name)} enter"))
     cost = web_cost(app, settings, state["price_read"], usage, 1 if values else 0)
     if plan_only:
         return show_plan(actions, cost)
@@ -1083,6 +1116,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     secret_uri = ensure_secret(settings, sid, values, payload, current_secret, name)
     if whole_tenant:
         groups = None
+        users = None
     elif wanted_domains:
         groups = [ensure_domain_group(domain, existing_domains[domain])
                   for domain in wanted_domains] + groups
@@ -1096,7 +1130,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                     store_url(store, name) if has_own_store else None, fingerprint, url,
                     vault_secret_url(settings, signin_sid) if signin else None,
                     signin["endDateTime"][:10] if signin else "", read_urls)
-    gate_body = json.dumps(auth_body(settings, client_id, groups, bool(signin)))
+    gate_body = json.dumps(auth_body(settings, client_id, groups, bool(signin), users))
     ingress = body["properties"]["configuration"]["ingress"]
     public = is_public(current)
     if principal:

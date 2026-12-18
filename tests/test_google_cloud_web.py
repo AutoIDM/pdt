@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import json
 import subprocess
 import urllib.error
@@ -95,6 +97,8 @@ def google(project, monkeypatch):
     monkeypatch.setenv("TOKEN", "secret")
     monkeypatch.delenv("PDT_ARTIFACT_REGISTRY_REPO", raising=False)
     monkeypatch.delenv("PDT_CLOUD_RUN_SERVICE_ACCOUNT", raising=False)
+    monkeypatch.delenv(gweb.ENV_OAUTH_CLIENT_ID, raising=False)
+    monkeypatch.delenv(gweb.ENV_OAUTH_CLIENT_SECRET, raising=False)
     return project
 
 
@@ -282,13 +286,16 @@ def test_a_second_deploy_fixes_the_members(google, monkeypatch, capsys):
         "metadata": {"labels": {"managed-by": "pdt", BUILD_TAG: "f" * 32}},
         "status": {"url": f"https://pdt-dashboard-{NUMBER}.{REGION}.run.app"}}}
     fake = fake_cloud(monkeypatch, FakeCloud(found=found, members=[
-        "domain:old.example.com", "group:sales@example.com", "user:ann@example.com"]))
-    assert gweb.deploy(web_app(google), True, plan_only=True) == 0
-    assert gweb.deploy(web_app(google), True) == 0
+        "domain:old.example.com", "group:sales@example.com",
+        "user:old@example.com", "serviceAccount:bot@example.iam.gserviceaccount.com"]))
+    text = WEB_APP.replace("allowed_groups: [sales@example.com]",
+                           "allowed_groups: [sales@example.com]\n    allowed_users: [ann@example.com]")
+    assert gweb.deploy(web_app(google, text), True, plan_only=True) == 0
+    assert gweb.deploy(web_app(google, text), True) == 0
     adds = fake.ran("iap", "web", "add-iam-policy-binding")
     removes = fake.ran("iap", "web", "remove-iam-policy-binding")
-    assert [flag(c, "--member") for c in adds] == ["domain:example.com"]
-    assert [flag(c, "--member") for c in removes] == ["domain:old.example.com"]
+    assert [flag(c, "--member") for c in adds] == ["domain:example.com", "user:ann@example.com"]
+    assert [flag(c, "--member") for c in removes] == ["domain:old.example.com", "user:old@example.com"]
     out = " ".join(capsys.readouterr().out.split())
     assert "update Cloud Run service pdt-dashboard" in out
 
@@ -784,3 +791,290 @@ def test_a_web_app_deployed_earlier_as_a_job_must_be_destroyed_as_a_job_first(go
     with pytest.raises(SystemExit):
         gweb.destroy(web_app(google), True)
     assert fake.ran("run", "services", "delete") == []
+
+
+CLIENT_ID = "123-abc.apps.googleusercontent.com"
+CLIENT_SECRET = "GOCSPX-not-a-real-secret"
+SETTINGS_URL = (f"{gweb.IAP}/projects/{PROJECT}/iap_web/cloud_run-{REGION}/services/"
+                "pdt-dashboard:iapSettings")
+
+
+def iap_settings_api(monkeypatch, fake, held=None, refuse=0):
+    """The IAP settings API: a read answers `held` as the service's oauthSettings, and each
+    write is kept with the gcloud calls made before it. Any other URL falls back to gcloud."""
+    writes = []
+
+    def api(url, data=None, method=None):
+        if url == SETTINGS_URL and method is None:
+            return {"accessSettings": {"oauthSettings": held}} if held else {}
+        if url.startswith(SETTINGS_URL + "?") and method == "PATCH":
+            if refuse:
+                raise gc.ApiReadError(url, refuse)
+            writes.append((url, json.loads(data), [*fake.calls]))
+            return {}
+        raise gc.ApiReadError(url)
+
+    monkeypatch.setattr(gc, "api_json", api)
+    return writes
+
+
+def own_client(monkeypatch):
+    monkeypatch.setenv(gweb.ENV_OAUTH_CLIENT_ID, CLIENT_ID)
+    monkeypatch.setenv(gweb.ENV_OAUTH_CLIENT_SECRET, CLIENT_SECRET)
+
+
+def test_your_own_oauth_client_goes_on_before_the_members(google, monkeypatch, capsys):
+    fake = fake_cloud(monkeypatch, FakeCloud())
+    monkeypatch.setattr(gweb, "organization", lambda project: pytest.fail("read the organization"))
+    own_client(monkeypatch)
+    writes = iap_settings_api(monkeypatch, fake)
+    assert gweb.deploy(web_app(google), True, plan_only=True) == 0
+    assert writes == []
+    out = " ".join(capsys.readouterr().out.split())
+    assert f"sign visitors in with your OAuth client {CLIENT_ID}" in out
+    assert gweb.deploy(web_app(google), True) == 0
+    [(url, body, before)] = writes
+    assert url.endswith("?updateMask=accessSettings.oauthSettings.clientId,"
+                        "accessSettings.oauthSettings.clientSecret")
+    assert body == {"name": f"projects/{PROJECT}/iap_web/cloud_run-{REGION}/services/"
+                            "pdt-dashboard",
+                    "accessSettings": {"oauthSettings": {"clientId": CLIENT_ID,
+                                                         "clientSecret": CLIENT_SECRET}}}
+    assert [call for call in before if list(call[:3]) == ["run", "deploy", "pdt-dashboard"]]
+    assert not [call for call in before if call[:3] == ("iap", "web", "add-iam-policy-binding")]
+    assert fake.ran("iap", "web", "add-iam-policy-binding")
+    out = " ".join(capsys.readouterr().out.split())
+    assert f"signing visitors in with OAuth client {CLIENT_ID}" in out
+    assert CLIENT_SECRET not in out
+    assert CLIENT_SECRET not in json.dumps(fake.calls)
+
+
+def test_a_client_already_set_with_the_same_secret_is_not_set_again(google, monkeypatch, capsys):
+    fake = fake_cloud(monkeypatch, FakeCloud())
+    own_client(monkeypatch)
+    digest = hashlib.sha256(CLIENT_SECRET.encode()).digest()
+    for held_hash in (digest.hex(), base64.b64encode(digest).decode()):
+        writes = iap_settings_api(monkeypatch, fake, {"clientId": CLIENT_ID,
+                                                      "clientSecretSha256": held_hash})
+        assert gweb.deploy(web_app(google), True, plan_only=True) == 0
+        assert gweb.deploy(web_app(google), True) == 0
+        assert writes == []
+        assert "sign visitors in with your OAuth client" not in capsys.readouterr().out
+    writes = iap_settings_api(monkeypatch, fake, {"clientId": CLIENT_ID,
+                                                  "clientSecretSha256": "0" * 64})
+    assert gweb.deploy(web_app(google), True) == 0
+    assert len(writes) == 1
+
+
+def test_a_client_set_by_hand_stays_when_env_names_none(google, monkeypatch, capsys):
+    fake = fake_cloud(monkeypatch, FakeCloud())
+    monkeypatch.setattr(gweb, "organization", lambda project: pytest.fail("read the organization"))
+    writes = iap_settings_api(monkeypatch, fake, {"clientId": CLIENT_ID})
+    assert gweb.deploy(web_app(google), True) == 0
+    assert writes == []
+    out = " ".join(capsys.readouterr().out.split())
+    assert f"signs visitors in with OAuth client {CLIENT_ID}, which pdt.yml and .env do not name" in out
+
+
+def test_one_of_the_two_oauth_values_stops_the_deploy(google, monkeypatch, capsys):
+    fake = fake_cloud(monkeypatch, FakeCloud())
+    monkeypatch.setenv(gweb.ENV_OAUTH_CLIENT_ID, CLIENT_ID)
+    with pytest.raises(SystemExit):
+        gweb.deploy(web_app(google), True)
+    assert fake.ran("run", "deploy") == []
+    out = " ".join(capsys.readouterr().out.split())
+    assert f"{gweb.ENV_OAUTH_CLIENT_SECRET} is not set" in out
+
+
+def test_a_refused_client_names_the_role(google, monkeypatch, capsys):
+    fake = fake_cloud(monkeypatch, FakeCloud())
+    own_client(monkeypatch)
+    iap_settings_api(monkeypatch, fake, refuse=403)
+    with pytest.raises(SystemExit):
+        gweb.deploy(web_app(google), True)
+    assert fake.ran("iap", "web", "add-iam-policy-binding") == []
+    out = " ".join(capsys.readouterr().out.split())
+    assert gweb.IAP_SETTINGS_ROLE in out and CLIENT_SECRET not in out
+
+
+def test_the_deploy_label_holds_the_client_but_not_its_secret(google, monkeypatch):
+    client = gweb.OAuthClient(CLIENT_ID, CLIENT_SECRET)
+    assert client.fingerprint().startswith(CLIENT_ID + ":")
+    assert CLIENT_SECRET not in client.fingerprint() and CLIENT_SECRET not in repr(client)
+    assert client.fingerprint() != gweb.OAuthClient(CLIENT_ID, "other").fingerprint()
+    fake = fake_cloud(monkeypatch, FakeCloud())
+    app = web_app(google)
+    with_client = target_labels(app, "linux/amd64", {"TOKEN": "secret"},
+                                {"project": PROJECT, "region": REGION, "repo": "pdt",
+                                 "oauth_client": client.fingerprint()})
+    puts = label_api(monkeypatch, fake, {"managed-by": "pdt", **with_client})
+    own_client(monkeypatch)
+    assert gweb.deploy(app, True) == 0
+    assert fake.calls == [] and puts == []
+    monkeypatch.delenv(gweb.ENV_OAUTH_CLIENT_SECRET)
+    monkeypatch.delenv(gweb.ENV_OAUTH_CLIENT_ID)
+    assert gweb.deploy(app, True) == 0
+    assert puts[-1][0][DEPLOY_TAG] == target_of(app)[DEPLOY_TAG] != with_client[DEPLOY_TAG]
+
+
+def test_a_group_of_another_organization_is_a_caution(google, monkeypatch, capsys):
+    app = {"auth": {"allowed_groups": ["staff@example.com", "dashboards@partner.example"]}}
+    listed = gweb.Organization("example.com", {"example.com"}, True)
+    assert gweb.audience_problems(app, listed) == ([], [
+        "dashboards@partner.example is not a group of the project's organization "
+        "(example.com), so its members from outside that organization cannot sign in"])
+    stops, cautions = gweb.audience_problems(
+        app, gweb.Organization("example.com", {"example.com"}, False))
+    assert stops == [] and [c.split()[0] for c in cautions] == ["dashboards@partner.example"]
+    fake_cloud(monkeypatch, FakeCloud())
+    text = WEB_APP.replace("[sales@example.com]", "[dashboards@partner.example]")
+    assert gweb.deploy(web_app(google, text), True, plan_only=True) == 0
+    out = " ".join(capsys.readouterr().out.split())
+    assert "dashboards@partner.example is not a group of the project's organization" in out
+    assert "make your own OAuth client once" in out and gweb.ENV_OAUTH_CLIENT_ID in out
+
+
+def test_platform_oauth_client_id_sets_the_client_and_wins_over_env(google, monkeypatch):
+    (google / "pdt.yml").write_text(
+        f"platform:\n  provider: google-cloud\n  project: {PROJECT}\n  region: {REGION}\n"
+        f"  oauth_client_id: {CLIENT_ID}\n")
+    monkeypatch.setenv(gweb.ENV_OAUTH_CLIENT_ID, "env-ignored.apps.googleusercontent.com")
+    monkeypatch.setenv(gweb.ENV_OAUTH_CLIENT_SECRET, CLIENT_SECRET)
+    fake = fake_cloud(monkeypatch, FakeCloud())
+    writes = iap_settings_api(monkeypatch, fake)
+    assert gweb.deploy(web_app(google), True) == 0
+    assert len(writes) == 1
+    assert writes[0][1]["accessSettings"]["oauthSettings"] == {
+        "clientId": CLIENT_ID, "clientSecret": CLIENT_SECRET}
+
+
+def test_allowed_users_outside_org_stop_without_own_client(google, monkeypatch):
+    app = {"auth": {"allowed_users": ["ok@example.com", "guest@partner.example"]}}
+    listed = gweb.Organization("example.com", {"example.com"}, True)
+    assert gweb.audience_problems(app, listed) == ([
+        "guest@partner.example is not an account of the project's organization "
+        "(example.com), so it cannot sign in"], [])
+    stops, cautions = gweb.audience_problems(
+        app, gweb.Organization("example.com", {"example.com"}, False))
+    assert stops == [] and [c.split()[0] for c in cautions] == ["guest@partner.example"]
+
+
+def test_external_accounts_stops_non_interactively_without_a_client(google, monkeypatch, capsys):
+    fake = fake_cloud(monkeypatch, FakeCloud())
+    monkeypatch.setattr(gc, "can_ask", lambda: False)
+    text = WEB_APP.replace("provider: google", "provider: google\n    external_accounts: true")
+    with pytest.raises(SystemExit):
+        gweb.deploy(web_app(google, text), True)
+    assert fake.ran("run", "deploy") == []
+    out = " ".join(capsys.readouterr().out.split())
+    assert "web.auth.external_accounts:" in out and "platform.oauth_client_id" in out
+
+
+def test_external_accounts_guides_interactive_setup_and_saves_files(google, monkeypatch):
+    fake = fake_cloud(monkeypatch, FakeCloud())
+    writes = iap_settings_api(monkeypatch, fake)
+    opened = []
+    monkeypatch.setattr(gc, "can_ask", lambda: True)
+    monkeypatch.setattr(gweb.console, "confirm", lambda *a, **k: True)
+    monkeypatch.setattr(gweb.webbrowser, "open", lambda url: opened.append(url) or True)
+    monkeypatch.setattr(gweb.console, "ask", lambda prompt: CLIENT_ID)
+    monkeypatch.setattr(gweb.console, "secret", lambda prompt: CLIENT_SECRET)
+    monkeypatch.setattr(gweb.console, "read", lambda prompt: "")
+    steps = []
+    monkeypatch.setattr(gweb.console, "bullet", lambda text, indent=2: steps.append(text))
+    monkeypatch.setattr(gweb.console, "command", lambda text, indent=2: steps.append(text))
+    text = WEB_APP.replace("provider: google", "provider: google\n    external_accounts: true")
+    assert gweb.deploy(web_app(google, text), False) == 0
+    assert opened == [f"https://console.cloud.google.com/auth/overview?project={PROJECT}"]
+    # Google makes the client ID only once the client is saved, so the IAP redirect URI,
+    # which holds it, comes after the ID is pasted; the client starts with pdt run's URI.
+    # Each URI is a line of its own, so it copies whole.
+    said = " ".join(" ".join(steps).replace("[bold not dim]", "").replace("[/]", "").split())
+    assert "<client id>" not in said
+    local = "http://127.0.0.1:8050/_pdt/oauth/callback"
+    iap = f"https://iap.googleapis.com/v1/oauth/clientIds/{CLIENT_ID}:handleRedirect"
+    assert steps.index(local) < steps.index(iap)
+    assert f'oauth_client_id: "{CLIENT_ID}"' in (google / "pdt.yml").read_text()
+    env_text = (google / ".env").read_text()
+    assert f"{gweb.ENV_OAUTH_CLIENT_SECRET}={CLIENT_SECRET}" in env_text
+    assert (google / ".env").stat().st_mode & 0o777 == 0o600
+    assert len(writes) == 1
+    assert writes[0][1]["accessSettings"]["oauthSettings"] == {
+        "clientId": CLIENT_ID, "clientSecret": CLIENT_SECRET}
+
+
+def test_interactive_deploy_prompts_for_missing_oauth_secret(google, monkeypatch):
+    (google / "pdt.yml").write_text(
+        f"platform:\n  provider: google-cloud\n  project: {PROJECT}\n  region: {REGION}\n"
+        f"  oauth_client_id: {CLIENT_ID}\n")
+    fake = fake_cloud(monkeypatch, FakeCloud())
+    writes = iap_settings_api(monkeypatch, fake)
+    monkeypatch.setattr(gc, "can_ask", lambda: True)
+    monkeypatch.setattr(gweb.console, "secret", lambda prompt: CLIENT_SECRET)
+    assert gweb.deploy(web_app(google), False) == 0
+    assert f"{gweb.ENV_OAUTH_CLIENT_SECRET}={CLIENT_SECRET}" in (google / ".env").read_text()
+    assert len(writes) == 1
+
+
+def test_a_refused_oauth_client_names_googles_reason_but_never_the_secret(monkeypatch, capsys):
+    def api(url, data=None, method=None):
+        raise gc.ApiReadError(url, 400, f"Invalid OAuth client secret {CLIENT_SECRET} for client")
+
+    monkeypatch.setattr(gc, "api_json", api)
+    with pytest.raises(SystemExit):
+        gweb.write_oauth(PROJECT, REGION, "pdt-web", gweb.OAuthClient(CLIENT_ID, CLIENT_SECRET))
+    captured = capsys.readouterr()
+    said = " ".join((captured.out + captured.err).split())
+    assert "HTTP 400: Invalid OAuth client secret *** for client" in said
+    assert CLIENT_SECRET not in said
+
+
+def test_the_message_of_a_google_api_error_is_kept():
+    import io
+    import urllib.error
+    body = io.BytesIO(json.dumps({"error": {"code": 400, "message": "Bad\n  client"}}).encode())
+    exc = urllib.error.HTTPError("https://iap.googleapis.com/x", 400, "Bad Request", {}, body)
+    assert gc.error_message(exc) == "Bad client"
+    assert gc.error_message(urllib.error.HTTPError("u", 400, "x", {}, io.BytesIO(b"<html>"))) == ""
+
+
+def test_a_secret_google_refuses_stops_the_deploy_before_any_change(google, monkeypatch, capsys):
+    from pdt import google_oauth
+    fake = fake_cloud(monkeypatch, FakeCloud())
+    own_client(monkeypatch)
+    writes = iap_settings_api(monkeypatch, fake)
+    monkeypatch.setattr(google_oauth, "_token_error", lambda body: "invalid_client")
+    with pytest.raises(SystemExit):
+        gweb.deploy(web_app(google), True)
+    assert writes == [] and fake.ran("run", "deploy") == []
+    out = " ".join(capsys.readouterr().out.split())
+    assert "client secret in .env is not the secret of the OAuth client" in out
+    assert CLIENT_SECRET not in out
+
+
+def test_a_missing_iap_redirect_uri_warns_and_the_deploy_goes_on(google, monkeypatch, capsys):
+    from pdt import google_oauth
+    fake = fake_cloud(monkeypatch, FakeCloud())
+    own_client(monkeypatch)
+    iap_settings_api(monkeypatch, fake)
+    mismatch = ("https://accounts.google.com/signin/oauth/error?authError="
+                "ChVyZWRpcmVjdF91cmlfbWlzbWF0Y2gSBXdvcmRz")
+    monkeypatch.setattr(google_oauth, "_location", lambda url: mismatch)
+    assert gweb.deploy(web_app(google), True) == 0
+    out = " ".join(capsys.readouterr().out.split())
+    assert (f"does not list the authorized redirect URI https://iap.googleapis.com/v1/oauth/"
+            f"clientIds/{CLIENT_ID}:handleRedirect") in out
+    assert "redirect_uri_mismatch" in out
+
+
+def test_setup_asks_google_until_the_client_lists_the_iap_redirect_uri(monkeypatch):
+    from pdt import google_oauth
+    answers = iter(["redirect_uri_mismatch", ""])
+    monkeypatch.setattr(google_oauth, "redirect_error", lambda client, uri: next(answers))
+    prompts = []
+    monkeypatch.setattr(gweb.console, "read", prompts.append)
+    monkeypatch.setattr(gweb.console, "confirm", lambda *a, **k: True)
+    done = []
+    monkeypatch.setattr(gweb.console, "done", done.append)
+    gweb.wait_for_redirect(CLIENT_ID, gweb.oauth_redirect(CLIENT_ID))
+    assert len(prompts) == 2 and done == ["Google lists the redirect URI on the client."]

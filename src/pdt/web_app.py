@@ -28,8 +28,15 @@ app has no such folder: it reads each file with `pdt storage <app> ls|get` or
 
 from __future__ import annotations
 
+import os
+
 WEB_KEYS = {"port", "health_path", "auth", "resources"}
-AUTH_KEYS = {"provider", "allowed_domains", "allowed_groups"}
+AUTH_KEYS = {"provider", "allowed_domains", "allowed_groups", "allowed_users", "external_accounts"}
+# The deployer's own OAuth client for IAP on Google Cloud, never given to the app.
+# Its id lives in platform.oauth_client_id (or PDT_GOOGLE_OAUTH_CLIENT_ID in .env),
+# and its secret lives strictly in .env as PDT_GOOGLE_OAUTH_CLIENT_SECRET.
+ENV_OAUTH_CLIENT_ID = "PDT_GOOGLE_OAUTH_CLIENT_ID"
+ENV_OAUTH_CLIENT_SECRET = "PDT_GOOGLE_OAUTH_CLIENT_SECRET"
 # What a deployed web app gets when web.resources does not say.
 RESOURCE_DEFAULTS = {"cpu": 1, "memory": "512MiB", "timeout": 300, "min_instances": 0,
                      "max_instances": 3, "concurrency": 80}
@@ -77,6 +84,9 @@ MONTH_SECONDS = 730 * 3600
 
 # What the app reads.
 ENV_PORT = "PDT_PORT"
+# Set only by `pdt run` with sign-in, to 127.0.0.1: the address the app listens on, so that
+# only pdt's sign-in reaches it. Deployed, it is unset and the app listens on 0.0.0.0.
+ENV_HOST = "PDT_HOST"
 ENV_URL = "PDT_URL"
 ENV_STORAGE_READ_DIR = "PDT_STORAGE_READ_DIR"
 # Where the deployed app finds a read-only copy of each `storage.read` app's files.
@@ -91,6 +101,45 @@ def auth_provider(app: dict) -> str:
 def gate(app: dict, provider: str) -> str:
     """The sign-in gate this platform puts in front of the app."""
     return GATES.get((provider, auth_provider(app)), "")
+
+
+def external_accounts(app: dict) -> bool:
+    """Whether web.auth.external_accounts is true: the app admits Google accounts from outside
+    the Google Cloud project's organization."""
+    return app["auth"].get("external_accounts") is True
+
+
+def oauth_client_id(app: dict) -> str:
+    """The OAuth client ID for Google Cloud IAP: platform.oauth_client_id, else
+    PDT_GOOGLE_OAUTH_CLIENT_ID from the environment."""
+    from_config = app["platform"].get("oauth_client_id")
+    if isinstance(from_config, str) and from_config.strip():
+        return from_config.strip()
+    return os.environ.get(ENV_OAUTH_CLIENT_ID, "").strip()
+
+
+def oauth_problems(app: dict) -> list[str]:
+    """OAuth client checks that depend on .env (run by `pdt validate` after load_env)."""
+    provider = app["platform"].get("provider") or ""
+    if app["app_profile"] != "web" or provider != "google-cloud" or not gate(app, provider):
+        return []
+    client_id = oauth_client_id(app)
+    secret = os.environ.get(ENV_OAUTH_CLIENT_SECRET, "").strip()
+    if client_id and not secret:
+        source = ("platform.oauth_client_id"
+                  if isinstance(app["platform"].get("oauth_client_id"), str)
+                  and app["platform"]["oauth_client_id"].strip()
+                  else ENV_OAUTH_CLIENT_ID)
+        return [f"{ENV_OAUTH_CLIENT_SECRET} is not set in .env; {source} needs its client secret "
+                f"in .env as {ENV_OAUTH_CLIENT_SECRET}"]
+    if secret and not client_id:
+        return [f"{ENV_OAUTH_CLIENT_SECRET} is set in .env, but platform.oauth_client_id is not "
+                f"set in pdt.yml (and {ENV_OAUTH_CLIENT_ID} is not set in .env)"]
+    if external_accounts(app) and not client_id:
+        return ["web.auth.external_accounts requires your own Google OAuth client: set "
+                f"platform.oauth_client_id in pdt.yml and {ENV_OAUTH_CLIENT_SECRET} in .env, "
+                f"or run `pdt deploy {app['name']}` to set it up"]
+    return []
 
 
 def memory_mib(text: str) -> int | None:
@@ -214,8 +263,16 @@ def problems(app: dict, provider: str) -> list[str]:
                         + ", ".join(sorted(p for (prov, p) in GATES if prov == provider)))
     problems.extend(_names(auth.get("allowed_domains"), "allowed_domains", f"{where}: web.auth"))
     problems.extend(_names(auth.get("allowed_groups"), "allowed_groups", f"{where}: web.auth"))
-    if not auth.get("allowed_domains") and not auth.get("allowed_groups"):
+    problems.extend(_names(auth.get("allowed_users"), "allowed_users", f"{where}: web.auth"))
+    external = auth.get("external_accounts")
+    if external is not None and not isinstance(external, bool):
+        problems.append(f"{where}: web.auth.external_accounts must be true or false")
+    elif external is True and provider == "azure":
+        problems.append(f"{where}: web.auth.external_accounts is not yet available on the azure "
+                        "provider")
+    if (not auth.get("allowed_domains") and not auth.get("allowed_groups")
+            and not auth.get("allowed_users")):
         problems.append(f"{where}: web.auth: list who may enter in allowed_domains, "
-                        "allowed_groups, or both")
+                        "allowed_groups, or allowed_users")
     problems.extend(resource_problems(web.get("resources"), where, provider))
     return problems

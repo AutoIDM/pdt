@@ -13,8 +13,11 @@ none of them. It never returns the name header, which can hold the display
 name ("Bo Lee"): a display name is not unique. It never returns the `email`
 claim, which Microsoft Entra does not verify. `current_user` reads the claims
 header only on Azure Container Apps, which sets CONTAINER_APP_NAME in each
-app, because Identity-Aware Proxy lets a visitor send them. A local `pdt run`
-has no gate, so `current_user` returns "" there.
+app, because Identity-Aware Proxy lets a visitor send them. `pdt run` of an app
+with `provider: google` and the project's own OAuth client signs visitors in
+with Google and sets X-Goog-Authenticated-User-Email the way Identity-Aware
+Proxy does; with no sign-in in front of it, no gate sets the header and
+`current_user` returns "" unless the request itself carries one.
 
     from pdt.utils.auth import current_user
     email = current_user(self.headers)

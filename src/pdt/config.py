@@ -68,7 +68,7 @@ STORAGE_KEYS = {"enabled", "read"}
 # with Docker (local), or only in the cloud (cloud).
 DOCKER_BUILDS = ("auto", "local", "cloud")
 PLATFORM_KEYS = {
-    "provider", "region", "project",
+    "provider", "region", "project", "oauth_client_id",
     "account", "profile",
     "subscription", "resource_group", "environment",
     "timezone",
@@ -310,7 +310,7 @@ def mapping(cfg: dict, key: str, where: str) -> dict:
 def auth_section(web: dict, where: str) -> dict:
     if web.get("auth") is not None and not isinstance(web.get("auth"), dict):
         raise ConfigError(f"{where}: web.auth: must be a mapping with provider: and "
-                          "allowed_domains: or allowed_groups:")
+                          "allowed_domains:, allowed_groups:, or allowed_users:")
     return mapping(web, "auth", f"{where}: web")
 
 
@@ -1295,6 +1295,10 @@ def validate_app(name: str) -> list[str]:
         problem = azure_environment_problem(str(app["platform"].get("environment") or ""))
         if problem != "":
             problems.append(f"{name}: platform.environment: {problem}")
+    if provider == "google-cloud":
+        oauth_id = app["platform"].get("oauth_client_id")
+        if oauth_id is not None and (not isinstance(oauth_id, str) or not oauth_id.strip()):
+            problems.append(f"{name}: platform.oauth_client_id must be a non-empty OAuth client ID")
     if app["app_profile"] == "web":
         from pdt import web_app
         problems.extend(web_app.problems(app, provider))

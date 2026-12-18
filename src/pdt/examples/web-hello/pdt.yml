@@ -18,6 +18,12 @@ web:
     allowed_domains: [example.com]
     # Or only members of these groups.
     # allowed_groups: [sales@example.com]
+    # Or only these individual accounts.
+    # allowed_users: [alice@example.com]
+    # Set external_accounts: true (with platform.oauth_client_id in pdt.yml and
+    # PDT_GOOGLE_OAUTH_CLIENT_SECRET in .env) to let in Google accounts outside
+    # the Google Cloud project's organization.
+    # external_accounts: true
 
 # Env vars this app needs. `pdt validate` checks them against your .env.
 env:

@@ -136,6 +136,7 @@ platform:
 | Key | Allowed values | Default | What it does |
 | --- | --- | --- | --- |
 | `project` | A Google Cloud project ID. | The deploy lists your projects, asks you to choose one, and saves the answer. | Selects the project. |
+| `oauth_client_id` | A Google OAuth 2.0 Web application client ID for Identity-Aware Proxy. | Empty (uses IAP's Google-managed client). | Signs web app visitors in with your own External OAuth client so accounts from outside the project's organization can enter. Keep its secret in `.env` as `PDT_GOOGLE_OAUTH_CLIENT_SECRET`. See [Your own OAuth client on Google Cloud](#your-own-oauth-client-on-google-cloud). |
 
 ```yaml
 # pdt.yml
@@ -143,6 +144,8 @@ platform:
   provider: google-cloud
   region: us-central1
   project: my-starter-project
+  # Optional. Set to let Google accounts outside the project's organization sign in.
+  # oauth_client_id: 123-abc.apps.googleusercontent.com
 ```
 
 ### Windows keys
@@ -247,27 +250,89 @@ These keys apply only to an app with `app_profile: web`.
 
 ### `web.auth:` keys
 
-Every web app requires a sign-in. Set `provider`, and set `allowed_domains`, `allowed_groups`, or both. To see how each cloud handles sign-in behind the scenes, see [How sign-in works](types-of-apps.md#how-sign-in-works).
+Every web app requires a sign-in. Set `provider`, and list who may enter in `allowed_domains`, `allowed_groups`, or `allowed_users` (any combination). To see how each cloud handles sign-in behind the scenes, see [How sign-in works](types-of-apps.md#how-sign-in-works).
 
 | Key | Allowed values | Default | What it does |
 | --- | --- | --- | --- |
 | `provider` | `google` on Google Cloud. `microsoft` on Azure. | No default. Required. | Chooses the platform sign-in: Identity-Aware Proxy on Google Cloud, or Container Apps built-in authentication on Azure. |
 | `allowed_domains` | Verified domains for your organization, for example `[example.com]`. | Empty. | Lets accounts from those domains enter on Google Cloud, or tenant accounts on Azure. See [Who can sign in](#who-can-sign-in). |
 | `allowed_groups` | Group email addresses, for example `[sales@example.com]`. Azure also accepts a group display name or object ID. | Empty. | Lets every member of each listed group enter. See [Who can sign in](#who-can-sign-in). |
+| `allowed_users` | User email addresses, for example `[alice@example.com]`. Azure also accepts a user sign-in name (UPN) or object ID. | Empty. | Lets each listed account enter. See [Who can sign in](#who-can-sign-in). |
+| `external_accounts` | `true` or `false`. Google Cloud only for now. | `false` | Declares that visitors include Google accounts from outside the project's organization, requiring your own External OAuth client (`platform.oauth_client_id` in `pdt.yml` and `PDT_GOOGLE_OAUTH_CLIENT_SECRET` in `.env`). |
 
-**Google Cloud.** Identity-Aware Proxy uses a Google-managed OAuth client tied to your project's Google Cloud organization, so accounts outside that organization cannot sign in. `pdt deploy` stops before changing anything if the project has no organization or if a domain in `allowed_domains` does not belong to it. To list every domain in the organization, the deploying account needs Google Workspace admin access with the `admin.directory.domain.readonly` scope. Otherwise, pdt accepts the organization's primary domain and your own domain, and warns about any other domain you list. After sign-in, Identity-Aware Proxy sends the visitor's email in `X-Goog-Authenticated-User-Email` as `accounts.google.com:<email>`.
+**Google Cloud.** By default Identity-Aware Proxy uses a Google-managed OAuth client tied to your project's Google Cloud organization, so accounts outside that organization cannot sign in. `pdt deploy` stops before changing anything if the project has no organization or if a domain in `allowed_domains` or an account in `allowed_users` does not belong to it, and warns about each group in `allowed_groups` whose address is not in one of the organization's domains. To list every domain in the organization, the deploying account needs Google Workspace admin access with the `admin.directory.domain.readonly` scope. Otherwise, pdt accepts the organization's primary domain and your own domain, and warns about any other domain you list. To let in accounts from another organization, such as a client's Google group when the app runs in your own Google Cloud project, set `external_accounts: true` and give the project [your own OAuth client](#your-own-oauth-client-on-google-cloud). After sign-in, Identity-Aware Proxy sends the visitor's email in `X-Goog-Authenticated-User-Email` as `accounts.google.com:<email>`.
 
 **Azure.** `pdt deploy` registers a Microsoft Entra application named `pdt-<app>-<hash>` in your tenant, so your Azure account needs a role that can register apps, such as Application Developer. Built-in authentication strips incoming `X-MS-CLIENT-PRINCIPAL*` headers on external requests and passes the signed-in visitor's claims in `X-MS-CLIENT-PRINCIPAL` as base64 JSON. `pdt.utils.auth.current_user` returns the visitor's sign-in name (`preferred_username`, else `upn`), or `""` if neither claim is present. Never rely on `X-MS-CLIENT-PRINCIPAL-NAME` or the `email` claim for access decisions: display names are not unique, and Microsoft Entra does not verify the `email` claim. If you run other workloads in `pdt-shared`, read [Azure environment trust boundary](platforms.md#azure-environment-trust-boundary).
 
 ### Who can sign in
 
-On both clouds, `allowed_domains` and `allowed_groups` add to each other. Anyone who matches a listed domain or belongs to a listed group can enter. Listing a group does not narrow `allowed_domains`.
+On both clouds, `allowed_domains`, `allowed_groups`, and `allowed_users` add to each other. Anyone who matches a listed domain, group, or user can enter. Listing a group or user does not narrow `allowed_domains`.
 
 | Setting | Google Cloud (Identity-Aware Proxy) | Azure (built-in authentication) |
 | --- | --- | --- |
-| Account scope | Accounts in your project's Google Cloud organization. | Accounts in your deploying Azure account's Microsoft Entra tenant. |
+| Account scope | Accounts in your project's Google Cloud organization, or any Google account with [your own OAuth client](#your-own-oauth-client-on-google-cloud). | Accounts in your deploying Azure account's Microsoft Entra tenant. |
 | `allowed_domains` | Lets Google accounts in the listed domains enter. | With Entra ID P1 or P2, lets tenant member accounts whose sign-in name (`userPrincipalName`) ends in a listed domain enter, excluding guests. Without P1 or P2, lets every account in the tenant enter across all domains, including guests. Every listed domain must belong to the tenant, or `pdt deploy` stops. |
 | `allowed_groups` | Lets members of the listed Google groups enter. | Lets members of the listed Entra security groups enter, except when `allowed_domains` runs without a P1 or P2 license. Non-security-enabled Microsoft 365 groups and distribution lists never appear in the sign-in token, so `pdt deploy` rejects them. |
+| `allowed_users` | Lets the listed Google accounts enter. | Lets the listed Microsoft Entra users enter (resolved by sign-in name, email, or object ID), except when `allowed_domains` runs without a P1 or P2 license. |
+
+#### Your own OAuth client on Google Cloud
+
+The Google-managed OAuth client signs in only accounts of the project's organization. That is a problem when the people who use the app work somewhere else: for example, you host a client's dashboard in your own Google Cloud project, and the client's staff sign in with their company's Google accounts. Identity-Aware Proxy lets them in once the project signs visitors in with an OAuth client of your own whose audience is External. Google has no API that creates such a client, so this is the one step a person does by hand, once per project:
+
+1. Open Google Auth Platform for the project, `https://console.cloud.google.com/auth/overview?project=<project>`. If it shows **Get started**, click it and fill in an app name (visitors see it on Google's sign-in page), a support email, the audience **External**, and a contact email, then click **Create**.
+2. Open **Audience** and click **Publish app**. While the app is in testing, only the test users it lists can sign in.
+3. Open **Clients**, click **Create client**, and fill in:
+   - Application type: **Web application**
+   - Name: anything; visitors do not see it
+   - Authorized JavaScript origins: leave empty
+   - Authorized redirect URIs: `http://127.0.0.1:<web.port>/_pdt/oauth/callback` (`http://127.0.0.1:8080/_pdt/oauth/callback` by default), so you can [sign in during `pdt run`](#signing-in-during-pdt-run)
+
+   Click **Create**, and copy the client ID and secret from the dialog Google shows.
+4. Google makes the client ID only when you create the client, so the redirect URI that Identity-Aware Proxy needs comes now. Open the client again, add the authorized redirect URI `https://iap.googleapis.com/v1/oauth/clientIds/<client id>:handleRedirect` with the whole client ID (ending `.apps.googleusercontent.com`) in place of `<client id>`, and click **Save**. Until it is there, visitors to the deployed app see Google's `redirect_uri_mismatch` error.
+5. Put the client ID in the project's `pdt.yml` under `platform:` (or in `.env` as `PDT_GOOGLE_OAUTH_CLIENT_ID`), and put its secret in `.env`, then run `pdt deploy <app>`:
+
+   ```yaml
+   # pdt.yml
+   platform:
+     provider: google-cloud
+     project: my-starter-project
+     oauth_client_id: 123-abc.apps.googleusercontent.com
+   ```
+
+   ```
+   # .env
+   PDT_GOOGLE_OAUTH_CLIENT_SECRET=GOCSPX-...
+   ```
+
+Google has no API that reads a client either, so pdt checks it the way a browser would. It asks Google's sign-in endpoint about each redirect URI (without signing anyone in), and its token endpoint about the client ID and secret. Each `pdt deploy` stops when Google does not know the client or refuses the secret, and warns when the client does not list the IAP redirect URI. `pdt run` warns when the client does not list its own URI. Google shows neither the audience nor the publishing status until someone signs in, so pdt cannot check those.
+
+When `web.auth.external_accounts: true` is set and no client is configured yet, an interactive `pdt deploy <app>` walks you through these steps and writes `platform.oauth_client_id` to `pdt.yml` and `PDT_GOOGLE_OAUTH_CLIENT_SECRET` to `.env` for you.
+
+#### Signing in during `pdt run`
+
+With `provider: google` and your own OAuth client (`platform.oauth_client_id` and `PDT_GOOGLE_OAUTH_CLIENT_SECRET`), `pdt run <app>` signs visitors in the way Identity-Aware Proxy does once the app is deployed:
+
+- pdt listens on `http://127.0.0.1:<web.port>/` and sends a visitor with no session to Google's sign-in page, with the client's redirect URI `http://127.0.0.1:<web.port>/_pdt/oauth/callback`. Add that URI to the client once, as in step 3 above.
+- pdt lets in an account that `allowed_users` names, or whose Google Workspace domain `allowed_domains` names. It cannot see who is in a group on this computer, so a member of `allowed_groups` signs in here only when `allowed_users` names them too.
+- The app runs on `127.0.0.1` at a free port of its own: pdt sets `PDT_HOST` to `127.0.0.1` and `PDT_PORT` to that port, so only the sign-in reaches it. Listen on `PDT_HOST` when it is set, and on `0.0.0.0` otherwise.
+- Each request reaches the app with `X-Goog-Authenticated-User-Email: accounts.google.com:<email>` and `X-Goog-Authenticated-User-Id`, as from Identity-Aware Proxy. pdt drops any `X-Goog-` headers the browser sent, so `pdt.utils.auth.current_user` returns the signed-in email.
+- `?gcp-iap-mode=CLEAR_LOGIN_COOKIE` on any path signs the visitor out. A sign-in lasts 12 hours, or until `pdt run` stops.
+- The client secret stays with pdt; the app's environment does not get it.
+
+Without a client, or with `pdt run <app> --no-sign-in`, the app serves `http://127.0.0.1:<web.port>/` with no sign-in, and `current_user` returns `""`. `provider: microsoft` has no sign-in during `pdt run` yet. The sign-in in front of the app passes on ordinary HTTP requests, not WebSockets.
+
+Each deploy then sets that client on the app's Identity-Aware Proxy settings, before it grants `allowed_domains`, `allowed_groups`, and `allowed_users`, and skips the organization checks above, because IAM alone now decides who enters. Who may enter does not widen: an External audience only lets Google sign the account in, and the visitor still needs to match `allowed_domains`, `allowed_groups`, or `allowed_users`. The secret stays on the deploying computer: the app never gets it, the deploy sends it only to the Identity-Aware Proxy API, and the label pdt keeps on the service holds only a hash of it. A new secret in `.env` deploys again.
+
+| Scenario | What happens | What to do |
+| --- | --- | --- |
+| `web.auth.external_accounts: true`, with no client yet | `pdt validate` reports the missing client. An interactive `pdt deploy` guides you through setup and saves it; a non-interactive deploy stops. | Run `pdt deploy <app>` interactively, or set `platform.oauth_client_id` and `PDT_GOOGLE_OAUTH_CLIENT_SECRET`. |
+| A group of another organization, with no client of your own | The deploy warns (or offers setup interactively), and the group's members from elsewhere see Google's sign-in error. | Set `external_accounts: true` and make your own OAuth client as above. |
+| `platform.oauth_client_id` is set without `PDT_GOOGLE_OAUTH_CLIENT_SECRET` (or vice versa) | `pdt validate` and non-interactive deploys stop before changing anything. | Set both, or neither. |
+| The deployer may not change the Identity-Aware Proxy settings | The deploy stops after it deploys the service and before it grants anyone, and names the role `roles/iap.settingsAdmin`. | Grant the role, and deploy again. |
+| The service already has a client someone set by hand, and `pdt.yml` and `.env` name none | The deploy leaves that client in place, skips the organization checks, and says so. | Put `platform.oauth_client_id` in `pdt.yml` and its secret in `.env` so each deploy sets it, or remove it in the console. |
+| A domain policy of the organization (`iam.allowedPolicyMemberDomains`) leaves the other organization out | Granting its group or domain fails. | Add the other organization's customer ID to that [organization policy](https://cloud.google.com/resource-manager/docs/organization-policy/restricting-domains). |
+
+See Google's [Identity-Aware Proxy for Cloud Run](https://cloud.google.com/run/docs/securing/identity-aware-proxy-cloud-run) for the OAuth client.
 
 #### How `allowed_domains` works on Azure
 
@@ -529,6 +594,8 @@ Set the last five of these only to use a resource with another name. Each defaul
 | --- | --- | --- | --- |
 | `PDT_GOOGLE_CLOUD_PROJECT` | A Google Cloud project ID. | Not set. | Selects the project when `platform.project` is empty. |
 | `PDT_GOOGLE_CLOUD_REGION` | A Google Cloud region name. | Not set. | Selects the region when `platform.region` is empty. The deploy then asks no region question. |
+| `PDT_GOOGLE_OAUTH_CLIENT_ID` | A Google OAuth 2.0 Web application client ID. | Not set. | Selects the IAP OAuth client ID when `platform.oauth_client_id` is empty. |
+| `PDT_GOOGLE_OAUTH_CLIENT_SECRET` | A Google OAuth 2.0 Web application client secret. | Not set. | Holds the secret for `platform.oauth_client_id` (or `PDT_GOOGLE_OAUTH_CLIENT_ID`). Stays on the deploying computer and is never sent to the app. |
 | `PDT_ARTIFACT_REGISTRY_REPO` | An Artifact Registry repository name. | `pdt` | Names the image repository. |
 | `PDT_CLOUD_RUN_SERVICE_ACCOUNT` | A service account email address. | `pdt-job-<app>@<project>.iam.gserviceaccount.com`, one for each app | Names the service account that jobs run as. |
 | `GOOGLE_APPLICATION_CREDENTIALS` | The path of a key file. | Not set. | pdt signs in with this file when you have no other sign-in. When the Google Cloud CLI is not installed, as in CI, pdt reads the file itself and installs the CLI only when a step needs it, such as a Cloud Build build. |
@@ -593,7 +660,8 @@ Do not set these env vars yourself.
 | `PDT_STORAGE_URL` | The app's [storage folder](storage.md). When it is not set, `pdt.utils.storage` uses `.pdt/storage/<app>/` in the project. |
 | `PDT_STORAGE_READ_URLS` | JSON of the storage folder URL of each app in `storage.read`. |
 | `PDT_STORAGE_READ_DIR` | For a Google Cloud web app, the folder holding read-only mounts for each app in `storage.read` (`/pdt/storage` when deployed). Not set on Azure. |
-| `PDT_PORT` | A web app: the port to listen on, from `web.port`. |
+| `PDT_PORT` | A web app: the port to listen on, from `web.port`. During `pdt run` with [sign-in](#signing-in-during-pdt-run), a free port behind the sign-in. |
+| `PDT_HOST` | Set only during `pdt run` with [sign-in](#signing-in-during-pdt-run), to `127.0.0.1`: the address to listen on. When it is not set, listen on `0.0.0.0`. |
 | `PDT_URL` | A deployed web app: its URL. Google Cloud sets `https://pdt-<app>-<project number>.<region>.run.app/`. Azure sets `https://pdt-<app>-<hash>.<environment domain>/`. |
 | `PDT_RUN_ID` | The ID of this run. |
 | `PDT_CONFIG_JSON` | The app's merged `config:` block as JSON, for a PowerShell script. |

@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import textwrap
+import threading
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -207,6 +208,10 @@ def cmd_validate(args) -> int:
             if config.uses_email(app):
                 for problem in email_problems(app["config"]):
                     problems.append((name, f"{name}: {problem}"))
+            if app["app_profile"] == "web":
+                from pdt import web_app
+                for problem in web_app.oauth_problems(app):
+                    problems.append((name, f"{name}: {problem}"))
     finally:
         os.environ.clear()
         os.environ.update(original_env)
@@ -242,6 +247,83 @@ def powershell_problems(name: str, app: dict, quiet: bool = False) -> list[str]:
     return [f"{name}: {problem}" for problem in problems]
 
 
+def check_local_client(client_id: str, secret: str, redirect_uri: str) -> None:
+    """Warn when Google would refuse the sign-in of `pdt run`: the client does not list its
+    redirect URI, or the secret is not the client's."""
+    from pdt import google_oauth
+    found, unknown = google_oauth.problems(client_id, secret, [redirect_uri])
+    for problem in found:
+        console.warn(f"OAuth client: {console.escape(problem.text)}")
+    if unknown:
+        console.note(f"pdt could not check the OAuth client with Google: "
+                     f"{console.escape(unknown)}")
+
+
+def run_web(app: dict, sign_in: bool = True) -> int:
+    """`pdt run` of a web app: serve it on 127.0.0.1 at web.port, behind Google sign-in when
+    web.auth signs in with Google and the project has its own OAuth client."""
+    from pdt import local_signin
+    from pdt import run_container
+    from pdt import web_app
+    from pdt import web_watch
+    name = app["name"]
+    port = web_app.port(app)
+    local_url = f"http://127.0.0.1:{port}/"
+    container = not (app["dir"] / "run.py").is_file()
+    client_id, client_secret = local_signin.client(app)
+    google = web_app.auth_provider(app) == "google"
+    gate = None
+    if sign_in and google and client_id:
+        app_port = local_signin.free_port()
+        gate = local_signin.Gate(app, port, app_port, client_id, client_secret)
+        try:
+            proxy = local_signin.serve(gate)
+        except OSError as e:
+            console.error(f"{console.value(name)}: pdt cannot listen on "
+                          f"{console.value(f'127.0.0.1:{port}')} for its sign-in: "
+                          f"{console.escape(str(e))}")
+            return 1
+        console.detail(f"serves {console.value(local_url)} behind Google sign-in, as on "
+                       f"Google Cloud; Ctrl+C stops it")
+        threading.Thread(target=check_local_client,
+                         args=(client_id, client_secret, local_signin.redirect_uri(port)),
+                         daemon=True).start()
+    else:
+        app_port = port
+        proxy = None
+        console.detail(f"serves {console.value(local_url)} with no sign-in; Ctrl+C stops it")
+        if google and sign_in:
+            console.detail(f"to sign in here as on Google Cloud, set "
+                           f"{console.value('platform.oauth_client_id')} and "
+                           f"{console.value(web_app.ENV_OAUTH_CLIENT_SECRET)}, and give the "
+                           f"client the redirect URI "
+                           f"{console.value(local_signin.redirect_uri(port))}")
+    app_url = f"http://127.0.0.1:{app_port}/" if gate else ""
+    try:
+        if container:
+            return run_container.run(
+                app, local_url, lambda: web_watch.watch(app, local_url, True, app_url),
+                published=app_port)
+        web_watch.watch(app, local_url, False, app_url)
+        extra = {web_app.ENV_PORT: str(app_port), web_app.ENV_URL: local_url,
+                 web_app.ENV_STORAGE_READ_DIR: str(run_container.read_root())}
+        if gate:
+            extra[web_app.ENV_HOST] = "127.0.0.1"
+        if app["storage_read"]:
+            read_urls = {other: (run_container.read_root() / other).as_uri() + "/"
+                         for other in app["storage_read"]}
+            extra["PDT_STORAGE_READ_URLS"] = json.dumps(read_urls, sort_keys=True)
+        env = dict(os.environ, **extra)
+        # The OAuth client's secret is pdt's, never the app's, here as on the platform.
+        env.pop(web_app.ENV_OAUTH_CLIENT_SECRET, None)
+        return run_container.serve(name, run_container.start(["uv", "run", "--script", "run.py"],
+                                                             cwd=app["dir"], env=env))
+    finally:
+        if proxy is not None:
+            proxy.shutdown()
+            proxy.server_close()
+
+
 def cmd_run(args) -> int:
     name = choose_app(args.app, "run")
     if name is None:
@@ -273,25 +355,7 @@ def cmd_run(args) -> int:
             return 1
     provider = app["platform"].get("provider", "")
     if app["app_profile"] == "web":
-        from pdt import run_container
-        from pdt import web_app
-        # On this computer the app runs with no sign-in: the browser talks to it directly.
-        local_url = f"http://127.0.0.1:{web_app.port(app)}/"
-        console.detail(f"serves {console.value(local_url)} with no sign-in; Ctrl+C stops it")
-        from pdt import web_watch
-        container = not (app["dir"] / "run.py").is_file()
-        if container:
-            return run_container.run(app, local_url, lambda: web_watch.watch(app, local_url, True))
-        web_watch.watch(app, local_url, False)
-        extra = {web_app.ENV_PORT: str(web_app.port(app)), web_app.ENV_URL: local_url,
-                 web_app.ENV_STORAGE_READ_DIR: str(run_container.read_root())}
-        if app["storage_read"]:
-            read_urls = {other: (run_container.read_root() / other).as_uri() + "/"
-                         for other in app["storage_read"]}
-            extra["PDT_STORAGE_READ_URLS"] = json.dumps(read_urls, sort_keys=True)
-        env = dict(os.environ, **extra)
-        return run_container.serve(name, run_container.start(["uv", "run", "--script", "run.py"],
-                                                             cwd=app["dir"], env=env))
+        return run_web(app, sign_in=not getattr(args, "no_sign_in", False))
     run_env = dict(os.environ)
     if app["storage_read"]:
         project_root = config.find_project()
@@ -754,6 +818,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--follow", action="store_true",
                    help="print the run's log until it ends and exit with the run's result; "
                         "a run on this machine always does")
+    p.add_argument("--no-sign-in", action="store_true",
+                   help="serve a web app with no Google sign-in in front of it")
     p.set_defaults(func=cmd_run)
     p = add_parser("deploy", help="deploy an app")
     app = p.add_argument("app", nargs="?", help=APP_HELP)

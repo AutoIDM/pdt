@@ -14,8 +14,13 @@ Resources per app, in the configured project and region:
                          read its own secret, write its own storage folder, and read
                          each storage.read folder, and nothing else
   IAP IAM bindings       roles/iap.httpsResourceAccessor on the service for each
-                         web.auth.allowed_domains entry (domain:) and allowed_groups
-                         entry (group:); they go with the service
+                         web.auth.allowed_domains entry (domain:), allowed_groups
+                         entry (group:), and allowed_users entry (user:); they go
+                         with the service
+  IAP OAuth client       when platform.oauth_client_id (or PDT_GOOGLE_OAUTH_CLIENT_ID)
+                         and PDT_GOOGLE_OAUTH_CLIENT_SECRET are set, the service's IAP
+                         settings sign visitors in with that client instead of the
+                         Google-managed one
 web.resources sets the instance size and scale; RESOURCE_DEFAULTS in web_app.py
 fills in each key it does not set.
 Shared with the project's jobs: the Artifact Registry repo and the bucket
@@ -32,6 +37,16 @@ The URL is known before the first deploy:
 https://pdt-<app>-<project number>.<region>.run.app. IAP signs each visitor in
 with Google through the Google-managed OAuth client, so nothing is made in the
 Cloud console by hand, and forwards the email in X-Goog-Authenticated-User-Email.
+That client serves only accounts of the project's organization. To let in
+accounts from elsewhere (a group of another company, a personal Gmail account),
+or to deploy to a project with no organization, the deployer makes an OAuth
+client with an External audience in the Cloud console once and puts its id and
+secret in .env. This is the one step of a web app on Google Cloud that a person
+does by hand, because Google has no API that creates such a client. Each deploy
+sets that client on the service's IAP settings. A deploy without it leaves a
+client already on the service in place, as it leaves a user: member someone added
+by hand, and says so. The two values stay with the deployer: the app never gets
+them, and a label holds only a PBKDF2 of the secret.
 
 `pause` stops the service (manual scaling to 0 instances), and `unpause` sets
 automatic scaling again. A deploy keeps a paused app stopped.
@@ -45,6 +60,7 @@ read shows who was turned away.
 
 from __future__ import annotations
 
+import base64
 import datetime
 import hashlib
 import json
@@ -56,17 +72,21 @@ import urllib.parse
 import urllib.request
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator
 
-from pdt import console, deploy_google_cloud as gc, regions, runs_cli
+from dotenv import set_key
+
+from pdt import config, console, deploy_google_cloud as gc, regions, runs_cli
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, STORE_TAGS, CostEstimate, build_in_cloud, cached_price, ensure_image,
-    fail, fetch_json, gather_secrets, image_action, report_url, secret_contents, skip_unchanged,
-    store_kept_line, store_plan_lines, target_labels, warn_if_locked)
-from pdt import web_app
+    BUILD_TAG, DEPLOY_TAG, SECRET_HASH_ITERATIONS, STORE_TAGS, CostEstimate, build_in_cloud,
+    cached_price, ensure_image, fail, fetch_json, gather_secrets, image_action, report_url,
+    secret_contents, skip_unchanged, store_kept_line, store_plan_lines, target_labels,
+    warn_if_locked)
+from pdt import google_oauth, local_signin, web_app
+from pdt.utils.env_secret import private_file
 from pdt.web_app import (
     MONTH_SECONDS, REQUESTS_A_VISIT, SECONDS_A_VISIT, VISITS_A_WEEKDAY, VISITS_A_WEEKEND_DAY,
     WEEKDAYS_A_MONTH, WEEKEND_DAYS_A_MONTH)
@@ -79,6 +99,21 @@ APIS = (*(api for api in gc.APIS if api != "cloudscheduler.googleapis.com"),
         "monitoring.googleapis.com")
 DESTROY_APIS = tuple(api for api in gc.DESTROY_APIS if api != "cloudscheduler.googleapis.com")
 IAP_ROLE = "roles/iap.httpsResourceAccessor"
+# The role that may change a service's IAP settings, such as its OAuth client.
+IAP_SETTINGS_ROLE = "roles/iap.settingsAdmin"
+# The deployer's own OAuth client for IAP, never given to the app. Its id lives in
+# platform.oauth_client_id (or PDT_GOOGLE_OAUTH_CLIENT_ID in .env) and its secret in .env.
+ENV_OAUTH_CLIENT_ID = web_app.ENV_OAUTH_CLIENT_ID
+ENV_OAUTH_CLIENT_SECRET = web_app.ENV_OAUTH_CLIENT_SECRET
+# Where IAP sends a visitor back after Google's sign-in; the OAuth client must list it.
+OAUTH_REDIRECT = "https://iap.googleapis.com/v1/oauth/clientIds/<client id>:handleRedirect"
+
+
+def oauth_redirect(client_id: str) -> str:
+    """The redirect URI Identity-Aware Proxy needs on the OAuth client: Google makes the client
+    ID only when the client is saved, so the URI is added to the client after that."""
+    return f"https://iap.googleapis.com/v1/oauth/clientIds/{client_id}:handleRedirect"
+OAUTH_FIELDS = "accessSettings.oauthSettings.clientId,accessSettings.oauthSettings.clientSecret"
 # Service annotations that mark a stopped service: manual scaling with 0 instances.
 SCALING_MODE = "run.googleapis.com/scalingMode"
 MANUAL_COUNT = "run.googleapis.com/manualInstanceCount"
@@ -147,7 +182,8 @@ def read_urls(app: dict, bucket: str) -> dict[str, str]:
 def iap_members(app: dict) -> list[str]:
     auth = app["auth"]
     return ([f"domain:{domain}" for domain in auth.get("allowed_domains") or []]
-            + [f"group:{group}" for group in auth.get("allowed_groups") or []])
+            + [f"group:{group}" for group in auth.get("allowed_groups") or []]
+            + [f"user:{user}" for user in auth.get("allowed_users") or []])
 
 
 def iap_policy_members(project: str, number: str, region: str, service: str) -> list[str]:
@@ -161,12 +197,269 @@ def iap_policy_members(project: str, number: str, region: str, service: str) -> 
 
 
 def iap_changes(current: list[str], wanted: list[str]) -> tuple[list[str], list[str]]:
-    """(members to add, members to remove). pdt removes only the domain: and group: members it
-    could have made; a user: or serviceAccount: someone added by hand stays."""
+    """(members to add, members to remove). pdt removes only the domain:, group:, and user:
+    members it could have made; a serviceAccount: someone added by hand stays."""
     add = [member for member in wanted if member not in current]
     remove = [member for member in current
-              if member not in wanted and member.split(":", 1)[0] in ("domain", "group")]
+              if member not in wanted and member.split(":", 1)[0] in ("domain", "group", "user")]
     return add, remove
+
+
+@dataclass(frozen=True)
+class OAuthClient:
+    """The deployer's own OAuth client for IAP: id from platform.oauth_client_id (or .env),
+    secret from .env."""
+    id: str
+    secret: str = field(repr=False)
+
+    def fingerprint(self) -> str:
+        """What the deploy label holds of the client: its id and a PBKDF2 of its secret, so a
+        new secret deploys again, and a label read by anyone shows no guessable secret."""
+        return self.id + ":" + hashlib.pbkdf2_hmac(
+            "sha256", self.secret.encode(), self.id.encode(), SECRET_HASH_ITERATIONS).hex()[:32]
+
+
+def save_oauth_secret(secret: str) -> Path:
+    """Write PDT_GOOGLE_OAUTH_CLIENT_SECRET to the project's .env (0600) and os.environ."""
+    env_file = config.find_project() / ".env"
+    private_file(env_file)
+    set_key(str(env_file), ENV_OAUTH_CLIENT_SECRET, secret, quote_mode="never")
+    os.environ[ENV_OAUTH_CLIENT_SECRET] = secret
+    console.done(f"Saved {console.value(ENV_OAUTH_CLIENT_SECRET)} to "
+                 f"{console.value(config.shown_path(env_file))}.")
+    return env_file
+
+
+def oauth_client(app: dict | None = None, interactive: bool = False) -> OAuthClient | None:
+    """The client named by platform.oauth_client_id (or PDT_GOOGLE_OAUTH_CLIENT_ID) and
+    PDT_GOOGLE_OAUTH_CLIENT_SECRET, or None when neither is set. One without the other stops
+    the deploy unless interactive supplies the missing secret."""
+    client_id = (web_app.oauth_client_id(app) if app is not None
+                 else os.environ.get(ENV_OAUTH_CLIENT_ID, "").strip())
+    secret = os.environ.get(ENV_OAUTH_CLIENT_SECRET, "").strip()
+    if not client_id and not secret:
+        return None
+    if client_id and not secret:
+        if interactive:
+            console.note(f"OAuth client {console.value(client_id)} is configured, but "
+                         f"{console.value(ENV_OAUTH_CLIENT_SECRET)} is not set in .env.")
+            try:
+                secret = console.secret(
+                    f"Paste {ENV_OAUTH_CLIENT_SECRET} (or press Enter to cancel): ")
+            except EOFError:
+                secret = ""
+            if secret:
+                save_oauth_secret(secret)
+                return OAuthClient(client_id, secret)
+        fail(f"{console.value(ENV_OAUTH_CLIENT_SECRET)} is not set; put the secret for "
+             f"{console.value(client_id)} in .env as {console.value(ENV_OAUTH_CLIENT_SECRET)}, "
+             f"or remove {console.value('platform.oauth_client_id')} and "
+             f"{console.value(ENV_OAUTH_CLIENT_ID)} to use the Google-managed client")
+    if secret and not client_id:
+        fail(f"{console.value('platform.oauth_client_id')} is not set in "
+             f"{console.value(config.PROJECT_FILE)} (and {console.value(ENV_OAUTH_CLIENT_ID)} "
+             f"is not set in .env); set one of them alongside "
+             f"{console.value(ENV_OAUTH_CLIENT_SECRET)}, or remove "
+             f"{console.value(ENV_OAUTH_CLIENT_SECRET)} to use the Google-managed client")
+    return OAuthClient(client_id, secret)
+
+
+def auth_platform_url(project: str, page: str) -> str:
+    """A page of Google Auth Platform in the Cloud console for this project."""
+    return f"https://console.cloud.google.com/auth/{page}?project={project}"
+
+
+CLIENT_ID_END = ".apps.googleusercontent.com"
+
+
+def setup_oauth_client(app: dict, project: str) -> OAuthClient | None:
+    """Guide the deployer through creating an External OAuth client once in the Cloud console,
+    then save oauth_client_id in pdt.yml and PDT_GOOGLE_OAUTH_CLIENT_SECRET in .env.
+
+    Google makes the client ID only when the client is saved, and the redirect URI that
+    Identity-Aware Proxy needs holds that ID, so it is added in a last step. Each URI to paste
+    is on a line of its own, with nothing after it, so it copies whole."""
+    name = app["name"]
+    overview = auth_platform_url(project, "overview")
+    console.heading("Set up your own Google OAuth client (once per Google Cloud project)")
+    console.say("Google has no API that makes this client, so it takes a few minutes in the "
+                "Cloud console. pdt waits here while you do it.")
+    console.say()
+    console.heading("1. Set up Google Auth Platform")
+    console.link("   Open", overview)
+    console.bullet(f"If it shows {console.value('Get started')}, click it and fill in an app "
+                   "name (visitors see it on Google's sign-in page) and a support email, "
+                   f"choose the audience {console.value('External')}, add a contact email, "
+                   f"and click {console.value('Create')}.", indent=3)
+    console.say()
+    console.heading("2. Let accounts from outside the organization sign in")
+    console.link("   Open", auth_platform_url(project, "audience"))
+    console.bullet(f"The user type must be {console.value('External')}. Under "
+                   f"{console.value('Publishing status')}, click {console.value('Publish app')} "
+                   "and confirm. While the app is in testing, only the test users it lists "
+                   "can sign in.", indent=3)
+    console.say()
+    console.heading("3. Create the client")
+    console.link("   Open", auth_platform_url(project, "clients/create"))
+    console.bullet(f"Application type: {console.value('Web application')}", indent=3)
+    console.bullet("Name: anything; visitors do not see it", indent=3)
+    console.bullet("Authorized JavaScript origins: leave empty", indent=3)
+    console.bullet(f"Authorized redirect URIs: click {console.value('Add URI')} and paste this "
+                   f"(it signs you in during {console.value(f'pdt run {name}')}):", indent=3)
+    console.command(local_signin.redirect_uri(web_app.port(app)), indent=5)
+    console.bullet(f"Click {console.value('Create')}.", indent=3)
+    console.say()
+    try:
+        if console.confirm("Open step 1 in your browser now?", default=True):
+            webbrowser.open(overview)
+        console.say()
+        console.heading("4. Copy the client ID and secret from the dialog Google shows")
+        while True:
+            client_id = console.ask("OAuth client ID").strip()
+            if not client_id or client_id.endswith(CLIENT_ID_END):
+                break
+            console.warn(f"a client ID ends in {console.value(CLIENT_ID_END)}; copy the "
+                         f"{console.value('Client ID')}, not the client's name")
+        if not client_id:
+            return None
+        while True:
+            secret = console.secret("OAuth client secret: ")
+            if not secret:
+                return None
+            try:
+                wrong = google_oauth.secret_error(client_id, secret,
+                                                  local_signin.redirect_uri(web_app.port(app)))
+            except google_oauth.Unknown:
+                wrong = ""  # the deploy checks the client again
+            if wrong == "":
+                break
+            console.warn(f"Google refused that client ID and secret ({console.value(wrong)}); "
+                         f"copy the {console.value('Client secret')} of this client again")
+        console.say()
+        console.heading("5. Add the redirect URI for the deployed app")
+        console.link("   Open", auth_platform_url(project, f"clients/{client_id}"))
+        console.bullet(f"(or {console.value('Clients')}, then the client's name)", indent=3)
+        console.bullet(f"Under {console.value('Authorized redirect URIs')}, click "
+                       f"{console.value('Add URI')}, paste this, and click "
+                       f"{console.value('Save')}:", indent=3)
+        console.command(oauth_redirect(client_id), indent=5)
+        wait_for_redirect(client_id, oauth_redirect(client_id))
+    except EOFError:
+        return None
+    save_oauth_secret(secret)
+    config.save_platform_key(app, "oauth_client_id", client_id)
+    app["platform"]["oauth_client_id"] = client_id
+    return OAuthClient(client_id, secret)
+
+
+def wait_for_redirect(client_id: str, uri: str) -> None:
+    """Ask Google, after each Enter, whether the client lists `uri` yet: Google can take a few
+    minutes to use a new redirect URI. EOFError ends it, as any prompt does."""
+    while True:
+        console.read("Press Enter once you have saved it: ")
+        try:
+            error = google_oauth.redirect_error(client_id, uri)
+        except google_oauth.Unknown as e:
+            console.note(f"pdt could not ask Google whether the client lists it: "
+                         f"{console.escape(str(e))}")
+            return
+        if error == "":
+            console.done("Google lists the redirect URI on the client.")
+            return
+        console.warn(f"Google does not list it on the client yet ({console.value(error)}); "
+                     "after Save, Google can take a few minutes to use it")
+        if not console.confirm("Check again?", default=True):
+            console.warn(f"until it does, visitors to the deployed app see Google's "
+                         f"{console.value('redirect_uri_mismatch')} error; it needs no deploy")
+            return
+
+
+def check_client(app: dict, client: OAuthClient) -> None:
+    """Stop the deploy when Google does not know the client or its secret, and warn when the
+    client does not list the redirect URIs (IAP's first, then `pdt run`'s)."""
+    uris = [oauth_redirect(client.id), local_signin.redirect_uri(web_app.port(app))]
+    found, unknown = google_oauth.problems(client.id, client.secret, uris)
+    for problem in found:
+        if problem.kind != "redirect":
+            fail(f"OAuth client: {console.escape(problem.text)}")
+        if problem.uri == uris[0]:
+            console.warn(f"OAuth client: {console.escape(problem.text)}; until then visitors "
+                         f"see Google's {console.value('redirect_uri_mismatch')} error")
+        else:
+            console.note(f"OAuth client: {console.escape(problem.text)}, to sign in during "
+                         f"{console.value('pdt run ' + app['name'])}")
+    if unknown:
+        console.note(f"pdt could not check the OAuth client with Google: "
+                     f"{console.escape(unknown)}")
+
+
+def oauth_client_steps(project: str) -> str:
+    """How a person makes the OAuth client: Google has no API that creates one."""
+    return ("to let in accounts from outside the project's organization, make your own OAuth "
+            f"client once: (1) in {auth_platform_url(project, 'overview')} set up Google Auth "
+            "Platform with the audience External; (2) in "
+            f"{auth_platform_url(project, 'audience')} click Publish app; (3) in "
+            f"{auth_platform_url(project, 'clients/create')} create a Web application client; "
+            "(4) open the client again, add the authorized redirect URI "
+            f"{OAUTH_REDIRECT} with the whole client ID in place of <client id>, and save; "
+            "(5) put the client ID in pdt.yml as platform.oauth_client_id (or in .env as "
+            f"{ENV_OAUTH_CLIENT_ID}) and its secret in .env as {ENV_OAUTH_CLIENT_SECRET}, and "
+            "deploy again. Running `pdt deploy` at a terminal walks you through these steps")
+
+
+def iap_settings_name(project: str, region: str, service: str) -> str:
+    return f"projects/{project}/iap_web/cloud_run-{region}/services/{service}"
+
+
+def current_oauth(project: str, region: str, service: str) -> dict:
+    """The service's IAP oauthSettings: clientId and clientSecretSha256 when it signs visitors
+    in with a client of its own, else neither; empty when the service does not exist yet."""
+    settings = gc.rest_json(
+        f"{IAP}/{iap_settings_name(project, region, service)}:iapSettings",
+        lambda: gc.describe_json("iap", "settings", "get", "--resource-type=cloud-run",
+                                 "--service", service, "--region", region, "--project", project))
+    return ((settings or {}).get("accessSettings") or {}).get("oauthSettings") or {}
+
+
+def oauth_needs_setting(current: dict, client: OAuthClient | None) -> bool:
+    """Whether the deploy sets `client` on the service: it is not there yet, or its secret
+    changed. With no client of your own, the deploy changes nothing, so a client someone set
+    by hand stays."""
+    if client is None:
+        return False
+    if current.get("clientId") != client.id:
+        return True
+    digest = hashlib.sha256(client.secret.encode()).digest()
+    held = current.get("clientSecretSha256") or ""
+    return held not in (digest.hex(), base64.b64encode(digest).decode())
+
+
+def write_oauth(project: str, region: str, service: str, client: OAuthClient) -> None:
+    """Set `client` on the service's IAP settings. The secret goes only in the body of one
+    request to the IAP API, never in a file or a command line, so on a refusal the deploy stops
+    and names the role, with no gcloud retry."""
+    name = iap_settings_name(project, region, service)
+    try:
+        answer = gc.api_json(f"{IAP}/{name}:iapSettings?updateMask={OAUTH_FIELDS}", json.dumps(
+            {"name": name, "accessSettings": {"oauthSettings": {
+                "clientId": client.id, "clientSecret": client.secret}}}).encode(), "PATCH")
+    except gc.ApiReadError as exc:
+        if exc.status in (401, 403):
+            fail(f"setting OAuth client {console.value(client.id)} on "
+                 f"{console.value(service)} was refused; the deployer needs the role "
+                 f"{console.value(IAP_SETTINGS_ROLE)} on project {console.value(project)}. "
+                 "Run the deploy again once it has it")
+        # Google's message never needs the secret; take it out should one ever be echoed.
+        said = exc.message.replace(client.secret, "***") if client.secret else exc.message
+        fail(f"setting OAuth client {console.value(client.id)} on {console.value(service)} failed "
+             f"({console.value(f'HTTP {exc.status}' if exc.status else 'no answer')}"
+             f"{': ' + console.escape(said) if said else ''}); check that "
+             f"{console.value(ENV_OAUTH_CLIENT_ID)} and {console.value(ENV_OAUTH_CLIENT_SECRET)} "
+             f"in .env name a Web application client of project {console.value(project)}, "
+             "then run the deploy again")
+    if answer is None:
+        fail(f"setting OAuth client {console.value(client.id)} on {console.value(service)} "
+             "failed: Identity-Aware Proxy does not find the service yet. Run the deploy again")
 
 
 @dataclass
@@ -234,12 +527,28 @@ def audience_problems(app: dict, org: Organization | None) -> tuple[list[str], l
                 "lets no one in; move the project into an organization"], []
     others = [other for other in app["auth"].get("allowed_domains") or []
               if other.lower() not in org.domains]
+    users = [user for user in app["auth"].get("allowed_users") or []
+             if user.rpartition("@")[2].lower() not in org.domains]
+    # A group is a caution, not a stop: a group of another domain may still hold accounts of
+    # the organization, and those can sign in.
+    groups = [group for group in app["auth"].get("allowed_groups") or []
+              if group.rpartition("@")[2].lower() not in org.domains]
     if org.complete:
-        return [f"{other} is not a domain of the project's organization ({org.primary}), so its "
-                f"accounts cannot sign in" for other in others], []
-    return [], [f"{other} is not the organization's primary domain ({org.primary}), and pdt may not "
-                f"list its other domains; if {other} is not one of them, its accounts cannot sign in"
-                for other in others]
+        return ([f"{other} is not a domain of the project's organization ({org.primary}), so its "
+                 f"accounts cannot sign in" for other in others]
+                + [f"{user} is not an account of the project's organization ({org.primary}), so "
+                   "it cannot sign in" for user in users],
+                [f"{group} is not a group of the project's organization ({org.primary}), so its "
+                 f"members from outside that organization cannot sign in" for group in groups])
+    return [], ([f"{other} is not the organization's primary domain ({org.primary}), and pdt may "
+                 f"not list its other domains; if {other} is not one of them, its accounts cannot "
+                 "sign in" for other in others]
+                + [f"{user} is not in the organization's primary domain ({org.primary}), and pdt "
+                   "may not list its other domains; if its domain is not one of them, it cannot "
+                   "sign in" for user in users]
+                + [f"{group} is not a group of the organization's primary domain ({org.primary}), "
+                   "and pdt may not list its other domains; its members from outside the "
+                   "organization cannot sign in" for group in groups])
 
 
 def ensure_iap_agent(project: str, number: str) -> str:
@@ -483,21 +792,67 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     service = service_name(name)
     values = gather_secrets(app)
     repo = repo_name()
-    target = target_labels(app, "linux/amd64", values,
-                           {"project": project, "region": region, "repo": repo})
+    gate = web_app.gate(app, "google-cloud")
+    interactive = not plan_only and not assume_yes and gc.can_ask()
+    client = oauth_client(app, interactive=interactive) if gate else None
+    if client:
+        check_client(app, client)
+    settings = {"project": project, "region": region, "repo": repo}
+    if client:
+        settings["oauth_client"] = client.fingerprint()
+    target = target_labels(app, "linux/amd64", values, settings)
     if skip_unchanged(app, gc.deployed_labels("services", service, region, project), target,
                       plan_only):
         return 0
     cloud = build_in_cloud(app, "Cloud Build", "linux/amd64")
-    gate = web_app.gate(app, "google-cloud")
     apis = (*APIS, *((IAP_API, RESOURCE_MANAGER_API) if gate else ()), *((gc.CLOUD_BUILD_API,) if cloud else ()))
     gc.ensure_apis(project, assume_yes, apis)
-    if gate:
-        stops, cautions = audience_problems(app, organization(project))
-        if stops:
-            fail("web.auth: " + "; ".join(console.escape(problem) for problem in stops))
-        for caution in cautions:
-            console.warn(f"web.auth: {console.escape(caution)}")
+    held_oauth = current_oauth(project, region, service) if gate else {}
+    kept = "" if client else held_oauth.get("clientId", "")
+    if kept:
+        console.note(f"{console.value(service)} signs visitors in with OAuth client "
+                     f"{console.value(kept)}, which pdt.yml and .env do not name; pdt leaves it "
+                     f"in place. Put its id in pdt.yml as "
+                     f"{console.value('platform.oauth_client_id')} (or in .env as "
+                     f"{console.value(ENV_OAUTH_CLIENT_ID)}) and its secret in .env as "
+                     f"{console.value(ENV_OAUTH_CLIENT_SECRET)} so each deploy sets it")
+    # With a client of your own, IAP signs in any Google account and IAM alone decides who
+    # enters, so the organization does not matter.
+    if gate and client is None and not kept:
+        if web_app.external_accounts(app):
+            if interactive:
+                client = setup_oauth_client(app, project)
+            if client is None:
+                fail(f"web.auth.external_accounts: {console.escape(oauth_client_steps(project))}")
+            settings["oauth_client"] = client.fingerprint()
+            target = target_labels(app, "linux/amd64", values, settings)
+        else:
+            stops, cautions = audience_problems(app, organization(project))
+            if (stops or cautions) and interactive:
+                for problem in stops + cautions:
+                    console.warn(f"web.auth: {console.escape(problem)}")
+                try:
+                    configure = console.confirm("Set up your own OAuth client now?")
+                except EOFError:
+                    configure = False
+                if configure:
+                    client = setup_oauth_client(app, project)
+                    if client is not None:
+                        settings["oauth_client"] = client.fingerprint()
+                        target = target_labels(app, "linux/amd64", values, settings)
+                if client is None:
+                    if stops:
+                        fail("web.auth: " + "; ".join(console.escape(problem) for problem in stops)
+                             + "; " + console.escape(oauth_client_steps(project)))
+                    console.note(console.escape(oauth_client_steps(project)))
+            else:
+                if stops:
+                    fail("web.auth: " + "; ".join(console.escape(problem) for problem in stops)
+                         + "; " + console.escape(oauth_client_steps(project)))
+                for caution in cautions:
+                    console.warn(f"web.auth: {console.escape(caution)}")
+                if cautions:
+                    console.note(console.escape(oauth_client_steps(project)))
 
     image = f"{region}-docker.pkg.dev/{project}/{repo}/{name}:latest"
     sa = service_account(project, name)
@@ -571,6 +926,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             else:
                 secret_state = "unchanged" if value_read() == payload else "update"
         members = members_read() if service_exists and gate else []
+        set_oauth = gate and oauth_needs_setting(held_oauth, client)
 
         add_members, remove_members = iap_changes(members, iap_members(app) if gate else [])
 
@@ -619,6 +975,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         + (" (paused)" if app["pause"] else "")))
     if gate:
         actions.append(console.Markup(f"put {console.value(gate)} in front of {console.value(url)}"))
+        if set_oauth:
+            actions.append(console.Markup(f"sign visitors in with your OAuth client "
+                                          f"{console.value(client.id)}"))
         for member in add_members:
             actions.append(console.Markup(f"allow {console.value(member)} to enter"))
         for member in remove_members:
@@ -733,6 +1092,11 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         gc.run_quiet("run", "services", "add-iam-policy-binding", service, "--region", region,
                      "--project", project, "--member", f"serviceAccount:{agent}",
                      "--role", "roles/run.invoker")
+        # Your client goes on before the members, because IAP lets in an account from outside
+        # the organization only with it.
+        if set_oauth:
+            console.step(f"signing visitors in with OAuth client {console.value(client.id)}")
+            write_oauth(project, region, service, client)
         for member in add_members:
             console.step(f"allowing {console.value(member)} to enter")
             gc.run_quiet("iap", "web", "add-iam-policy-binding", "--resource-type=cloud-run",

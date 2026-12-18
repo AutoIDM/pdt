@@ -288,9 +288,22 @@ class ApiReadError(Exception):
     """A Google API read failed in a way that the same read through gcloud may get past.
     `status` is the HTTP status of the answer, or 0 when no answer came."""
 
-    def __init__(self, url: str, status: int = 0):
+    def __init__(self, url: str, status: int = 0, message: str = ""):
         super().__init__(url)
         self.status = status
+        # Google's own words for the failure (error.message of the answer), or "".
+        self.message = message
+
+
+def error_message(exc: urllib.error.HTTPError) -> str:
+    """error.message of a Google API error answer, cut to one short line, or ""."""
+    try:
+        body = json.loads(exc.read() or b"{}")
+    except (OSError, ValueError, http.client.HTTPException):
+        return ""
+    error = body.get("error") if isinstance(body, dict) else None
+    message = error.get("message") if isinstance(error, dict) else None
+    return " ".join(str(message).split())[:400] if message else ""
 
 
 class NeedsMainThread(Exception):
@@ -373,7 +386,8 @@ def api_json(url: str, data: bytes | None = None, method: str | None = None):
             with API_OPENER.open(request, timeout=30) as response:
                 answer = json.load(response)
         except urllib.error.HTTPError as exc:
-            answer = None if exc.code == 404 else ApiReadError(url, exc.code)
+            answer = (None if exc.code == 404
+                      else ApiReadError(url, exc.code, error_message(exc)))
         except (OSError, http.client.HTTPException, ValueError):
             answer = ApiReadError(url)
         if answers is not None:
