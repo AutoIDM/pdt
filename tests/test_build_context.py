@@ -71,19 +71,6 @@ def test_the_context_carries_this_pdts_lifecycle_outside_the_app_folder(project)
         assert (vendored / module).read_bytes() == (Path(pdt.__file__).parent / module).read_bytes()
 
 
-def test_a_newer_pdt_builds_a_new_image_so_the_log_names_it(project, monkeypatch):
-    app = app_in(project)
-
-    def image():
-        stage = stage_build_context(app)
-        deploy_common.write_dockerfile(stage, app)
-        return context_fingerprint(stage, "linux/amd64")
-
-    first = image()
-    monkeypatch.setattr(pdt, "__version__", "0.0.0-other")
-    assert image() != first
-
-
 def fingerprint_of(app, image_platform="linux/amd64"):
     return context_fingerprint(stage_build_context(app), image_platform)
 
@@ -127,8 +114,9 @@ ROOT = ("platform:\n  provider: azure\nalerts: false\napps:\n"
         "  - name: other\n    schedule: daily\n")
 
 
-@pytest.mark.parametrize("change", ["comment", "other app", "schedule", "own schedule", "pause"])
-def test_the_fingerprint_ignores_what_no_code_in_the_image_reads(project, change):
+@pytest.mark.parametrize("change", ["comment", "other app", "schedule", "own schedule", "pause",
+                                    "version"])
+def test_the_fingerprint_ignores_what_no_code_in_the_image_reads(project, monkeypatch, change):
     (project / "pdt.yml").write_text(ROOT)
     app = app_in(project)
     (app["dir"] / "pdt.yml").write_text("schedule: daily\nstorage: false\n")
@@ -141,8 +129,10 @@ def test_the_fingerprint_ignores_what_no_code_in_the_image_reads(project, change
         (project / "pdt.yml").write_text(ROOT.replace("schedule: daily", "schedule: hourly"))
     elif change == "own schedule":
         (app["dir"] / "pdt.yml").write_text("schedule: '0 6 * * *'\nstorage: false\n")
-    else:
+    elif change == "pause":
         (app["dir"] / "pdt.yml").write_text("schedule: daily\nstorage: false\npause: true\n")
+    else:
+        monkeypatch.setattr(pdt, "__version__", "0.0.0-other")
     assert fingerprint_of(app) == first
 
 

@@ -469,14 +469,78 @@ def test_pdt_alert_with_no_text_or_no_name_exits_1_and_sends_nothing(project, mo
 
 
 @pytest.mark.parametrize(("found", "line"), [
-    ("0.1.20.dev3+gabc1234", "pdt: version 0.1.20.dev3+gabc1234\n"),
-    ("0.0.0.dev0", ""),
+    ("0.1.17", "pdt: version 0.1.17\n"),
+    ("", ""),
 ])
-def test_a_deployed_run_starts_its_log_with_the_pdt_version(project, monkeypatch, capsys,
-                                                            found, line):
+def test_a_deployed_run_starts_its_log_with_the_version_of_the_apps_own_pdt(
+        project, monkeypatch, capsys, found, line):
     add_app(project, "report")
     monkeypatch.chdir(project / "report")
-    monkeypatch.setattr(lifecycle.version, "current", lambda: found)
+    monkeypatch.setattr(lifecycle, "app_version", lambda: found)
     monkeypatch.setattr(lifecycle, "run_job", lambda *args, **kwargs: 0)
     assert lifecycle.main(["--", sys.executable, "-c", ""]) == 0
     assert capsys.readouterr().out == line
+
+
+def a_command(folder, name="pdt"):
+    """A file that shutil.which finds as `name` in `folder` on every system."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for file in (folder / name, folder / f"{name}.exe"):
+        file.write_text("")
+        file.chmod(0o755)
+    return folder
+
+
+@pytest.fixture
+def uv_finds(tmp_path, monkeypatch):
+    """`uv python find --script run.py` answers with the Python in `env`, and `pdt --version`
+    answers 0.1.17; each call is recorded."""
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        if args[1:] == ["python", "find", "--script", "run.py"]:
+            return SimpleNamespace(returncode=0, stdout=str(tmp_path / "env" / "bin" / "python"))
+        return SimpleNamespace(returncode=0, stdout="0.1.17\n")
+
+    monkeypatch.setattr(lifecycle.subprocess, "run", run)
+    monkeypatch.chdir(tmp_path)
+    return calls
+
+
+def test_an_app_with_a_run_py_asks_the_pdt_its_pin_installed(tmp_path, uv_finds, monkeypatch):
+    (tmp_path / "run.py").write_text("")
+    a_command(tmp_path / "env" / "bin")
+    (tmp_path / "env" / "pyvenv.cfg").write_text("")
+    monkeypatch.setenv("PATH", str(a_command(tmp_path / "elsewhere")))
+    assert lifecycle.app_version() == "0.1.17"
+    assert uv_finds[-1][0].startswith(str(tmp_path / "env" / "bin" / "pdt"))
+    assert uv_finds[-1][1:] == ["--version"]
+
+
+def test_before_uv_made_the_run_py_environment_no_pdt_answers(tmp_path, uv_finds, monkeypatch):
+    (tmp_path / "run.py").write_text("")
+    a_command(tmp_path / "env" / "bin")
+    monkeypatch.setenv("PATH", str(a_command(tmp_path / "elsewhere")))
+    assert lifecycle.app_version() == ""
+    assert len(uv_finds) == 1
+
+
+def test_an_app_with_no_run_py_asks_the_pdt_on_the_path(tmp_path, uv_finds, monkeypatch):
+    monkeypatch.setenv("PATH", str(a_command(tmp_path / "opt" / "pdt" / "bin")))
+    assert lifecycle.app_version() == "0.1.17"
+    assert uv_finds[-1][0].startswith(str(tmp_path / "opt" / "pdt" / "bin" / "pdt"))
+
+
+def test_a_pdt_that_fails_or_cannot_start_gives_no_version(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(a_command(tmp_path / "bin")))
+    monkeypatch.setattr(lifecycle.subprocess, "run",
+                        lambda args, **kwargs: SimpleNamespace(returncode=2, stdout="usage"))
+    assert lifecycle.app_version() == ""
+
+    def cannot_start(args, **kwargs):
+        raise OSError("no such file")
+
+    monkeypatch.setattr(lifecycle.subprocess, "run", cannot_start)
+    assert lifecycle.app_version() == ""

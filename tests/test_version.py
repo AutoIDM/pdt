@@ -66,37 +66,3 @@ def test_an_install_that_is_not_a_folder_has_no_source(installed, direct_url):
     installed(direct_url)
     assert version.source_dir() is None
 
-
-
-@pytest.fixture
-def no_metadata(monkeypatch):
-    """pdt's modules with no pdt-cli package beside them, as in a cloud image."""
-    def missing(name):
-        raise version.PackageNotFoundError(name)
-    version._versions.cache_clear()
-    monkeypatch.setattr(version, "distribution", missing)
-    monkeypatch.delenv(version.VERSION_ENV, raising=False)
-    monkeypatch.delenv(version.RELEASE_ENV, raising=False)
-    yield
-    version._versions.cache_clear()
-
-
-def test_a_copy_with_no_metadata_takes_the_version_the_deploy_set(no_metadata, monkeypatch):
-    monkeypatch.setenv(version.VERSION_ENV, "0.1.20.dev3+gabc1234")
-    assert (version.current(), version.release()) == ("0.1.20.dev3+gabc1234",
-                                                      "0.1.20.dev3+gabc1234")
-
-
-def test_a_script_run_from_the_installed_package_reads_the_metadata_beside_it(
-        no_metadata, tmp_path, monkeypatch):
-    info = tmp_path / "pdt_cli-0.1.21.dist-info"
-    info.mkdir()
-    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: pdt-cli\nVersion: 0.1.21\n")
-    monkeypatch.setattr(version, "__file__", str(tmp_path / "pdt" / "version.py"))
-    assert version.current() == "0.1.21"
-
-
-def test_a_copy_with_no_metadata_and_no_version_set_is_unknown(no_metadata, tmp_path,
-                                                                monkeypatch):
-    monkeypatch.setattr(version, "__file__", str(tmp_path / "pdt" / "version.py"))
-    assert version.current() == version.UNKNOWN

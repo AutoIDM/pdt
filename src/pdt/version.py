@@ -9,11 +9,6 @@ exactly on a release tag with no changes is that release.
 
 A dev version is on no package index, so whatever pins pdt (a new app's run.py, the image of a
 PowerShell app) pins `release()`, the release the folder's code came from.
-
-A copy of pdt's modules that runs with no package metadata of its own reads its version from
-VERSION_ENV, which deploy.provider_env sets for a provider script and the generated Dockerfile
-sets for lifecycle.py in an image; else from the metadata of the installed package next to its
-folder, as lifecycle.py does when a Windows task runs it from the installed package.
 """
 
 from __future__ import annotations
@@ -23,7 +18,7 @@ import json
 import os
 import re
 import subprocess
-from importlib.metadata import PackageNotFoundError, distribution, distributions
+from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import url2pathname
@@ -94,14 +89,8 @@ def _versions() -> tuple[str, str]:
     try:
         installed = distribution("pdt-cli").version
     except PackageNotFoundError:
-        version = os.environ.get(VERSION_ENV) or _beside_package() or UNKNOWN
+        version = os.environ.get(VERSION_ENV, UNKNOWN)
         return version, os.environ.get(RELEASE_ENV, version)
     folder = source_dir()
     found = _describe(folder) if folder is not None else None
     return found or (installed, installed)
-
-
-def _beside_package() -> str:
-    """The version in the pdt-cli metadata next to the folder of this package, or ""."""
-    found = distributions(name="pdt-cli", path=[str(Path(__file__).resolve().parent.parent)])
-    return next((dist.version for dist in found), "")
