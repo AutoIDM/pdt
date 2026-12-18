@@ -292,3 +292,15 @@ def test_pdt_run_warns_when_google_would_refuse_its_sign_in(monkeypatch):
     cli.check_local_client(CLIENT, "s3cret", local_signin.redirect_uri(8080))
     assert len(warned) == 1 and "client secret in .env is not the secret" in warned[0]
     assert "s3cret" not in warned[0]
+
+
+@pytest.mark.parametrize("name, value, passed", [
+    ("Content-Type", "text/html", ("Content-Type", "text/html")),
+    ("X-Note", "a\r\nSet-Cookie: stolen=1", ("X-Note", "aSet-Cookie: stolen=1")),
+    ("X-Folded", "first\r\n second", ("X-Folded", "first second")),
+    ("Bad Name", "x", None),
+    ("X-Split\r\nSet-Cookie", "x", None),
+    ("", "x", None),
+])
+def test_a_header_passes_through_the_proxy_only_on_one_line(name, value, passed):
+    assert local_signin.safe_header(name, value) == passed

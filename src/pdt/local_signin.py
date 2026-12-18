@@ -33,6 +33,7 @@ import http.client
 import http.server
 import json
 import os
+import re
 import secrets
 import socket
 import threading
@@ -60,10 +61,22 @@ CHUNK = 64 * 1024
 # Headers that describe one connection, not the message: never passed on.
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
               "trailer", "transfer-encoding", "upgrade"}
+# An HTTP header name (RFC 9110 5.1 and 5.6.2).
+HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 
 
 class SignInError(Exception):
     pass
+
+
+def safe_header(name: str, value: str) -> tuple[str, str] | None:
+    """A header as the proxy may pass it on: None when the name is not a header name, else the
+    value with each CR and LF taken out, so that no value the browser or the app sent can end a
+    header and start another (HTTP response splitting). A folded value, which http.client keeps
+    with its line break, becomes one line."""
+    if not HEADER_NAME.fullmatch(name):
+        return None
+    return name, value.replace("\r", "").replace("\n", "")
 
 
 def redirect_uri(port: int) -> str:
@@ -377,7 +390,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 value = without_cookies(value, {gate.session_cookie, gate.state_cookie})
                 if not value:
                     continue
-            headers.append((name, value))
+            safe = safe_header(name, value)
+            if safe is not None:
+                headers.append(safe)
         headers += [(EMAIL_HEADER, SOURCE + session["email"]), (ID_HEADER, SOURCE + session["sub"]),
                     ("X-Forwarded-Proto", "http"), ("X-Forwarded-For", self.client_address[0])]
         if self.headers.get("Transfer-Encoding"):
@@ -409,8 +424,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             self.send_response_only(response.status, response.reason)
             for name, value in response.getheaders():
-                if name.lower() not in HOP_BY_HOP:
-                    self.send_header(name, value)
+                safe = safe_header(name, value)
+                if safe is not None and safe[0].lower() not in HOP_BY_HOP:
+                    self.send_header(*safe)
             self.end_headers()
             if self.command != "HEAD":
                 while chunk := response.read1(CHUNK):

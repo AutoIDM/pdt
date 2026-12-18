@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import os
 import subprocess
 import urllib.error
 from datetime import datetime, timezone
@@ -997,7 +998,8 @@ def test_external_accounts_guides_interactive_setup_and_saves_files(google, monk
     assert f'oauth_client_id: "{CLIENT_ID}"' in (google / "pdt.yml").read_text()
     env_text = (google / ".env").read_text()
     assert f"{gweb.ENV_OAUTH_CLIENT_SECRET}={CLIENT_SECRET}" in env_text
-    assert (google / ".env").stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":  # Windows has no owner-only file mode; the folder's access list decides
+        assert (google / ".env").stat().st_mode & 0o777 == 0o600
     assert len(writes) == 1
     assert writes[0][1]["accessSettings"]["oauthSettings"] == {
         "clientId": CLIENT_ID, "clientSecret": CLIENT_SECRET}
