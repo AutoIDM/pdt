@@ -10,10 +10,19 @@ from decimal import Decimal
 
 from pdt.providers.cloud import Cloud, Web
 
-# Container Apps and Container Apps Jobs give 2 GiB to each vCPU, in steps of 0.25 vCPU, and at
-# most 2 vCPU in an environment with no workload profiles
-# (https://learn.microsoft.com/en-us/azure/container-apps/containers).
-SIZES = {Decimal(quarter) / 4: (quarter * 512,) for quarter in range(1, 9)}
+# vCPU count -> the one memory size, in MiB, a Container App or Container Apps Job with that
+# many vCPU gets: 2 GiB a vCPU, in steps of 0.25 vCPU, and at most 2 vCPU in an environment with
+# no workload profiles (https://learn.microsoft.com/en-us/azure/container-apps/containers).
+MEMORY_MIB_BY_VCPU = {
+    Decimal("0.25"): (512,),
+    Decimal("0.5"): (1024,),
+    Decimal("0.75"): (1536,),
+    Decimal(1): (2048,),
+    Decimal("1.25"): (2560,),
+    Decimal("1.5"): (3072,),
+    Decimal("1.75"): (3584,),
+    Decimal(2): (4096,),
+}
 # HTTP ingress stops a request after 240 seconds
 # (https://learn.microsoft.com/en-us/azure/container-apps/ingress-overview), and an app has at
 # most 300 replicas (https://learn.microsoft.com/en-us/azure/container-apps/scale-app). A web
@@ -40,4 +49,5 @@ def platform_problems(platform: Mapping[str, object]) -> list[str]:
 
 
 # A job that sets no size gets 0.5 vCPU, the size pdt has always used.
-CLOUD = Cloud(sizes=SIZES, job_cpu=Decimal("0.5"), web=WEB, platform_problems=platform_problems)
+CLOUD = Cloud(memory_mib_by_vcpu=MEMORY_MIB_BY_VCPU, job_cpu=Decimal("0.5"), web=WEB,
+              platform_problems=platform_problems)

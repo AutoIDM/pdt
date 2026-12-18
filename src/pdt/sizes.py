@@ -18,7 +18,7 @@ from decimal import Decimal
 from typing import NamedTuple
 
 from pdt import config, providers
-from pdt.providers.cloud import SizeTable
+from pdt.providers.cloud import MemoryMibByVcpu
 
 KEYS = {"cpu", "memory"}
 
@@ -43,7 +43,7 @@ class Size(NamedTuple):
 def size(app: dict, provider: str) -> Size:
     """The vCPU and memory of the app's container on `provider`, a cloud. Raises ConfigError
     when the cloud does not take the size `resources:` asks for."""
-    return pick(providers.CLOUDS[provider].sizes, default_cpu(provider, app.get("app_profile")),
+    return pick(providers.CLOUDS[provider].memory_mib_by_vcpu, default_cpu(provider, app.get("app_profile")),
                 app.get("resources") or {}, config.STORE_NAMES[provider])
 
 
@@ -74,28 +74,29 @@ def problems(app: dict, provider: str, where: str) -> list[str]:
     return found
 
 
-def pick(table: SizeTable, cpu_default: Decimal, value: Mapping[str, object], cloud: str) -> Size:
+def pick(memory_mib_by_vcpu: MemoryMibByVcpu, cpu_default: Decimal,
+         value: Mapping[str, object], cloud: str) -> Size:
     """The size that the `cpu` and `memory` of the `resources:` mapping `value` ask for on
     `cloud` (its name, for messages), with a key left out filled in. Raises ConfigError when the
     cloud does not take that size."""
     cpu = read_cpu(value["cpu"]) if "cpu" in value else cpu_default
-    if cpu is None or cpu not in table:
+    if cpu is None or cpu not in memory_mib_by_vcpu:
         raise config.ConfigError("resources.cpu must be one of "
-                                 + _join([cpu_text(count) for count in table]))
+                                 + _join([cpu_text(count) for count in memory_mib_by_vcpu]))
     if "memory" not in value:
-        return Size(cpu, table[cpu][0])
+        return Size(cpu, memory_mib_by_vcpu[cpu][0])
     memory = memory_mib(value["memory"])
     if memory is None:
         raise config.ConfigError("resources.memory must be a size such as 512MiB or 2GiB")
     if "cpu" not in value:
-        fits = [count for count, allowed in table.items() if memory in allowed]
+        fits = [count for count, allowed in memory_mib_by_vcpu.items() if memory in allowed]
         if not fits:
             raise config.ConfigError(f"resources.memory: {cloud} has no size with "
-                                     f"{mib_text(memory)}; " + _takes(table))
+                                     f"{mib_text(memory)}; " + _takes(memory_mib_by_vcpu))
         return Size(fits[0], memory)
-    if memory not in table[cpu]:
+    if memory not in memory_mib_by_vcpu[cpu]:
         raise config.ConfigError(f"resources: {cpu_text(cpu)} vCPU cannot have {mib_text(memory)} "
-                                 f"on {cloud}; " + _takes({cpu: table[cpu]}))
+                                 f"on {cloud}; " + _takes({cpu: memory_mib_by_vcpu[cpu]}))
     return Size(cpu, memory)
 
 
@@ -136,6 +137,6 @@ def _sizes_text(sizes: Sequence[int]) -> str:
     return _join([mib_text(mib) for mib in sizes])
 
 
-def _takes(table: SizeTable) -> str:
+def _takes(memory_mib_by_vcpu: MemoryMibByVcpu) -> str:
     return "it takes " + "; ".join(f"{cpu_text(cpu)} vCPU with {_sizes_text(allowed)}"
-                                   for cpu, allowed in table.items())
+                                   for cpu, allowed in memory_mib_by_vcpu.items())
