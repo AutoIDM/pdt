@@ -10,10 +10,11 @@ from pdt import deploy_azure, deploy_azure_container_apps
 def azure_audit_logs_already_on(monkeypatch):
     """The deploys here run where pdt's audit logs are already on, so they read and write only
     what the test is about; tests/test_azure_audit_logs.py covers the audit logs."""
-    from pdt import deploy_azure_container_apps as apps, deploy_azure_web as web
+    from pdt import deploy_azure_container_apps as apps
     monkeypatch.setattr(apps, "audit_reads", lambda settings: None)
-    monkeypatch.setattr(apps, "audit_kept", lambda settings: None)
-    monkeypatch.setattr(web, "audit_kept", lambda settings: None)
+    # Another pdt app in the subscription keeps the data store and the audit logs.
+    monkeypatch.setattr("pdt.deploy_azure.subscription_apps",
+                        lambda settings, name: ["another-app"])
 
 SUBSCRIPTION = "11111111-1111-1111-1111-111111111111"
 SHARED = deploy_azure.Environment("pdt-shared", "pdt-eastus2", True)
@@ -61,7 +62,7 @@ def fake_deploy(monkeypatch, answers):
     monkeypatch.setattr(module, "secret_state", lambda *args: (False, None))
     monkeypatch.setattr(module, "image_action", lambda app, text, cloud_builder="": text)
     monkeypatch.setattr(module, "cost_estimate_for", lambda *args: None)
-    monkeypatch.setattr(module, "confirm", lambda actions, *args: plans.append(plain(actions)) or True)
+    monkeypatch.setattr(module, "confirm", lambda actions, *args, **_: plans.append(plain(actions)) or True)
     monkeypatch.setattr(module, "ensure_environment", lambda *args: None)
     monkeypatch.setattr(module, "ensure_group_and_vault", lambda *args: "/vault")
     monkeypatch.setattr(module, "assign_role", lambda *args: None)
@@ -141,7 +142,7 @@ def fake_destroy(monkeypatch, answers, locked_by):
     monkeypatch.setattr(deploy_azure, "delete_unless_locked", delete)
     monkeypatch.setattr(module, "delete_unless_locked", delete)
     monkeypatch.setattr(module, "secret_owned", lambda *args: False)
-    monkeypatch.setattr(module, "confirm", lambda actions, *args: plans.append(plain(actions)) or True)
+    monkeypatch.setattr(module, "confirm", lambda actions, *args, **_: plans.append(plain(actions)) or True)
     return events, plans
 
 

@@ -10,7 +10,7 @@ MARKUP = {"say", "status", "error", "note", "warn", "step", "done", "failed", "h
           "detail", "bullet", "styled", "Markup"}
 WRAPPERS = {"value", "escape"}
 BUILDERS = {"project_line", "secret_contents", "store_description", "store_kept_line",
-            "kept_line", "users_note"}
+            "users_note"}
 
 ALLOWED = {
     "alerts_cli.py": {"question", "len(options)", "names"},
@@ -24,12 +24,13 @@ ALLOWED = {
     "deploy_aws_batch.py": {"what", "resource.label", "label", "DOCKER_PLATFORM",
                             "groups", "len(arns)",
                             "len(revisions)", "state", "shown", "wait.name"},
-    "deploy_azure.py": {"reason", "wait", "label", "item.label", "state", "waited", "STORE_UNREADABLE",
+    "deploy_azure.py": {"reason", "wait", "label", "item.label", "self.account_label",
+                        "self.audit_label", "state", "waited", "STORE_UNREADABLE",
                         "len(read_apps)", "len(condition)", "CONDITION_LIMIT"},
-    "deploy_azure_container_apps.py": {"timestamp", "shared", "self.label", "lock.label",
+    "deploy_azure_container_apps.py": {"STORE_UNREADABLE", "timestamp", "shared", "self.label", "lock.label",
                                        "release.note", "audit_line"},
     "deploy_azure_web.py": {"lock.label", "release.note", "REGISTER_HINT", "DOMAIN_GROUP_HINT",
-                            "audit_line"},
+                            "audit_line", "STORE_UNREADABLE"},
     "deploy_google_cloud.py": {"wait", "label", "secret_state", "resource", "runner_kept", "later", "held_by_runs"},
     "deploy_google_cloud_web.py": {"secret_state", "resource", "what", "domain.again()"},
     "deploy_windows.py": {"verb", "names"},

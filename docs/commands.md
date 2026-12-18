@@ -13,7 +13,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 | `pdt validate [APP \| --all] [--json]` | Check project/app config files, PowerShell modules, and required env vars |
 | `pdt run APP [--deployed [--follow]]` | Run an app locally, or trigger/open a deployed app |
 | `pdt deploy APP [--plan \| --yes \| --run \| --rebuild \| --force]` | Preview or deploy an app (`--all [--skip-failures]` for all enabled apps) |
-| `pdt destroy APP [--yes]` | Remove all deployed resources for an app (`--all [--skip-failures]` for all deployed apps) |
+| `pdt destroy APP [--yes] [--everything]` | Remove all deployed resources for an app (`--all [--skip-failures]` for all deployed apps); `--everything` also deletes its stored data and, with the last app, the data store and the audit logs |
 | `pdt login APP` | Sign in again to the app's cloud provider |
 | `pdt pause APP` / `pdt unpause APP` | Pause or resume a job's schedule, or stop/start a web app |
 | `pdt health [APP \| --all] [--json]` | Check whether each deployed app's last run succeeded (exits 1 on failure) |
@@ -52,8 +52,8 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
   - `--force` deploys the app even when it is unchanged. On AWS, Azure, and Google Cloud, deploy skips unchanged apps.
   - `--plan` prints the plan and monthly cost estimate and exits `0` without changing any cloud resource, `pdt.yml`, or `.pdt/state`, signing in, or installing tools (except enabling free required Google Cloud APIs needed to price the project; local uv/price/scan caches may be written). Cannot be combined with `--all`, `--yes`, `--run`, or `--rebuild`. With `--force`, it shows the full plan of an unchanged app.
 - **`pdt deploy --all [--yes] [--skip-failures] [--run] [--rebuild] [--force]`** — Deploy every enabled app: one after the other at a terminal, and with `--yes` or no terminal one app alone, then the others at most 4 at once. Skips an app if you decline its plan; asks whether to skip and disable a failing app unless `--skip-failures` is set. With `--run`, runs and follows each deployed job one at a time after all deploys complete.
-- **`pdt destroy APP [--yes]`** — Print every cloud or Windows resource pdt will remove for `APP`, ask to confirm, and delete them (cleaning up shared resources once no app uses them). Leaves stored data in place; use `pdt storage APP destroy` to delete stored files.
-- **`pdt destroy --all [--yes] [--skip-failures]`** — Destroy every deployed app in order, confirming per app unless `--yes` is set.
+- **`pdt destroy APP [--yes] [--everything]`** — Print every cloud or Windows resource pdt will remove for `APP`, and under **Not deleted:** what it keeps and why, ask to confirm, and delete them (cleaning up shared resources once no app uses them). Destroy keeps three things by design: the app's stored data; after the last app, the data store itself, which the next deploy uses again; and after the last app, the audit logs. `--everything` deletes those too; it still deletes only what pdt made. `pdt storage APP destroy` deletes only the stored files.
+- **`pdt destroy --all [--yes] [--skip-failures] [--everything]`** — Destroy every deployed app in order, confirming per app unless `--yes` is set.
 - **`pdt login APP`** — Sign in again to the app's cloud provider, or switch cloud accounts.
 - **`pdt pause APP` / `pdt unpause APP`** — Write `pause: true` or `pause: false` into the app's `pdt.yml` and apply it immediately: stops or resumes a job's deployed schedule (manual `pdt run APP --deployed` still works while paused), or stops/starts a web app's server.
 
@@ -81,7 +81,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
   - `get PATH [DEST] [--open]` — Download a file or folder (with `--open`, opens the saved file; on Windows, Tab completes paths after `ls` and `get`). Inside a running app, `pdt storage OTHER get PATH [DEST]` downloads a file from an app listed under `storage: read:`.
   - `query SQL` — Run a DuckDB SQL query against stored CSV/Parquet/JSON files referenced in single quotes.
   - `unlock [--yes]` — Release a stale state lock left behind by a crashed run.
-  - `destroy [--yes]` — Delete all stored files for `APP` (the only command that deletes storage data).
+  - `destroy [--yes]` — Delete all stored files for `APP` (`pdt destroy APP --everything` also deletes them, with the app).
   - `--open` (with no subcommand) — Open the app's storage folder in File Explorer or the cloud console.
 
 ## Cloud CLIs

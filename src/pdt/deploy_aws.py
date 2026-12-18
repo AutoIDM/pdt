@@ -61,8 +61,10 @@ if "pdt" not in sys.modules:
     _spec.loader.exec_module(sys.modules["pdt"])
 from pdt import config, console, storage_cli
 from pdt.deploy_common import (
-    AUDIT_NAME, AUDIT_RETENTION_DAYS, STORE_PREFIX, STORE_TAGS, CostEstimate, cached_price,
-    convert_from_usd, fail, fetch_json, run_main, store_cost_label, store_name, store_suffix)
+    AUDIT_NAME, AUDIT_RETENTION_DAYS, STORE_PREFIX, STORE_TAGS, CostEstimate, audit_kept_line,
+    cached_price, convert_from_usd, data_store_kept_line, destroy_everything, everything_hint,
+    fail, fetch_json, run_main, store_cost_label, store_delete_line, store_kept_line, store_name,
+    store_suffix)
 from pdt.utils import email_auth
 from pdt.utils.env_secret import private_file
 from pdt.utils.storage import Store
@@ -156,6 +158,14 @@ AUDIT_ACTIONS = [
     "s3:PutBucketTagging",
     "s3:PutEncryptionConfiguration",
     "s3:PutLifecycleConfiguration",
+]
+# What `pdt destroy --everything` adds (deploy_common.destroy_everything): deleting the data
+# store and the audit logs. Their scopes in POLICY_SCOPES are marked "everything", so no other
+# command asks for them, and the build bucket's s3:DeleteBucket never reaches these buckets.
+EVERYTHING_ACTIONS = [
+    "cloudtrail:DeleteTrail",
+    "s3:DeleteBucket",
+    "s3:DeleteObject",
 ]
 
 ROLE_ARN = "arn:aws:iam::{account}:role/pdt-*"
@@ -295,6 +305,14 @@ POLICY_SCOPES = [
         "scheduler:ListSchedules",  # List calls take no resource ARN.
      ],
      "Resource": ["*"]},
+    # pdt destroy --everything deletes the data store, the trail, and the bucket it writes to.
+    {"Action": ["cloudtrail:DeleteTrail"], "Resource": [AUDIT_TRAIL_ARN], "everything": True},
+    {"Action": ["s3:DeleteBucket"],
+     "Resource": [f"arn:aws:s3:::{STORE_PREFIX}-*", f"arn:aws:s3:::{AUDIT_NAME}-*"],
+     "everything": True},
+    {"Action": ["s3:DeleteObject"],
+     "Resource": [f"arn:aws:s3:::{STORE_PREFIX}-*/*", f"arn:aws:s3:::{AUDIT_NAME}-*/*"],
+     "everything": True},
 ]
 
 
@@ -431,9 +449,14 @@ def has_managed_tag(tags: list[dict], key_name: str, value_name: str) -> bool:
 
 
 def deployer_policy(actions: list[str], account: str, region: str) -> dict:
+    """The policy that grants `actions` on pdt's resources. A scope marked "everything" counts
+    only in `pdt destroy --everything` (deploy_common.destroy_everything)."""
     wanted = set(actions)
     statements = []
+    everything = destroy_everything()
     for scope in POLICY_SCOPES:
+        if scope.get("everything") and not everything:
+            continue
         granted = [action for action in scope["Action"] if action in wanted]
         if not granted:
             continue
@@ -1363,6 +1386,168 @@ def audit_state(session, account: str, region: str, store: str) -> Audit:
         audit.policy = bucket_policy(s3, audit.bucket)
         audit.expiry = expiry_days(s3, audit.bucket)
     return audit
+
+
+def count_objects(s3, bucket: str, prefix: str = "") -> int:
+    count, token = 0, {}
+    while True:
+        page = s3.list_objects_v2(Bucket=bucket, Prefix=prefix, **token)
+        count += len(page.get("Contents") or [])
+        if not page.get("IsTruncated"):
+            return count
+        token = {"ContinuationToken": page["NextContinuationToken"]}
+
+
+def other_folders(s3, bucket: str, app_name: str) -> list[str]:
+    """The top folders of `bucket` other than the app's, the stored data of other apps; the
+    first page that holds one ends the read."""
+    token = {}
+    while True:
+        page = s3.list_objects_v2(Bucket=bucket, Delimiter="/", **token)
+        found = [item["Prefix"] for item in page.get("CommonPrefixes") or []
+                 if item.get("Prefix") != f"{app_name}/"]
+        if found or not page.get("IsTruncated"):
+            return found
+        token = {"ContinuationToken": page["NextContinuationToken"]}
+
+
+def empty_bucket(s3, bucket: str, prefix: str = "") -> None:
+    """Deletes each object under `prefix`. pdt's buckets keep no object versions."""
+    while True:
+        objects = s3.list_objects_v2(Bucket=bucket, Prefix=prefix).get("Contents") or []
+        if not objects:
+            return
+        s3.delete_objects(Bucket=bucket, Delete={"Objects": [{"Key": item["Key"]}
+                                                             for item in objects]})
+
+
+# A trail can still write a file a moment after it is deleted, so emptying its bucket again.
+BUCKET_DELETE_WAITS = (5, 10)
+
+
+def delete_bucket(s3, bucket: str) -> None:
+    for seconds in (*BUCKET_DELETE_WAITS, None):
+        empty_bucket(s3, bucket)
+        try:
+            s3.delete_bucket(Bucket=bucket)
+            return
+        except ClientError as exc:
+            if error_code(exc) != "BucketNotEmpty" or seconds is None:
+                raise
+        time.sleep(seconds)
+
+
+class Retained:
+    """What destroy keeps by design in the account: the app's stored data and, after the last
+    app, the data store and the audit logs. `pdt destroy --everything` deletes them instead.
+    Read by `retained_state`. The data store and the trail serve every region, so the last app
+    is the last one in the region whose data store holds no other app's folder."""
+
+    def __init__(self, session, s3, account: str, name: str, store_present: bool, objects: int,
+                 last_app: bool, trail: dict | None = None, audit_present: bool = False):
+        self.session = session
+        self.s3 = s3
+        self.account = account
+        self.name = name
+        self.store = store_name(account)
+        self.store_present = store_present
+        self.objects = objects
+        self.last_app = last_app
+        self.trail = trail
+        self.audit_bucket = audit_bucket(account)
+        self.audit_present = audit_present
+
+    @property
+    def audit_held(self) -> bool:
+        return self.trail is not None or self.audit_present
+
+    def audit_label(self) -> str:
+        parts = []
+        if self.trail is not None:
+            parts.append(f"CloudTrail trail {console.value(AUDIT_NAME)}")
+        if self.audit_present:
+            parts.append(f"S3 bucket {console.value(self.audit_bucket)}")
+        return " and ".join(parts)
+
+    def kept(self, everything: bool) -> list[console.Markup]:
+        if everything:
+            return []
+        label = console.Markup(f"S3 bucket {console.value(self.store)}")
+        lines = []
+        if self.objects:
+            lines.append(store_kept_line(label, self.objects, self.name))
+        if self.last_app and self.store_present:
+            lines.append(data_store_kept_line(label))
+        if self.last_app and self.audit_held:
+            lines.append(audit_kept_line(self.audit_label()))
+        return lines
+
+    def hint(self, everything: bool) -> tuple[str, str] | None:
+        return None if everything or not self.kept(False) else everything_hint(self.name,
+                                                                                self.last_app)
+
+    def plan(self, everything: bool) -> list[tuple[console.Markup, Callable[[], None]]]:
+        """The plan lines and actions of `--everything`; none without it."""
+        if not everything:
+            return []
+        label = console.Markup(f"S3 bucket {console.value(self.store)}")
+        plan = []
+        if self.last_app and self.store_present:
+            plan.append((console.Markup(
+                f"delete S3 bucket {console.value(self.store)}, the data store, and everything "
+                "in it"
+                + (f" ({console.value(self.objects)} objects of the app's stored data among "
+                   "them)" if self.objects else "")),
+                lambda: delete_bucket(self.s3, self.store)))
+        elif self.objects:
+            plan.append((store_delete_line(label, self.objects, self.name),
+                         lambda: empty_bucket(self.s3, self.store, f"{self.name}/")))
+        if not self.last_app:
+            return plan
+        if self.trail is not None:
+            plan.append((console.Markup(f"delete CloudTrail trail {console.value(AUDIT_NAME)}, "
+                                        "which stops the audit logs"), self.delete_trail))
+        if self.audit_present:
+            plan.append((console.Markup(f"delete S3 bucket {console.value(self.audit_bucket)} "
+                                        "and the audit logs in it"),
+                         lambda: delete_bucket(self.s3, self.audit_bucket)))
+        return plan
+
+    def delete_trail(self) -> None:
+        home = self.trail.get("HomeRegion") or self.session.region_name
+        with CLIENT_LOCK:
+            cloudtrail = self.session.client("cloudtrail", region_name=home, config=RETRIES)
+        cloudtrail.delete_trail(Name=self.trail["TrailARN"])
+
+
+def retained_state(session, s3, account: str, name: str, last_in_region: bool,
+                   audit: bool) -> Retained:
+    """What destroy keeps by design (Retained). Reads only. Only pdt's data store and audit logs
+    count; `audit` reads the trail, which needs the audit-log permissions."""
+    store = store_name(account)
+    store_present = store_exists(s3, store) and has_managed_tag(bucket_tags(s3, store),
+                                                                "Key", "Value")
+    objects = count_objects(s3, store, f"{name}/") if store_present else 0
+    last_app = last_in_region and not (store_present and other_folders(s3, store, name))
+    if not (last_app and audit):
+        return Retained(session, s3, account, name, store_present, objects, last_app)
+    with CLIENT_LOCK:
+        cloudtrail = session.client("cloudtrail", config=RETRIES)
+    found = cloudtrail.describe_trails(trailNameList=[AUDIT_NAME],
+                                       includeShadowTrails=True).get("trailList", [])
+    trail = next((item for item in found if item.get("Name") == AUDIT_NAME), None)
+    if trail is not None:
+        with CLIENT_LOCK:
+            home = session.client("cloudtrail", region_name=trail.get("HomeRegion")
+                                  or session.region_name, config=RETRIES)
+        tagged = home.list_tags(ResourceIdList=[trail["TrailARN"]]).get("ResourceTagList") or [{}]
+        if not has_managed_tag(tagged[0].get("TagsList") or [], "Key", "Value"):
+            trail = None
+    bucket = audit_bucket(account)
+    audit_present = store_exists(s3, bucket) and has_managed_tag(bucket_tags(s3, bucket),
+                                                                 "Key", "Value")
+    return Retained(session, s3, account, name, store_present, objects, True, trail,
+                    audit_present)
 
 
 def deployer_store(app: dict, session, account: str) -> Store:

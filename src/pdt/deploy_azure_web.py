@@ -75,17 +75,17 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 from pdt import config, console, lifecycle, regions, runs_cli, web_app
-from pdt.deploy import DECLINED, confirm, show_plan
+from pdt.deploy import DECLINED, confirm, show_kept, show_plan
 from pdt.deploy_azure import (
     COMMON_PROVIDERS, JOBS_API_VERSION, MANAGEMENT_API, READ_ROLES, SECRET_ROLE, STORAGE_RESOURCE,
-    STORE_ROLE, VAULT_RESOURCE, access_token, arm_get, arm_list, arm_url, assign_role, audit_check,
-    audit_kept, az, az_json,
+    STORE_ROLE, STORE_UNREADABLE, VAULT_RESOURCE, access_token, arm_get, arm_list, arm_url, assign_role, audit_check,
+    az, az_json,
     azure_settings, check_condition_size, check_shared_names, clean_name, cli_credential_store,
     cost_estimate, deleted_vault, destroy_group, disable_secret_version, ensure_group_and_vault,
     ensure_secret, ensure_store, exchange_rate, group_can_be_deleted, held_token_store,
     list_remaining, managed_by_pdt, managed_secret, note_if_unreadable, other_pdt_apps, owned_by,
     portal_url, preflight, purge_secret, purge_vault, report_shared_kept, refuse_profile_change,
-    require_managed, resource_id, retail_price, revoke_role, run_quiet, secret_actions,
+    require_managed, resource_id, retail_price, retained_state, revoke_role, run_quiet, secret_actions,
     secret_name, secret_owned, secret_reads, secret_scope, secret_state, secret_versions,
     set_key_vault_secret, store_condition, store_description, store_exists, store_plan,
     store_reads, store_settings, store_url,
@@ -94,12 +94,13 @@ from pdt.deploy_azure_container_apps import (
     PROVIDERS, READ_THREADS, NoRedirect, acr_arm_auth_enabled, azure_memory, build_image,
     check_environment,
     enable_acr_arm_auth, ensure_environment, environment_actions, environment_release,
-    environment_resource, has_image, job_name, job_tags, kept_line, lock_owner, log_query,
+    environment_resource, has_image, job_name, job_tags, lock_owner, log_query,
     place_values, pushed_image, read_held_roles, read_state, registry_reader, registry_resource,
     release_actions, release_environment, shared_locks, without_target,
 )
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, FORCE_ENV, CostEstimate, build_in_cloud, convert_from_usd, ensure_image,
+    BUILD_TAG, DEPLOY_TAG, FORCE_ENV, CostEstimate, build_in_cloud, convert_from_usd,
+    destroy_everything, ensure_image,
     exclude_audit, fail, gather_secrets,
     image_action, report_cloud_name, report_url, run_secrets, skip_unchanged, store_cost_label, target_labels,
     warn_if_locked)
@@ -1409,10 +1410,8 @@ def destroy(app: dict, assume_yes: bool) -> int:
         others = other_pdt_apps(resources_read.result() or [], name)
         deletable = not group_exists or group_can_be_deleted(
             group_read.result(), resources_read.result(), others)
-        audit_read = None
         if deletable:
             release_read = pool.submit(environment_release, settings)
-            audit_read = pool.submit(audit_kept, settings)
             if not group_exists:
                 vault_read = pool.submit(deleted_vault, settings)
         else:
@@ -1438,6 +1437,13 @@ def destroy(app: dict, assume_yes: bool) -> int:
             else:
                 grant = console.Markup(f"revoke {console.value(resource_name)}'s read access to "
                                        f"{store_description(store)}")
+        retained = retained_state(settings, name, deployer, deletable)
+    everything = destroy_everything()
+    if retained.objects is None:
+        console.note(STORE_UNREADABLE)
+    if everything and retained.has_objects and not grant:
+        warn_if_locked(deployer, name)
+    kept, hint = retained.kept(everything), retained.hint(everything)
     if registered is not None and REGISTRATION_TAG not in (registered.get("tags") or []):
         console.note(f"Microsoft Entra application {console.value(resource_name)} is not "
                      "managed by PDT; keeping it")
@@ -1491,10 +1497,12 @@ def destroy(app: dict, assume_yes: bool) -> int:
             if owned:
                 actions.append(console.Markup(f"delete and purge Key Vault secret "
                                               f"{console.value(secret)}"))
+    actions += retained.actions(everything)
     if not actions:
         console.done(f"Nothing owned by {console.value(name)} to remove.")
+        show_kept(kept, hint)
         return 0
-    if not confirm(actions, assume_yes):
+    if not confirm(actions, assume_yes, kept=kept, hint=hint):
         console.warn("Aborted; nothing was changed.")
         return DECLINED
     for lock in held:
@@ -1521,8 +1529,9 @@ def destroy(app: dict, assume_yes: bool) -> int:
         if deletable:
             # Another app joined the group meanwhile, so this one leaves the way it would have
             # with a sibling. The token preflight read can expire while the user reads the
-            # question.
+            # question. The app is no longer the last, so the data store and audit logs stay.
             settings["token"] = access_token()
+            retained.last_app = False
             image_exists = has_image(settings, name, registry_resource(settings))
         if owned_secret and managed and principal_id:
             revoke_role(secret_scope(settings, sid), principal_id, SECRET_ROLE)
@@ -1541,11 +1550,9 @@ def destroy(app: dict, assume_yes: bool) -> int:
             list_remaining(rg)
         else:
             report_shared_kept(rg, others)
-    if deployer:
-        console.say(kept_line(store, deployer, name))
-    audit_line = audit_read.result() if audit_read else None
-    if audit_line:
-        console.say(audit_line)
+    if everything:
+        retained.apply()
+    show_kept(kept, hint)
     return 0
 
 

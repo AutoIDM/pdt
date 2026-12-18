@@ -150,14 +150,6 @@ def test_audit_reads_read_the_store_setting_only_when_its_account_exists(monkeyp
     assert audit.activity.scope == "/subscriptions/sub-1"
 
 
-def test_destroy_names_the_kept_workspace(monkeypatch):
-    monkeypatch.setattr(deploy_azure, "arm_get", lambda *args, **kwargs: MANAGED)
-    line = str(deploy_azure.audit_kept(SETTINGS))
-    assert line.startswith("kept: Log Analytics workspace") and "400 days" in line
-    monkeypatch.setattr(deploy_azure, "arm_get", lambda *args, **kwargs: None)
-    assert deploy_azure.audit_kept(SETTINGS) is None
-
-
 def test_a_new_store_does_not_create_the_group_the_audit_logs_made(monkeypatch):
     calls = []
     monkeypatch.setattr(deploy_azure, "az_json",

@@ -64,19 +64,19 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 from pdt import config, console, lifecycle, regions, runs_cli, sizes
-from pdt.deploy import DECLINED, confirm, show_plan
+from pdt.deploy import DECLINED, confirm, show_kept, show_plan
 from pdt.deploy_azure import (
     COMMON_PROVIDERS, ENVIRONMENT_TYPE, JOBS_API_VERSION, MANAGEMENT_API, READ_OPENER, RECENT_RUNS,
-    SECRET_ROLE, ReadError,
+    SECRET_ROLE, STORE_UNREADABLE, ReadError,
     STORAGE_RESOURCE, STORE_ROLE, VAULT_RESOURCE, access_token, arm_get, arm_list, arm_url,
-    assign_role, audit_check, audit_kept, audit_reads, az, az_json, az_tsv,
+    assign_role, audit_check, audit_reads, az, az_json, az_tsv,
     azure_settings, check_condition_size, check_shared_names, clean_name, cli_credential_store, cost_estimate,
     deleted_vault, delete_unless_locked,
     destroy_group, disable_secret_version, exchange_rate, ensure_group, ensure_group_and_vault,
     ensure_secret, ensure_store, ensure_workspace, group_can_be_deleted, held_token_store, list_remaining,
     managed_by_pdt, note_if_unreadable, other_pdt_apps, owned_by, preflight,
     portal_url, purge_secret, purge_vault, report_shared_kept, refuse_profile_change, require_managed,
-    resource_id, retail_price,
+    resource_id, retail_price, retained_state,
     read_json, read_roles, revoke_role, run_basis, run_quiet, secret_actions, secret_name,
     secret_owned, secret_reads, secret_scope, secret_state, set_key_vault_secret,
     store_condition, store_description, store_exists, store_plan, store_reads, store_settings,
@@ -84,10 +84,10 @@ from pdt.deploy_azure import (
 )
 from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, convert_from_usd,
-    exclude_audit,
+    destroy_everything, exclude_audit,
     ensure_image, fail, gather_secrets, image_action, only_secrets_changed, report_cloud_name,
     report_job_page, run_build, run_secrets, secret_contents, skip_unchanged, ssh_build_args,
-    store_cost_label, store_kept_line, target_labels, warn_if_locked)
+    store_cost_label, target_labels, warn_if_locked)
 
 PROVIDERS = ("Microsoft.App", "Microsoft.ContainerRegistry",
              "Microsoft.OperationalInsights")
@@ -1624,14 +1624,6 @@ def release_environment(settings: dict, release: Release) -> None:
                          f"(locked by {console.value(locked)})")
 
 
-def kept_line(store: dict[str, str], deployer, name: str) -> console.Markup:
-    usage = store_usage(deployer)
-    if note_if_unreadable(usage):
-        return console.Markup(f"kept: {store_description(store)} "
-                              f"(data under {console.value(f'{name}/')})")
-    return store_kept_line(store_description(store), usage[0], name)
-
-
 def destroy(app: dict, assume_yes: bool) -> int:
     console.status("Checking your Azure sign-in...")
     settings = preflight(app, azure_settings(app))
@@ -1666,7 +1658,6 @@ def destroy(app: dict, assume_yes: bool) -> int:
             group_read.result(), resources_read.result(), others)
         if deletable:
             release_read = pool.submit(environment_release, settings)
-            audit_read = pool.submit(audit_kept, settings)
             if not group_exists:
                 vault_read = pool.submit(deleted_vault, settings)
         else:
@@ -1686,6 +1677,13 @@ def destroy(app: dict, assume_yes: bool) -> int:
             grant = console.Markup(f"revoke {console.value(job)}'s write access to "
                                    f"{console.value(f'{name}/')} in {store_description(store)}")
             warn_if_locked(deployer, name)
+        retained = retained_state(settings, name, deployer, deletable)
+    everything = destroy_everything()
+    if retained.objects is None:
+        console.note(STORE_UNREADABLE)
+    if everything and retained.has_objects and not grant:
+        warn_if_locked(deployer, name)
+    kept, hint = retained.kept(everything), retained.hint(everything)
     held = held_read.result()
     unlock = [console.Markup(f"remove lock {console.value(lock.name)} from {lock.label}")
               for lock in held]
@@ -1710,12 +1708,14 @@ def destroy(app: dict, assume_yes: bool) -> int:
             actions.append(console.Markup(f"purge the soft-deleted Key Vault "
                                           f"{console.value(settings['vault'])}"))
         actions += release_actions(settings, release)
+        actions += retained.actions(everything)
         if release.note:
             console.note(release.note)
         if not actions:
             console.done(f"Nothing owned by {console.value(name)} to remove.")
+            show_kept(kept, hint)
             return 0
-        if not confirm(actions, assume_yes):
+        if not confirm(actions, assume_yes, kept=kept, hint=hint):
             console.warn("Aborted; nothing was changed.")
             return DECLINED
         for lock in held:
@@ -1732,13 +1732,13 @@ def destroy(app: dict, assume_yes: bool) -> int:
             remove_app(settings, name, job, sid, managed_job, owned_secret, principal_id,
                        has_image(settings, name, registry_resource(settings)))
             list_remaining(rg)
+            # The app is no longer the last, so the data store and the audit logs stay.
+            retained.last_app = False
         else:
             release_environment(settings, release)
-        if deployer:
-            console.say(kept_line(store, deployer, name))
-        audit_line = audit_read.result()
-        if audit_line:
-            console.say(audit_line)
+        if everything:
+            retained.apply()
+        show_kept(kept, hint)
         return 0
     actions = unlock[:]
     if grant:
@@ -1750,11 +1750,13 @@ def destroy(app: dict, assume_yes: bool) -> int:
                                       f"{console.value(settings['registry'])}"))
     if owned_secret:
         actions.append(console.Markup(f"delete and purge Key Vault secret {console.value(sid)}"))
+    actions += retained.actions(everything)
     if not actions:
         console.done(f"Nothing owned by {console.value(name)} to remove in resource group "
                      f"{console.value(rg)}.")
+        show_kept(kept, hint)
         return 0
-    if not confirm(actions, assume_yes):
+    if not confirm(actions, assume_yes, kept=kept, hint=hint):
         console.warn("Aborted; nothing was changed.")
         return DECLINED
     for lock in held:
@@ -1762,9 +1764,10 @@ def destroy(app: dict, assume_yes: bool) -> int:
     if grant:
         revoke_role(store["container_id"], principal_id, STORE_ROLE)
     remove_app(settings, name, job, sid, managed_job, owned_secret, principal_id, image_exists)
+    if everything:
+        retained.apply()
     report_shared_kept(rg, others)
-    if deployer:
-        console.say(kept_line(store, deployer, name))
+    show_kept(kept, hint)
     return 0
 
 
