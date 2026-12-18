@@ -4,6 +4,8 @@ A scheduled job runs, writes some files, and stops. Then the container it ran in
 
 pdt creates one bucket per cloud account, named `pdt-data-` plus a short code, and gives each app its own folder inside it. When your app runs in the cloud, `PDT_STORAGE_URL` points at that folder. A Windows scheduled task points it at `%ProgramData%\pdt\APP\storage\`. When you run `pdt run APP` on your own computer, it points at `.pdt/storage/APP/` inside your project instead. Your app code is the same in every place.
 
+Cloud storage permissions granted during a deploy can take a few minutes to take effect (up to 10 minutes on Azure). If an app's first storage call after a deploy gets a permission error, pdt logs a retry notice and backs off from 5 to 30 seconds for up to 10 minutes in scheduled jobs (30 seconds in web apps) before failing.
+
 ## Reading and writing files in Python
 
 Write and read files with `pdt.utils.storage`:

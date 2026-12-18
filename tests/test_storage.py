@@ -384,3 +384,101 @@ def test_the_cloud_names_the_run(monkeypatch):
     assert storage.cloud_run_id() == "pdt-my-report-abc12"
     monkeypatch.setenv("CLOUD_RUN_EXECUTION", "pdt-my-report-xyz")
     assert storage.cloud_run_id() == "pdt-my-report-xyz"
+
+
+class AzureRefusal(Exception):
+    """The attributes of azure.core's HttpResponseError for a role that Azure has not applied."""
+    status_code = 403
+    error_code = "AuthorizationPermissionMismatch"
+
+
+class GoogleForbidden(Exception):
+    code = 403
+
+
+def aws_access_denied():
+    from botocore.exceptions import ClientError
+    return ClientError({"Error": {"Code": "AccessDenied"}}, "PutObject")
+
+
+def refusing(store, monkeypatch, error, times):
+    calls = []
+    real = type(store.backend()).create_if_absent
+
+    def create_if_absent(backend, path, data):
+        calls.append(path)
+        if len(calls) <= times:
+            raise error
+        return real(backend, path, data)
+
+    monkeypatch.setattr(type(store.backend()), "create_if_absent", create_if_absent)
+    monkeypatch.setattr(storage.time, "sleep", lambda seconds: None)
+    return calls
+
+
+@pytest.mark.parametrize("error", [AzureRefusal(), GoogleForbidden(), aws_access_denied(),
+                                   PermissionError("wrapped")], ids=["azure", "google", "aws",
+                                                                     "fsspec"])
+def test_the_first_pull_after_a_deploy_waits_until_the_store_grants_access(
+        store, tmp_path, monkeypatch, capsys, error):
+    if isinstance(error, PermissionError):
+        error.__cause__ = AzureRefusal()
+    write(store, "state/x", "x")
+    calls = refusing(store, monkeypatch, error, times=2)
+    lease = store.pull("state/", tmp_path / "local")
+    assert (tmp_path / "local" / "x").read_text() == "x"
+    assert len(calls) == 3 and lease.lock
+    assert capsys.readouterr().err.count("storage access was refused") == 2
+
+
+def test_a_refusal_that_lasts_past_the_wait_stops_the_run(store, tmp_path, monkeypatch):
+    calls = refusing(store, monkeypatch, AzureRefusal(), times=1000)
+    clock = iter(range(0, 100_000, 60))
+    monkeypatch.setattr(storage.time, "monotonic", lambda: next(clock))
+    with pytest.raises(AzureRefusal):
+        store.pull("state/", tmp_path / "local")
+    assert len(calls) == storage._ACCESS_WAIT.total_seconds() // 60
+
+
+def test_web_apps_cap_the_access_wait_at_30_seconds(store, tmp_path, monkeypatch):
+    monkeypatch.setenv("PDT_PORT", "8080")
+    calls = refusing(store, monkeypatch, AzureRefusal(), times=1000)
+    waits = []
+    clock = [0.0]
+
+    def sleep(seconds):
+        waits.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(storage.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(storage.time, "sleep", sleep)
+    with pytest.raises(AzureRefusal):
+        store.pull("state/", tmp_path / "local")
+    assert waits == [5, 10, 15]
+    assert len(calls) == 4
+
+
+def test_push_also_waits_for_new_access(store, tmp_path, monkeypatch):
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+    (out_dir / "report.csv").write_text("a,b\n")
+    calls = []
+    real = type(store.backend()).put
+
+    def put(backend, path, data):
+        calls.append(path)
+        if len(calls) == 1:
+            raise AzureRefusal()
+        return real(backend, path, data)
+
+    monkeypatch.setattr(type(store.backend()), "put", put)
+    monkeypatch.setattr(storage.time, "sleep", lambda seconds: None)
+    store.push(out_dir, "runs/1/")
+    assert len(calls) == 3  # report.csv (refused), report.csv (ok), _complete
+
+
+def test_an_error_that_is_not_a_refusal_is_not_tried_again(store, tmp_path, monkeypatch):
+    calls = refusing(store, monkeypatch, PermissionError("read-only"), times=1)
+    with pytest.raises(PermissionError):
+        store.pull("state/", tmp_path / "local")
+    assert len(calls) == 1
