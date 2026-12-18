@@ -200,5 +200,3 @@ Check: at the end of step 4, `pdt validate` reports no missing setting. Fix each
    - Other providers: run `pdt deploy APP --yes`, then the `pdt secrets APP set PDT_STEPS` command.
 6. Run `pdt health`. Read the schedule in `<app>/pdt.yml`.
 7. The last message has at most three sentences: the integration is on, and when it runs. They can ask you "Is my integration working?" at any time. For help, give the links in AGENTS.md, Help.
-
-Tell the person about an item of AGENTS.md, What AutoIDM usually handles only when it applies to them, in one sentence.
