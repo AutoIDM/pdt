@@ -67,10 +67,12 @@ def can_open_browser() -> bool:
     return console.isatty(sys.stdout) and os.environ.get("CI", "").strip() == ""
 
 
-def watch(app: dict, local_url: str, container: bool) -> threading.Thread:
-    """Start a thread that reports when the app answers, and opens local_url once it does."""
+def watch(app: dict, local_url: str, container: bool, app_url: str = "") -> threading.Thread:
+    """Start a thread that reports when the app answers, and opens local_url once it does.
+    app_url is where the app itself answers when pdt's sign-in stands in front of it at
+    local_url; the app then listens on 127.0.0.1 on purpose (PDT_HOST)."""
     port = web_app.port(app)
-    health = local_url.rstrip("/") + web_app.health_path(app)
+    health = (app_url or local_url).rstrip("/") + web_app.health_path(app)
 
     def run() -> None:
         deadline = time.monotonic() + START_WAIT
@@ -79,11 +81,18 @@ def watch(app: dict, local_url: str, container: bool) -> threading.Thread:
                 break
             time.sleep(POLL)
         else:
-            console.warn(f"nothing answered {console.value(health)} within "
-                         f"{console.value(f'{START_WAIT:.0f}')} s; the app must listen on "
-                         f"{console.value(f'0.0.0.0:{port}')} ({console.value(web_app.ENV_PORT)})")
+            if app_url and not container:
+                console.warn(f"nothing answered {console.value(health)} within "
+                             f"{console.value(f'{START_WAIT:.0f}')} s; the app must listen on "
+                             f"{console.value(web_app.ENV_HOST)} at "
+                             f"{console.value(web_app.ENV_PORT)}")
+            else:
+                console.warn(f"nothing answered {console.value(health)} within "
+                             f"{console.value(f'{START_WAIT:.0f}')} s; the app must listen on "
+                             f"{console.value(f'0.0.0.0:{port}')} "
+                             f"({console.value(web_app.ENV_PORT)})")
             return
-        if not container and listens_on_all_interfaces(port) is False:
+        if not container and not app_url and listens_on_all_interfaces(port) is False:
             console.warn(f"the app listens on {console.value('127.0.0.1')} only; it must "
                          f"listen on {console.value('0.0.0.0')} to deploy")
         console.done(f"{console.value(app['name'])} answers at {console.value(local_url)}")

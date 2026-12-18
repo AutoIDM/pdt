@@ -87,7 +87,9 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> int:
     port = int(os.environ["PDT_PORT"])
-    server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    # PDT_HOST is 127.0.0.1 when `pdt run` signs visitors in in front of the app; deployed, it
+    # is unset and the app listens on every interface.
+    server = ThreadingHTTPServer((os.environ.get("PDT_HOST") or "0.0.0.0", port), Handler)
     signal.signal(signal.SIGTERM, stop)
     log("info", "serving", port=port)
     try:

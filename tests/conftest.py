@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from rich.text import Text
 
-from pdt import console, deploy, deploy_common, deploy_google_cloud, watch
+from pdt import console, deploy, deploy_common, deploy_google_cloud, google_oauth, watch
 
 # verify/scripts holds the live verification framework. It ships with the
 # user's project, not with the wheel, so it is not importable as a package.
@@ -20,6 +20,15 @@ def console_on_stdout(monkeypatch):
     monkeypatch.setattr(console, "_warned", set())
     monkeypatch.setattr(console, "_queued", [])
     monkeypatch.setenv("PDT_CONFIG_YML_WARNED", "")
+
+
+@pytest.fixture(autouse=True)
+def google_knows_every_oauth_client(monkeypatch):
+    """No test asks Google about an OAuth client: every client lists every redirect URI and
+    every secret is right, unless a test says otherwise."""
+    monkeypatch.setattr(google_oauth, "_location",
+                        lambda url: "https://accounts.google.com/v3/signin/identifier?x=1")
+    monkeypatch.setattr(google_oauth, "_token_error", lambda body: google_oauth.SECRET_RIGHT)
 
 
 @pytest.fixture(autouse=True)

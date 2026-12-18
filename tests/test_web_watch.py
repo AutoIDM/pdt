@@ -55,3 +55,20 @@ def test_a_server_that_never_answers_is_reported(monkeypatch):
     web_watch.watch(app(9), "http://127.0.0.1:9/", container=True).join(10)
     out = " ".join(" ".join(lines).replace("[bold not dim]", "").replace("[/]", "").split())
     assert "nothing answered http://127.0.0.1:9/" in out and "0.0.0.0" in out
+
+
+def test_behind_sign_in_the_app_is_polled_directly_and_may_listen_on_loopback(monkeypatch):
+    server = serve()
+    app_port = server.server_address[1]
+    opened = []
+    lines = said(monkeypatch)
+    monkeypatch.setattr(web_watch, "can_open_browser", lambda: True)
+    monkeypatch.setattr(web_watch.webbrowser, "open", opened.append)
+    monkeypatch.setattr(web_watch, "listens_on_all_interfaces",
+                        lambda port: (_ for _ in ()).throw(AssertionError))
+    # Nothing listens at the sign-in's port 9: the watcher asks the app at its own port.
+    web_watch.watch(app(9), "http://127.0.0.1:9/", False, f"http://127.0.0.1:{app_port}/").join(10)
+    server.shutdown()
+    out = " ".join(" ".join(lines).replace("[bold not dim]", "").replace("[/]", "").split())
+    assert "listens on 127.0.0.1 only" not in out and "answers at http://127.0.0.1:9/" in out
+    assert opened == ["http://127.0.0.1:9/"]

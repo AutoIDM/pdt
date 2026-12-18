@@ -64,7 +64,7 @@ def test_a_web_app_is_never_open_to_everyone(project):
     add_app(project, "dashboard", "app_profile: web\nweb:\n  auth: public\n")
     assert any("web.auth: must be a mapping" in p for p in validate_app("dashboard"))
     add_app(project, "dashboard", "app_profile: web\nweb:\n  auth:\n    provider: google\n")
-    assert any("list who may enter in allowed_domains, allowed_groups, or both" in p
+    assert any("list who may enter in allowed_domains, allowed_groups, or allowed_users" in p
                for p in validate_app("dashboard"))
 
 
@@ -139,3 +139,82 @@ def test_a_job_takes_its_schedule_from_the_job_section_or_the_top_level(project)
     assert merged_app("old")["schedule"] == "daily" and validate_app("old") == []
     add_app(project, "report", "job:\n  schedule: hourly\n  retries: 3\n")
     assert any("unknown key 'retries'" in p for p in validate_app("report"))
+
+
+def test_allowed_users_and_external_accounts_validate(project):
+    (project / "pdt.yml").write_text(
+        GOOGLE_CLOUD + "  oauth_client_id: 123-abc.apps.googleusercontent.com\n")
+    add_app(project, "dashboard", """\
+app_profile: web
+web:
+  auth:
+    provider: google
+    allowed_users: [alice@example.com]
+    external_accounts: true
+""")
+    assert validate_app("dashboard") == []
+    add_app(project, "dashboard", """\
+app_profile: web
+web:
+  auth:
+    provider: google
+    allowed_users: alice@example.com
+    external_accounts: "yes"
+""")
+    problems = validate_app("dashboard")
+    assert any("allowed_users must be a list of names" in p for p in problems)
+    assert any("web.auth.external_accounts must be true or false" in p for p in problems)
+    (project / "pdt.yml").write_text("platform:\n  provider: azure\n")
+    add_app(project, "dashboard", """\
+app_profile: web
+web:
+  auth:
+    provider: microsoft
+    allowed_users: [alice@example.com]
+    external_accounts: true
+""")
+    assert any("web.auth.external_accounts is not yet available on the azure provider" in p
+               for p in validate_app("dashboard"))
+
+
+def test_platform_oauth_client_id_is_validated(project):
+    (project / "pdt.yml").write_text(GOOGLE_CLOUD + "  oauth_client_id: ''\n")
+    add_app(project, "warehouse", "schedule: hourly\n")
+    add_app(project, "dashboard", CLOUD_WEB_APP)
+    assert any("platform.oauth_client_id must be a non-empty OAuth client ID" in p
+               for p in validate_app("dashboard"))
+
+
+def test_validate_command_checks_google_oauth_client_and_secret(project, monkeypatch, capsys):
+    from pdt import cli
+
+    (project / "pdt.yml").write_text(GOOGLE_CLOUD)
+    add_app(project, "dashboard", """\
+app_profile: web
+web:
+  auth:
+    provider: google
+    external_accounts: true
+    allowed_groups: [dashboards@partner.example]
+""")
+    monkeypatch.delenv(web_app.ENV_OAUTH_CLIENT_ID, raising=False)
+    monkeypatch.delenv(web_app.ENV_OAUTH_CLIENT_SECRET, raising=False)
+    monkeypatch.setattr("sys.argv", ["pdt", "validate"])
+    assert cli.main() == 1
+    assert "web.auth.external_accounts requires your own Google OAuth client" in (
+        " ".join(capsys.readouterr().out.split()))
+
+    (project / "pdt.yml").write_text(
+        GOOGLE_CLOUD + "  oauth_client_id: 123-abc.apps.googleusercontent.com\n")
+    assert cli.main() == 1
+    assert f"{web_app.ENV_OAUTH_CLIENT_SECRET} is not set in .env" in (
+        " ".join(capsys.readouterr().out.split()))
+
+    monkeypatch.setenv(web_app.ENV_OAUTH_CLIENT_SECRET, "GOCSPX-secret")
+    assert cli.main() == 0
+    assert "Configuration is valid." in capsys.readouterr().out
+
+    (project / "pdt.yml").write_text(GOOGLE_CLOUD)
+    assert cli.main() == 1
+    assert "platform.oauth_client_id is not set in pdt.yml" in (
+        " ".join(capsys.readouterr().out.split()))

@@ -724,3 +724,19 @@ def test_the_shared_environment_counts_web_apps_of_other_projects_as_users(monke
 
     monkeypatch.setattr(deploy_azure_container_apps, "arm_list", listed)
     assert deploy_azure_container_apps.environment_users(SETTINGS, "t") == {"pdt-other": 2}
+
+
+def test_allowed_users_resolves_entra_users_and_adds_identities_to_auth_body(monkeypatch):
+    user_guid = "22222222-3333-4444-5555-666666666666"
+    monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": [{"id": user_guid.upper()}]})
+    assert web_az.user_id("alice@example.com") == user_guid
+    body = web_az.auth_body(SETTINGS, "client-1", [GROUP], users=[user_guid])
+    principals = body["properties"]["identityProviders"]["azureActiveDirectory"]["validation"][
+        "defaultAuthorizationPolicy"]["allowedPrincipals"]
+    assert principals == {"groups": [GROUP], "identities": [user_guid]}
+    users_only = web_az.auth_body(SETTINGS, "client-1", [], users=[user_guid])
+    assert users_only["properties"]["identityProviders"]["azureActiveDirectory"]["validation"][
+        "defaultAuthorizationPolicy"]["allowedPrincipals"] == {"identities": [user_guid]}
+    monkeypatch.setattr(web_az, "az_json", lambda *args: {"value": []})
+    with pytest.raises(SystemExit):
+        web_az.user_id("nobody@example.com")

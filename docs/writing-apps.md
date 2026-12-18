@@ -62,11 +62,11 @@ storage:
   read: [warehouse]
 ```
 
-Put either a `run.py` file or a `Dockerfile` next to `pdt.yml`. Listen on `0.0.0.0` at the port in `PDT_PORT`, and return a 2xx or 3xx status on `health_path` within 90 seconds of startup.
+Put either a `run.py` file or a `Dockerfile` next to `pdt.yml`. Listen on `0.0.0.0` (or on `PDT_HOST` when it is set) at the port in `PDT_PORT`, and return a 2xx or 3xx status on `health_path` within 90 seconds of startup.
 
-Your app needs no sign-in code. Call `pdt.utils.auth.current_user(headers)` to get the signed-in visitor's email or Microsoft Entra sign-in name (it returns `""` during a local `pdt run`). See [`web.auth:` keys](settings.md#webauth-keys) for the exact headers and claims each cloud sends.
+Your app needs no sign-in code. Call `pdt.utils.auth.current_user(headers)` to get the signed-in visitor's email or Microsoft Entra sign-in name (during `pdt run` it returns the email of the visitor who [signed in](settings.md#signing-in-during-pdt-run), or `""` when pdt serves the app with no sign-in). See [`web.auth:` keys](settings.md#webauth-keys) for the exact headers and claims each cloud sends.
 
-`pdt run APP` serves the app on `http://127.0.0.1:<port>/` and opens your browser. Press `Ctrl+C` to stop it. `pdt run APP --deployed` opens the deployed URL.
+`pdt run APP` serves the app on `http://127.0.0.1:<port>/` and opens your browser. With `provider: google` and your own OAuth client, it signs you in with Google first, as the deployed app does; `--no-sign-in` skips that. Press `Ctrl+C` to stop it. `pdt run APP --deployed` opens the deployed URL.
 
 ## Built-in Python helpers (`pdt.utils`)
 
