@@ -976,8 +976,7 @@ def build_parser() -> argparse.ArgumentParser:
                            "already moves the project's settings to those this pdt reads. It "
                            "is for an old setting that a branch made before a migration brought "
                            "back.").set_defaults(func=cmd_migrate)
-    add_parser("help", help="open a page to book a call, ask on Discord, or send a message "
-                            "to the AutoIDM team").set_defaults(func=cmd_help)
+    add_parser("help", help="get help from AutoIDM").set_defaults(func=cmd_help)
     p = add_parser("completion", help="turn on tab completion in your shell")
     p.add_argument("shell", nargs="?", choices=completion.SHELLS,
                    help="which shell; pdt works it out when left off")
