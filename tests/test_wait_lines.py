@@ -100,7 +100,7 @@ def test_the_aws_sign_in_check_shows_a_wait_line(capsys):
 
 def test_the_google_cloud_sign_in_check_shows_a_wait_line(monkeypatch, capsys):
     monkeypatch.setattr(deploy_google_cloud, "have_credentials", lambda: True)
-    deploy_google_cloud.ensure_credentials()
+    deploy_google_cloud.ensure_credentials({"name": "app1"})
     assert capsys.readouterr().err.splitlines() == ["checking: Google Cloud sign-in"]
 
 

@@ -205,16 +205,6 @@ def test_access_key_setup_writes_a_private_default_profile(aws, project, monkeyp
     assert config.load_yaml(project / "pdt.yml")["platform"]["profile"] == "default"
 
 
-def test_no_terminal_names_pdt_yml_and_asks_nothing(aws, project, monkeypatch, capsys):
-    monkeypatch.setattr(deploy_aws, "can_ask", lambda: False)
-    answers(monkeypatch)
-    with pytest.raises(SystemExit):
-        deploy_aws.choose_profile(app(project), boto3.Session())
-    out = capsys.readouterr().out
-    assert "profile: <name>" in out
-    assert "pdt.yml" in out
-
-
 class Identity:
     def get_caller_identity(self):
         return {"Arn": "arn:aws:sts::123456789012:assumed-role/Deployer/me",

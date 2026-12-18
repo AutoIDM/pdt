@@ -160,9 +160,41 @@ def test_a_google_cloud_plan_creates_no_project_and_runs_no_login(project, plan_
     monkeypatch.setattr(module, "run_quiet", lambda *args: pytest.fail("listed projects"))
     with config.plan_only():
         with pytest.raises(SystemExit):
-            module.ensure_credentials()
+            module.ensure_credentials({"name": "app1"})
         with pytest.raises(SystemExit):
             module.choose_project({"name": "report"}, "")
+
+
+class NoProfiles:
+    available_profiles = []
+
+
+@pytest.mark.parametrize("provider, ci_choice", [
+    ("azure", "pdt az login --service-principal"),
+    ("google-cloud", "GOOGLE_APPLICATION_CREDENTIALS"),
+    ("aws", "AWS_ACCESS_KEY_ID"),
+])
+@pytest.mark.parametrize("plan", [True, False])
+def test_a_missing_sign_in_names_pdt_login_and_the_build_server_choice(
+        project, plan_env, terminal, monkeypatch, capsys, provider, ci_choice, plan):
+    monkeypatch.setattr(deploy_azure, "az_json", lambda *args: None)
+    monkeypatch.setattr(deploy_google_cloud, "have_credentials", lambda: False)
+    monkeypatch.setattr(deploy_google_cloud, "login_with_key_file", lambda: False)
+    sign_in = {
+        "azure": lambda: deploy_azure.preflight({"name": "app1"}, {"subscription": ""}),
+        "google-cloud": lambda: deploy_google_cloud.ensure_credentials({"name": "app1"}),
+        "aws": lambda: deploy_aws.choose_profile({"name": "app1"}, NoProfiles()),
+    }[provider]
+    if plan:
+        with config.plan_only(), pytest.raises(SystemExit):
+            sign_in()
+    else:
+        monkeypatch.setenv("CI", "1")
+        with pytest.raises(SystemExit):
+            sign_in()
+    out = " ".join(capsys.readouterr().out.split())
+    assert "pdt login app1" in out
+    assert ci_choice in out
 
 
 @pytest.mark.parametrize("setting, otherwise", [

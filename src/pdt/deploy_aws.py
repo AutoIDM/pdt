@@ -470,9 +470,9 @@ def choose_profile(app: dict, session) -> str:
     profiles = session.available_profiles
     if not profiles:
         if not can_ask():
-            fail(f"no AWS profile is on this computer; create one, then add "
-                 f"`{console.value('profile: <name>')}` under {console.value('platform:')} in "
-                 f"{console.value('pdt.yml')}, or set {console.value('AWS_ACCESS_KEY_ID')} and "
+            fail(f"no AWS profile is on this computer; run "
+                 f"`{console.value('pdt login ' + app['name'])}` to create one, or on a build "
+                 f"server set {console.value('AWS_ACCESS_KEY_ID')} and "
                  f"{console.value('AWS_SECRET_ACCESS_KEY')}")
         return save_profile(app, create_profile(app))
     if len(profiles) == 1:
