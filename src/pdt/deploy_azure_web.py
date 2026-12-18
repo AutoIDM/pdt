@@ -8,9 +8,9 @@ job's (deploy_azure_container_apps.py); this module reuses that code.
 Per app there is one Container App, named by `job_name` (pdt-<app>-<hash>,
 unique across the shared environment), with external HTTPS ingress on
 `web.port` at https://<name>.<environment domain>/ and a startup probe on
-`web.health_path`. `web.resources` sets the size and the scale: each vCPU gets
-2 GiB, `min_instances` and `max_instances` are the replica limits, and
-`concurrency` is the HTTP scale rule. With `min_instances: 0` the app stops
+`web.health_path`. `resources:` sets the size, where each vCPU gets 2 GiB;
+`web.min_instances` and `web.max_instances` are the replica limits, and
+`web.concurrency` is the HTTP scale rule. With `min_instances: 0` the app stops
 300 seconds after its last request and starts on the next one. The app gets
 its public address only after its sign-in is in place, also when a deploy
 that failed before that step runs again.
@@ -90,7 +90,8 @@ from pdt.deploy_azure import (
     store_reads, store_settings, store_url,
 )
 from pdt.deploy_azure_container_apps import (
-    PROVIDERS, READ_THREADS, NoRedirect, acr_arm_auth_enabled, build_image, check_environment,
+    PROVIDERS, READ_THREADS, NoRedirect, acr_arm_auth_enabled, azure_memory, build_image,
+    check_environment,
     enable_acr_arm_auth, ensure_environment, environment_actions, environment_release,
     environment_resource, has_image, job_name, job_tags, kept_line, lock_owner, log_query,
     place_values, pushed_image, read_held_roles, read_state, registry_reader, registry_resource,
@@ -123,6 +124,9 @@ DOMAIN_GROUP_HINT = ("The sign-in can restrict allowed_domains to member account
                      "or P2 license. To keep guests out with no such license, remove "
                      "allowed_domains and list who may enter in allowed_groups.")
 FREE_REQUESTS = 2_000_000
+# Azure removes the last instance 300 seconds after the last request, and bills it until then
+# (https://learn.microsoft.com/en-us/azure/container-apps/scale-app).
+COOL_DOWN = 300
 # The name the Azure portal gives the Container App secret that holds the client secret.
 SIGNIN_SECRET = "microsoft-provider-authentication-secret"
 SIGNIN_CREDENTIAL = "pdt-signin"
@@ -161,10 +165,6 @@ def redirect_uri(url: str) -> str:
     return url + ".auth/login/aad/callback"
 
 
-def memory_gib(app: dict) -> int:
-    return web_app.resources(app, "azure")["cpu"] * web_app.AZURE_MIB_A_CPU // 1024
-
-
 def signin_secret_name(app_name: str) -> str:
     """The Key Vault secret that holds the value of the sign-in's client secret."""
     return clean_name(f"pdt-{app_name}-signin", 127)
@@ -182,7 +182,7 @@ def app_body(settings: dict, app: dict, image: str, identity_id: str, secret_uri
     """The Container App as the resource manager API takes it. `signin_uri` is the Key Vault
     secret that holds the value of the sign-in's client secret (the body holds no secret
     value), and `signin_ends` the date it ends."""
-    size = web_app.resources(app, "azure")
+    size = web_app.service(app, "azure")
     port = web_app.port(app)
     env = [{"name": web_app.ENV_PORT, "value": str(port)},
            {"name": web_app.ENV_URL, "value": url}]
@@ -218,15 +218,16 @@ def app_body(settings: dict, app: dict, image: str, identity_id: str, secret_uri
             "template": {
                 "containers": [{
                     "name": APP_CONTAINER, "image": image, "env": env,
-                    "resources": {"cpu": float(size["cpu"]), "memory": f"{memory_gib(app)}Gi"},
+                    "resources": {"cpu": float(size.size.cpu),
+                                  "memory": azure_memory(size.size)},
                     "probes": [{"type": "Startup", "periodSeconds": PROBE_PERIOD,
                                 "timeoutSeconds": PROBE_PERIOD, "failureThreshold": PROBE_FAILURES,
                                 "httpGet": {"path": web_app.health_path(app), "port": port}}],
                 }],
-                "scale": {"minReplicas": size["min_instances"],
-                          "maxReplicas": size["max_instances"],
+                "scale": {"minReplicas": size.min_instances,
+                          "maxReplicas": size.max_instances,
                           "rules": [{"name": "http", "http": {"metadata": {
-                              "concurrentRequests": str(size["concurrency"])}}}]},
+                              "concurrentRequests": str(size.concurrency)}}}]},
             },
         },
     }
@@ -779,11 +780,11 @@ def web_cost(app: dict, settings: dict, price_read: Future, usage: tuple[int, in
     """Monthly cost at the use a new web app gets on every provider (web_app.VISITS_A_WEEKDAY).
     An instance that `min_instances` keeps running bills the active rate while it serves and
     the idle rate the rest of the month; any other instance bills only while it runs."""
-    size = web_app.resources(app, "azure")
-    cpu, gib = size["cpu"], memory_gib(app)
+    size = web_app.service(app, "azure")
+    cpu, gib = float(size.size.cpu), size.size.memory_mib / 1024
     visits = (web_app.VISITS_A_WEEKDAY * web_app.WEEKDAYS_A_MONTH
               + web_app.VISITS_A_WEEKEND_DAY * web_app.WEEKEND_DAYS_A_MONTH)
-    kept = size["min_instances"]
+    kept = size.min_instances
     requests = visits * web_app.REQUESTS_A_VISIT
     try:
         unit, shown, converted = price_read.result()
@@ -792,9 +793,9 @@ def web_cost(app: dict, settings: dict, price_read: Future, usage: tuple[int, in
             label = (f"Container App: {seconds / 3600:,.0f} h a month of requests (new app; at "
                      "the active rate)")
         else:
-            seconds = visits * (web_app.SECONDS_A_VISIT + web_app.AZURE_COOL_DOWN)
+            seconds = visits * (web_app.SECONDS_A_VISIT + COOL_DOWN)
             label = (f"Container App: {seconds / 3600:,.0f} h a month (new app; an instance runs "
-                     f"{web_app.AZURE_COOL_DOWN} s more after its last request)")
+                     f"{COOL_DOWN} s more after its last request)")
         items = [(label, seconds * (cpu * unit["vCPU"] + gib * unit["memory"]))]
         if kept or requests > FREE_REQUESTS:
             extra = web_prices(settings["region"], shown)
@@ -993,14 +994,14 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if (old_store["container_id"], principal, STORE_ROLE) in stale:
         actions.append(console.Markup(f"revoke {console.value(resource_name)}'s write access to "
                                       f"{store_description(old_store)} (storage is off now)"))
-    size = web_app.resources(app, "azure")
+    size = web_app.service(app, "azure")
     actions.append(console.Markup(
         ("update" if current else "create")
-        + f" Container App {console.value(resource_name)}: {console.value(str(size['cpu']))} vCPU, "
-        f"{console.value(size['memory'])}, {console.value(str(size['min_instances']))} to "
-        f"{console.value(str(size['max_instances']))} instances, "
-        f"{console.value(str(size['concurrency']))} requests each, "
-        f"{console.value(str(size['timeout']))} s timeout, port "
+        + f" Container App {console.value(resource_name)}: {console.value(size.size.describe())}, "
+        f"{console.value(str(size.min_instances))} to "
+        f"{console.value(str(size.max_instances))} instances, "
+        f"{console.value(str(size.concurrency))} requests each, "
+        f"{console.value(str(size.timeout))} s timeout, port "
         f"{console.value(str(web_app.port(app)))}, health check on "
         f"{console.value(web_app.health_path(app))}"
         + (" (paused)" if app["pause"] else "")))

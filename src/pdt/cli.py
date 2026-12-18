@@ -27,12 +27,19 @@ from pdt import completion, config, watch
 from pdt.config import ConfigError
 
 if not completion.COMPLETING:
-    from pdt import (alerts_cli, console, deploy, gui_cli, lifecycle, powershell, pwsh,
-                     runs_cli, scaffold, storage_cli, upgrade)
+    from pdt import (alerts_cli, console, deploy, gui_cli, lifecycle, migrations, powershell,
+                     pwsh, runs_cli, scaffold, storage_cli, upgrade)
     from pdt.utils import alerts
     from pdt.utils.email_auth import can_prompt
     from pdt.utils.send_email import auth_env_file, email_problems, prepare_email_auth
 
+# The commands that need no project. `pdt upgrade` runs the migrations itself, after it raises
+# the app pins, and `pdt migrate` is the migrations.
+NO_PROJECT_COMMANDS = {"init", "examples", "upgrade", "completion"}
+OWN_MIGRATIONS = {"upgrade", "migrate"}
+# Commands that work but stay out of `pdt --help`, tab completion, and docs/commands.md. `pdt
+# migrate` is for pdt's own support: every command already migrates the project first.
+HIDDEN_COMMANDS = {"migrate"}
 CLOUD_CLIS = {
     "aws": "deploy_aws.py",
     "az": "deploy_azure.py",
@@ -960,6 +967,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_gui)
     add_parser("upgrade", help="move pdt, and the pdt version each app pins, to the newest "
                                "release").set_defaults(func=cmd_upgrade)
+    add_parser("migrate", help=argparse.SUPPRESS,
+               description="Run every migration again. You do not need this: every pdt command "
+                           "already moves the project's settings to those this pdt reads. It "
+                           "is for an old setting that a branch made before a migration brought "
+                           "back.").set_defaults(func=cmd_migrate)
     p = add_parser("completion", help="turn on tab completion in your shell")
     p.add_argument("shell", nargs="?", choices=completion.SHELLS,
                    help="which shell; pdt works it out when left off")
@@ -981,7 +993,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def run() -> int:
     parser = build_parser()
-    completion.configure(parser)
+    completion.configure(parser, HIDDEN_COMMANDS)
     try:
         if len(sys.argv) > 1 and sys.argv[1] in CLOUD_CLIS:
             # Before argparse, so the cloud CLI parses its own flags. --project keeps
@@ -1002,6 +1014,10 @@ def run() -> int:
             return 0
         if getattr(args, "json", False):
             console.to_stderr()
+        # Every command reads the settings in the shape of this pdt, so the project moves to it
+        # first. `pdt deploy --plan` changes no file, so it stops instead when a move is due.
+        if args.command not in NO_PROJECT_COMMANDS | OWN_MIGRATIONS:
+            migrate_project(plan=getattr(args, "plan", False))
         return args.func(args)
     except ConfigError as e:
         console.error(console.escape(str(e)))
@@ -1013,8 +1029,29 @@ def run() -> int:
         lifecycle.flush()
 
 
+def migrate_project(plan: bool = False) -> None:
+    """Move the project's settings to those this pdt reads (pdt.migrations)."""
+    try:
+        project = config.find_project()
+    except ConfigError:
+        return  # the command says there is no project
+    migrations.run(project, plan=plan)
+
+
+def cmd_migrate(args) -> int:
+    """Run every migration, not only those newer than the project: each leaves a file without
+    its old shape as it is, so this moves only what a branch made before a migration brought
+    back."""
+    finished = migrations.run(config.find_project(), everything=True)
+    if len(finished) < len(migrations.MIGRATIONS):
+        return 1
+    console.done("This project has the settings this pdt reads.")
+    return 0
+
+
 def main() -> int:
-    return watch.watched(run, {name for names in COMMAND_GROUPS.values() for name in names})
+    return watch.watched(run, {name for names in COMMAND_GROUPS.values() for name in names}
+                         | HIDDEN_COMMANDS)
 
 
 if __name__ == "__main__":

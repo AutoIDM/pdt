@@ -55,11 +55,12 @@ SCHEDULE_SHORTHAND = {
     "monthly": "0 0 1 * *",
     "yearly": "0 0 1 1 *",
 }
-ROOT_KEYS = {"platform", "apps", "docker-build", "alerts", "error-watch"}
+ROOT_KEYS = {"platform", "apps", "docker-build", "alerts", "error-watch", "pdt_migration"}
 APP_KEYS = {"name", "app_profile", "schedule", "timezone", "platform", "config", "env", "storage",
             "enabled", "run_scripts", "continue_on_error", "pause", "docker-build", "alerts",
-            "web", "job"}
-# The keys of a job's `job:` section. Each one also works at the top level of the app.
+            "web", "job", "resources"}
+# The keys of a job's `job:` section. `schedule` and `timezone` also work at the top level of
+# the app, where older apps have them.
 JOB_KEYS = {"schedule", "timezone"}
 # `storage:` is `true`, `false`, or a mapping with these keys.
 STORAGE_KEYS = {"enabled", "read"}
@@ -95,6 +96,7 @@ KEY_HOME = {
     "web": APP_LEVEL,
     "job": APP_LEVEL,
     "auth": "the web: section, as web.auth",
+    "resources": APP_LEVEL,
     "config": APP_LEVEL,
     "env": APP_LEVEL,
     "storage": APP_LEVEL,
@@ -105,6 +107,7 @@ KEY_HOME = {
     "docker-build": f"the top level of {PROJECT_FILE}, or {APP_LEVEL}",
     "alerts": f"the top level of {PROJECT_FILE}, or {APP_LEVEL}",
     "error-watch": f"the top level of {PROJECT_FILE}",
+    "pdt_migration": f"the top level of the project's {PROJECT_FILE}",
     **{key: "the platform: section" for key in PLATFORM_KEYS},
     "timezone": f"the platform: section, or {APP_LEVEL}",
     **{key: "the env: section" for key in ENV_KEYS},
@@ -394,6 +397,8 @@ def merged_app(name: str) -> dict:
         "storage": storage,
         "storage_read": storage_read,
         "web": mapping(own, "web", own_where) or mapping(entry, "web", entry_where),
+        "resources": (mapping(own, "resources", own_where)
+                      or mapping(entry, "resources", entry_where)),
         "auth": (auth_section(mapping(own, "web", own_where), own_where)
                  or auth_section(mapping(entry, "web", entry_where), entry_where)),
         "enabled": own.get("enabled", entry.get("enabled", True)),
@@ -726,26 +731,6 @@ def cached_apps() -> list[str]:
     except OSError:
         pass
     return apps
-
-
-def aws_account_problem(account: str) -> str:
-    # Deploy reads the account from the credentials and writes it back, so
-    # validate only judges a value the user already set.
-    account = account.strip()
-    if account == "" or (len(account) == 12 and account.isdigit()):
-        return ""
-    return "That is not an AWS account ID. It is 12 digits, for example 123456789012."
-
-
-def azure_environment_problem(environment: str) -> str:
-    environment = environment.strip()
-    if environment == "":
-        return ""
-    group, _, name = environment.partition("/")
-    if group and name and "/" not in name and " " not in environment:
-        return ""
-    return ("That is not a Container Apps environment. Write it as "
-            "<resource-group>/<name>, for example my-group/my-environment.")
 
 
 def cron_expression(schedule) -> str:
@@ -1211,6 +1196,11 @@ def validate_by_app(names: list[str] | None = None) -> list[tuple[str | None, st
     except ConfigError as e:
         return [(None, str(e))]
     problems.extend(key_problems(PROJECT_FILE, root_cfg, ROOT_KEYS))
+    if "pdt_migration" in root_cfg:
+        from pdt import migrations
+        problem = migrations.stamp_problem(root_cfg["pdt_migration"])
+        if problem:
+            problems.append(f"{PROJECT_FILE}: {problem}")
     if not isinstance(root_cfg.get("error-watch", True), bool):
         problems.append(f"{PROJECT_FILE}: error-watch must be true or false")
     if "alerts" in root_cfg:
@@ -1282,19 +1272,19 @@ def validate_app(name: str) -> list[str]:
         if str(e) not in problems:
             problems.append(str(e))
         return problems
+    from pdt import providers
+
     provider = app["platform"].get("provider")
     if provider not in PROVIDERS:
         problems.append(
             f"{name}: platform.provider must be one of: {', '.join(PROVIDERS)}. "
             f"Set it under platform: in the project's {PROJECT_FILE}, or in {where}.")
-    if provider == "aws":
-        problem = aws_account_problem(str(app["platform"].get("account") or ""))
-        if problem != "":
-            problems.append(f"{name}: platform.account: {problem}")
-    if provider == "azure":
-        problem = azure_environment_problem(str(app["platform"].get("environment") or ""))
-        if problem != "":
-            problems.append(f"{name}: platform.environment: {problem}")
+    if provider in providers.CLOUDS:
+        problems.extend(f"{name}: {problem}" for problem in
+                        providers.CLOUDS[provider].platform_problems(app["platform"]))
+    from pdt import sizes
+    problems.extend(sizes.problems(app, provider, where if "resources" in own
+                                   else f"{PROJECT_FILE}: apps entry {name!r}"))
     if provider == "google-cloud":
         oauth_id = app["platform"].get("oauth_client_id")
         if oauth_id is not None and (not isinstance(oauth_id, str) or not oauth_id.strip()):

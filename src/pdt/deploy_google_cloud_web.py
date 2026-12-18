@@ -21,8 +21,8 @@ Resources per app, in the configured project and region:
                          and PDT_GOOGLE_OAUTH_CLIENT_SECRET are set, the service's IAP
                          settings sign visitors in with that client instead of the
                          Google-managed one
-web.resources sets the instance size and scale; RESOURCE_DEFAULTS in web_app.py
-fills in each key it does not set.
+resources: sets the instance size, and web: its scale and timeout; web_app.service fills in
+each key they do not set.
 Shared with the project's jobs: the Artifact Registry repo and the bucket
 pdt-data-<suffix>. A web app runs as its own account, as each job does, so a flaw
 in it cannot reach a job's secret or write a job's files.
@@ -113,7 +113,10 @@ def oauth_redirect(client_id: str) -> str:
     """The redirect URI Identity-Aware Proxy needs on the OAuth client: Google makes the client
     ID only when the client is saved, so the URI is added to the client after that."""
     return f"https://iap.googleapis.com/v1/oauth/clientIds/{client_id}:handleRedirect"
-OAUTH_FIELDS = "accessSettings.oauthSettings.clientId,accessSettings.oauthSettings.clientSecret"
+# The IAP API reads updateMask from the request, so each path starts at its iapSettings field;
+# a path from accessSettings is refused with HTTP 400 "Request contains an invalid argument".
+OAUTH_FIELDS = ("iapSettings.accessSettings.oauthSettings.clientId,"
+                "iapSettings.accessSettings.oauthSettings.clientSecret")
 # Service annotations that mark a stopped service: manual scaling with 0 instances.
 SCALING_MODE = "run.googleapis.com/scalingMode"
 MANUAL_COUNT = "run.googleapis.com/manualInstanceCount"
@@ -579,17 +582,17 @@ def deploy_args(app: dict, project: str, region: str, sa: str, image: str, url: 
     """The `gcloud run deploy` arguments for the service and its one container."""
     service = service_name(app["name"])
     port = str(web_app.port(app))
-    size = web_app.resources(app)
+    size = web_app.service(app, "google-cloud")
     args = ["run", "deploy", service, "--region", region, "--project", project,
             "--service-account", sa, "--platform", "managed", "--execution-environment", "gen2",
             "--ingress", "all", "--scaling", "0" if app["pause"] else "auto",
-            "--min-instances", str(size["min_instances"]),
-            "--max-instances", str(size["max_instances"]),
-            "--concurrency", str(size["concurrency"]), "--timeout", str(size["timeout"]),
+            "--min-instances", str(size.min_instances),
+            "--max-instances", str(size.max_instances),
+            "--concurrency", str(size.concurrency), "--timeout", str(size.timeout),
             "--labels", f"managed-by=pdt,{BUILD_TAG}={fingerprint}",
             "--no-allow-unauthenticated", "--iap",
-            "--image", image, "--port", port, "--cpu", str(size["cpu"]),
-            "--memory", f"{web_app.memory_mib(size['memory'])}Mi",
+            "--image", image, "--port", port, "--cpu", size.size.cpu_text(),
+            "--memory", f"{size.size.memory_mib}Mi",
             "--startup-probe", f"httpGet.path={web_app.health_path(app)},httpGet.port={port},{PROBE}",
             # Volumes are set whole on every deploy, so a removed storage.read entry goes too.
             "--clear-volumes", "--clear-volume-mounts"]
@@ -746,8 +749,8 @@ def cost_estimate(app: dict, project: str, region: str, use: Use | None = None,
                                      "reading: prices from the Cloud Billing catalog")
         return amount
 
-    size = web_app.resources(app)
-    vcpu, gib = float(size["cpu"]), web_app.memory_mib(size["memory"]) / 1024
+    service = web_app.service(app, "google-cloud")
+    vcpu, gib = float(service.size.cpu), service.size.memory_mib / 1024
     seconds, requests, source = monthly_use(use)
     for wait in (0, *CATALOG_WAITS):
         time.sleep(wait)
@@ -758,8 +761,8 @@ def cost_estimate(app: dict, project: str, region: str, use: Use | None = None,
                 request = price("Cloud Run", REQUESTS_SKU, in_currency)
                 stored = price("Artifact Registry", REGISTRY_SKU, in_currency)
                 idle = 0.0
-                if size["min_instances"]:
-                    idle = size["min_instances"] * MONTH_SECONDS * (
+                if service.min_instances:
+                    idle = service.min_instances * MONTH_SECONDS * (
                         vcpu * price("Cloud Run", MIN_CPU_SKU, in_currency)
                         + gib * price("Cloud Run", MIN_MEMORY_SKU, in_currency))
             except Exception as exc:  # the billing catalog is a nicety; the deploy goes on
@@ -767,8 +770,8 @@ def cost_estimate(app: dict, project: str, region: str, use: Use | None = None,
                 continue
             items = [(f"Cloud Run: {seconds / 60:,.0f} min a month ({source})",
                       seconds * (vcpu * cpu + gib * memory))]
-            if size["min_instances"]:
-                items.append((f"{size['min_instances']} idle instance(s) kept running", idle))
+            if service.min_instances:
+                items.append((f"{service.min_instances} idle instance(s) kept running", idle))
             items.append((f"Requests: {requests:,.0f} a month (2 million free)",
                           max(0.0, requests - FREE_REQUESTS) * request))
             items.append(("Identity-Aware Proxy", 0.0))
@@ -962,14 +965,14 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if stale_folder:
         actions.append(console.Markup(f"remove {console.value(sa)} write access to "
                                       f"{console.value(f'{bucket}/{name}/')}"))
-    size = web_app.resources(app)
+    size = web_app.service(app, "google-cloud")
     actions.append(console.Markup(
         ("update" if service_exists else "create")
-        + f" Cloud Run service {console.value(service)}: {console.value(str(size['cpu']))} vCPU, "
-        f"{console.value(size['memory'])}, {console.value(str(size['min_instances']))} to "
-        f"{console.value(str(size['max_instances']))} instances, "
-        f"{console.value(str(size['concurrency']))} requests each, "
-        f"{console.value(str(size['timeout']))} s timeout, port "
+        + f" Cloud Run service {console.value(service)}: {console.value(size.size.describe())}, "
+        f"{console.value(str(size.min_instances))} to "
+        f"{console.value(str(size.max_instances))} instances, "
+        f"{console.value(str(size.concurrency))} requests each, "
+        f"{console.value(str(size.timeout))} s timeout, port "
         f"{console.value(str(web_app.port(app)))}, health check on "
         f"{console.value(web_app.health_path(app))}"
         + (" (paused)" if app["pause"] else "")))

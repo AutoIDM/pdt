@@ -95,6 +95,7 @@ os.environ.setdefault("GRPC_ENABLE_FORK_SUPPORT", "0")
 from pdt import config
 from pdt import console
 from pdt import gcloud_sdk
+from pdt import sizes
 from pdt import lifecycle
 from pdt import regions
 from pdt.deploy import DECLINED, confirm, show_plan
@@ -187,9 +188,6 @@ SERVICE_USAGE_API = "https://serviceusage.googleapis.com/v1"
 STORAGE_API = "https://storage.googleapis.com/storage/v1"
 READ_THREADS = 12
 RUN_API = "https://run.googleapis.com/apis"
-# Cloud Run job defaults; the deploy below does not override them.
-JOB_VCPU = 1.0
-JOB_MEMORY_GIB = 0.5
 ASSUMED_RUN_MINUTES = 5.0
 RECENT_RUNS = 3
 # Measured in October 2026: Cloud Logging showed a line 27 s after the write.
@@ -536,11 +534,13 @@ def run_labels(resource: dict | None) -> dict:
 
 
 def run_job_body(current: dict | None, job: str, project: str, image: str, sa: str,
-                 labels: dict[str, str], env_vars: list[tuple[str, str]], sid: str) -> dict | None:
+                 labels: dict[str, str], env_vars: list[tuple[str, str]], sid: str,
+                 size: sizes.Size) -> dict | None:
     """The Cloud Run job that `gcloud run jobs deploy` makes from `current` (None for a new job)
-    with these flags, or None when `current` already is that job. As with gcloud, the env vars
-    that hold a value, or those from secret `sid`, stay as they are when the deploy sets none of
-    that kind, and each label and annotation of Cloud Run stays."""
+    with these flags and the vCPU and memory of `size`, or None when `current` already is that
+    job. As with gcloud, the env vars that hold a value, or those from secret `sid`, stay as
+    they are when the deploy sets none of that kind, and each label and annotation of Cloud Run
+    stays."""
     body = copy.deepcopy(current) if current else {
         "apiVersion": "run.googleapis.com/v1", "kind": "Job",
         "metadata": {"name": job, "namespace": project}}
@@ -563,15 +563,21 @@ def run_job_body(current: dict | None, job: str, project: str, image: str, sa: s
     found_labels = {key: value for key, value in (metadata.get("labels") or {}).items()
                     if key not in (DEPLOY_TAG, SECRET_TAG)}
     template_labels = (template.get("metadata") or {}).get("labels") or {}
+    # As Cloud Run writes a size: vCPU in thousandths ("1000m"), memory in MiB ("512Mi"); so a
+    # job already at this size compares equal as text.
+    size_limits = {"cpu": f"{int(size.cpu * 1000)}m", "memory": f"{size.memory_mib}Mi"}
+    limits = (container.get("resources") or {}).get("limits") or {}
     new_labels = {**{key: value for key, value in found_labels.items() if SYSTEM_KEY.match(key)},
                   **labels}
     new_template_labels = {**{key: value for key, value in template_labels.items()
                               if SYSTEM_KEY.match(key)}, **labels}
     if (current and container.get("image") == image and task.get("serviceAccountName") == sa
             and task.get("maxRetries") == 0 and env == value_env + secret_env
-            and found_labels == new_labels and template_labels == new_template_labels):
+            and found_labels == new_labels and template_labels == new_template_labels
+            and size_limits.items() <= limits.items()):
         return None
     container["image"] = image
+    container.setdefault("resources", {})["limits"] = {**limits, **size_limits}
     container["env"] = value_env + secret_env
     task["serviceAccountName"] = sa
     task["maxRetries"] = 0
@@ -1642,7 +1648,7 @@ def billing_detail(exc: Exception) -> str:
     return ""
 
 
-def cost_estimate(project: str, region: str, cron: str, job: str,
+def cost_estimate(project: str, region: str, cron: str, job: str, size: sizes.Size,
                         job_exists: bool, num_secrets: int,
                         assume_yes: bool, billing_confirmed: bool = False,
                         attempt: int = 0, store_usage: tuple[int, int] | None = None,
@@ -1687,12 +1693,13 @@ def cost_estimate(project: str, region: str, cron: str, job: str,
 
         cpu_price, _ = price("Cloud Run", "Jobs CPU")
         mem_price, _ = price("Cloud Run", "Jobs Memory")
-        run_cost = runs * seconds * (JOB_VCPU * cpu_price + JOB_MEMORY_GIB * mem_price)
+        run_cost = runs * seconds * (float(size.cpu) * cpu_price
+                                     + size.memory_mib / 1024 * mem_price)
         sched_price, sched_unit = price("Cloud Scheduler", "Job")
         sched_cost = sched_price * per_month(sched_unit)
         items = [
             (f"Cloud Run job: ~{runs:.0f} runs x {basis} "
-             f"x {JOB_VCPU:g} vCPU / {JOB_MEMORY_GIB:g} GiB", run_cost),
+             f"x {size.describe()}", run_cost),
             ("Cloud Scheduler job", sched_cost),
         ]
         if num_secrets:
@@ -1707,7 +1714,7 @@ def cost_estimate(project: str, region: str, cron: str, job: str,
         detail = billing_detail(exc)
         disabled = "has not been used" in detail or "SERVICE_DISABLED" in detail
         if not disabled and currency != "USD":
-            in_usd = cost_estimate(project, region, cron, job, job_exists, num_secrets,
+            in_usd = cost_estimate(project, region, cron, job, size, job_exists, num_secrets,
                                    assume_yes, billing_confirmed, attempt, store_usage, "USD")
             items, shown, converted = convert_from_usd(in_usd.items, currency)
             return CostEstimate(items, f"{region} list prices{converted}, before free tiers",
@@ -1732,7 +1739,7 @@ def cost_estimate(project: str, region: str, cron: str, job: str,
                   ) as billing_wait:
                 billing_wait.now("not ready yet")
                 time.sleep(wait)
-                return cost_estimate(project, region, cron, job,
+                return cost_estimate(project, region, cron, job, size,
                                      job_exists, num_secrets, assume_yes,
                                      billing_confirmed,
                                      attempt + 1, store_usage, currency, billing_wait)
@@ -1849,6 +1856,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
 
     cron = config.cron_expression(app["schedule"])
     timezone = app["timezone"]
+    size = sizes.size(app, "google-cloud")
     image = f"{region}-docker.pkg.dev/{project}/{repo}/{name}:latest"
     sa = override or job_service_account(project, name)
     runner = f"{SHARED_RUNNER}@{project}.iam.gserviceaccount.com"
@@ -2016,7 +2024,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                                f"{console.value(f'{bucket}/{other}/')}")
                 for other in stale_reads]
     actions.append(console.Markup(("update" if job_exists else "create")
-                                  + f" Cloud Run job {console.value(job)}"
+                                  + f" Cloud Run job {console.value(job)} "
+                                  f"({console.value(size.describe())})"
                                   + (f", which runs as {console.value(runner)} now, to run as "
                                      f"{console.value(sa)}" if leave_runner else "")))
     actions.append(console.Markup(("update" if sched_exists else "create")
@@ -2036,7 +2045,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if delete_runner:
         actions.append(console.Markup(f"delete service account {console.value(runner)} "
                                       f"(no other apps use it; {later})"))
-    cost = cost_estimate(project, region, cron, job, job_exists,
+    cost = cost_estimate(project, region, cron, job, size, job_exists,
                          1 if values else 0, assume_yes, billing_confirmed,
                          store_usage=usage, currency=regions.local_currency())
 
@@ -2123,11 +2132,12 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             {other: store_url(bucket, other) for other in app["storage_read"]}, sort_keys=True)))
     labels = {"managed-by": "pdt", BUILD_TAG: fingerprint}
     body = run_job_body(run_job, job, project, pinned, sa, labels, env_vars,
-                        sid if values else "")
+                        sid if values else "", size)
 
     def deploy_through_gcloud() -> None:
         args = ["run", "jobs", "deploy", job, "--image", pinned, "--region", region,
                 "--project", project, "--service-account", sa, "--max-retries", "0",
+                "--cpu", size.cpu_text(), "--memory", f"{size.memory_mib}Mi",
                 "--labels", ",".join(f"{key}={value}" for key, value in labels.items())]
         if values:
             args += ["--set-secrets", f"PDT_ENV_JSON={sid}:latest"]

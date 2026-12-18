@@ -3,7 +3,7 @@ import subprocess
 
 import pytest
 
-from pdt import deploy_azure
+from pdt import deploy_azure, sizes
 from pdt import deploy_azure_container_apps
 from pdt import runs_cli
 
@@ -97,7 +97,7 @@ def test_job_create_retries_an_internal_error(monkeypatch):
          "environment": deploy_azure.Environment("pdt-shared", "pdt-eastus", True)},
         "pdt-report", "pdtregistry.azurecr.io/report:latest", "0 0 * * *",
         "/identity/pdt-runner", "https://vault.vault.azure.net/secrets/env", None,
-        None, "report", "f" * 32)
+        None, "report", "f" * 32, sizes.default("azure"))
 
     assert len(calls) == 2
     assert calls[0] == calls[1]

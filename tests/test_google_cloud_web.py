@@ -268,9 +268,9 @@ def test_a_service_with_the_old_sidecar_must_be_destroyed_first(google, monkeypa
 
 def test_web_resources_size_the_service(google, monkeypatch, capsys):
     fake = fake_cloud(monkeypatch, FakeCloud())
-    text = WEB_APP.replace("web:\n", "web:\n  resources:\n    cpu: 2\n    memory: 2GiB\n"
-                                     "    timeout: 900\n    min_instances: 1\n"
-                                     "    max_instances: 5\n    concurrency: 20\n", 1)
+    text = WEB_APP.replace("web:\n", "resources:\n  cpu: 2\n  memory: 2GiB\nweb:\n"
+                                     "  timeout: 900\n  min_instances: 1\n"
+                                     "  max_instances: 5\n  concurrency: 20\n", 1)
     assert gweb.deploy(web_app(google, text), True, plan_only=True) == 0
     assert gweb.deploy(web_app(google, text), True) == 0
     [deploy] = fake.ran("run", "deploy")
@@ -279,7 +279,7 @@ def test_web_resources_size_the_service(google, monkeypatch, capsys):
     assert (flag(deploy, "--min-instances"), flag(deploy, "--max-instances"),
             flag(deploy, "--concurrency")) == ("1", "5", "20")
     out = " ".join(capsys.readouterr().out.split())
-    assert "2 vCPU, 2GiB, 1 to 5 instances, 20 requests each, 900 s timeout" in out
+    assert "2 vCPU / 2 GiB, 1 to 5 instances, 20 requests each, 900 s timeout" in out
 
 
 def test_a_second_deploy_fixes_the_members(google, monkeypatch, capsys):
@@ -642,7 +642,7 @@ def test_a_new_app_is_priced_from_the_default_visits(monkeypatch):
 def test_a_deployed_app_is_priced_from_its_measured_use(monkeypatch):
     priced(monkeypatch)
     use = gweb.Use(weekday_seconds=83.5, weekday_requests=30, weekdays=1.0)
-    app = {"auth": {"provider": "google"}, "web": {"resources": {"min_instances": 1}}}
+    app = {"auth": {"provider": "google"}, "web": {"min_instances": 1}}
     cost = gweb.cost_estimate(app, "p", "us-central1", use)
     [(label, amount)] = [item for item in cost.items if item[0].startswith("Cloud Run:")]
     assert label == "Cloud Run: 31 min a month (measured)"
@@ -835,8 +835,9 @@ def test_your_own_oauth_client_goes_on_before_the_members(google, monkeypatch, c
     assert f"sign visitors in with your OAuth client {CLIENT_ID}" in out
     assert gweb.deploy(web_app(google), True) == 0
     [(url, body, before)] = writes
-    assert url.endswith("?updateMask=accessSettings.oauthSettings.clientId,"
-                        "accessSettings.oauthSettings.clientSecret")
+    # The mask starts at the request's iapSettings field, or Google answers HTTP 400.
+    assert url.endswith("?updateMask=iapSettings.accessSettings.oauthSettings.clientId,"
+                        "iapSettings.accessSettings.oauthSettings.clientSecret")
     assert body == {"name": f"projects/{PROJECT}/iap_web/cloud_run-{REGION}/services/"
                             "pdt-dashboard",
                     "accessSettings": {"oauthSettings": {"clientId": CLIENT_ID,

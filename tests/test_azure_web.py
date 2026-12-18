@@ -67,8 +67,8 @@ def site_app(text=WEB_APP):
 
 
 def test_the_app_body_sets_ingress_size_scale_and_probe(site):
-    app = site_app(WEB_APP + "  resources: {cpu: 2, min_instances: 1, max_instances: 4, "
-                   "concurrency: 20}\n")
+    app = site_app(WEB_APP + "  min_instances: 1\n  max_instances: 4\n  concurrency: 20\n"
+                             "resources: {cpu: 2}\n")
     body = web_az.app_body(SETTINGS, app, "registry/site@sha256:bb", IDENTITY,
                            "https://vault/secrets/pdt-site-env", "abfs://store/site", "f" * 32, URL)
     props = body["properties"]
@@ -85,7 +85,7 @@ def test_the_app_body_sets_ingress_size_scale_and_probe(site):
     assert env == {"PDT_PORT": "8050", "PDT_URL": URL, "PDT_ENV_JSON": "secret:pdt-env",
                    "PDT_ENV_SECRET_RESOURCE": "https://vault/secrets/pdt-site-env",
                    "PDT_STORAGE_URL": "abfs://store/site"}
-    assert container["resources"] == {"cpu": 2.0, "memory": "4Gi"}
+    assert container["resources"] == {"cpu": 2.0, "memory": "4.0Gi"}
     assert container["probes"][0]["httpGet"] == {"path": "/health", "port": 8050}
     assert props["template"]["scale"] == {
         "minReplicas": 1, "maxReplicas": 4,
@@ -97,7 +97,7 @@ def test_an_app_with_no_env_values_and_no_storage_gets_no_secret(site):
     assert body["properties"]["configuration"]["secrets"] == []
     container, = body["properties"]["template"]["containers"]
     assert [var["name"] for var in container["env"]] == ["PDT_PORT", "PDT_URL"]
-    assert container["resources"] == {"cpu": 1.0, "memory": "2Gi"}
+    assert container["resources"] == {"cpu": 1.0, "memory": "2.0Gi"}
 
 
 def test_the_gate_sends_each_visitor_to_the_microsoft_sign_in_of_the_tenant():
@@ -654,7 +654,7 @@ def test_an_instance_kept_running_bills_the_idle_rate_only_when_it_serves_no_req
         "idle vCPU": 0.002, "idle memory": 0.0005, "requests": 0.4})
     prices = Future()
     prices.set_result(({"vCPU": 0.01, "memory": 0.001, "registry": 0.1}, "EUR", "converted"))
-    cost = web_az.web_cost(site_app(WEB_APP + "  resources: {min_instances: 1}\n"), SETTINGS,
+    cost = web_az.web_cost(site_app(WEB_APP + "  min_instances: 1\n"), SETTINGS,
                            prices, None, 0)
     active = 7 * (20 * 21.7 + 2 * 8.7)
     assert cost.items[0][1] == pytest.approx(active * (1 * 0.01 + 2 * 0.001))
@@ -668,12 +668,13 @@ def test_an_instance_kept_running_bills_the_idle_rate_only_when_it_serves_no_req
 @pytest.mark.parametrize("change, problem", (
     (("provider: microsoft", "provider: google"),
      "web.auth.provider: google sign-in is not yet available on the azure provider"),
-    (("  port: 8050", "  port: 8050\n  resources: {memory: 512MiB}"),
-     "web.resources.memory: on the azure provider 1 vCPU always gets 2GiB; remove the key"),
-    (("  port: 8050", "  port: 8050\n  resources: {cpu: 4}"),
-     "web.resources.cpu must be one of 1, 2 on the azure provider"),
-    (("  port: 8050", "  port: 8050\n  resources: {timeout: 600}"),
-     "web.resources.timeout: on the azure provider a request may take 240 seconds"),
+    (("app_profile: web", "app_profile: web\nresources: {cpu: 1, memory: 512MiB}"),
+     "resources: 1 vCPU cannot have 512MiB on Azure; it takes 1 vCPU with 2GiB"),
+    (("app_profile: web", "app_profile: web\nresources: {cpu: 4}"),
+     "resources.cpu must be one of 0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, or 2"),
+    (("  port: 8050", "  port: 8050\n  timeout: 600"),
+     "web.timeout: on Azure a request may take 240 seconds, and no setting changes "
+     "that; remove the key"),
 ))
 def test_validate_names_what_azure_does_not_take(site, change, problem):
     add_app(site, "other", "schedule: hourly\n")
@@ -682,7 +683,7 @@ def test_validate_names_what_azure_does_not_take(site, change, problem):
 
 
 def test_a_web_app_with_microsoft_sign_in_is_valid_on_azure(site):
-    site_app(WEB_APP + "  resources: {cpu: 2, memory: 4GiB, timeout: 240}\n")
+    site_app(WEB_APP + "  timeout: 240\nresources: {cpu: 2, memory: 4GiB}\n")
     assert config.validate_app("site") == []
 
 

@@ -639,6 +639,6 @@ def test_open_opens_the_address_azure_gave_the_app(monkeypatch):
 
 @pytest.mark.parametrize("instances, valid", ((300, True), (301, False)))
 def test_an_azure_web_app_has_at_most_300_instances(project, instances, valid):
-    add_app(project, "site", WEB_APP + f"  resources: {{max_instances: {instances}}}\n")
+    add_app(project, "site", WEB_APP + f"  max_instances: {instances}\n")
     problems = config.validate_app("site")
     assert (problems == []) is valid

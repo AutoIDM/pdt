@@ -3,6 +3,7 @@ import json
 import pytest
 
 from pdt import deploy_google_cloud as google
+from pdt import sizes
 
 SA = "pdt-job-report@my-project.iam.gserviceaccount.com"
 MEMBER = f"serviceAccount:{SA}"
@@ -25,7 +26,7 @@ def fake_api(monkeypatch, answer):
 
 def deployed_job():
     body = google.run_job_body(None, "pdt-report", "my-project", "image@sha256:1", SA, LABELS,
-                               ENV, "")
+                               ENV, "", sizes.default("google-cloud"))
     body["metadata"]["labels"]["run.googleapis.com/satisfiesPzs"] = "true"
     body["metadata"]["labels"][google.DEPLOY_TAG] = "old"
     body["status"] = {"observedGeneration": 1}
@@ -34,12 +35,12 @@ def deployed_job():
 
 def test_a_job_that_already_matches_the_deploy_is_not_written():
     assert google.run_job_body(deployed_job(), "pdt-report", "my-project", "image@sha256:1", SA,
-                               LABELS, ENV, "") is None
+                               LABELS, ENV, "", sizes.default("google-cloud")) is None
 
 
 def test_a_new_image_rewrites_the_job_and_keeps_the_labels_of_cloud_run():
     body = google.run_job_body(deployed_job(), "pdt-report", "my-project", "image@sha256:2", SA,
-                               LABELS, ENV, "")
+                               LABELS, ENV, "", sizes.default("google-cloud"))
     container = body["spec"]["template"]["spec"]["template"]["spec"]["containers"][0]
     assert container["image"] == "image@sha256:2"
     assert body["metadata"]["labels"] == {**LABELS, "run.googleapis.com/satisfiesPzs": "true"}
