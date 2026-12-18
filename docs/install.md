@@ -34,6 +34,8 @@ The [pdt installer](https://github.com/AutoIDM/pdt/releases/latest/download/pdt-
 
 Clone this repository and run `./pdt` (or `.\pdt.bat` on Windows). It installs `uv` for you if you do not have it. Every way gives you the same commands.
 
+A pdt run from a clone, or installed from one with `uv tool install --editable <clone>`, may hold code that no release has yet, so `pdt --version` says how far past the last release it is: `0.1.20.dev22+gf2ea047` is 22 commits after 0.1.19, at commit `f2ea047`, and ends in `.dirty` when the clone has changes not yet committed. A release says just its number, such as `0.1.19`. New apps still pin the release the clone came from, because a dev version is not on PyPI, and `pdt upgrade` leaves a pdt installed from a clone as it is: update the clone with git.
+
 ## Check a download
 
 Each release file (the installer, `pdt-windows-x64.zip`, the `pdt.exe` inside it, `install.sh`, `install.ps1`, and the PyPI wheel and source archive) has a build provenance attestation. It proves that GitHub Actions built the file from a commit of this repository. To check a file you downloaded, run `gh attestation verify <file> --repo AutoIDM/pdt` with the [GitHub CLI](https://cli.github.com/). The command prints the commit and the workflow that built the file, and fails if the file changed after the build.

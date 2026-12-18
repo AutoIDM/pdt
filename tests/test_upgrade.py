@@ -21,6 +21,8 @@ def pypi(monkeypatch):
     body = json.dumps({"info": {"version": "0.2.0"}}).encode()
     monkeypatch.setattr(upgrade.urllib.request, "urlopen", lambda url, timeout: io.BytesIO(body))
     monkeypatch.setattr("pdt.__version__", "0.1.9", raising=False)
+    # The tests run from a clone; these pretend pdt came from PyPI.
+    monkeypatch.setattr("pdt.version.source_dir", lambda: None)
     monkeypatch.setattr("sys.argv", ["pdt", "upgrade"])
 
 
@@ -144,6 +146,20 @@ def test_the_newest_pdt_is_left_alone(project, pypi, uv_tool, monkeypatch, capsy
     monkeypatch.setattr(upgrade.subprocess, "run", None)
     assert upgrade.main() == 0
     assert "pdt 0.2.0 is the newest release." in capsys.readouterr().out
+
+
+def test_a_pdt_installed_from_a_folder_is_left_alone_and_the_pins_still_move(
+        project, pypi, uv_tool, tmp_path_factory, monkeypatch, capsys):
+    source = tmp_path_factory.mktemp("pdt-clone")
+    monkeypatch.setattr("pdt.version.source_dir", lambda: source)
+    monkeypatch.setattr("pdt.__version__", "0.2.1.dev3+gabc1234")
+    monkeypatch.setattr(upgrade.subprocess, "run", None)
+    add_app(project, "shipped", run_body=HEADER.format(pin="0.1.8"))
+    assert upgrade.main() == 0
+    out = " ".join(capsys.readouterr().out.split())
+    assert "pdt 0.2.1.dev3+gabc1234 runs from the source in" in out
+    assert "update that folder with git instead" in out
+    assert '"pdt-cli[apps]==0.2.0"' in (project / "shipped" / "run.py").read_text()
 
 
 def test_a_pdt_that_is_not_a_uv_tool_is_left_alone(project, pypi, tmp_path_factory, monkeypatch,

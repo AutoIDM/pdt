@@ -183,7 +183,7 @@ def own_dockerfile(app: dict) -> Path | None:
 
 
 def powershell_dockerfile(app: dict) -> str:
-    from pdt import __version__, powershell
+    from pdt import powershell, version
     modules = powershell.scan(app, app["platform"]["provider"]).modules
     # Exec form, because the install command holds $ and quotes that sh would expand.
     command = json.dumps(["pwsh", "-NoProfile", "-Command", powershell.install_command(modules)])
@@ -193,7 +193,7 @@ def powershell_dockerfile(app: dict) -> str:
                 ' && rm -rf "$(uv python dir)"/*/lib/python*/site-packages/pip*\n')
         start = "uv run --script run.py"
     return POWERSHELL_DOCKERFILE.format(
-        app=app["name"], version=__version__, modules=f"RUN {command}\n" if modules else "",
+        app=app["name"], version=version.release(), modules=f"RUN {command}\n" if modules else "",
         sync=sync, start=start)
 
 
