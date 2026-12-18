@@ -100,7 +100,8 @@ from pdt import lifecycle
 from pdt import regions
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, SECRET_TAG, STORE_TAGS, CostEstimate, build_in_cloud, cached_price,
+    AUDIT_NAME, AUDIT_RETENTION_DAYS, BUILD_TAG, DEPLOY_TAG, SECRET_TAG, STORE_TAGS, CostEstimate,
+    audit_kept_line, build_in_cloud, cached_price, exclude_audit,
     convert_from_usd, ensure_image, fail, fetch_json, gather_secrets, image_action,
     only_secrets_changed, report_job_page, run_build, run_main, run_secrets, secret_contents,
     skip_unchanged, ssh_build_args, store_cost_label, store_kept_line, store_name,
@@ -123,6 +124,7 @@ GOOGLE_HOST = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)*\.googleapis\.com|[a-z0-9-]+
 APIS = (
     "artifactregistry.googleapis.com",
     "cloudbilling.googleapis.com",
+    "cloudresourcemanager.googleapis.com",
     "cloudscheduler.googleapis.com",
     "iam.googleapis.com",
     "logging.googleapis.com",
@@ -188,6 +190,8 @@ SERVICE_USAGE_API = "https://serviceusage.googleapis.com/v1"
 STORAGE_API = "https://storage.googleapis.com/storage/v1"
 READ_THREADS = 12
 RUN_API = "https://run.googleapis.com/apis"
+RESOURCE_MANAGER_API = "https://cloudresourcemanager.googleapis.com/v1"
+LOGGING_API = "https://logging.googleapis.com/v2"
 ASSUMED_RUN_MINUTES = 5.0
 RECENT_RUNS = 3
 # Measured in October 2026: Cloud Logging showed a line 27 s after the write.
@@ -1750,6 +1754,226 @@ def cost_estimate(project: str, region: str, cron: str, job: str, size: sizes.Si
                         "excludes Artifact Registry storage", currency)
 
 
+# Audit logs (deploy_common.AUDIT_NAME). Admin Activity audit logs are always on and record each
+# change. These services also write a Data Access audit log, of each read and write of a bucket's
+# objects and each read of a secret, once the project's IAM policy turns it on.
+AUDIT_SERVICES = {"storage.googleapis.com": "Cloud Storage",
+                  "secretmanager.googleapis.com": "Secret Manager"}
+AUDIT_LOG_TYPES = ("DATA_READ", "DATA_WRITE")
+# The sink routes every audit log of the project into the log bucket, each change too, so one
+# place holds them all. _Required keeps the change records 400 days as well; it cannot be read
+# with the data reads beside them.
+AUDIT_FILTER = " OR ".join(f'LOG_ID("cloudaudit.googleapis.com/{log}")'
+                           for log in ("activity", "data_access", "system_event", "policy"))
+AUDIT_DESCRIPTION = (f"Managed by PDT: the project's audit logs, each kept "
+                     f"{AUDIT_RETENTION_DAYS} days")
+AUDIT_LOCATION = "global"
+POLICY_READ = json.dumps({"options": {"requestedPolicyVersion": 3}}).encode()
+
+
+def audit_missing(policy: dict) -> list[str]:
+    """The AUDIT_SERVICES whose Data Access audit logs `policy` leaves off. A service is on when
+    its own entry or `allServices` lists every one of AUDIT_LOG_TYPES."""
+    def on(service: str) -> bool:
+        types = {item.get("logType")
+                 for entry in policy.get("auditConfigs") or []
+                 if entry.get("service") in (service, "allServices")
+                 for item in entry.get("auditLogConfigs") or []}
+        return set(AUDIT_LOG_TYPES) <= types
+    return [service for service in AUDIT_SERVICES if not on(service)]
+
+
+def with_audit_logs(policy: dict, services: list[str]) -> list[dict]:
+    """The `auditConfigs` of `policy` with Data Access audit logs on for `services`. An entry
+    already there keeps its other log types and the members it exempts."""
+    configs = copy.deepcopy(policy.get("auditConfigs") or [])
+    for service in services:
+        entry = next((item for item in configs if item.get("service") == service), None)
+        if entry is None:
+            entry = {"service": service, "auditLogConfigs": []}
+            configs.append(entry)
+        logged = entry.setdefault("auditLogConfigs", [])
+        have = {item.get("logType") for item in logged}
+        logged.extend({"logType": kind} for kind in AUDIT_LOG_TYPES if kind not in have)
+    return configs
+
+
+class Audit:
+    """What the project holds of pdt's audit logs, read by `audit_state`, and the changes that
+    make it hold all of them."""
+
+    def __init__(self, project: str, missing: list[str], bucket: dict | None,
+                 sink: dict | None):
+        self.project = project
+        self.missing = missing
+        self.bucket = bucket
+        self.sink = sink
+
+    @property
+    def bucket_path(self) -> str:
+        return f"projects/{self.project}/locations/{AUDIT_LOCATION}/buckets/{AUDIT_NAME}"
+
+    @property
+    def destination(self) -> str:
+        return f"logging.googleapis.com/{self.bucket_path}"
+
+    @property
+    def bucket_changed(self) -> bool:
+        return (self.bucket is not None
+                and self.bucket.get("retentionDays") != AUDIT_RETENTION_DAYS)
+
+    @property
+    def sink_changed(self) -> bool:
+        return self.sink is not None and (self.sink.get("destination") != self.destination
+                                          or self.sink.get("filter") != AUDIT_FILTER
+                                          or bool(self.sink.get("disabled")))
+
+    def actions(self) -> list[console.Markup]:
+        label = f"log bucket {console.value(AUDIT_NAME)}"
+        lines = []
+        if self.bucket is None:
+            lines.append(console.Markup(f"create {label}, which keeps each audit log "
+                                        f"{console.value(f'{AUDIT_RETENTION_DAYS} days')}"))
+        elif self.bucket_changed:
+            lines.append(console.Markup(f"keep each audit log in {label} "
+                                        f"{console.value(f'{AUDIT_RETENTION_DAYS} days')}"))
+        if self.sink is None or self.sink_changed:
+            lines.append(console.Markup(
+                ("create" if self.sink is None else "update")
+                + f" log sink {console.value(AUDIT_NAME)}: every audit log of project "
+                f"{console.value(self.project)} to {label}"))
+        if self.missing:
+            names = " and ".join(AUDIT_SERVICES[service] for service in self.missing)
+            lines.append(console.Markup(
+                f"turn on Data Access audit logs for {console.escape(names)} in project "
+                f"{console.value(self.project)}, which record each read and write of the "
+                "apps' data and each read of a secret"))
+        return lines
+
+    def apply(self) -> None:
+        project = self.project
+        if self.bucket is None:
+            console.step(f"creating log bucket {console.value(AUDIT_NAME)}")
+            rest_write(f"{LOGGING_API}/projects/{project}/locations/{AUDIT_LOCATION}/buckets"
+                       f"?bucketId={AUDIT_NAME}",
+                       {"retentionDays": AUDIT_RETENTION_DAYS, "description": AUDIT_DESCRIPTION},
+                       lambda: run_quiet("logging", "buckets", "create", AUDIT_NAME,
+                                         f"--location={AUDIT_LOCATION}", "--project", project,
+                                         f"--retention-days={AUDIT_RETENTION_DAYS}",
+                                         f"--description={AUDIT_DESCRIPTION}"))
+        elif self.bucket_changed:
+            console.step(f"setting the retention of log bucket {console.value(AUDIT_NAME)}")
+            rest_write(f"{LOGGING_API}/{self.bucket_path}?updateMask=retentionDays",
+                       {"retentionDays": AUDIT_RETENTION_DAYS},
+                       lambda: run_quiet("logging", "buckets", "update", AUDIT_NAME,
+                                         f"--location={AUDIT_LOCATION}", "--project", project,
+                                         f"--retention-days={AUDIT_RETENTION_DAYS}"), "PATCH")
+        sink = {"destination": self.destination, "filter": AUDIT_FILTER,
+                "description": AUDIT_DESCRIPTION, "disabled": False}
+        if self.sink is None:
+            console.step(f"creating log sink {console.value(AUDIT_NAME)}")
+            rest_write(f"{LOGGING_API}/projects/{project}/sinks", {"name": AUDIT_NAME, **sink},
+                       lambda: run_quiet("logging", "sinks", "create", AUDIT_NAME,
+                                         self.destination, f"--log-filter={AUDIT_FILTER}",
+                                         f"--description={AUDIT_DESCRIPTION}",
+                                         "--project", project))
+        elif self.sink_changed:
+            console.step(f"updating log sink {console.value(AUDIT_NAME)}")
+            rest_write(f"{LOGGING_API}/projects/{project}/sinks/{AUDIT_NAME}"
+                       "?updateMask=destination,filter,description,disabled", sink,
+                       lambda: run_quiet("logging", "sinks", "update", AUDIT_NAME,
+                                         self.destination, f"--log-filter={AUDIT_FILTER}",
+                                         f"--description={AUDIT_DESCRIPTION}", "--no-disabled",
+                                         "--project", project), "PATCH")
+        if self.missing:
+            names = " and ".join(AUDIT_SERVICES[service] for service in self.missing)
+            console.step(f"turning on Data Access audit logs for {console.escape(names)}")
+            turn_on_audit_logs(project)
+
+
+def audit_owned(resource: dict | None, label: str) -> None:
+    """Stops the deploy when the log bucket or sink named AUDIT_NAME is not pdt's, or is a
+    deleted bucket Cloud Logging still holds."""
+    if resource is None:
+        return
+    if not (resource.get("description") or "").startswith("Managed by PDT"):
+        fail(f"{label} exists but is not managed by PDT; rename it, "
+             f"or set {console.value('audit-logs: false')} in pdt.yml")
+    if resource.get("lifecycleState") == "DELETE_REQUESTED":
+        fail(f"{label} was deleted, and Cloud Logging keeps its name "
+             "for 7 days; restore it with "
+             f"{console.value(f'pdt gcloud logging buckets undelete {AUDIT_NAME} --location={AUDIT_LOCATION}')}"
+             ", then deploy again")
+
+
+def audit_state(project: str) -> Audit:
+    """What the project holds of pdt's audit logs. Reads only; run it in `submit`."""
+    policy = rest_json(f"{RESOURCE_MANAGER_API}/projects/{project}:getIamPolicy",
+                       lambda: describe_json("projects", "get-iam-policy", project),
+                       POLICY_READ) or {}
+    bucket = rest_json(f"{LOGGING_API}/projects/{project}/locations/{AUDIT_LOCATION}/buckets/"
+                       f"{AUDIT_NAME}",
+                       lambda: read_json_or_none("logging", "buckets", "describe", AUDIT_NAME,
+                                                 f"--location={AUDIT_LOCATION}",
+                                                 "--project", project))
+    sink = rest_json(f"{LOGGING_API}/projects/{project}/sinks/{AUDIT_NAME}",
+                     lambda: read_json_or_none("logging", "sinks", "describe", AUDIT_NAME,
+                                               "--project", project))
+    audit_owned(bucket, f"log bucket {console.value(AUDIT_NAME)}")
+    audit_owned(sink, f"log sink {console.value(AUDIT_NAME)}")
+    return Audit(project, audit_missing(policy), bucket, sink)
+
+
+def turn_on_audit_logs(project: str) -> None:
+    """Turns on the Data Access audit logs of AUDIT_SERVICES in the project's IAM policy. The
+    write changes only `auditConfigs`, never a role, and a write that meets a newer policy
+    reads it again and retries."""
+    url = f"{RESOURCE_MANAGER_API}/projects/{project}"
+    for seconds in (*POLICY_RETRY_WAITS, None):
+        try:
+            policy = api_json(f"{url}:getIamPolicy", POLICY_READ) or {}
+            missing = audit_missing(policy)
+            if not missing:
+                return
+            body = {"policy": {"auditConfigs": with_audit_logs(policy, missing),
+                               "etag": policy.get("etag", "")},
+                    "updateMask": "auditConfigs"}
+            api_json(f"{url}:setIamPolicy", json.dumps(body).encode())
+            return
+        except ApiReadError as exc:
+            if exc.status in POLICY_CONFLICTS and seconds is not None:
+                time.sleep(seconds)
+                continue
+            if exc.status == 403:
+                fail(f"turning on Data Access audit logs in project {console.value(project)} "
+                     "needs permission resourcemanager.projects.setIamPolicy; add the role "
+                     f"{console.value('roles/resourcemanager.projectIamAdmin')} for your Google "
+                     f"account on the project, or set {console.value('audit-logs: false')} in "
+                     "pdt.yml")
+            turn_on_audit_logs_through_gcloud(project)
+            return
+
+
+def turn_on_audit_logs_through_gcloud(project: str) -> None:
+    """turn_on_audit_logs through gcloud, which waits out an API that was enabled a moment ago
+    and names the problem. The policy it writes back holds the etag it read, so a change made
+    in between fails instead of being lost."""
+    policy = describe_json("projects", "get-iam-policy", project)
+    if policy is None:
+        fail(f"{console.value('pdt gcloud projects get-iam-policy')} failed; fix the problem "
+             "above and re-run the deploy")
+    missing = audit_missing(policy)
+    if not missing:
+        return
+    policy["auditConfigs"] = with_audit_logs(policy, missing)
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as file:
+        json.dump(policy, file)
+    try:
+        run_quiet("projects", "set-iam-policy", project, file.name)
+    finally:
+        os.unlink(file.name)
+
+
 def secret_grant(project: str, sid: str, sa: str, roles: tuple[str, ...],
                  add: bool) -> tuple[Callable, Callable]:
     """The REST call and the gcloud fallback (for write_all) that add `sa` to `roles` on secret
@@ -1884,6 +2108,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                                       "--location", region, "--project", project))
         secret_read = submit(pool, secret_or_none, project, sid)
         value_read = submit(pool, secret_value, project, sid) if values else None
+        audit_read = submit(pool, audit_state, project) if app.get("audit_logs", True) else None
         repository = repository_read()
         require_managed(repository, f"Artifact Registry repository {console.value(repo)}")
         repo_exists = repository is not None
@@ -1984,6 +2209,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             fail(f"reading who may use {console.value(f'{bucket}/{unread}/')} failed; fix the "
                  "problem above and re-run the deploy")
         stale_reads = [other for other in held if other not in app["storage_read"]]
+        audit = audit_read() if audit_read else None
 
     if runner_kept:
         console.note(runner_kept)
@@ -2045,9 +2271,13 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if delete_runner:
         actions.append(console.Markup(f"delete service account {console.value(runner)} "
                                       f"(no other apps use it; {later})"))
+    if audit is not None:
+        actions += audit.actions()
     cost = cost_estimate(project, region, cron, job, size, job_exists,
                          1 if values else 0, assume_yes, billing_confirmed,
                          store_usage=usage, currency=regions.local_currency())
+    if audit is not None:
+        exclude_audit(cost)
 
     if plan_only:
         return show_plan(actions, cost)
@@ -2059,6 +2289,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                                                                     region, project, {}):
         fail(f"removing label {console.value(DEPLOY_TAG)} from Cloud Run job "
              f"{console.value(job)} failed; nothing was changed. Run the deploy again.")
+    if audit is not None:
+        audit.apply()
     if not repo_exists:
         console.step(f"creating Artifact Registry repo {console.value(repo)}")
         run_quiet("artifacts", "repositories", "create", repo,
@@ -2316,6 +2548,10 @@ def destroy(app: dict, assume_yes: bool) -> int:
         bucket_present = read_json_or_none(
             "storage", "buckets", "describe", f"gs://{bucket}") is not None
         store_present = store is not None and bucket_present
+        # The audit logs stay after the last app, as the data store does.
+        audit_bucket = (None if other_jobs or services else describe_json(
+            "logging", "buckets", "describe", AUDIT_NAME, f"--location={AUDIT_LOCATION}",
+            "--project", project))
         keep_grant = incomplete or secret_unread or (sa, name) in pairs
         revoke_folder = bucket_present and not keep_grant and folder_grant_exists(bucket, name, sa)
         revoke_bucket = bucket_present and not keep_grant and bucket_grant_exists(bucket, name, sa)
@@ -2414,6 +2650,8 @@ def destroy(app: dict, assume_yes: bool) -> int:
         kept.append(f"bucket {console.value(builds)}")
     if store_present:
         kept.append(store_kept_line(f"bucket {console.value(bucket)}", store.usage()[0], name))
+    if audit_bucket is not None:
+        kept.append(audit_kept_line(f"log bucket {console.value(AUDIT_NAME)}"))
     for item in other_project_jobs:
         if managed_by_pdt(item):
             continue

@@ -55,7 +55,8 @@ SCHEDULE_SHORTHAND = {
     "monthly": "0 0 1 * *",
     "yearly": "0 0 1 1 *",
 }
-ROOT_KEYS = {"platform", "apps", "docker-build", "alerts", "error-watch", "pdt_migration"}
+ROOT_KEYS = {"platform", "apps", "docker-build", "alerts", "error-watch", "audit-logs",
+             "pdt_migration"}
 APP_KEYS = {"name", "app_profile", "schedule", "timezone", "platform", "config", "env", "storage",
             "enabled", "run_scripts", "continue_on_error", "pause", "docker-build", "alerts",
             "web", "job", "resources"}
@@ -107,6 +108,7 @@ KEY_HOME = {
     "docker-build": f"the top level of {PROJECT_FILE}, or {APP_LEVEL}",
     "alerts": f"the top level of {PROJECT_FILE}, or {APP_LEVEL}",
     "error-watch": f"the top level of {PROJECT_FILE}",
+    "audit-logs": f"the top level of the project's {PROJECT_FILE}",
     "pdt_migration": f"the top level of the project's {PROJECT_FILE}",
     **{key: "the platform: section" for key in PLATFORM_KEYS},
     "timezone": f"the platform: section, or {APP_LEVEL}",
@@ -408,6 +410,9 @@ def merged_app(name: str) -> dict:
         "docker_build": docker_build,
         "docker_build_from": docker_build_from,
         "alerts": lifecycle.parse_alerts(alerts, alerts_from),
+        # Whether a deploy keeps audit logs for the place the app runs (deploy_common.AUDIT_NAME).
+        # The place is shared by every app, so only the project's pdt.yml sets it.
+        "audit_logs": root_cfg.get("audit-logs", True) is not False,
     }
 
 
@@ -1203,6 +1208,8 @@ def validate_by_app(names: list[str] | None = None) -> list[tuple[str | None, st
             problems.append(f"{PROJECT_FILE}: {problem}")
     if not isinstance(root_cfg.get("error-watch", True), bool):
         problems.append(f"{PROJECT_FILE}: error-watch must be true or false")
+    if not isinstance(root_cfg.get("audit-logs", True), bool):
+        problems.append(f"{PROJECT_FILE}: audit-logs must be true or false")
     if "alerts" in root_cfg:
         from pdt import lifecycle
         try:

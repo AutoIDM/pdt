@@ -452,6 +452,33 @@ class CostEstimate:
                            "this computer's regional setting.")
 
 
+# Audit logs, on unless the project's pdt.yml sets `audit-logs: false` (app["audit_logs"]). Each
+# cloud already records every change to its resources. A deploy adds a record of each read and
+# write of the data store and each read of a secret, and keeps those and the change records in
+# one place named AUDIT_NAME for AUDIT_RETENTION_DAYS. The place is shared by every app there.
+# They record who touched the data, so destroy keeps them, as it keeps the data store; they
+# expire on their own. `audit-logs: false` makes a deploy leave them as they are.
+AUDIT_NAME = "pdt-audit"
+AUDIT_RETENTION_DAYS = 400
+# What the cost estimate leaves out: the volume depends on how often apps read their data.
+AUDIT_EXCLUDE = "audit log volume"
+
+
+def audit_kept_line(description: str) -> console.Markup:
+    """The destroy line for the audit logs, which destroy keeps."""
+    return console.Markup(f"kept: {description} (audit records; each is deleted "
+                          f"{console.value(f'{AUDIT_RETENTION_DAYS} days')} after it was "
+                          "written)")
+
+
+def exclude_audit(cost: CostEstimate | None) -> CostEstimate | None:
+    """`cost`, also naming the audit logs among what it leaves out."""
+    if cost is not None:
+        cost.excludes = (f"{cost.excludes}, plus {AUDIT_EXCLUDE}" if cost.excludes
+                         else f"excludes {AUDIT_EXCLUDE}")
+    return cost
+
+
 PRICE_CACHE = config.data_home() / "pdt" / "prices"
 PRICE_MAX_AGE_SECONDS = 72 * 3600
 
