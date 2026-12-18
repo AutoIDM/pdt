@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import os
 
+from pdt.providers import azure, google_cloud
+
 WEB_KEYS = {"port", "health_path", "auth", "resources"}
 AUTH_KEYS = {"provider", "allowed_domains", "allowed_groups", "allowed_users", "external_accounts"}
 # The deployer's own OAuth client for IAP on Google Cloud, never given to the app.
@@ -40,26 +42,7 @@ ENV_OAUTH_CLIENT_SECRET = "PDT_GOOGLE_OAUTH_CLIENT_SECRET"
 # What a deployed web app gets when web.resources does not say.
 RESOURCE_DEFAULTS = {"cpu": 1, "memory": "512MiB", "timeout": 300, "min_instances": 0,
                      "max_instances": 3, "concurrency": 80}
-# The vCPU counts a Cloud Run instance can have, and the least and the most memory, in MiB,
-# each allows (https://docs.cloud.google.com/run/docs/configuring/services/memory-limits).
-CPU_MEMORY = {1: (512, 4096), 2: (512, 8192), 4: (2048, 16384), 6: (4096, 24576),
-              8: (4096, 32768)}
-TIMEOUT_MAX = 3600
 CONCURRENCY_MAX = 1000
-# Azure Container Apps takes only fixed pairs of vCPU and memory, 2 GiB for each vCPU
-# (https://learn.microsoft.com/en-us/azure/container-apps/containers), and at most 2 vCPU in
-# an environment with no workload profiles. Its HTTP ingress stops a request after 240 seconds
-# (https://learn.microsoft.com/en-us/azure/container-apps/ingress-overview).
-AZURE_CPUS = (1, 2)
-AZURE_MIB_A_CPU = 2048
-AZURE_TIMEOUT = 240
-# An app has at most 300 replicas
-# (https://learn.microsoft.com/en-us/azure/container-apps/scale-app).
-AZURE_INSTANCES_MAX = 300
-INSTANCES_MAX = 1000
-# Azure removes the last instance 300 seconds after the last request, and bills them
-# (https://learn.microsoft.com/en-us/azure/container-apps/scale-app).
-AZURE_COOL_DOWN = 300
 AUTH_PROVIDERS = ("google", "microsoft")
 DEFAULT_PORT = 8080
 DEFAULT_HEALTH_PATH = "/"
@@ -156,8 +139,8 @@ def resources(app: dict, provider: str = "") -> dict:
     the values Azure gives the cpu count."""
     merged = {**RESOURCE_DEFAULTS, **(app["web"].get("resources") or {})}
     if provider == "azure":
-        merged |= {"memory": f"{merged['cpu'] * AZURE_MIB_A_CPU // 1024}GiB",
-                   "timeout": AZURE_TIMEOUT}
+        merged |= {"memory": f"{merged['cpu'] * azure.MIB_A_CPU // 1024}GiB",
+                   "timeout": azure.WEB_TIMEOUT}
     return merged
 
 
@@ -181,33 +164,35 @@ def resource_problems(value, where: str, provider: str = "") -> list[str]:
 
     cpu = merged["cpu"]
     if provider == "azure":
-        if cpu not in AZURE_CPUS or isinstance(cpu, bool):
+        if cpu not in azure.WEB_CPUS or isinstance(cpu, bool):
             problems.append(f"{where}: web.resources.cpu must be one of "
-                            + ", ".join(str(count) for count in AZURE_CPUS)
+                            + ", ".join(str(count) for count in azure.WEB_CPUS)
                             + " on the azure provider")
-        elif "memory" in value and memory_mib(value["memory"]) != cpu * AZURE_MIB_A_CPU:
+        elif "memory" in value and memory_mib(value["memory"]) != cpu * azure.MIB_A_CPU:
             problems.append(f"{where}: web.resources.memory: on the azure provider {cpu} vCPU "
-                            f"always gets {cpu * AZURE_MIB_A_CPU // 1024}GiB; remove the key")
-        if "timeout" in value and value["timeout"] != AZURE_TIMEOUT:
+                            f"always gets {cpu * azure.MIB_A_CPU // 1024}GiB; remove the key")
+        if "timeout" in value and value["timeout"] != azure.WEB_TIMEOUT:
             problems.append(f"{where}: web.resources.timeout: on the azure provider a request "
-                            f"may take {AZURE_TIMEOUT} seconds, and no setting changes that; "
+                            f"may take {azure.WEB_TIMEOUT} seconds, and no setting changes that; "
                             "remove the key")
     else:
-        cpu_ok = cpu in CPU_MEMORY and not isinstance(cpu, bool)
+        cpu_memory = google_cloud.CPU_MEMORY
+        cpu_ok = cpu in cpu_memory and not isinstance(cpu, bool)
         if not cpu_ok:
             problems.append(f"{where}: web.resources.cpu must be one of "
-                            + ", ".join(str(count) for count in CPU_MEMORY))
+                            + ", ".join(str(count) for count in cpu_memory))
         memory = memory_mib(merged["memory"])
         if memory is None:
             problems.append(f"{where}: web.resources.memory must be a size such as 512MiB or 2GiB")
-        elif cpu_ok and not CPU_MEMORY[cpu][0] <= memory <= CPU_MEMORY[cpu][1]:
-            low, high = CPU_MEMORY[cpu]
+        elif cpu_ok and not cpu_memory[cpu][0] <= memory <= cpu_memory[cpu][1]:
+            low, high = cpu_memory[cpu]
             problems.append(f"{where}: web.resources.memory: {cpu} vCPU needs from "
                             f"{low if low < 1024 else low // 1024}{'MiB' if low < 1024 else 'GiB'} "
                             f"to {high // 1024}GiB")
-        whole("timeout", 1, TIMEOUT_MAX)
+        whole("timeout", 1, google_cloud.WEB_TIMEOUT_MAX)
     whole("concurrency", 1, CONCURRENCY_MAX)
-    most = AZURE_INSTANCES_MAX if provider == "azure" else INSTANCES_MAX
+    most = (azure.WEB_INSTANCES_MAX if provider == "azure"
+            else google_cloud.WEB_INSTANCES_MAX)
     if whole("max_instances", 1, most) & whole("min_instances", 0, most):
         if merged["min_instances"] > merged["max_instances"]:
             problems.append(f"{where}: web.resources.min_instances must not be more than "

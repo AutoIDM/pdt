@@ -5,10 +5,11 @@ memory, written as a size such as `512MiB` or `2GiB`, the same way as `web.resou
 holds both as whole numbers, vCPU in millicores (thousandths of a vCPU, as Cloud Run writes
 it) and memory in MiB, so a size compares and prints exactly.
 
-Each cloud provider takes only some pairs of vCPU and memory (MEMORY). A job that sets one key
-gets the other filled in: memory alone gets the fewest vCPU that can have it, and a vCPU count
-alone gets the least memory that count takes. A job that sets neither gets DEFAULT_CPU with its
-least memory, which is the size pdt deployed before the key existed. `pdt validate` refuses a
+Each cloud provider takes only some pairs of vCPU and memory, the JOB_MEMORY of its module in
+pdt.providers. A job that sets one key gets the other filled in: memory alone gets the fewest
+vCPU that can have it, and a vCPU count alone gets the least memory that count takes. A job
+that sets neither gets the module's JOB_DEFAULT_CPU with its least memory, which is the size
+pdt deployed before the key existed. `pdt validate` refuses a
 pair the provider does not take, and names the sizes it does take.
 
 The `windows` provider runs the job on this PC, which has no size to set, so the key is refused
@@ -21,7 +22,7 @@ from collections.abc import Sequence
 from decimal import Decimal
 from typing import NamedTuple
 
-from pdt import config, web_app
+from pdt import config, providers, web_app
 
 KEYS = {"cpu", "memory"}
 
@@ -39,31 +40,6 @@ class Size(NamedTuple):
         return f"{self.cpu_text()} vCPU / {_mib_text(self.memory_mib, ' ')}"
 
 
-def _gib_steps(low: int, high: int, step: int = 1024) -> range:
-    return range(low, high + 1, step)
-
-
-# The memory sizes, in MiB, that each vCPU count, in millicores, may have, fewest vCPU first.
-# Cloud Run jobs take any MiB in the range of web_app.CPU_MEMORY
-# (https://docs.cloud.google.com/run/docs/configuring/jobs/memory-limits).
-# AWS Batch runs jobs on Fargate
-# (https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-tasks-services.html).
-# Container Apps gives 2 GiB to each vCPU, in steps of 0.25 vCPU, and at most 2 vCPU in an
-# environment with no workload profiles
-# (https://learn.microsoft.com/en-us/azure/container-apps/containers).
-MEMORY: dict[str, dict[int, Sequence[int]]] = {
-    "google-cloud": {cpu * 1000: range(low, high + 1)
-                     for cpu, (low, high) in web_app.CPU_MEMORY.items()},
-    "aws": {250: (512, 1024, 2048), 500: _gib_steps(1024, 4096), 1000: _gib_steps(2048, 8192),
-            2000: _gib_steps(4096, 16384), 4000: _gib_steps(8192, 30720),
-            8000: _gib_steps(16384, 61440, 4096), 16000: _gib_steps(32768, 122880, 8192)},
-    "azure": {quarter * 250: (quarter * 512,) for quarter in range(1, 9)},
-}
-# The vCPU, in millicores, of a job that sets no job.resources: Cloud Run's own default, the
-# smallest Fargate task, and the Container Apps size pdt has always used.
-DEFAULT_CPU: dict[str, int] = {"google-cloud": 1000, "aws": 250, "azure": 500}
-
-
 def size(app: dict, provider: str) -> Size:
     """The vCPU and memory of the app's job on `provider`."""
     return fill((app.get("job") or {}).get("resources") or {}, provider)
@@ -72,8 +48,9 @@ def size(app: dict, provider: str) -> Size:
 def fill(value: dict, provider: str) -> Size:
     """The size that the job.resources mapping `value` asks for on `provider`, with a key it
     leaves out filled in. Raises ConfigError when the provider does not take that size."""
-    table = MEMORY[provider]
-    cpu = _millicores(value["cpu"]) if "cpu" in value else DEFAULT_CPU[provider]
+    facts = providers.CLOUDS[provider]
+    table: dict[int, Sequence[int]] = facts.JOB_MEMORY
+    cpu = _millicores(value["cpu"]) if "cpu" in value else facts.JOB_DEFAULT_CPU
     if cpu not in table:
         raise config.ConfigError("job.resources.cpu must be one of "
                                  + _join([_cpu_text(count) for count in table]))
@@ -95,7 +72,7 @@ def fill(value: dict, provider: str) -> Size:
     return Size(cpu, memory)
 
 
-DEFAULTS: dict[str, Size] = {provider: fill({}, provider) for provider in MEMORY}
+DEFAULTS: dict[str, Size] = {provider: fill({}, provider) for provider in providers.CLOUDS}
 
 
 def problems(app: dict, provider: str, where: str) -> list[str]:
@@ -109,7 +86,7 @@ def problems(app: dict, provider: str, where: str) -> list[str]:
     if provider == "windows":
         found.append(f"{where}: job.resources sizes a job in the cloud, and the windows "
                      "provider runs it on this PC; remove the key")
-    elif provider in MEMORY:
+    elif provider in providers.CLOUDS:
         try:
             fill(value, provider)
         except config.ConfigError as e:

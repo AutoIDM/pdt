@@ -1,17 +1,18 @@
 import pytest
 
 from conftest import add_app
-from pdt.config import aws_account_problem, validate_app
+from pdt.config import validate_app
+from pdt.providers.aws import account_problem
 
 
 @pytest.mark.parametrize("account", ["123456789012", " 123456789012 ", ""])
 def test_a_real_or_empty_account_id_passes(account):
-    assert aws_account_problem(account) == ""
+    assert account_problem(account) == ""
 
 
 @pytest.mark.parametrize("account", ["12345", "12345678901a"])
 def test_a_wrong_account_id_is_reported(account):
-    assert aws_account_problem(account) != ""
+    assert account_problem(account) != ""
 
 
 def test_validate_names_the_key_the_user_must_fix(project):
