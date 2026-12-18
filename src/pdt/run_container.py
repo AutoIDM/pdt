@@ -23,6 +23,9 @@ from pdt import web_app
 
 # How long a stopped server may take to exit before pdt kills it.
 STOP_WAIT = 10
+# How often, in seconds, pdt prints what its threads (the sign-in proxy, the start-up check)
+# said while it waits for a web app's server.
+PRINT_EVERY = 0.25
 
 
 def read_root() -> Path:
@@ -104,7 +107,12 @@ def serve(name: str, process: subprocess.Popen, container: str = "") -> int:
     """Wait for a web app's server. Ctrl+C reaches only pdt, because the server has its own
     process group; pdt stops the group, kills it after STOP_WAIT, and stops the container."""
     try:
-        return process.wait()
+        while True:
+            console.drain()
+            try:
+                return process.wait(PRINT_EVERY)
+            except subprocess.TimeoutExpired:
+                pass
     except KeyboardInterrupt:
         try:
             interrupt(process)
