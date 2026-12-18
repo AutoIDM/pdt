@@ -110,6 +110,7 @@ def fake_azure_reads(monkeypatch, read):
     monkeypatch.setattr(deploy_azure_container_apps, "registry_reader",
                         lambda settings, repository: lambda path: read("acr", "manifest", path))
     monkeypatch.setattr(deploy_azure_container_apps, "read_held_roles", lambda *args: None)
+    monkeypatch.setattr(deploy_azure_container_apps, "check_roles", lambda *args: None)
     monkeypatch.setattr(deploy_azure_container_apps, "place_values", lambda settings: {})
     monkeypatch.setattr(deploy_azure_container_apps, "target_labels",
                         lambda *args: {deploy_common.DEPLOY_TAG: "target"})

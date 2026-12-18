@@ -91,7 +91,7 @@ from pdt.deploy_azure import (
 )
 from pdt.deploy_azure_container_apps import (
     PROVIDERS, READ_THREADS, NoRedirect, acr_arm_auth_enabled, build_image, check_environment,
-    enable_acr_arm_auth, ensure_environment, environment_actions, environment_release,
+    check_roles, enable_acr_arm_auth, ensure_environment, environment_actions, environment_release,
     environment_resource, has_image, job_name, job_tags, kept_line, lock_owner, log_query,
     place_values, pushed_image, read_held_roles, read_state, registry_reader, registry_resource,
     release_actions, release_environment, shared_locks, without_target,
@@ -1002,6 +1002,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         for group_name in app["auth"].get("allowed_groups") or []:
             actions.append(console.Markup(f"let the members of {console.value(group_name)} enter"))
     cost = web_cost(app, settings, state["price_read"], usage, 1 if values else 0)
+    check_roles(settings, sid, values, store, identity, principal or "",
+                store_condition(name, read_apps, write=has_own_store) if store else "")
     if plan_only:
         return show_plan(actions, cost)
     if not confirm(actions, assume_yes, cost):

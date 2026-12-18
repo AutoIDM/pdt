@@ -468,6 +468,7 @@ def preflight(app: dict, settings: dict) -> dict:
         fail("cannot determine the signed-in Azure principal; set "
              f"{console.value('PDT_AZURE_DEPLOYER_OBJECT_ID')}")
     settings["deployer_object_id"] = deployer_id
+    settings["deployer_name"] = str(user.get("name") or deployer_id)
     settings["deployer_principal_type"] = "User" if is_user else "ServicePrincipal"
     return settings
 
@@ -714,6 +715,69 @@ def assign_role(scope: str, principal_id: str, role: str,
     if condition:
         args += ["--condition", condition, "--condition-version", "2.0"]
     run_quiet(*args)
+
+
+ROLE_WRITE = "Microsoft.Authorization/roleAssignments/write"
+
+
+def allows(permissions: list[dict], action: str) -> bool:
+    """Whether the answer of the permissions API allows `action`: one role's permission
+    has an action that matches it and no notAction that matches it."""
+    def matches(patterns: list[str]) -> bool:
+        return any(re.fullmatch(re.escape(pattern).replace(r"\*", ".*"), action, re.IGNORECASE)
+                   for pattern in patterns)
+
+    return any(matches(item.get("actions") or []) and not matches(item.get("notActions") or [])
+               for item in permissions)
+
+
+def may_assign_roles(token: str, subscription: str, scope: str) -> bool:
+    """Whether the signed-in account may write a role assignment at `scope`. A scope that
+    does not exist yet, or that Azure cannot answer for, takes the permissions of its resource
+    group, else of the subscription. True when no read answers, so the deploy goes on as before."""
+    group = re.match(r"/subscriptions/[^/]+/resourceGroups/[^/]+", scope, re.IGNORECASE)
+    for candidate in (scope, group and group.group(0), f"/subscriptions/{subscription}"):
+        if not candidate:
+            continue
+        url = (f"{MANAGEMENT_API}{candidate}/providers/Microsoft.Authorization/permissions"
+               f"?api-version={ROLES_API_VERSION}")
+        try:
+            found = arm_list(token, url, ("rest", "--method", "get", "--url", url))
+        except ReadError:
+            continue
+        if found is not None:
+            return allows(found, ROLE_WRITE)
+    return True
+
+
+def check_role_writes(settings: dict, grants: list[tuple[str, str, str, str]]) -> None:
+    """Stop before the first change when the deploy would create a role assignment at a scope
+    where the signed-in account may not write one. `grants` are the (scope, principal id,
+    role, condition) that the deploy assigns; an empty principal id is one that the deploy
+    creates. A grant that `READ_ROLES` holds with the same condition needs no write."""
+    scopes = []
+    for scope, principal, role, condition in grants:
+        held = READ_ROLES.get((scope, principal, role)) if principal else None
+        if held and (held[0].get("condition") or "") == condition:
+            continue
+        if scope not in scopes:
+            scopes.append(scope)
+    if not scopes:
+        return
+    with console.waiting("checking: permission to grant Azure roles"), \
+            ThreadPoolExecutor(len(scopes)) as pool:
+        allowed = list(pool.map(lambda scope: may_assign_roles(
+            settings["token"], settings["subscription"], scope), scopes))
+    denied = [scope for scope, ok in zip(scopes, allowed) if not ok]
+    if not denied:
+        return
+    fail(f"Azure account {console.value(settings['deployer_name'])} may not grant roles "
+         f"({console.value(ROLE_WRITE)}), and the deploy grants roles at these scopes:\n"
+         + "".join(f"  {console.value(scope)}\n" for scope in denied)
+         + "Nothing was changed. Ask a person who can grant roles to give your account one of "
+         f"these roles on the subscription: {console.value('Owner')}, "
+         f"{console.value('Role Based Access Control Administrator')}, or "
+         f"{console.value('User Access Administrator')}. Then run the same command again.")
 
 
 def revoke_role(scope: str, principal_id: str, role: str) -> None:
