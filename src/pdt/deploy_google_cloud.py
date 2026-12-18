@@ -533,27 +533,9 @@ def run_labels(resource: dict | None) -> dict:
     return ((resource or {}).get("metadata") or {}).get("labels") or {}
 
 
-def cloud_run_cpu(value) -> float | None:
-    """1.0 for "1", "1000m", or 1; None for anything else."""
-    text = str(value)
-    try:
-        return float(text[:-1]) / 1000 if text.endswith("m") else float(text)
-    except ValueError:
-        return None
-
-
-def cloud_run_mib(value) -> int | None:
-    """512 for "512Mi", 2048 for "2Gi"; None for anything else."""
-    for unit, mib in (("Mi", 1), ("Gi", 1024)):
-        number = str(value)[:-len(unit)] if str(value).endswith(unit) else ""
-        if number.isdigit():
-            return int(number) * mib
-    return None
-
-
 def run_job_body(current: dict | None, job: str, project: str, image: str, sa: str,
                  labels: dict[str, str], env_vars: list[tuple[str, str]], sid: str,
-                 size: job_resources.Size = job_resources.DEFAULTS["google-cloud"]) -> dict | None:
+                 size: job_resources.Size) -> dict | None:
     """The Cloud Run job that `gcloud run jobs deploy` makes from `current` (None for a new job)
     with these flags and the vCPU and memory of `size`, or None when `current` already is that
     job. As with gcloud, the env vars that hold a value, or those from secret `sid`, stay as
@@ -581,9 +563,9 @@ def run_job_body(current: dict | None, job: str, project: str, image: str, sa: s
     found_labels = {key: value for key, value in (metadata.get("labels") or {}).items()
                     if key not in (DEPLOY_TAG, SECRET_TAG)}
     template_labels = (template.get("metadata") or {}).get("labels") or {}
+    # In the form Cloud Run describes a job in, so a job at this size compares equal.
+    size_limits = {"cpu": f"{round(size.cpu * 1000)}m", "memory": f"{size.memory_mib}Mi"}
     limits = (container.get("resources") or {}).get("limits") or {}
-    same_size = (cloud_run_cpu(limits.get("cpu")) == size.cpu
-                 and cloud_run_mib(limits.get("memory")) == size.memory_mib)
     new_labels = {**{key: value for key, value in found_labels.items() if SYSTEM_KEY.match(key)},
                   **labels}
     new_template_labels = {**{key: value for key, value in template_labels.items()
@@ -591,11 +573,10 @@ def run_job_body(current: dict | None, job: str, project: str, image: str, sa: s
     if (current and container.get("image") == image and task.get("serviceAccountName") == sa
             and task.get("maxRetries") == 0 and env == value_env + secret_env
             and found_labels == new_labels and template_labels == new_template_labels
-            and same_size):
+            and size_limits.items() <= limits.items()):
         return None
     container["image"] = image
-    container.setdefault("resources", {})["limits"] = {
-        **limits, "cpu": f"{round(size.cpu * 1000)}m", "memory": f"{size.memory_mib}Mi"}
+    container.setdefault("resources", {})["limits"] = {**limits, **size_limits}
     container["env"] = value_env + secret_env
     task["serviceAccountName"] = sa
     task["maxRetries"] = 0
@@ -1666,14 +1647,12 @@ def billing_detail(exc: Exception) -> str:
     return ""
 
 
-def cost_estimate(project: str, region: str, cron: str, job: str,
+def cost_estimate(project: str, region: str, cron: str, job: str, size: job_resources.Size,
                         job_exists: bool, num_secrets: int,
                         assume_yes: bool, billing_confirmed: bool = False,
                         attempt: int = 0, store_usage: tuple[int, int] | None = None,
                         currency: str = "USD",
-                        billing_wait: console.WaitOn | None = None,
-                        size: job_resources.Size = job_resources.DEFAULTS["google-cloud"],
-                        ) -> CostEstimate:
+                        billing_wait: console.WaitOn | None = None) -> CostEstimate:
     try:
         runs = config.runs_per_month(cron)
         seconds = None
@@ -1733,9 +1712,8 @@ def cost_estimate(project: str, region: str, cron: str, job: str,
         detail = billing_detail(exc)
         disabled = "has not been used" in detail or "SERVICE_DISABLED" in detail
         if not disabled and currency != "USD":
-            in_usd = cost_estimate(project, region, cron, job, job_exists, num_secrets,
-                                   assume_yes, billing_confirmed, attempt, store_usage, "USD",
-                                   size=size)
+            in_usd = cost_estimate(project, region, cron, job, size, job_exists, num_secrets,
+                                   assume_yes, billing_confirmed, attempt, store_usage, "USD")
             items, shown, converted = convert_from_usd(in_usd.items, currency)
             return CostEstimate(items, f"{region} list prices{converted}, before free tiers",
                                 in_usd.excludes, shown)
@@ -1759,10 +1737,10 @@ def cost_estimate(project: str, region: str, cron: str, job: str,
                   ) as billing_wait:
                 billing_wait.now("not ready yet")
                 time.sleep(wait)
-                return cost_estimate(project, region, cron, job,
+                return cost_estimate(project, region, cron, job, size,
                                      job_exists, num_secrets, assume_yes,
                                      billing_confirmed,
-                                     attempt + 1, store_usage, currency, billing_wait, size)
+                                     attempt + 1, store_usage, currency, billing_wait)
         fail(f"could not calculate the required monthly cost estimate: "
              f"{console.escape(detail or str(exc))}")
     converted = "" if currency == "USD" else ", converted from USD by Google Cloud"
@@ -2065,9 +2043,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if delete_runner:
         actions.append(console.Markup(f"delete service account {console.value(runner)} "
                                       f"(no other apps use it; {later})"))
-    cost = cost_estimate(project, region, cron, job, job_exists,
+    cost = cost_estimate(project, region, cron, job, size, job_exists,
                          1 if values else 0, assume_yes, billing_confirmed,
-                         store_usage=usage, currency=regions.local_currency(), size=size)
+                         store_usage=usage, currency=regions.local_currency())
 
     if plan_only:
         return show_plan(actions, cost)

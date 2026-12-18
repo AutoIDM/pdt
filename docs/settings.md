@@ -229,7 +229,7 @@ These keys set the size of the container each run of a job gets. Raise `memory` 
 | Key | Allowed values | Default | What it does |
 | --- | --- | --- | --- |
 | `cpu` | Google Cloud: `1`, `2`, `4`, `6`, or `8`. AWS: `0.25`, `0.5`, `1`, `2`, `4`, `8`, or `16`. Azure: `0.25` to `2` in steps of `0.25`. | The fewest vCPU that can hold `memory`. Without `memory`: `1` on Google Cloud, `0.25` on AWS, `0.5` on Azure. | Sets the vCPU count of a run. |
-| `memory` | A size in `MiB` or `GiB`. Google Cloud: `512MiB` to `4GiB` per vCPU (at least `2GiB` for 4 vCPU, `4GiB` for 6 or 8 vCPU). AWS: the sizes Fargate takes for the vCPU count, for example `512MiB`, `1GiB`, or `2GiB` for 0.25 vCPU and `2GiB` to `8GiB` for 1 vCPU. Azure: `2GiB` per vCPU. | The least memory the vCPU count takes, and no less than the provider's default. Without `cpu`: `512MiB` on Google Cloud and AWS, `1GiB` on Azure. | Sets the memory of a run. |
+| `memory` | A size in `MiB` or `GiB`. Google Cloud: `512MiB` to `4GiB` per vCPU (at least `2GiB` for 4 vCPU, `4GiB` for 6 or 8 vCPU). AWS: the sizes Fargate takes for the vCPU count, for example `512MiB`, `1GiB`, or `2GiB` for 0.25 vCPU and `2GiB` to `8GiB` for 1 vCPU. Azure: `2GiB` per vCPU. | The least memory the vCPU count takes. Without `cpu`: `512MiB` on Google Cloud and AWS, `1GiB` on Azure. | Sets the memory of a run. |
 
 Setting only `memory` is enough on every provider: pdt picks the fewest vCPU that can have it. `pdt validate` names the sizes a provider takes when a value does not fit. A larger size costs more per run, and the cost estimate of `pdt deploy` shows the size it priced. A size set by hand in the cloud console goes back to this size on the next deploy.
 
