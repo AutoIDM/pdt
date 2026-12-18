@@ -1,7 +1,5 @@
-import ast
-import inspect
+import importlib
 import pkgutil
-import re
 
 import pytest
 import yaml
@@ -23,28 +21,20 @@ def run_cli(monkeypatch, *argv):
     return cli.main()
 
 
-def test_each_migration_module_is_named_for_its_id_and_listed_once_oldest_first():
-    modules = sorted(info.name for info in pkgutil.iter_modules(migrations.__path__)
-                     if info.name != "base")
-    assert all(re.fullmatch(r"m\d+_[a-z0-9_]+", name) for name in modules)
-    by_id = {migration.id: migration for migration in migrations.MIGRATIONS}
-    assert sorted(int(name[1:name.index("_")]) for name in modules) == sorted(by_id)
+def test_each_migration_module_is_named_for_its_id():
+    modules = sorted(info.name for info in pkgutil.iter_modules(migrations.__path__))
+    assert modules == sorted(["base", *(str(migration.id) for migration in migrations.MIGRATIONS)])
     ids = [migration.id for migration in migrations.MIGRATIONS]
     assert ids == sorted(set(ids))
     assert all(0 < migration_id < 2**63 for migration_id in ids)
     assert migrations.NEWEST == ids[-1]
 
 
-def test_each_migration_shows_its_old_shape_and_makes_one_change():
-    for info in pkgutil.iter_modules(migrations.__path__):
-        if info.name == "base":
-            continue
-        module = __import__(f"pdt.migrations.{info.name}", fromlist=["MIGRATION"])
-        assert "Old shape" in (module.__doc__ or "") and "New shape" in module.__doc__, info.name
-        assert "\n" not in module.MIGRATION.summary
-        tree = ast.parse(inspect.getsource(module))
-        assert [node.targets[0].id for node in tree.body if isinstance(node, ast.Assign)
-                and getattr(node.targets[0], "id", "") == "MIGRATION"] == ["MIGRATION"]
+def test_each_migration_says_what_it_did_and_shows_the_old_and_new_shape():
+    for migration in migrations.MIGRATIONS:
+        module = importlib.import_module(f"pdt.migrations.{migration.id}")
+        assert migration.summary and migration.summary.endswith(".")
+        assert "Old shape" in module.__doc__ and "New shape" in module.__doc__, migration.id
 
 
 def test_a_project_without_pdt_migration_moves_to_the_newest_and_records_it_quietly(project,
@@ -125,7 +115,7 @@ def test_validate_migrates_first_and_a_deploy_plan_does_not(project, monkeypatch
     assert "Run a pdt command without --plan" in " ".join(capsys.readouterr().out.split())
     assert (project / "dashboard" / "pdt.yml").read_text() == OLD_WEB_APP
     run_cli(monkeypatch, "validate", "dashboard")
-    assert "Migrated dashboard/pdt.yml: moved cpu and memory" in capsys.readouterr().out
+    assert "Migrated dashboard/pdt.yml: Moved cpu and memory" in capsys.readouterr().out
     assert (project / "dashboard" / "pdt.yml").read_text() == (
         "app_profile: web\nweb:\n  timeout: 60\nresources:\n  cpu: 2\n")
     assert stamp(project) == migrations.NEWEST
@@ -141,7 +131,7 @@ def test_migrate_runs_every_migration_for_a_file_a_branch_brought_back(project, 
     assert "web: 'resources' belongs in the top level of the app's pdt.yml" in " ".join(capsys.readouterr().out.split())
     assert run_cli(monkeypatch, "migrate") == 0
     out = " ".join(capsys.readouterr().out.split())
-    assert "Migrated dashboard/pdt.yml: moved cpu and memory" in out
+    assert "Migrated dashboard/pdt.yml: Moved cpu and memory" in out
     assert "This project has the settings this pdt reads." in out
     assert stamp(project) == migrations.NEWEST
 

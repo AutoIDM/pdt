@@ -15,8 +15,8 @@ one. pdt.yml changes only when there is a newer migration.
 A project whose `pdt_migration` is newer than this pdt's newest migration was moved by a newer
 pdt, which this pdt cannot read, so `run` stops with a ConfigError that says to upgrade.
 
-Each migration is one module of this package, `m<id>_<what>.py`, that defines one `MIGRATION`
-(pdt.migrations.base), and MIGRATIONS lists them, oldest first. One migration makes one change
+Each migration is one module of this package named `<id>.py` (pdt.migrations.base), and
+MIGRATIONS holds every such module, oldest first. One migration makes one change
 ("Migrations" in AGENTS.md has the rules). A migration finds the old shape in the files and
 leaves a file without it as it is, so running it again changes nothing: `pdt migrate` runs every
 migration, for a file that a branch made before a migration brought back. When a migration finds
@@ -26,18 +26,28 @@ again.
 
 from __future__ import annotations
 
+import importlib
+import pkgutil
 import re
 from pathlib import Path
 
 from pdt import config, console
 from pdt.config import ConfigError
-from pdt.migrations import m1797609708_web_resources_moved
 from pdt.migrations.base import Migration
 
-# Every migration, oldest first.
-MIGRATIONS: tuple[Migration, ...] = (
-    m1797609708_web_resources_moved.MIGRATION,
-)
+
+def _load() -> tuple[Migration, ...]:
+    """Each `<id>.py` module of this package, oldest first."""
+    found = []
+    for info in pkgutil.iter_modules(__path__):
+        if info.name.isdigit():
+            module = importlib.import_module(f"{__name__}.{info.name}")
+            summary = (module.__doc__ or "").strip().split("\n")[0]
+            found.append(Migration(int(info.name), summary, module.run))
+    return tuple(sorted(found, key=lambda migration: migration.id))
+
+
+MIGRATIONS = _load()
 NEWEST = MIGRATIONS[-1].id
 KEY = "pdt_migration"
 
