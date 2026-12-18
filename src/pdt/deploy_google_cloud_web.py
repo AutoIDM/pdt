@@ -27,10 +27,12 @@ Resources per app, in the configured project and region:
                          the DNS record; Google maps the domain only for an account that has
                          verified it in Search Console, which the deploy walks through. A
                          mapping pdt made that web.domain no longer names goes, and destroy
-                         removes them all. Until the domain serves the app, each deploy
-                         (also an unchanged one) checks its DNS through Google Public DNS
-                         over HTTPS: the records Google named, a proxy in front of the name,
-                         and CAA records that leave out Google's certificate authorities.
+                         removes them all. Each deploy (also an unchanged one) reports the
+                         domain step by step: its DNS, through Google Public DNS over HTTPS
+                         (the records Google named, a proxy in front of the name, CAA records
+                         that leave out Google's certificate authorities); Google's
+                         certificate, which an interactive deploy offers to wait for; and
+                         the live address, which must send a stranger to Google's sign-in.
                          Domain mappings are a Preview feature that gcloud reaches only
                          through its beta component, so pdt calls the API.
 resources: sets the instance size, and web: its scale and timeout; web_app.service fills in
@@ -483,50 +485,166 @@ def dns_problems(domain: str, records: list[dict]) -> list[str] | None:
     return problems
 
 
-def show_dns(domain: str, mapping: dict, service_address: str, app_name: str) -> None:
-    """What the deployer does next for the domain: nothing once it serves the app, else fix
-    what public DNS lacks and wait for the certificate."""
+# How long an interactive deploy waits for Google's certificate, and how often it asks.
+CERTIFICATE_WAIT_SECONDS = 30 * 60
+CERTIFICATE_POLL_SECONDS = 15
+# Where Identity-Aware Proxy sends a visitor with no sign-in.
+GOOGLE_SIGN_IN = "accounts.google.com"
+
+
+@dataclass(frozen=True)
+class Domain:
+    """A custom domain of a deploy, and what showing its state needs."""
+
+    name: str
+    project: str
+    region: str
+    # The app's run.app address, which works while the domain does not yet.
+    service_address: str
+    app_name: str
+    interactive: bool
+
+    @property
+    def url(self) -> str:
+        return f"https://{self.name}/"
+
+    def again(self) -> str:
+        return (f"Run {console.value(f'pdt deploy {self.app_name}')} again to check it; it "
+                "changes nothing while the app is unchanged")
+
+
+def certificate_state(mapping: dict) -> str:
+    """Google's own words for where the domain's certificate stands."""
+    certificate = condition(mapping, "CertificateProvisioned")
+    if certificate.get("status") == "True":
+        return "issued"
+    message = (certificate.get("message") or condition(mapping, "Ready").get("message")
+               or "Google has not started it yet")
+    return f"not issued yet. Google says: {message}"
+
+
+def https_answer(domain: str) -> tuple[str, str]:
+    """How https://<domain>/ answers a visitor with no sign-in: ("sign-in", where) when it sends
+    the visitor to Google's sign-in, ("open", status) when anything else answers, and
+    ("none", why) when nothing does, as before the certificate is on."""
+    connection = http.client.HTTPSConnection(domain, timeout=15)
+    try:
+        connection.request("GET", "/", headers={"User-Agent": "pdt"})
+        response = connection.getresponse()
+        location = response.getheader("Location") or ""
+    except (OSError, http.client.HTTPException) as exc:
+        return "none", str(exc) or type(exc).__name__
+    finally:
+        connection.close()
+    if (300 <= response.status < 400
+            and urllib.parse.urlsplit(location).hostname == GOOGLE_SIGN_IN):
+        return "sign-in", location
+    return "open", f"HTTP {response.status}"
+
+
+def report_live(domain: Domain) -> None:
+    """Visit the domain as a stranger would: it must answer, and send the visitor to sign in."""
+    with console.waiting(f"checking: {console.value(domain.url)}"):
+        kind, detail = https_answer(domain.name)
+    if kind == "sign-in":
+        console.done(f"{console.value(domain.url)} is live: it sends a visitor who is not "
+                     "signed in to Google's sign-in, as Identity-Aware Proxy does.")
+    elif kind == "open":
+        console.warn(f"{console.value(domain.url)} answered {console.escape(detail)} to a visitor "
+                     "who is not signed in, where Identity-Aware Proxy sends them to Google's "
+                     "sign-in; check the service's IAP setting in the Cloud console")
+    else:
+        console.note(f"Google says {console.value(domain.name)} is ready, but "
+                     f"{console.value(domain.url)} does not answer yet "
+                     f"({console.escape(detail)}); it can take a few more minutes. "
+                     f"{domain.again()}")
+
+
+def wait_for_certificate(domain: Domain) -> None:
+    """Ask Google every CERTIFICATE_POLL_SECONDS until the domain serves the app, for up to
+    CERTIFICATE_WAIT_SECONDS. Ctrl+C stops the wait and not the deploy, which is done."""
+    deadline = time.monotonic() + CERTIFICATE_WAIT_SECONDS
+    mapping = None
+    try:
+        with console.waiting(f"waiting: Google's certificate for {console.value(domain.name)} "
+                             "(Ctrl+C stops waiting; the deploy is done)"):
+            while time.monotonic() < deadline:
+                time.sleep(CERTIFICATE_POLL_SECONDS)
+                try:
+                    mapping = gc.api_json(mappings_url(domain.project, domain.region, domain.name))
+                except gc.ApiReadError:
+                    continue
+                if mapping_ready(mapping):
+                    break
+    except KeyboardInterrupt:
+        console.say()
+        console.note(f"Stopped waiting. Google goes on issuing the certificate. {domain.again()}")
+        return
     if mapping_ready(mapping):
-        console.done(f"{console.value(domain)} serves the app.")
+        console.done(f"Certificate: issued for {console.value(domain.name)}.")
+        report_live(domain)
+        return
+    console.note(f"Google has not issued the certificate for {console.value(domain.name)} in "
+                 f"{console.value(CERTIFICATE_WAIT_SECONDS // 60)} minutes; it can take up to 24 hours. "
+                 f"{domain.again()}")
+
+
+def show_domain(domain: Domain, mapping: dict) -> None:
+    """Where the custom domain stands, step by step: Google's DNS records, public DNS, Google's
+    certificate, and the live address. An interactive deploy offers to wait for the
+    certificate."""
+    if mapping_ready(mapping):
+        report_live(domain)
         return
     records = mapping_records(mapping)
     if not records:
-        console.note(f"Google has not named the DNS records for {console.value(domain)} yet; "
-                     f"run {console.value(f'pdt deploy {app_name}')} again later to see them")
+        console.note(f"Google has not named the DNS records for {console.value(domain.name)} "
+                     f"yet. {domain.again()}")
         return
-    with console.waiting(f"checking: the public DNS of {console.value(domain)}"):
-        problems = dns_problems(domain, records)
+    with console.waiting(f"checking: the public DNS of {console.value(domain.name)}"):
+        problems = dns_problems(domain.name, records)
+    wanted = ", ".join(f"{record.get('type')} {record.get('rrdata')}" for record in records)
     if problems == []:
-        console.done(f"Public DNS sends {console.value(domain)} to Google. Google issues its "
-                     "certificate next, usually within 15 minutes and at most in 24 hours. Until "
-                     f"then the app is at {console.value(service_address)}")
+        console.done(f"DNS: set up properly. Public DNS sends {console.value(domain.name)} to "
+                     f"Google ({console.value(wanted)}).")
+        console.say(f"Certificate: {console.escape(certificate_state(mapping))}")
+        console.say(f"Google usually issues it within 15 minutes, and at most in 24 hours. Until "
+                    f"then the app is at {console.value(domain.service_address)}")
+        try:
+            wait = domain.interactive and console.confirm(
+                "Wait here for Google's certificate?", default=True)
+        except EOFError:
+            wait = False
+        if wait:
+            wait_for_certificate(domain)
+        else:
+            console.note(domain.again())
         return
     if problems is None:
         console.note(f"pdt could not ask public DNS ({console.value(PUBLIC_DNS)}) about "
-                     f"{console.value(domain)}")
+                     f"{console.value(domain.name)}")
     for problem in problems or []:
         console.warn(f"DNS: {console.escape(problem)}")
     console.heading(f"Add {'this DNS record' if len(records) == 1 else 'these DNS records'} "
-                    f"for {console.value(domain)} at your DNS host:")
+                    f"for {console.value(domain.name)} at your DNS host:")
     for record in records:
         console.bullet(f"{console.value(record.get('type') or '')} record, name "
                        f"{console.value(record.get('name') or '@')}, value "
                        f"{console.value(record.get('rrdata') or '')}")
-    console.note(f"Then run {console.value(f'pdt deploy {app_name}')} again to check it. "
-                 f"Once public DNS has the record, Google issues the certificate for "
-                 f"{console.value(domain)}, usually within 15 minutes and at most in 24 hours. "
-                 f"Until then the app is at {console.value(service_address)}")
+    console.note(f"Once public DNS has the record, Google issues the certificate for "
+                 f"{console.value(domain.name)}, usually within 15 minutes and at most in 24 "
+                 f"hours. Until then the app is at {console.value(domain.service_address)}. "
+                 f"{domain.again()}")
 
 
-def domain_status(project: str, region: str, domain: str, service_address: str,
-                  app_name: str) -> None:
-    """show_dns for a deploy that changed nothing, so deploying again checks the DNS."""
+def domain_status(domain: Domain) -> None:
+    """show_domain for a deploy that changed nothing, so deploying again checks the domain."""
     try:
-        mapping = gc.api_json(mappings_url(project, region, domain))
+        mapping = gc.api_json(mappings_url(domain.project, domain.region, domain.name))
     except gc.ApiReadError:
         return
     if mapping is not None:
-        show_dns(domain, mapping, service_address, app_name)
+        show_domain(domain, mapping)
 
 
 @dataclass(frozen=True)
@@ -1128,9 +1246,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     target = target_labels(app, "linux/amd64", values, settings)
     if skip_unchanged(app, gc.deployed_labels("services", service, region, project), target,
                       plan_only):
-        if domain:
-            domain_status(project, region, domain,
-                          service_url(name, project_number(project), region), name)
+        if domain and not plan_only:
+            domain_status(Domain(domain, project, region,
+                                 service_url(name, project_number(project), region), name,
+                                 interactive))
         return 0
     cloud = build_in_cloud(app, "Cloud Build", "linux/amd64")
     apis = (*APIS, *((IAP_API, RESOURCE_MANAGER_API) if gate else ()), *((gc.CLOUD_BUILD_API,) if cloud else ()))
@@ -1481,7 +1600,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     gc.record_deploy("services", service, region, project, target)
     console.done(f"Deployed {console.value(name)}: {console.value(app_url)}")
     if domain:
-        show_dns(domain, mapping or {}, url, name)
+        show_domain(Domain(domain, project, region, url, name, interactive), mapping or {})
     report_url(app_url)
     if app["pause"]:
         console.note(f"{console.value(name)} is paused; {console.value(f'pdt unpause {name}')} "

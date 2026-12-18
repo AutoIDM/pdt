@@ -1100,7 +1100,9 @@ def mapping(name=DOMAIN, route="pdt-dashboard", managed=True, ready=False):
 class FakeDomains:
     """The Cloud Run Admin API of domain mappings; any other API read fails, as in conftest."""
 
-    def __init__(self, mappings=(), verified=("example.com",), refuse="", dns=None):
+    def __init__(self, mappings=(), verified=("example.com",), refuse="", dns=None,
+                 https=("sign-in", "https://accounts.google.com/o/oauth2/v2/auth")):
+        self.https = https
         self.mappings = {gweb.mapping_name(item): item for item in mappings}
         # (name, kind) -> the values public DNS holds; a name not listed has no records.
         self.dns = dns or {}
@@ -1150,6 +1152,7 @@ def domains_api(monkeypatch, domains: FakeDomains) -> FakeDomains:
     monkeypatch.setattr(gweb, "MAPPING_WAITS", ())
     monkeypatch.setattr(gweb, "dns_answers",
                         lambda name, kind: list(domains.dns.get((name, kind), [])))
+    monkeypatch.setattr(gweb, "https_answer", lambda name: domains.https)
     return domains
 
 
@@ -1172,7 +1175,7 @@ def test_web_domain_maps_the_domain_after_the_service_and_prints_its_dns_record(
     assert f"Deployed dashboard: https://{DOMAIN}/" in out
     assert f"DNS: {DOMAIN} has no CNAME record yet" in out
     assert "CNAME record, name dashboards, value ghs.googlehosted.com." in out
-    assert "Then run pdt deploy dashboard again to check it." in out
+    assert "Run pdt deploy dashboard again to check it; it changes nothing" in out
     assert f"Until then the app is at https://pdt-dashboard-{NUMBER}.{REGION}.run.app/" in out
 
 
@@ -1194,7 +1197,8 @@ def test_a_domain_that_already_serves_the_app_is_kept(google, monkeypatch, capsy
     assert domains.writes == []
     assert f"use existing domain mapping {DOMAIN}" in plan
     out = " ".join(capsys.readouterr().out.split())
-    assert f"{DOMAIN} serves the app." in out and "CNAME" not in out
+    assert f"https://{DOMAIN}/ is live: it sends a visitor who is not signed in to Google's" in out
+    assert "CNAME" not in out
 
 
 @pytest.mark.parametrize("found, why", [
@@ -1375,14 +1379,123 @@ def test_dns_answers_reads_google_public_dns(monkeypatch):
     assert gweb.dns_answers(DOMAIN, "CNAME") is None
 
 
-def test_a_domain_whose_dns_points_at_google_waits_only_for_the_certificate(capsys, monkeypatch):
-    domains_api(monkeypatch, FakeDomains(dns={(DOMAIN, "CNAME"): ["ghs.googlehosted.com"]}))
+def pending():
     found = mapping()
     found["status"]["resourceRecords"] = GHS
-    gweb.show_dns(DOMAIN, found, "https://run.app/", "dashboard")
+    found["status"]["conditions"].append({"type": "CertificateProvisioned", "status": "Unknown",
+                                          "message": WAITING})
+    return found
+
+
+def a_domain(interactive=False):
+    return gweb.Domain(DOMAIN, PROJECT, REGION, "https://run.app/", "dashboard", interactive)
+
+
+GOOD_DNS = {(DOMAIN, "CNAME"): ["ghs.googlehosted.com"]}
+
+
+def test_good_dns_says_so_and_gives_the_certificate_state(capsys, monkeypatch):
+    domains_api(monkeypatch, FakeDomains(dns=GOOD_DNS))
+    monkeypatch.setattr(gweb.console, "confirm", lambda *a, **k: pytest.fail("asked"))
+    gweb.show_domain(a_domain(), pending())
     out = " ".join(capsys.readouterr().out.split())
-    assert f"Public DNS sends {DOMAIN} to Google. Google issues its certificate next" in out
+    assert (f"DNS: set up properly. Public DNS sends {DOMAIN} to Google "
+            "(CNAME ghs.googlehosted.com.).") in out
+    assert f"Certificate: not issued yet. Google says: {WAITING}" in out
+    assert "Until then the app is at https://run.app/" in out
+    assert "Run pdt deploy dashboard again to check it" in out
     assert "Add this DNS record" not in out
+
+
+def waits(monkeypatch, domains, answers):
+    """Each poll of the mapping takes the next answer; the last one stays."""
+    monkeypatch.setattr(gweb.console, "confirm", lambda *a, **k: True)
+    monkeypatch.setattr(gweb.time, "sleep", lambda seconds: None)
+    seen = []
+
+    def api(url, data=None, method=None):
+        seen.append(url)
+        return answers[min(len(seen), len(answers)) - 1]
+    monkeypatch.setattr(gc, "api_json", api)
+    return seen
+
+
+def test_an_interactive_deploy_waits_for_the_certificate_and_visits_the_domain(capsys, monkeypatch):
+    domains = domains_api(monkeypatch, FakeDomains(dns=GOOD_DNS))
+    seen = waits(monkeypatch, domains, [pending(), mapping(ready=True)])
+    gweb.show_domain(a_domain(interactive=True), pending())
+    assert seen == [gweb.mappings_url(PROJECT, REGION, DOMAIN)] * 2
+    out = " ".join(capsys.readouterr().out.split())
+    assert f"Certificate: issued for {DOMAIN}." in out
+    assert f"https://{DOMAIN}/ is live: it sends a visitor who is not signed in" in out
+
+
+def test_the_wait_for_the_certificate_ends(capsys, monkeypatch):
+    domains = domains_api(monkeypatch, FakeDomains(dns=GOOD_DNS))
+    waits(monkeypatch, domains, [pending()])
+    monkeypatch.setattr(gweb, "CERTIFICATE_WAIT_SECONDS", 0)
+    gweb.show_domain(a_domain(interactive=True), pending())
+    out = " ".join(capsys.readouterr().out.split())
+    assert f"Google has not issued the certificate for {DOMAIN} in 0 minutes" in out
+    assert "Run pdt deploy dashboard again to check it" in out
+
+
+def test_ctrl_c_stops_the_wait_and_not_the_deploy(capsys, monkeypatch):
+    domains_api(monkeypatch, FakeDomains(dns=GOOD_DNS))
+    monkeypatch.setattr(gweb.console, "confirm", lambda *a, **k: True)
+
+    def interrupt(seconds):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(gweb.time, "sleep", interrupt)
+    gweb.show_domain(a_domain(interactive=True), pending())
+    assert "Stopped waiting. Google goes on issuing the certificate." in " ".join(
+        capsys.readouterr().out.split())
+
+
+def test_a_domain_that_answers_without_sign_in_is_a_warning(capsys, monkeypatch):
+    domains_api(monkeypatch, FakeDomains(https=("open", "HTTP 200")))
+    gweb.show_domain(a_domain(), mapping(ready=True))
+    out = " ".join(capsys.readouterr().out.split())
+    assert f"https://{DOMAIN}/ answered HTTP 200 to a visitor who is not signed in" in out
+
+
+def test_a_ready_domain_that_does_not_answer_yet_says_to_check_again(capsys, monkeypatch):
+    domains_api(monkeypatch, FakeDomains(https=("none", "certificate verify failed")))
+    gweb.show_domain(a_domain(), mapping(ready=True))
+    out = " ".join(capsys.readouterr().out.split())
+    assert "does not answer yet (certificate verify failed)" in out
+
+
+class FakeConnection:
+    answer = (302, "https://accounts.google.com/o/oauth2/v2/auth?client_id=x")
+
+    def __init__(self, host, timeout=None):
+        self.host = host
+
+    def request(self, method, path, headers=None):
+        if isinstance(self.answer, Exception):
+            raise self.answer
+
+    def getresponse(self):
+        status, location = self.answer
+        return type("Response", (), {"status": status,
+                                     "getheader": lambda self, name: location})()
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize("answer, result", [
+    ((302, "https://accounts.google.com/o/oauth2/v2/auth?client_id=x"),
+     ("sign-in", "https://accounts.google.com/o/oauth2/v2/auth?client_id=x")),
+    ((302, "https://evil.example/accounts.google.com"), ("open", "HTTP 302")),
+    ((200, None), ("open", "HTTP 200")),
+    (OSError("no certificate"), ("none", "no certificate")),
+])
+def test_https_answer_tells_the_sign_in_from_an_open_app(monkeypatch, answer, result):
+    monkeypatch.setattr(FakeConnection, "answer", answer)
+    monkeypatch.setattr(gweb.http.client, "HTTPSConnection", FakeConnection)
+    assert gweb.https_answer(DOMAIN) == result
 
 
 def test_deploying_an_unchanged_app_again_checks_its_dns(google, monkeypatch, capsys):
