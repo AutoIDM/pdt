@@ -33,12 +33,23 @@ def test_no_command_prints_help(monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("flag", ["--help", "-h"])
-def test_help_points_to_the_discord_and_hides_welcome(monkeypatch, capsys, flag):
+def test_help_points_to_the_help_page_and_hides_welcome(monkeypatch, capsys, flag):
     with pytest.raises(SystemExit):
         run_cli(monkeypatch, flag)
     out = capsys.readouterr().out
-    assert f"{watch.COMMUNITY} {watch.SUPPORT_URL}" in " ".join(out.split())
+    assert f"{watch.SUPPORT} {watch.SUPPORT_URL}" in " ".join(out.split())
     assert "welcome" not in out
+
+
+@pytest.mark.parametrize("opened", [True, False])
+def test_help_opens_the_help_page(tmp_path, monkeypatch, capsys, opened):
+    monkeypatch.chdir(tmp_path)
+    urls = []
+    monkeypatch.setattr("webbrowser.open", lambda url: urls.append(url) or opened)
+    assert run_cli(monkeypatch, "help") == 0
+    assert urls == ["https://www.autoidm.com/help?utm_source=pdt_cli&utm_medium=referral"
+                    "&utm_campaign=pdt"]
+    assert urls[0] in "".join(capsys.readouterr().out.split())
 
 
 def test_welcome_with_a_command_prints_the_welcome_then_an_error(tmp_path, monkeypatch, capsys):

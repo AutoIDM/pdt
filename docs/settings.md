@@ -56,7 +56,7 @@ Each kind of setting merges in its own way:
 | `apps` | A list of [app entries](#app-keys). Each entry needs `name`. | No list. | Holds settings for each app. pdt finds an app from its folder, so an app does not need an entry. |
 | `docker-build` | `auto`, `local`, or `cloud`. | `auto` | Sets where a deploy builds the image. See [`docker-build`](#app-keys). |
 | `alerts` | A list of [alert entries](#alerts-entries), or `false`. | No list. | Sets where pdt sends events. An app can replace the list. |
-| `error-watch` | `true` or `false`. | `true` | After a command fails at a terminal, pdt prints one line with a link to the pdt community. `false` turns off that line. pdt sends nothing anywhere. |
+| `error-watch` | `true` or `false`. | `true` | After a command fails at a terminal, pdt prints one line with a link to the AutoIDM help page. `false` turns off that line. pdt sends nothing anywhere. |
 | `pdt_migration` | The id of a pdt migration, such as `1797609708`. | No migration. | Records the newest pdt migration the project went through. pdt writes it and moves it forward; see [Migrations](migrations.md). |
 
 This `pdt.yml` shows every key at the top level:

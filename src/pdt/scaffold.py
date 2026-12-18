@@ -632,7 +632,7 @@ def init(directory: str | None, assume_yes: bool) -> int:
     steps.append(("pdt examples", "see what else you can start from"))
     console.next_steps(steps)
     console.say()
-    console.say(f"{watch.COMMUNITY} {console.value(watch.SUPPORT_URL)}")
+    console.say(f"{watch.SUPPORT} {console.value(watch.SUPPORT_URL)}")
     return 0
 
 
@@ -643,7 +643,7 @@ def welcome() -> int:
                         (f"pdt run {STARTER}", "run the starter app on this computer"),
                         ("pdt --help", "see every command")], "Get started:")
     console.say()
-    console.say(f"{watch.COMMUNITY} {console.value(watch.SUPPORT_URL)}")
+    console.say(f"{watch.SUPPORT} {console.value(watch.SUPPORT_URL)}")
     return 0
 
 

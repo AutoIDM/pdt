@@ -90,22 +90,22 @@ def test_init_keeps_the_users_own_agent_docs(tmp_path, monkeypatch):
     assert (tmp_path / "CLAUDE.md").read_text().strip() == "@AGENTS.md"
 
 
-def test_init_starts_with_the_art_and_ends_with_the_discord_link(tmp_path, monkeypatch, capsys):
+def test_init_starts_with_the_art_and_ends_with_the_help_link(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("PDT_PROJECT", raising=False)
     monkeypatch.chdir(tmp_path)
     assert scaffold.init(None, assume_yes=True) == 0
     out = capsys.readouterr().out
     assert out.startswith(scaffold.ART)
-    assert out.rstrip().endswith(f"{watch.COMMUNITY} {watch.SUPPORT_URL}")
+    assert out.rstrip().endswith(f"{watch.SUPPORT} {watch.SUPPORT_URL}")
 
 
-def test_welcome_shows_the_art_the_first_commands_and_the_discord_link(capsys):
+def test_welcome_shows_the_art_the_first_commands_and_the_help_link(capsys):
     assert scaffold.welcome() == 0
     out = capsys.readouterr().out
     assert scaffold.ART in out
     assert "pdt init my-project" in out
     assert f"pdt run {scaffold.STARTER}" in out
-    assert out.rstrip().endswith(f"{watch.COMMUNITY} {watch.SUPPORT_URL}")
+    assert out.rstrip().endswith(f"{watch.SUPPORT} {watch.SUPPORT_URL}")
 
 
 def test_a_cp1252_stdout_leaves_out_the_art(monkeypatch):
@@ -115,7 +115,7 @@ def test_a_cp1252_stdout_leaves_out_the_art(monkeypatch):
     stdout.flush()
     out = stdout.buffer.getvalue().decode("cp1252")
     assert "pdt init my-project" in out
-    assert out.rstrip().endswith(f"{watch.COMMUNITY} {watch.SUPPORT_URL}")
+    assert out.rstrip().endswith(f"{watch.SUPPORT} {watch.SUPPORT_URL}")
 
 
 def test_a_stdout_with_no_encoding_still_prints_the_welcome(monkeypatch):
@@ -132,7 +132,7 @@ def test_a_stdout_with_no_encoding_still_prints_the_welcome(monkeypatch):
     stdout = Writer()
     monkeypatch.setattr(sys, "stdout", stdout)
     assert scaffold.welcome() == 0
-    assert stdout.text.rstrip().endswith(f"{watch.COMMUNITY} {watch.SUPPORT_URL}")
+    assert stdout.text.rstrip().endswith(f"{watch.SUPPORT} {watch.SUPPORT_URL}")
 
 
 def test_the_art_fits_a_narrow_console():
