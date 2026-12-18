@@ -5,6 +5,10 @@ of them. `os.environ["X"]` is a required read; `os.environ.get("X")` and
 `os.getenv("X")`, with or without a default, are optional reads. The forms
 also count through `import os as o` and `from os import environ, getenv`.
 A name the code builds at run time is not found.
+
+`alert_sends` finds the alerts the code sends in the same way:
+`alerts.send(NAME, ...)` of pdt.utils.alerts and `lifecycle.emit(NAME, ...)` of
+pdt.lifecycle, where NAME is a string or a module-level constant that holds one.
 """
 
 from __future__ import annotations
@@ -13,6 +17,8 @@ import ast
 from pathlib import Path
 
 from pdt.powershell import SYSTEM_ENV_VARS
+
+SENDERS = {"pdt.utils.alerts": "send", "pdt.lifecycle": "emit"}
 
 
 def app_files(folder: Path) -> list[Path]:
@@ -96,3 +102,48 @@ def unlisted_env_reads(folder: Path, env: dict) -> tuple[dict[str, str], list[st
             listed.add(key)
             (required if kind == "required" else optional)[name] = where
     return required, list(optional)
+
+
+def alert_sends(folder: Path) -> list[tuple[str, str]]:
+    """(file:line, name) of each alert the code sends, in file and line order."""
+    found = []
+    for path in app_files(folder):
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        except (SyntaxError, UnicodeDecodeError, ValueError):
+            continue
+        modules: dict[str, str] = {}
+        functions: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module in SENDERS:
+                functions |= {alias.asname or alias.name for alias in node.names
+                              if alias.name == SENDERS[node.module]}
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                for alias in node.names:
+                    module = f"{node.module}.{alias.name}"
+                    if module in SENDERS:
+                        modules[alias.asname or alias.name] = SENDERS[module]
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in SENDERS and alias.asname:
+                        modules[alias.asname] = SENDERS[alias.name]
+        constants = {target.id: node.value.value for node in tree.body
+                     if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+                     and isinstance(node.value.value, str)
+                     for target in node.targets if isinstance(target, ast.Name)}
+        file_sends = []
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and node.args):
+                continue
+            func, first = node.func, node.args[0]
+            sends = (isinstance(func, ast.Name) and func.id in functions) or (
+                isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
+                and modules.get(func.value.id) == func.attr)
+            if not sends:
+                continue
+            if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                file_sends.append((node.lineno, first.value))
+            elif isinstance(first, ast.Name) and first.id in constants:
+                file_sends.append((node.lineno, constants[first.id]))
+        found.extend((f"{path.name}:{line}", name) for line, name in sorted(file_sends))
+    return found

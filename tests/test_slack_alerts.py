@@ -494,3 +494,40 @@ def test_pdt_alert_posts_the_app_text_fields_and_link_to_each_entry_that_selects
     fields = [field["text"] for block in blocks for field in block.get("fields", [])]
     assert "*App*\napp1" in fields and "*Total*\n$1,250.00" in fields
     assert blocks[-2]["elements"][0]["url"] == "https://example.com/reports"
+
+
+@pytest.mark.parametrize(("events", "warnings"), [
+    ("['license:*']", []),
+    ("[job:run-failed, 'billing:*']", [
+        "license-findings: the code sends the alert license:waste-over-limit, and no alerts entry "
+        "lists it in events; add license:waste-over-limit to the events of an entry",
+        "alerts events lists billing:*, and no app sends an alert of that name and pdt sends no "
+        "event of that name"]),
+])
+def test_validate_names_the_alerts_an_app_sends_and_warns_when_no_entry_or_no_app_matches(
+        project, monkeypatch, capsys, events, warnings):
+    (project / "pdt.yml").write_text(
+        f"platform:\n  provider: azure\nalerts:\n  - type: console\n    events: {events}\n")
+    add_app(project, "license-findings", run_body=(
+        "from pdt.utils import alerts\n\n"
+        "def main():\n    alerts.send('license:waste-over-limit', 'text')\n"))
+    monkeypatch.setattr("sys.argv", ["pdt", "validate"])
+    assert cli.main() == 0
+    out = " ".join(capsys.readouterr().out.split())
+    assert "alerts the code sends: license:waste-over-limit (run.py line 4)" in out
+    for warning in warnings:
+        assert warning in out
+    assert ("no alerts entry" in out or "no app sends" in out) is bool(warnings)
+
+
+def test_setup_lists_a_sent_alert_unchecked_and_keeps_a_name_it_does_not_know(
+        project, monkeypatch):
+    (project / "pdt.yml").write_text(
+        "alerts:\n  - type: console\n    events: [job:run-failed, billing:over-budget]\n")
+    add_app(project, "license-findings", run_body=(
+        "from pdt.utils import alerts\n\n"
+        "def main():\n    alerts.send('license:waste-over-limit', 'text')\n"))
+    answers(monkeypatch, "", str(len(lifecycle.EVENTS) + 1), "")
+    assert alerts_cli.setup() == 0
+    assert config.load_yaml(project / "pdt.yml")["alerts"] == [{"type": "console", "events": [
+        "job:run-failed", "license:waste-over-limit", "billing:over-budget"]}]
