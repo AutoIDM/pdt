@@ -94,12 +94,12 @@ from typing import Callable, Iterator
 from dotenv import set_key
 
 from pdt import config, console, deploy_google_cloud as gc, regions, runs_cli
-from pdt.deploy import DECLINED, confirm, show_plan
+from pdt.deploy import DECLINED, confirm, show_kept, show_plan
 from pdt.deploy_common import (
-    AUDIT_NAME, BUILD_TAG, DEPLOY_TAG, SECRET_HASH_ITERATIONS, STORE_TAGS, CostEstimate,
-    audit_kept_line, build_in_cloud, cached_price, ensure_image, exclude_audit, fail, fetch_json, gather_secrets, image_action, report_url,
-    secret_contents, skip_unchanged, store_kept_line, store_plan_lines, target_labels,
-    warn_if_locked)
+    BUILD_TAG, DEPLOY_TAG, SECRET_HASH_ITERATIONS, STORE_TAGS, CostEstimate, build_in_cloud,
+    cached_price, destroy_everything, ensure_image, exclude_audit, fail, fetch_json,
+    gather_secrets, image_action, report_url, secret_contents, skip_unchanged, store_plan_lines,
+    target_labels, warn_if_locked)
 from pdt import google_oauth, local_signin, web_app
 from pdt.utils.env_secret import private_file
 from pdt.web_app import (
@@ -1688,10 +1688,6 @@ def destroy(app: dict, assume_yes: bool) -> int:
         delete_image = any(gc.image_name(item) == name for item in images) and not delete_repo
         # The builder and the build bucket go with the last of the project's jobs and web apps.
         last_app = not jobs and not services and not incomplete
-        # The audit logs stay after the last app, as the data store does.
-        audit_bucket = (gc.describe_json("logging", "buckets", "describe", AUDIT_NAME,
-                                         f"--location={gc.AUDIT_LOCATION}", "--project", project)
-                        if last_app else None)
         builder = gc.builder_email(project)
         builder_account = gc.service_account_or_none(project, builder)
         builds = gc.build_bucket(project)
@@ -1701,6 +1697,8 @@ def destroy(app: dict, assume_yes: bool) -> int:
         store = gc.deployer_store(project, name) if app["storage"] else None
         bucket_present = gc.read_json_or_none("storage", "buckets", "describe",
                                               f"gs://{bucket}") is not None
+        everything = destroy_everything()
+        retained = gc.retained_state(project, name, bucket, bucket_present, last_app, store)
         keep_grant = incomplete or secret_unread or (sa, name) in pairs
         revoke_folder = (bucket_present and not keep_grant
                          and gc.folder_grant_exists(bucket, name, sa))
@@ -1754,6 +1752,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
         actions.append(console.Markup(f"delete service account {console.value(builder)}"))
     if delete_builds:
         actions.append(console.Markup(f"delete bucket {console.value(builds)}"))
+    actions += retained.actions(everything)
     kept = []
     if current is not None and not delete_service:
         kept.append(f"Cloud Run service {console.value(service)}")
@@ -1773,21 +1772,16 @@ def destroy(app: dict, assume_yes: bool) -> int:
         kept.append(f"service account {console.value(builder)}")
     if builds_bucket is not None and not delete_builds:
         kept.append(f"bucket {console.value(builds)}")
-    if bucket_present and store is not None:
-        kept.append(store_kept_line(f"bucket {console.value(bucket)}", store.usage()[0], name))
-    if audit_bucket is not None:
-        kept.append(audit_kept_line(f"log bucket {console.value(AUDIT_NAME)}"))
+    kept += retained.kept(everything)
+    hint = retained.hint(everything)
     if not actions:
         console.done(f"Nothing to remove for {console.value(name)} in project "
                      f"{console.value(project)}.")
-        if kept:
-            console.heading("Still present:")
-            for resource in kept:
-                console.bullet(resource)
+        show_kept(kept, hint)
         return 0
-    if store is not None and (revoke_folder or revoke_bucket):
+    if store is not None and (revoke_folder or revoke_bucket or (everything and retained.objects)):
         warn_if_locked(store, name)
-    if not confirm(actions, assume_yes):
+    if not confirm(actions, assume_yes, kept=kept, hint=hint):
         console.warn("Aborted; nothing was changed.")
         return DECLINED
 
@@ -1829,11 +1823,10 @@ def destroy(app: dict, assume_yes: bool) -> int:
         console.step(f"deleting bucket {console.value(builds)}")
         gc.run_quiet("storage", "rm", "--recursive", f"gs://{builds}/", "--project", project,
                      slow=f"deleting: bucket {console.value(builds)}")
+    if everything:
+        retained.apply()
     console.done(f"Removed {console.value(name)} from project {console.value(project)}.")
-    if kept:
-        console.heading("Still present:")
-        for resource in kept:
-            console.bullet(resource)
+    show_kept(kept, hint)
     return 0
 
 

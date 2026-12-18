@@ -26,7 +26,7 @@ class Cloud:
         self.answer = answer
 
     def dispatch(self, provider, command, app_name, assume_yes, extra=None, rebuild=False,
-                 platform=None, force=False):
+                 platform=None, force=False, everything=False):
         self.calls.append((command, *(extra or [])))
         return self.codes.get(command, 0)
 

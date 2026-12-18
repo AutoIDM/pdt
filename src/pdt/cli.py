@@ -439,7 +439,7 @@ def deploy_all(assume_yes: bool, skip_failures: bool, run: bool = False,
                     assume_yes, skip_failures, run, parallel)
 
 
-def destroy_all(assume_yes: bool, skip_failures: bool) -> int:
+def destroy_all(assume_yes: bool, skip_failures: bool, everything: bool = False) -> int:
     names = config.destroyable_apps()
     if not names:
         say_no_apps()
@@ -456,7 +456,8 @@ def destroy_all(assume_yes: bool, skip_failures: bool) -> int:
         for name in deployed:
             console.name(name)
     return each_app("destroy", deployed,
-                    lambda name: deploy.destroy(name, assume_yes=assume_yes),
+                    lambda name: deploy.destroy(name, assume_yes=assume_yes,
+                                                everything=everything),
                     assume_yes, skip_failures)
 
 
@@ -541,11 +542,11 @@ def cmd_destroy(args) -> int:
         if args.app is not None:
             console.error("pick an app or --all, not both")
             return 1
-        return destroy_all(args.yes, args.skip_failures)
+        return destroy_all(args.yes, args.skip_failures, args.everything)
     name = choose_app(args.app, "destroy")
     if name is None:
         return 1
-    return deploy.destroy(name, assume_yes=args.yes)
+    return deploy.destroy(name, assume_yes=args.yes, everything=args.everything)
 
 
 def use_app_folder(args) -> None:
@@ -866,6 +867,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "destroyed")
     p.add_argument("--skip-failures", action="store_true",
                    help="with --all, go on past an app that fails to destroy instead of asking")
+    p.add_argument("--everything", action="store_true",
+                   help="also delete the app's stored data, and with the last app the data "
+                        "store and the audit logs, which destroy otherwise keeps")
     p.set_defaults(func=cmd_destroy)
     p = add_parser("pause", help="stop an app's schedule from starting runs, or stop a web "
                                  "app's server")

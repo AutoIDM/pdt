@@ -40,7 +40,7 @@ class Cloud:
         monkeypatch.setattr(console, "ask", self.ask)
 
     def dispatch(self, provider, command, app_name, assume_yes, extra=None, rebuild=False,
-                 platform=None, force=False):
+                 platform=None, force=False, everything=False):
         self.calls.append((provider, command, platform))
         return 0
 

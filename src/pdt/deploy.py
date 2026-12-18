@@ -36,7 +36,7 @@ from pdt import (__version__, alerts_cli, config, console, lifecycle, powershell
                  runs_cli)
 from pdt.config import ConfigError
 from pdt.deploy_common import (
-    CLOUD_NAME_ENV, FORCE_ENV, JOB_PAGE_ENV, REBUILD_ENV, URL_ENV, CostEstimate)
+    CLOUD_NAME_ENV, EVERYTHING_ENV, FORCE_ENV, JOB_PAGE_ENV, REBUILD_ENV, URL_ENV, CostEstimate)
 from pdt.utils.email_auth import can_prompt
 from pdt.utils.send_email import auth_env_file, email_problems, prepare_email_auth
 
@@ -92,7 +92,7 @@ def provider_command(provider: str, command: str, app_name: str, assume_yes: boo
 
 
 def provider_env(extra: list[str] | None = None, rebuild: bool = False,
-                 force: bool = False) -> dict[str, str]:
+                 force: bool = False, everything: bool = False) -> dict[str, str]:
     from pdt import version
     env = dict(os.environ, PDT_PROJECT=str(config.find_project()),
                **{version.VERSION_ENV: __version__, version.RELEASE_ENV: version.release()})
@@ -102,6 +102,8 @@ def provider_env(extra: list[str] | None = None, rebuild: bool = False,
         env[REBUILD_ENV] = "1"
     if force:
         env[FORCE_ENV] = "1"
+    if everything:
+        env[EVERYTHING_ENV] = "1"
     return env
 
 
@@ -138,9 +140,9 @@ def run_provider(args: list[str], **kwargs) -> subprocess.CompletedProcess:
 
 def dispatch(provider: str, command: str, app_name: str, assume_yes: bool,
              extra: list[str] | None = None, rebuild: bool = False,
-             platform: dict | None = None, force: bool = False) -> int:
+             platform: dict | None = None, force: bool = False, everything: bool = False) -> int:
     args = provider_command(provider, command, app_name, assume_yes, extra)
-    env = provider_env(extra, rebuild, force)
+    env = provider_env(extra, rebuild, force, everything)
     if platform is not None:
         env[config.DEPLOYED_PLATFORM_ENV] = json.dumps({"app": app_name, "platform": platform})
     return run_provider(args, env=env).returncode
@@ -422,7 +424,7 @@ STEP_EVENTS = {
 
 def provider_step(command: str, provider: str, app_name: str, assume_yes: bool,
                   rebuild: bool = False, platform: dict | None = None,
-                  force: bool = False) -> int:
+                  force: bool = False, everything: bool = False) -> int:
     """Run `deploy` or `destroy` through the provider script between its STEP_EVENTS, and
     record whether the app is now deployed: a deploy records its place before and after the
     script, deploys to a found key the record keeps, and restores the old record when the
@@ -438,7 +440,7 @@ def provider_step(command: str, provider: str, app_name: str, assume_yes: bool,
     lifecycle.emit(started, **params)
     try:
         code = dispatch(provider, command, app_name, assume_yes, rebuild=rebuild,
-                        platform=platform, force=force)
+                        platform=platform, force=force, everything=everything)
     except KeyboardInterrupt:
         if command == "deploy":
             record_place(app_name, written)
@@ -820,7 +822,9 @@ def deploy_each(app_names: list[str], assume_yes: bool, rebuild: bool, force: bo
                 show(app_name, future)
 
 
-def destroy(app_name: str, assume_yes: bool = False) -> int:
+def destroy(app_name: str, assume_yes: bool = False, everything: bool = False) -> int:
+    """Destroy one app. `everything` also deletes what destroy keeps by design: the app's
+    stored data and, with the last app in the place, the data store and the audit logs."""
     try:
         app, provider = _load(app_name)
     except ConfigError as e:
@@ -829,12 +833,13 @@ def destroy(app_name: str, assume_yes: bool = False) -> int:
     config.load_env(app["dir"])
     recorded = config.deployed_platform(app_name)
     if recorded is None:
-        return provider_step("destroy", provider, app_name, assume_yes)
+        return provider_step("destroy", provider, app_name, assume_yes, everything=everything)
     if moved(recorded, app["platform"]):
         say_places(app, recorded)
         console.say(f"pdt destroys it where it is deployed: "
                     f"{console.value(describe_place(config.place(recorded)))}.")
-    return provider_step("destroy", recorded["provider"], app_name, assume_yes, platform=recorded)
+    return provider_step("destroy", recorded["provider"], app_name, assume_yes, platform=recorded,
+                         everything=everything)
 
 
 # The exit code of a provider script whose plan the user declined, so provider_step can
@@ -847,19 +852,35 @@ DECLINED = 10
 DECLINED = 10
 
 
-def confirm(actions: list[str], assume_yes: bool,
-            cost: CostEstimate | None = None) -> bool:
-    show_plan(actions, cost)
+def confirm(actions: list[str], assume_yes: bool, cost: CostEstimate | None = None,
+            kept: list | None = None, hint: tuple[str, str] | None = None) -> bool:
+    show_plan(actions, cost, kept, hint)
     return proceed(assume_yes)
 
 
-def show_plan(actions: list[str], cost: CostEstimate | None = None) -> int:
+def show_plan(actions: list[str], cost: CostEstimate | None = None,
+              kept: list | None = None, hint: tuple[str, str] | None = None) -> int:
+    """The plan. A destroy passes `kept`, what it leaves in place and why, and `hint`, the
+    command that deletes the part destroy keeps by design (deploy_common.everything_hint)."""
     console.heading("Plan:")
     for action in actions:
         console.bullet(action if isinstance(action, console.Markup) else console.escape(action))
+    show_kept(kept, hint)
     if cost is not None:
         cost.show()
     return 0
+
+
+def show_kept(kept: list | None, hint: tuple[str, str] | None = None) -> None:
+    """The "Not deleted:" section of a destroy: each line names a resource and why it stays,
+    with its values already wrapped in console.value()."""
+    if not kept:
+        return
+    console.heading("Not deleted:")
+    for line in kept:
+        console.bullet(line)
+    if hint:
+        console.command(*hint)
 
 
 def proceed(assume_yes: bool) -> bool:

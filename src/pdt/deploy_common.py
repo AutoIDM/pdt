@@ -159,6 +159,9 @@ REBUILD_ENV = "PDT_REBUILD"
 DEPLOY_TAG = "pdt-deploy"
 SECRET_TAG = "pdt-secret"
 FORCE_ENV = "PDT_FORCE"
+# `pdt destroy --everything`: destroy also deletes what it keeps by design, the app's stored
+# data and, with the last app in the place, the data store and the audit logs.
+EVERYTHING_ENV = "PDT_DESTROY_EVERYTHING"
 CLOUD_NAME_ENV = "PDT_CLOUD_NAME_FILE"
 JOB_PAGE_ENV = "PDT_JOB_PAGE_FILE"
 URL_ENV = "PDT_URL_FILE"
@@ -465,10 +468,10 @@ AUDIT_EXCLUDE = "audit log volume"
 
 
 def audit_kept_line(description: str) -> console.Markup:
-    """The destroy line for the audit logs, which destroy keeps."""
-    return console.Markup(f"kept: {description} (audit records; each is deleted "
+    """The "Not deleted:" line for the audit logs, after the last app."""
+    return console.Markup(f"{description}, the audit logs: each record is deleted "
                           f"{console.value(f'{AUDIT_RETENTION_DAYS} days')} after it was "
-                          "written)")
+                          "written")
 
 
 def exclude_audit(cost: CostEstimate | None) -> CostEstimate | None:
@@ -588,9 +591,36 @@ def store_plan_lines(description: console.Markup, exists: bool, identity: str,
                            f"{console.value(f'{app_name}/')} in {description}")]
 
 
+def destroy_everything() -> bool:
+    """Whether this destroy also deletes what destroy keeps by design (EVERYTHING_ENV)."""
+    return os.environ.get(EVERYTHING_ENV) == "1"
+
+
+# Destroy keeps three things by design, and lists them under "Not deleted:" before it asks:
+# the app's stored data, the data store itself after the last app, and the audit logs after the
+# last app. `pdt destroy --everything` deletes them instead; `everything_hint` names it.
 def store_kept_line(description: console.Markup, count: int, app_name: str) -> console.Markup:
-    return console.Markup(f"kept: {description} ({count} objects under "
-                          f"{console.value(f'{app_name}/')})")
+    """The "Not deleted:" line for the app's stored data."""
+    return console.Markup(f"the app's stored data: {console.value(count)} objects under "
+                          f"{console.value(f'{app_name}/')} in {description}")
+
+
+def store_delete_line(description: console.Markup, count: int, app_name: str) -> console.Markup:
+    """The plan line of `--everything` for the app's stored data."""
+    return console.Markup(f"delete the app's stored data: {console.value(count)} objects "
+                          f"under {console.value(f'{app_name}/')} in {description}")
+
+
+def data_store_kept_line(description: console.Markup) -> console.Markup:
+    """The "Not deleted:" line for the data store, after the last app."""
+    return console.Markup(f"{description}, the data store, which the next deploy uses again")
+
+
+def everything_hint(app_name: str, last_app: bool) -> tuple[str, str]:
+    """The command, and what it adds, that deletes what destroy keeps by design."""
+    return (f"pdt destroy {app_name} --everything",
+            "also delete the app's stored data" + (", the data store, and the audit logs"
+                                                   if last_app else ""))
 
 
 def store_cost_label(count: int, size_bytes: int) -> str:

@@ -10,7 +10,7 @@ MARKUP = {"say", "status", "error", "note", "warn", "step", "done", "failed", "h
           "detail", "bullet", "styled", "Markup"}
 WRAPPERS = {"value", "escape"}
 BUILDERS = {"project_line", "secret_contents", "store_description", "store_kept_line",
-            "kept_line", "_kept_storage_line", "users_note"}
+            "kept_line", "users_note"}
 
 ALLOWED = {
     "alerts_cli.py": {"question", "len(options)", "names"},

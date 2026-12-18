@@ -88,7 +88,7 @@ def test_destroy_all_destroys_an_app_that_another_computer_deployed(project, mon
     add_app(project, "bravo")
     found_at_provider(monkeypatch, {"alpha": True, "bravo": False})
     destroyed = []
-    monkeypatch.setattr(deploy, "destroy", lambda name, assume_yes=False: destroyed.append(name) or 0)
+    monkeypatch.setattr(deploy, "destroy", lambda name, assume_yes=False, everything=False: destroyed.append(name) or 0)
     assert run_cli(monkeypatch, "destroy", "--all", "--yes") == 0
     assert destroyed == ["alpha"]
 

@@ -606,7 +606,7 @@ def test_deploy_all_goes_on_past_a_declined_app(project, monkeypatch, capsys):
 def fake_destroys(monkeypatch, codes, raises=None):
     calls = []
 
-    def fake_destroy(name, assume_yes=False):
+    def fake_destroy(name, assume_yes=False, everything=False):
         calls.append((name, assume_yes))
         if name == raises:
             raise KeyboardInterrupt

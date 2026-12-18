@@ -5,6 +5,7 @@ import pytest
 
 from conftest import add_app
 from pdt import config, deploy_windows
+from pdt.deploy_common import EVERYTHING_ENV
 
 
 @pytest.fixture
@@ -59,13 +60,30 @@ def test_destroy_plans_the_task_the_logs_and_the_kept_storage(project, monkeypat
     out = capsys.readouterr().out
     assert "delete Windows scheduled task pdt-my-report" in out
     assert f"delete run logs folder {folder / 'logs'}" in out
-    assert f"keep folder {folder / 'storage'} (the app's files)" in out
     assert f"removed: run logs folder {folder / 'logs'}" in out
-    assert f"kept: folder {folder / 'storage'} (1 files)" in out
+    assert out.count(f"the app's stored data: 1 files in folder {folder / 'storage'}") == 2
+    assert "pdt destroy my-report --everything" in out
     (script,) = scripts
     assert script.index("Unregister-ScheduledTask") < script.index(
         f"Remove-Item -Recurse -Force -Path '{folder / 'logs'}'")
     assert str(folder / "storage") not in script
+    assert (folder / "storage" / "a.csv").exists()
+
+
+def test_destroy_everything_deletes_the_stored_data(project, monkeypatch, capsys):
+    scripts = []
+    app = destroy_with_task(project, monkeypatch, scripts)
+    folder = project / "ProgramData" / "pdt" / "my-report"
+    (folder / "storage").mkdir(parents=True)
+    (folder / "storage" / "a.csv").write_text("a")
+    monkeypatch.setenv(EVERYTHING_ENV, "1")
+
+    assert deploy_windows.destroy(app, assume_yes=True) == 0
+
+    out = capsys.readouterr().out
+    assert f"delete folder {folder / 'storage'}, the app's stored data (1 files)" in out
+    assert "Not deleted:" not in out
+    assert not (folder / "storage").exists()
 
 
 def test_destroy_without_a_logs_folder_deletes_only_the_task(project, monkeypatch, capsys):
