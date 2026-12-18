@@ -27,8 +27,12 @@ Resources per app, in the configured project and region:
                          the DNS record; Google maps the domain only for an account that has
                          verified it in Search Console, which the deploy walks through. A
                          mapping pdt made that web.domain no longer names goes, and destroy
-                         removes them all. Domain mappings are a Preview feature that gcloud
-                         reaches only through its beta component, so pdt calls the API.
+                         removes them all. Until the domain serves the app, each deploy
+                         (also an unchanged one) checks its DNS through Google Public DNS
+                         over HTTPS: the records Google named, a proxy in front of the name,
+                         and CAA records that leave out Google's certificate authorities.
+                         Domain mappings are a Preview feature that gcloud reaches only
+                         through its beta component, so pdt calls the API.
 resources: sets the instance size, and web: its scale and timeout; web_app.service fills in
 each key they do not set.
 Shared with the project's jobs: the Artifact Registry repo and the bucket
@@ -71,6 +75,7 @@ from __future__ import annotations
 import base64
 import datetime
 import hashlib
+import http.client
 import json
 import re
 import os
@@ -380,30 +385,148 @@ def delete_mapping(project: str, region: str, domain: str) -> None:
                f"removing domain mapping {console.value(domain)}", method="DELETE")
 
 
+# pdt asks public DNS what a domain points at, through Google Public DNS over HTTPS: that is
+# the view Google's certificate authority gets, not this computer's cache, and it needs no DNS
+# package. It is a plain HTTPS read with no token.
+PUBLIC_DNS = "https://dns.google/resolve"
+DNS_TYPES = {"A": 1, "AAAA": 28, "CNAME": 5, "CAA": 257}
+# The certificate authorities Google may issue a domain mapping's certificate from; a CAA record
+# set that names neither stops the certificate.
+GOOGLE_CAS = ("pki.goog", "letsencrypt.org")
+
+
+def dns_name(value: str) -> str:
+    return value.strip().rstrip(".").lower()
+
+
+def dns_answers(name: str, kind: str) -> list[str] | None:
+    """The values of the `kind` records public DNS holds for `name`, lower case and without a
+    trailing dot: [] when there are none, None when public DNS did not answer. An A or AAAA
+    answer for a name that is a CNAME holds the CNAME too, as `CNAME <target>` first."""
+    request = urllib.request.Request(
+        f"{PUBLIC_DNS}?{urllib.parse.urlencode({'name': name, 'type': kind})}",
+        headers={"Accept": "application/dns-json"})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            answer = json.load(response)
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    # 0 is NOERROR and 3 is NXDOMAIN, a name with no records at all.
+    if not isinstance(answer, dict) or answer.get("Status") not in (0, 3):
+        return None
+    chain = [item for item in answer.get("Answer") or [] if isinstance(item, dict)]
+    aliases = [f"CNAME {dns_name(str(item.get('data') or ''))}" for item in chain
+               if kind != "CNAME" and item.get("type") == DNS_TYPES["CNAME"]
+               and dns_name(str(item.get("name") or "")) == dns_name(name)]
+    return aliases + [dns_name(str(item.get("data") or "")) for item in chain
+                      if item.get("type") == DNS_TYPES[kind]]
+
+
+def caa_issuers(domain: str) -> list[str] | None:
+    """The certificate authorities the CAA records nearest `domain` allow, from the domain up to
+    its parent of two labels; [] when none of them has CAA records (any authority may issue),
+    None when public DNS did not answer."""
+    labels = domain.split(".")
+    for start in range(len(labels) - 1):
+        found = dns_answers(".".join(labels[start:]), "CAA")
+        if found is None:
+            return None
+        if found:
+            # A record reads `0 issue "pki.goog; ..."`. Only issue tags restrict a name that is
+            # not a wildcard, and a set with none restricts nothing (RFC 8659); `issue ";"`
+            # allows no authority.
+            return [dns_name(parts[2].strip('"').split(";")[0]) or "no authority" for parts in
+                    (record.split(None, 2) for record in found)
+                    if len(parts) == 3 and parts[1] == "issue"]
+    return []
+
+
+def dns_problems(domain: str, records: list[dict]) -> list[str] | None:
+    """What keeps public DNS from sending `domain` to Google as `records` ask, and from letting
+    Google issue its certificate: [] when nothing does, None when public DNS did not answer."""
+    problems = []
+    for kind in sorted({str(record.get("type") or "") for record in records} & set(DNS_TYPES)):
+        wanted = sorted({dns_name(str(record.get("rrdata") or "")) for record in records
+                         if record.get("type") == kind})
+        found = dns_answers(domain, kind)
+        if found is None:
+            return None
+        addresses = []
+        if kind == "CNAME" and not found:
+            # One Google Public DNS server may know a new CNAME before another; the A answer
+            # shows it too.
+            addresses = dns_answers(domain, "A") or []
+            found = [item.removeprefix("CNAME ") for item in addresses if item.startswith("CNAME ")]
+            addresses = [item for item in addresses if not item.startswith("CNAME ")]
+        else:
+            found = [item for item in found if not item.startswith("CNAME ")]
+        if sorted(set(found)) == wanted:
+            continue
+        if kind == "CNAME" and found:
+            problems.append(f"{domain} is a CNAME to {found[0]}, not to {wanted[0]}")
+        elif kind == "CNAME":
+            if addresses:
+                problems.append(f"{domain} has A records ({', '.join(addresses)}), not a CNAME to "
+                                f"{wanted[0]}. If your DNS host proxies the name (as "
+                                "Cloudflare's orange cloud does), turn the proxy off")
+            else:
+                problems.append(f"{domain} has no CNAME record yet")
+        else:
+            problems.append(f"{domain} has the {kind} records "
+                            f"{', '.join(found) if found else 'none'}; it needs exactly "
+                            f"{', '.join(wanted)}")
+    issuers = caa_issuers(domain)
+    if issuers and not set(issuers) & set(GOOGLE_CAS):
+        problems.append(f"the CAA records of {domain} allow only {', '.join(issuers)} to issue "
+                        f"its certificate; add a CAA record {' or '.join(GOOGLE_CAS)} as well, "
+                        "such as 0 issue \"pki.goog\"")
+    return problems
+
+
 def show_dns(domain: str, mapping: dict, service_address: str, app_name: str) -> None:
-    """What the deployer does next for the domain: nothing once it serves the app, else add
-    the DNS records Google named and wait for the certificate."""
+    """What the deployer does next for the domain: nothing once it serves the app, else fix
+    what public DNS lacks and wait for the certificate."""
     if mapping_ready(mapping):
         console.done(f"{console.value(domain)} serves the app.")
         return
     records = mapping_records(mapping)
-    if records:
-        console.heading(f"Add {'this DNS record' if len(records) == 1 else 'these DNS records'} "
-                        f"for {console.value(domain)} at your DNS host, if it is not there yet:")
-        for record in records:
-            name = record.get("name") or "@"
-            console.bullet(f"{console.value(record.get('type') or '')} record, name "
-                           f"{console.value(name)}, value {console.value(record.get('rrdata') or '')}")
-    else:
+    if not records:
         console.note(f"Google has not named the DNS records for {console.value(domain)} yet; "
-                     f"run {console.value(f'pdt deploy {app_name} --force')} later to see them")
-    waiting = next((item for item in ((mapping.get("status") or {}).get("conditions") or [])
-                    if item.get("status") != "True" and item.get("message")), {})
-    if waiting:
-        console.note(f"Google: {console.escape(waiting['message'])}")
-    console.note(f"Once the record is in place, Google issues the certificate for "
+                     f"run {console.value(f'pdt deploy {app_name}')} again later to see them")
+        return
+    with console.waiting(f"checking: the public DNS of {console.value(domain)}"):
+        problems = dns_problems(domain, records)
+    if problems == []:
+        console.done(f"Public DNS sends {console.value(domain)} to Google. Google issues its "
+                     "certificate next, usually within 15 minutes and at most in 24 hours. Until "
+                     f"then the app is at {console.value(service_address)}")
+        return
+    if problems is None:
+        console.note(f"pdt could not ask public DNS ({console.value(PUBLIC_DNS)}) about "
+                     f"{console.value(domain)}")
+    for problem in problems or []:
+        console.warn(f"DNS: {console.escape(problem)}")
+    console.heading(f"Add {'this DNS record' if len(records) == 1 else 'these DNS records'} "
+                    f"for {console.value(domain)} at your DNS host:")
+    for record in records:
+        console.bullet(f"{console.value(record.get('type') or '')} record, name "
+                       f"{console.value(record.get('name') or '@')}, value "
+                       f"{console.value(record.get('rrdata') or '')}")
+    console.note(f"Then run {console.value(f'pdt deploy {app_name}')} again to check it. "
+                 f"Once public DNS has the record, Google issues the certificate for "
                  f"{console.value(domain)}, usually within 15 minutes and at most in 24 hours. "
                  f"Until then the app is at {console.value(service_address)}")
+
+
+def domain_status(project: str, region: str, domain: str, service_address: str,
+                  app_name: str) -> None:
+    """show_dns for a deploy that changed nothing, so deploying again checks the DNS."""
+    try:
+        mapping = gc.api_json(mappings_url(project, region, domain))
+    except gc.ApiReadError:
+        return
+    if mapping is not None:
+        show_dns(domain, mapping, service_address, app_name)
 
 
 @dataclass(frozen=True)
@@ -1005,6 +1128,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     target = target_labels(app, "linux/amd64", values, settings)
     if skip_unchanged(app, gc.deployed_labels("services", service, region, project), target,
                       plan_only):
+        if domain:
+            domain_status(project, region, domain,
+                          service_url(name, project_number(project), region), name)
         return 0
     cloud = build_in_cloud(app, "Cloud Build", "linux/amd64")
     apis = (*APIS, *((IAP_API, RESOURCE_MANAGER_API) if gate else ()), *((gc.CLOUD_BUILD_API,) if cloud else ()))

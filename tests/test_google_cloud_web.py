@@ -1100,8 +1100,10 @@ def mapping(name=DOMAIN, route="pdt-dashboard", managed=True, ready=False):
 class FakeDomains:
     """The Cloud Run Admin API of domain mappings; any other API read fails, as in conftest."""
 
-    def __init__(self, mappings=(), verified=("example.com",), refuse=""):
+    def __init__(self, mappings=(), verified=("example.com",), refuse="", dns=None):
         self.mappings = {gweb.mapping_name(item): item for item in mappings}
+        # (name, kind) -> the values public DNS holds; a name not listed has no records.
+        self.dns = dns or {}
         self.verified = list(verified)
         self.refuse = refuse
         self.writes = []
@@ -1146,6 +1148,8 @@ def planned(monkeypatch) -> list[str]:
 def domains_api(monkeypatch, domains: FakeDomains) -> FakeDomains:
     monkeypatch.setattr(gc, "api_json", domains.api)
     monkeypatch.setattr(gweb, "MAPPING_WAITS", ())
+    monkeypatch.setattr(gweb, "dns_answers",
+                        lambda name, kind: list(domains.dns.get((name, kind), [])))
     return domains
 
 
@@ -1166,8 +1170,9 @@ def test_web_domain_maps_the_domain_after_the_service_and_prints_its_dns_record(
     assert env_of(flag(deploy, "--set-env-vars"))["PDT_URL"] == f"https://{DOMAIN}/"
     out = " ".join(capsys.readouterr().out.split())
     assert f"Deployed dashboard: https://{DOMAIN}/" in out
+    assert f"DNS: {DOMAIN} has no CNAME record yet" in out
     assert "CNAME record, name dashboards, value ghs.googlehosted.com." in out
-    assert f"Google: {WAITING}" in out
+    assert "Then run pdt deploy dashboard again to check it." in out
     assert f"Until then the app is at https://pdt-dashboard-{NUMBER}.{REGION}.run.app/" in out
 
 
@@ -1287,3 +1292,111 @@ def test_the_service_run_has_the_custom_domain_once_it_serves_the_app(monkeypatc
     domains.mappings[DOMAIN] = mapping(ready=True)
     [run] = gweb.deployed_runs(PROJECT, REGION, "pdt-dashboard", DOMAIN)
     assert run.url == f"https://{DOMAIN}/"
+
+
+GHS = [{"name": "dashboards", "rrdata": "ghs.googlehosted.com.", "type": "CNAME"}]
+APEX = [{"name": "", "rrdata": address, "type": "A"} for address in ("216.239.32.21", "216.239.34.21")]
+
+
+@pytest.mark.parametrize("dns, records, problems", [
+    ({(DOMAIN, "CNAME"): ["ghs.googlehosted.com"]}, GHS, []),
+    ({(DOMAIN, "A"): ["CNAME ghs.googlehosted.com", "172.253.151.121"]}, GHS, []),
+    ({(DOMAIN, "A"): ["CNAME other.example.net", "1.2.3.4"]}, GHS,
+     [f"{DOMAIN} is a CNAME to other.example.net, not to ghs.googlehosted.com"]),
+    ({}, GHS, [f"{DOMAIN} has no CNAME record yet"]),
+    ({(DOMAIN, "CNAME"): ["pdt-dashboard-x.a.run.app"]}, GHS,
+     [f"{DOMAIN} is a CNAME to pdt-dashboard-x.a.run.app, not to ghs.googlehosted.com"]),
+    ({(DOMAIN, "A"): ["104.21.1.1"]}, GHS,
+     [f"{DOMAIN} has A records (104.21.1.1), not a CNAME to ghs.googlehosted.com. If your DNS "
+      "host proxies the name (as Cloudflare's orange cloud does), turn the proxy off"]),
+    ({(DOMAIN, "A"): ["216.239.32.21", "216.239.34.21"]}, APEX, []),
+    ({(DOMAIN, "A"): ["216.239.32.21", "1.2.3.4"]}, APEX,
+     [f"{DOMAIN} has the A records 216.239.32.21, 1.2.3.4; it needs exactly 216.239.32.21, "
+      "216.239.34.21"]),
+    ({(DOMAIN, "CNAME"): ["ghs.googlehosted.com"], ("example.com", "CAA"): ['0 issue "digicert.com"']},
+     GHS, [f"the CAA records of {DOMAIN} allow only digicert.com to issue its certificate; add a "
+           'CAA record pki.goog or letsencrypt.org as well, such as 0 issue "pki.goog"']),
+    ({(DOMAIN, "CNAME"): ["ghs.googlehosted.com"], ("example.com", "CAA"): ['0 issue ";"']}, GHS,
+     [f"the CAA records of {DOMAIN} allow only no authority to issue its certificate; add a CAA "
+      'record pki.goog or letsencrypt.org as well, such as 0 issue "pki.goog"']),
+    ({(DOMAIN, "CNAME"): ["ghs.googlehosted.com"],
+      ("example.com", "CAA"): ['0 issue "digicert.com"', '0 issue "pki.goog; accounturi=x"']}, GHS, []),
+    ({(DOMAIN, "CNAME"): ["ghs.googlehosted.com"],
+      ("example.com", "CAA"): ['0 iodef "mailto:security@example.com"']}, GHS, []),
+    ({(DOMAIN, "CNAME"): ["ghs.googlehosted.com"], (DOMAIN, "CAA"): ['0 issue "pki.goog"'],
+      ("example.com", "CAA"): ['0 issue "digicert.com"']}, GHS, []),
+])
+def test_dns_problems_name_what_keeps_the_domain_from_google(monkeypatch, dns, records, problems):
+    monkeypatch.setattr(gweb, "dns_answers", lambda name, kind: list(dns.get((name, kind), [])))
+    assert gweb.dns_problems(DOMAIN, records) == problems
+
+
+def test_dns_problems_are_unknown_when_public_dns_does_not_answer(monkeypatch):
+    monkeypatch.setattr(gweb, "dns_answers", lambda name, kind: None)
+    assert gweb.dns_problems(DOMAIN, GHS) is None
+
+
+class DnsAnswer:
+    def __init__(self, body):
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self, *args):
+        return json.dumps(self.body).encode()
+
+
+def test_dns_answers_reads_google_public_dns(monkeypatch):
+    asked = []
+
+    def answer(body):
+        def urlopen(request, timeout=None):
+            asked.append(request.full_url)
+            if isinstance(body, Exception):
+                raise body
+            return DnsAnswer(body)
+        monkeypatch.setattr(gweb.urllib.request, "urlopen", urlopen)
+
+    answer({"Status": 0, "Answer": [
+        {"name": f"{DOMAIN}.", "type": 5, "data": "GHS.googlehosted.com."},
+        {"name": "ghs.googlehosted.com.", "type": 1, "data": "142.250.1.1"}]})
+    assert gweb.dns_answers(DOMAIN, "CNAME") == ["ghs.googlehosted.com"]
+    assert asked == [f"https://dns.google/resolve?name={DOMAIN}&type=CNAME"]
+    assert gweb.dns_answers(DOMAIN, "A") == ["CNAME ghs.googlehosted.com", "142.250.1.1"]
+    answer({"Status": 3})
+    assert gweb.dns_answers(DOMAIN, "CNAME") == []
+    answer({"Status": 2})
+    assert gweb.dns_answers(DOMAIN, "CNAME") is None
+    answer(OSError("blocked"))
+    assert gweb.dns_answers(DOMAIN, "CNAME") is None
+
+
+def test_a_domain_whose_dns_points_at_google_waits_only_for_the_certificate(capsys, monkeypatch):
+    domains_api(monkeypatch, FakeDomains(dns={(DOMAIN, "CNAME"): ["ghs.googlehosted.com"]}))
+    found = mapping()
+    found["status"]["resourceRecords"] = GHS
+    gweb.show_dns(DOMAIN, found, "https://run.app/", "dashboard")
+    out = " ".join(capsys.readouterr().out.split())
+    assert f"Public DNS sends {DOMAIN} to Google. Google issues its certificate next" in out
+    assert "Add this DNS record" not in out
+
+
+def test_deploying_an_unchanged_app_again_checks_its_dns(google, monkeypatch, capsys):
+    fake = fake_cloud(monkeypatch, FakeCloud())
+    app = web_app(google, DOMAIN_APP)
+    puts = label_api(monkeypatch, fake, {"managed-by": "pdt", **target_of(app)})
+    labels = gc.api_json
+    found = mapping()
+    found["status"]["resourceRecords"] = GHS
+    domains = domains_api(monkeypatch, FakeDomains([found]))
+    monkeypatch.setattr(gc, "api_json", lambda url, data=None, method=None: (
+        domains.api(url, data, method) if url.startswith(gweb.RUN_V1) else labels(url, data, method)))
+    assert gweb.deploy(app, True) == 0
+    assert puts == [] and domains.writes == [] and fake.ran("run", "deploy") == []
+    out = " ".join(capsys.readouterr().out.split())
+    assert "dashboard is unchanged since its last deploy" in out
+    assert f"DNS: {DOMAIN} has no CNAME record yet" in out
