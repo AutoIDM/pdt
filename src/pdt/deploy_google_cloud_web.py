@@ -113,7 +113,10 @@ def oauth_redirect(client_id: str) -> str:
     """The redirect URI Identity-Aware Proxy needs on the OAuth client: Google makes the client
     ID only when the client is saved, so the URI is added to the client after that."""
     return f"https://iap.googleapis.com/v1/oauth/clientIds/{client_id}:handleRedirect"
-OAUTH_FIELDS = "accessSettings.oauthSettings.clientId,accessSettings.oauthSettings.clientSecret"
+# The IAP API reads updateMask from the request, so each path starts at its iapSettings field;
+# a path from accessSettings is refused with HTTP 400 "Request contains an invalid argument".
+OAUTH_FIELDS = ("iapSettings.accessSettings.oauthSettings.clientId,"
+                "iapSettings.accessSettings.oauthSettings.clientSecret")
 # Service annotations that mark a stopped service: manual scaling with 0 instances.
 SCALING_MODE = "run.googleapis.com/scalingMode"
 MANUAL_COUNT = "run.googleapis.com/manualInstanceCount"
