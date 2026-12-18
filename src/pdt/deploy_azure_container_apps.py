@@ -62,7 +62,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Iterator
 
-from pdt import config, console, lifecycle, regions, runs_cli
+from pdt import config, console, job_resources, lifecycle, regions, runs_cli
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_azure import (
     COMMON_PROVIDERS, ENVIRONMENT_TYPE, JOBS_API_VERSION, MANAGEMENT_API, RECENT_RUNS, SECRET_ROLE,
@@ -88,8 +88,6 @@ from pdt.deploy_common import (
 
 PROVIDERS = ("Microsoft.App", "Microsoft.ContainerRegistry",
              "Microsoft.OperationalInsights")
-CPU = "0.5"
-MEMORY = "1.0Gi"
 # A job update takes a few seconds; `az containerapp job update` waits a fixed 15.
 JOB_UPDATE_POLLS = 150
 JOB_UPDATE_POLL_SECONDS = 2
@@ -353,9 +351,15 @@ def set_job_secret(job: str, rg: str, secret_uri: str, identity_id: str) -> None
         retry_access=True)
 
 
+def azure_memory(size: job_resources.Size) -> str:
+    """"1.0Gi" for 1024 MiB, as `az containerapp` takes it."""
+    return f"{size.memory_gib:.1f}Gi"
+
+
 def job_body(registry: str, job: str, image: str, cron: str, identity_id: str,
              secret_uri: str | None, storage_url: str | None, app_name: str,
-             fingerprint: str, read_urls: dict[str, str] | None = None) -> dict:
+             fingerprint: str, read_urls: dict[str, str] | None = None,
+             size: job_resources.Size = job_resources.DEFAULTS["azure"]) -> dict:
     """The parts of the job resource that deploy sets, as the resource manager API takes them."""
     env = []
     if secret_uri:
@@ -380,7 +384,7 @@ def job_body(registry: str, job: str, image: str, cron: str, identity_id: str,
             },
             "template": {"containers": [{
                 "name": job, "image": image, "env": env,
-                "resources": {"cpu": float(CPU), "memory": MEMORY},
+                "resources": {"cpu": size.cpu, "memory": azure_memory(size)},
             }]},
         },
     }
@@ -431,17 +435,18 @@ def normalized_job(resource: dict) -> dict:
 def reconcile_job(settings: dict[str, str], job: str, image: str, cron: str,
                   identity_id: str, secret_uri: str | None, storage_url: str | None,
                   current: dict | None, app_name: str, fingerprint: str,
-                  read_urls: dict[str, str] | None = None) -> dict | None:
+                  read_urls: dict[str, str] | None = None,
+                  size: job_resources.Size = job_resources.DEFAULTS["azure"]) -> dict | None:
     """Create or update the job. Return it as Azure now holds it, or None after a create."""
     rg = settings["resource_group"]
     body = job_body(settings["registry"], job, image, cron, identity_id, secret_uri,
-                    storage_url, app_name, fingerprint, read_urls)
+                    storage_url, app_name, fingerprint, read_urls, size)
     if current is None:
         env = body["properties"]["template"]["containers"][0]["env"]
         args = [
             "containerapp", "job", "create",
             "--name", job, "--resource-group", rg, "--image", image,
-            "--cron-expression", cron, "--cpu", CPU, "--memory", MEMORY,
+            "--cron-expression", cron, "--cpu", f"{size.cpu:g}", "--memory", azure_memory(size),
             "--replica-timeout", "1800", "--replica-retry-limit", "0",
             "--parallelism", "1", "--replica-completion-count", "1",
             "--tags", "managed-by=pdt", f"pdt-app={app_name}", f"{BUILD_TAG}={fingerprint}",
@@ -767,11 +772,12 @@ def start(app: dict, settings: dict, follow: bool = False) -> int:
            else f"{var['name']}={var.get('value', '')}"
            for var in container.get("env") or [] if var["name"] != lifecycle.TRIGGER_ENV]
     resources = container.get("resources") or {}
+    size = job_resources.size(app, "azure")
     output = run_quiet("containerapp", "job", "start", "--name", job,
                        "--resource-group", settings["resource_group"],
                        "--container-name", container["name"], "--image", container["image"],
-                       "--cpu", str(resources.get("cpu", CPU)),
-                       "--memory", resources.get("memory", MEMORY),
+                       "--cpu", str(resources.get("cpu", f"{size.cpu:g}")),
+                       "--memory", resources.get("memory", azure_memory(size)),
                        "--env-vars", *env, f"{lifecycle.TRIGGER_ENV}=manual", "--output", "json",
                        slow=f"starting: Container Apps Job {console.value(job)}")
     try:
@@ -835,11 +841,12 @@ def price_list(region: str, currency: str, secrets: bool,
 
 def cost_estimate_for(region: str, cron: str, run_seconds: float | None, num_secrets: int,
                       usage: tuple[int, int] | None,
-                      price_read: Future[tuple[dict[str, float], str, str]]) -> CostEstimate:
+                      price_read: Future[tuple[dict[str, float], str, str]],
+                      size: job_resources.Size = job_resources.DEFAULTS["azure"]) -> CostEstimate:
     try:
         unit, shown, converted = price_read.result()
         items = priced_items(config.runs_per_month(cron), *run_basis(run_seconds), num_secrets,
-                             usage, unit)
+                             usage, unit, size)
     except Exception as exc:
         fail(f"could not calculate the required monthly cost estimate: "
              f"{console.escape(str(exc))}")
@@ -849,12 +856,12 @@ def cost_estimate_for(region: str, cron: str, run_seconds: float | None, num_sec
 
 
 def priced_items(runs: float, seconds: float, basis: str, num_secrets: int,
-                 usage: tuple[int, int] | None, prices: dict[str, float]) -> list[tuple[str, float]]:
-    gib = float(MEMORY.rstrip("Gi"))
-    run_cost = runs * seconds * (float(CPU) * prices["vCPU"] + gib * prices["memory"])
+                 usage: tuple[int, int] | None, prices: dict[str, float],
+                 size: job_resources.Size = job_resources.DEFAULTS["azure"],
+                 ) -> list[tuple[str, float]]:
+    run_cost = runs * seconds * (size.cpu * prices["vCPU"] + size.memory_gib * prices["memory"])
     items = [
-        (f"Container Apps job: ~{runs:.0f} runs x {basis} "
-         f"x {float(CPU):g} vCPU / {gib:g} GiB", run_cost),
+        (f"Container Apps job: ~{runs:.0f} runs x {basis} x {size.describe()}", run_cost),
         ("Container Registry (Basic, shared)", prices["registry"] * 30.44),
     ]
     if num_secrets:
@@ -1238,6 +1245,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                              assume_yes, plan_only)
     cloud = build_in_cloud(app, "ACR Tasks", "linux/amd64")
     cron = config.cron_expression(app["schedule"])
+    size = job_resources.size(app, "azure")
     payload = json.dumps(values, sort_keys=True)
     sid = secret_name(name)
     rg = settings["resource_group"]
@@ -1334,11 +1342,12 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         actions.append(console.Markup(f"allow {console.value(job)} to update its own Key Vault "
                                       f"secret {console.value(sid)}"))
     actions.append(console.Markup(("update, if it changed," if current_job else "create")
-                                  + f' Container Apps Job {console.value(job)}: '
+                                  + f' Container Apps Job {console.value(job)} '
+                                  f'({console.value(size.describe())}): '
                                   f'"{console.value(cron)}" (UTC)'
                                   + (" (paused)" if app["pause"] else "")))
     cost = cost_estimate_for(settings["region"], cron, average_run_seconds(executions),
-                             1 if values else 0, usage, state["price_read"])
+                             1 if values else 0, usage, state["price_read"], size)
     if plan_only:
         return show_plan(actions, cost)
     if not confirm(actions, assume_yes, cost):
@@ -1415,7 +1424,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         resource = reconcile_job(settings, job, pinned, cron, identity_id, secret_uri,
                                  store_url(store, name) if has_own_store else None, current_job,
                                  name, fingerprint,
-                                 {other: store_url(store, other) for other in read_apps})
+                                 {other: store_url(store, other) for other in read_apps}, size)
     except SystemExit:
         report_job_failure(settings, job)
         raise

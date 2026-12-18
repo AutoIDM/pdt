@@ -5,7 +5,7 @@ Batch compute environment `pdt` (managed, Fargate, on demand), one job queue
 `pdt`, the security group `pdt` in the default VPC (no inbound rules, all
 outbound), the ECR repository `pdt`, the schedule group `pdt`, and the store
 bucket. Per app: one job definition `pdt-<app>` (the app's image, arm64,
-JOB_VCPU and JOB_MEMORY, the env secret through containerProperties.secrets,
+the vCPU and memory of job.resources, see job_resources, the env secret through containerProperties.secrets,
 an execution role and a job role; its newest revision carries the tags
 DEPLOY_TAG and SECRET_TAG, see deploy_common), one log group `/pdt/<app>`,
 and one schedule `pdt-<app>` whose target is the universal target
@@ -45,7 +45,7 @@ from typing import Callable, Iterator
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from pdt import config, console, lifecycle, regions, runs_cli
+from pdt import config, console, job_resources, lifecycle, regions, runs_cli
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_aws import (
     BUILD_BUCKET_PREFIX, COMMON_ACTIONS, MANAGED_TAGS, RETRIES, SCHEDULE_GROUP,
@@ -71,8 +71,6 @@ from pdt.deploy_common import (
 REPOSITORY = "pdt"
 SECURITY_GROUP = "pdt"
 LEGACY_CLUSTER = "pdt"
-JOB_VCPU = "0.25"
-JOB_MEMORY = "512"
 JOB_ARCHITECTURE = "ARM64"
 DOCKER_PLATFORM = "linux/arm64"
 FARGATE_MIN_SECONDS = 60
@@ -458,7 +456,8 @@ def submit_job_resources(names: dict[str, str], account: str, region: str) -> li
 
 def desired_job_definition(names: dict[str, str], image: str, region: str,
                            execution_role: str, job_role: str, secret_arn: str,
-                           environment: dict[str, str]) -> dict:
+                           environment: dict[str, str],
+                           size: job_resources.Size = job_resources.DEFAULTS["aws"]) -> dict:
     return {
         "jobDefinitionName": names["job_definition"],
         "type": "container",
@@ -467,8 +466,8 @@ def desired_job_definition(names: dict[str, str], image: str, region: str,
             "image": image,
             "jobRoleArn": job_role,
             "executionRoleArn": execution_role,
-            "resourceRequirements": [{"type": "VCPU", "value": JOB_VCPU},
-                                     {"type": "MEMORY", "value": JOB_MEMORY}],
+            "resourceRequirements": [{"type": "VCPU", "value": f"{size.cpu:g}"},
+                                     {"type": "MEMORY", "value": str(size.memory_mib)}],
             "environment": [{"name": name, "value": value}
                             for name, value in environment.items()],
             "secrets": [{"name": "PDT_ENV_JSON", "valueFrom": secret_arn}],
@@ -775,7 +774,8 @@ def delete_build_bucket(s3, name: str) -> None:
 
 def cost_estimate_for(logs, names: dict[str, str], region: str, cron: str,
                       schedule_exists: bool, usage: tuple[int, int] | None,
-                      local_currency: str) -> CostEstimate:
+                      local_currency: str,
+                      size: job_resources.Size = job_resources.DEFAULTS["aws"]) -> CostEstimate:
     try:
         runs = config.runs_per_month(cron)
         recent = None
@@ -785,14 +785,13 @@ def cost_estimate_for(logs, names: dict[str, str], region: str, cron: str,
                 recent = recent_stream_seconds(logs, names["log_group"])
         seconds, basis = run_basis(recent)
         seconds = max(seconds, FARGATE_MIN_SECONDS)
-        vcpu = float(JOB_VCPU)
-        gib = int(JOB_MEMORY) / 1024
+        vcpu, gib = size.cpu, size.memory_gib
         vcpu_hour = list_price("AmazonECS", region, "Fargate-ARM-vCPU-Hours:perCPU")
         gib_hour = list_price("AmazonECS", region, "Fargate-ARM-GB-Hours")
         compute = runs * seconds / 3600 * (vcpu * vcpu_hour + gib * gib_hour)
         secret = list_price("AWSSecretsManager", region, "AWSSecretsManager-Secrets")
         items = [
-            (f"Batch on Fargate (arm64): ~{runs:.0f} runs x {basis} x {vcpu:g} vCPU / {gib:g} GiB",
+            (f"Batch on Fargate (arm64): ~{runs:.0f} runs x {basis} x {size.describe()}",
              compute),
             ("Secrets Manager: 1 secret", secret),
         ]
@@ -888,6 +887,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     account, wait_for_permissions = preflight(
         clients["sts"], clients["iam"], expected_account, region, DEPLOYER_ACTIONS)
     cron = config.cron_expression(app["schedule"])
+    size = job_resources.size(app, "aws")
     expression = aws_schedule_expression(cron)
     payload = json.dumps(secrets, sort_keys=True)
     image = f"{account}.dkr.ecr.{region}.amazonaws.com/{REPOSITORY}:{names['image_tag']}"
@@ -952,7 +952,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         console.Markup(f"allow {console.value(names['job_role'])} to update its own secret "
                        f"{console.value(names['secret'])}"),
         console.Markup(f"reconcile Batch job definition {console.value(names['job_definition'])} "
-                       f"({float(JOB_VCPU):g} vCPU, {JOB_MEMORY} MiB, no time limit)"),
+                       f"({console.value(size.describe())}, no time limit)"),
         console.Markup(("update" if schedule_exists else "create")
                        + f" EventBridge schedule {console.value(names['schedule'])}: "
                        f"{console.value(expression)} ({console.value(app['timezone'])})"
@@ -991,7 +991,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                                f"{console.value(f'{other}/')} in bucket {console.value(bucket)}")
                 for other in read_apps]
     estimate = cost_estimate_for(clients["logs"], names, region, cron, schedule_exists, usage,
-                                 regions.local_currency())
+                                 regions.local_currency(), size)
     wait_for_permissions()
     if plan_only:
         return show_plan(actions, estimate)
@@ -1044,7 +1044,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         lambda: pushed_digest(clients["ecr"], image) == image_digest, build)
     console.step("reconciling job definition and schedule")
     desired = desired_job_definition(
-        names, image, region, execution, job_role, secret_arn, environment)
+        names, image, region, execution, job_role, secret_arn, environment, size)
     definition = ensure_job_definition(clients["batch"], desired, image_digest, fingerprint)
     ensure_schedule(clients["scheduler"], names["schedule"], expression,
                     app["timezone"], scheduler_role, submit_job_target(names), app["pause"])

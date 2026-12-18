@@ -59,8 +59,9 @@ ROOT_KEYS = {"platform", "apps", "docker-build", "alerts", "error-watch"}
 APP_KEYS = {"name", "app_profile", "schedule", "timezone", "platform", "config", "env", "storage",
             "enabled", "run_scripts", "continue_on_error", "pause", "docker-build", "alerts",
             "web", "job"}
-# The keys of a job's `job:` section. Each one also works at the top level of the app.
-JOB_KEYS = {"schedule", "timezone"}
+# The keys of a job's `job:` section. `schedule` and `timezone` also work at the top level of
+# the app, where older apps have them; `resources` works only in `job:`, as in `web:`.
+JOB_KEYS = {"schedule", "timezone", "resources"}
 # `storage:` is `true`, `false`, or a mapping with these keys.
 STORAGE_KEYS = {"enabled", "read"}
 # Where a cloud provider builds the image: with Docker on this computer when
@@ -95,6 +96,7 @@ KEY_HOME = {
     "web": APP_LEVEL,
     "job": APP_LEVEL,
     "auth": "the web: section, as web.auth",
+    "resources": "the job: section, as job.resources (or the web: section, as web.resources)",
     "config": APP_LEVEL,
     "env": APP_LEVEL,
     "storage": APP_LEVEL,
@@ -1381,6 +1383,8 @@ def job_problems(app: dict, provider: str) -> list[str]:
     """The checks of a job's `job:` section and schedule."""
     name = app["name"]
     problems = key_problems(f"{name}/{APP_FILE}: job", app["job"], JOB_KEYS)
+    from pdt import job_resources
+    problems.extend(job_resources.problems(app, provider, f"{name}/{APP_FILE}"))
     if app["schedule"] is not None:
         try:
             cron = cron_expression(app["schedule"])
