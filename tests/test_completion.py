@@ -543,3 +543,9 @@ def test_storage_ls_and_get_offer_the_paths_of_a_windows_store(project, tmp_path
     assert _complete("pdt storage daily-report get runs/r1/", tmp_path) == ["runs/r1/a.csv "]
     assert "notes.txt" in _complete("pdt storage daily-report get runs/r1/a.csv ", tmp_path)
     assert _complete("pdt storage cloud-report ls ", tmp_path) == [""]
+
+
+def test_a_hidden_command_is_not_offered(project, tmp_path):
+    assert "migrate" not in _complete("pdt ", tmp_path)
+    assert "init" in _complete("pdt ", tmp_path)
+    assert _complete("pdt mi", tmp_path) == [""]

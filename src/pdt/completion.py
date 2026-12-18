@@ -6,6 +6,7 @@ import shlex
 import stat
 import subprocess
 import sys
+from collections.abc import Collection
 from pathlib import Path
 
 import argcomplete
@@ -182,10 +183,12 @@ def setup(shell: str | None = None) -> None:
             _install(login, login_source)
 
 
-def configure(parser) -> None:
+def configure(parser, hidden: Collection[str] = ()) -> None:
+    """Answer a tab press, when this run is one. `hidden` are the commands to leave out; an app
+    with the same name as one is left out too."""
     # A positional with no completer offers nothing, not argcomplete's default of file names.
     argcomplete.autocomplete(parser, always_complete_options=False,
-                            default_completer=SuppressCompleter())
+                            default_completer=SuppressCompleter(), exclude=hidden)
     if not (sys.stdin.isatty() and sys.stderr.isatty()):
         return
     try:

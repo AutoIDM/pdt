@@ -1108,8 +1108,19 @@ def test_every_command_is_in_exactly_one_help_group():
     parser = cli.build_parser()
     sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
     grouped = [name for names in cli.COMMAND_GROUPS.values() for name in names]
-    assert sorted(grouped) == sorted(sub.choices)
+    assert sorted(grouped + sorted(cli.HIDDEN_COMMANDS)) == sorted(sub.choices)
     assert len(grouped) == len(set(grouped))
+
+
+def test_migrate_is_left_out_of_the_help_and_says_it_is_not_needed(monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", ["pdt", "--help"])
+    with pytest.raises(SystemExit):
+        cli.main()
+    assert "migrate" not in capsys.readouterr().out
+    monkeypatch.setattr("sys.argv", ["pdt", "migrate", "--help"])
+    with pytest.raises(SystemExit):
+        cli.main()
+    assert "You do not need this" in " ".join(capsys.readouterr().out.split())
 
 
 @pytest.mark.parametrize("argv, hint", [
