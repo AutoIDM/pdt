@@ -163,7 +163,8 @@ def dispatch_output(provider: str, command: str, app_name: str,
 
 
 def deploy(app_name: str, assume_yes: bool = False, run: bool | None = None,
-           rebuild: bool = False, plan_only: bool = False, force: bool = False) -> int:
+           rebuild: bool = False, plan_only: bool = False, force: bool = False,
+           old_place: str = "") -> int:
     """Deploy one app; then offer to start a run of it.
 
     `run` None asks a person at a terminal and starts nothing with `--yes` or
@@ -173,15 +174,16 @@ def deploy(app_name: str, assume_yes: bool = False, run: bool | None = None,
 
     `plan_only` prints the plan and the cost estimate, asks no question, and saves no
     config file (`config.plan_only`). `force` deploys every resource again, also when the
-    provider finds the app unchanged since its last deploy (`deploy_common.skip_unchanged`)."""
+    provider finds the app unchanged since its last deploy (`deploy_common.skip_unchanged`).
+    `old_place` answers the question of `leave_old_place`."""
     if not plan_only:
-        return _deploy(app_name, assume_yes, run, rebuild, False, force)
+        return _deploy(app_name, assume_yes, run, rebuild, False, force, old_place)
     with config.plan_only():
-        return _deploy(app_name, True, False, False, True, force)
+        return _deploy(app_name, True, False, False, True, force, old_place)
 
 
 def _deploy(app_name: str, assume_yes: bool, run: bool | None, rebuild: bool,
-            plan_only: bool, force: bool) -> int:
+            plan_only: bool, force: bool, old_place: str) -> int:
     try:
         app, provider = _load(app_name)
     except ConfigError as e:
@@ -219,7 +221,7 @@ def _deploy(app_name: str, assume_yes: bool, run: bool | None, rebuild: bool,
     if problem != "":
         console.error(f"{console.value(app_name)}: {console.escape(problem)}")
         return 1
-    code = leave_old_place(app_name, assume_yes)
+    code = leave_old_place(app_name, assume_yes, old_place)
     if code != 0:
         return code
     if plan_only:
@@ -227,7 +229,8 @@ def _deploy(app_name: str, assume_yes: bool, run: bool | None, rebuild: bool,
         if code == 0:
             console.say()
             console.done("Plan only; nothing was deployed. To deploy this plan, run:")
-            console.command(f"pdt deploy {app_name} --yes")
+            console.command(f"pdt deploy {app_name} --yes"
+                            + (f" --old-place {old_place}" if old_place else ""))
         return code
     if config.uses_email(app):
         prepare_email_auth(auth_env_file(app["dir"]))
@@ -368,12 +371,13 @@ def say_places(app: dict, recorded: dict) -> None:
                 f"{console.value(describe_place(config.place(resolved(app['platform']))))}.")
 
 
-def leave_old_place(app_name: str, assume_yes: bool) -> int:
+def leave_old_place(app_name: str, assume_yes: bool, old_place: str = "") -> int:
     """Before a deploy to another provider, region, or account, ask whether to destroy the app
-    where it runs now. 0 goes on with the deploy; any other code is the deploy's exit code.
+    where it runs now, or to forget a record that is wrong. `old_place` (`--old-place`) gives
+    the answer. 0 goes on with the deploy; any other code is the deploy's exit code.
 
     An app with no record (deployed by an older pdt) gets no question, and a plan
-    (`config.plan_only`) shows the two places and asks nothing."""
+    (`config.plan_only`) shows the two places and what `old_place` does, and asks nothing."""
     recorded = config.deployed_platform(app_name)
     app = config.merged_app(app_name)
     platform = app["platform"]
@@ -384,38 +388,66 @@ def leave_old_place(app_name: str, assume_yes: bool) -> int:
     console.say()
     say_places(app, recorded)
     if config.unsaved() is not None:
-        console.note(f"A deploy asks what to do with the app currently deployed to "
-                     f"{console.value(current)}.")
+        if old_place == "remove":
+            console.note(f"A deploy removes the app from {console.value(current)} first.")
+        elif old_place == "forget":
+            console.note(f"A deploy forgets the record of {console.value(current)} and removes "
+                         "nothing there.")
+        else:
+            console.note(f"A deploy asks what to do with the app currently deployed to "
+                         f"{console.value(current)}.")
         return 0
-    if assume_yes or not can_prompt(None):
+    if not old_place and (assume_yes or not can_prompt(None)):
         console.error(f"{console.value(app_name)} was not deployed.")
-        console.next_steps([(f"pdt deploy {app_name}", "")],
+        console.next_steps([(f"pdt deploy {app_name}", "choose at a terminal"),
+                            (f"pdt deploy {app_name} --old-place remove",
+                             "remove it from there, then deploy"),
+                            (f"pdt deploy {app_name} --old-place forget",
+                             "the record is wrong: forget it, then deploy")],
                            f"To choose what to do with the app currently deployed to {current}, "
-                           f"deploy without --yes:")
+                           f"deploy without --yes, or add --old-place:")
         return 1
-    console.say(f"What do you want to do with the app currently deployed to "
-                f"{console.value(current)}?")
-    labels = [f"Remove it from {current}, then deploy it to {target}", "Cancel"]
-    if console.can_menu():
-        try:
-            answer = str(console.choose_one(labels, 1) + 1)
-        except EOFError:
-            answer = "2"
-    else:
-        console.choice(1, labels[0])
-        console.choice(2, labels[1])
-        while True:
+    if not old_place:
+        console.say(f"What do you want to do with the app currently deployed to "
+                    f"{console.value(current)}?")
+        labels = [f"Remove it from {current}, then deploy it to {target}",
+                  f"The record is wrong: forget it and deploy to {target}", "Cancel"]
+        if console.can_menu():
             try:
-                answer = console.ask("Which one?", "2") or "2"
+                answer = str(console.choose_one(labels, 2) + 1)
             except EOFError:
-                answer = "2"
-            if answer in ("1", "2"):
-                break
-            console.say("Please answer 1 or 2.")
-    if answer == "2":
-        console.say("Cancelled.")
-        return DECLINED
-    return provider_step("destroy", recorded["provider"], app_name, False, platform=recorded)
+                answer = "3"
+        else:
+            for number, label in enumerate(labels, 1):
+                console.choice(number, label)
+            while True:
+                try:
+                    answer = console.ask("Which one?", "3") or "3"
+                except EOFError:
+                    answer = "3"
+                if answer in ("1", "2", "3"):
+                    break
+                console.say("Please answer 1, 2, or 3.")
+        if answer == "3":
+            console.say("Cancelled.")
+            return DECLINED
+        old_place = "remove" if answer == "1" else "forget"
+    if old_place == "remove":
+        return provider_step("destroy", recorded["provider"], app_name, False, platform=recorded)
+    found = deployed_at_provider(app_name)
+    if found is None:
+        console.note(f"pdt could not check whether {console.value(app_name)} is deployed to "
+                     f"{console.value(target)}.")
+    elif found:
+        console.say(f"{console.value(app_name)} is already deployed to {console.value(target)}; "
+                    "the deploy updates it there.")
+    else:
+        console.say(f"{console.value(app_name)} is not deployed to {console.value(target)}; "
+                    "the deploy creates it there.")
+    console.warn(f"pdt removes nothing at {console.value(current)}. If the app really runs "
+                 "there, it keeps running there.")
+    config.mark_deployed(app_name, None)
+    return 0
 
 
 # The started, completed, and failed events of each provider_step command.

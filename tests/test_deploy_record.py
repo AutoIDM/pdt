@@ -139,14 +139,15 @@ def test_cancel_is_the_default_and_changes_nothing(project, monkeypatch, capsys,
     out = capsys.readouterr().out
     assert "What do you want to do with the app currently deployed to" in out
     assert "1) Remove it from " in out and ", then deploy it to " in out
-    assert "2) Cancel\n" in out and "Cancelled.\n" in out and "Nothing changed" not in out
+    assert "2) The record is wrong: forget it and deploy to " in out
+    assert "3) Cancel\n" in out and "Cancelled.\n" in out and "Nothing changed" not in out
 
 
 def test_remove_first_destroys_at_the_recorded_place_then_deploys(project, monkeypatch):
     old, new = MOVES["aws-to-azure"]
     recorded = deployed_to(project, old)
     (project / "pdt.yml").write_text(new)
-    cloud = Cloud(monkeypatch, answers=["3", "1"])
+    cloud = Cloud(monkeypatch, answers=["4", "1"])
     assert deploy.deploy(APP, run=False) == 0
     current = deploy.resolved(config.merged_app(APP)["platform"])
     assert cloud.calls == [(recorded["provider"], "destroy", recorded),
@@ -165,7 +166,66 @@ def test_with_yes_or_no_one_to_ask_it_stops_and_destroys_nothing(project, monkey
     assert config.deployed_platform(APP) == recorded
     out = capsys.readouterr().out
     assert "now deploys it to" in out and "was not deployed" in out
-    assert f"\n  pdt deploy {APP}\n" in out
+    out = " ".join(out.split())
+    assert f"pdt deploy {APP} --old-place remove" in out
+    assert f"pdt deploy {APP} --old-place forget" in out
+
+
+def found_at_target(monkeypatch, found):
+    looked = []
+    monkeypatch.setattr(deploy, "deployed_at_provider",
+                        lambda app_name, stderr=None: looked.append(app_name) or found)
+    return looked
+
+
+@pytest.mark.parametrize("found,said", [(False, "is not deployed to"),
+                                        (True, "is already deployed to"),
+                                        (None, "pdt could not check whether")])
+def test_forget_with_no_one_to_ask_deploys_where_pdt_yml_says_and_destroys_nothing(
+        project, monkeypatch, capsys, found, said):
+    deployed_to(project, AZURE.replace("sub-1", "sub-2"))
+    (project / "pdt.yml").write_text(AZURE)
+    looked = found_at_target(monkeypatch, found)
+    monkeypatch.setattr("sys.argv", ["pdt", "deploy", APP, "--yes", "--old-place", "forget"])
+    cloud = Cloud(monkeypatch, terminal=False)
+    assert cli.main() == 0
+    assert looked == [APP]
+    assert cloud.calls == [("azure", "deploy", None)]
+    assert config.deployed_platform(APP)["subscription"] == "sub-1"
+    out = " ".join(capsys.readouterr().out.split())
+    assert said in out and "pdt removes nothing at azure" in out
+
+
+def test_remove_with_no_one_to_ask_destroys_at_the_record_then_deploys(project, monkeypatch):
+    recorded = deployed_to(project, AWS)
+    (project / "pdt.yml").write_text(AZURE)
+    cloud = Cloud(monkeypatch, terminal=False)
+    assert deploy.deploy(APP, assume_yes=True, run=False, old_place="remove") == 0
+    assert cloud.calls == [("aws", "destroy", recorded), ("azure", "deploy", None)]
+
+
+def test_the_second_choice_forgets_the_record(project, monkeypatch):
+    deployed_to(project, AWS)
+    (project / "pdt.yml").write_text(AZURE)
+    found_at_target(monkeypatch, False)
+    cloud = Cloud(monkeypatch, answers=["2"])
+    assert deploy.deploy(APP, run=False) == 0
+    assert cloud.calls == [("azure", "deploy", None)]
+    assert config.deployed_platform(APP)["provider"] == "azure"
+
+
+@pytest.mark.parametrize("old_place,said", [("remove", "A deploy removes the app from aws"),
+                                            ("forget", "A deploy forgets the record of aws")])
+def test_a_plan_shows_what_old_place_does_and_changes_nothing(project, monkeypatch, capsys,
+                                                              old_place, said):
+    recorded = deployed_to(project, AWS)
+    (project / "pdt.yml").write_text(AZURE)
+    cloud = Cloud(monkeypatch)
+    assert deploy.deploy(APP, plan_only=True, old_place=old_place) == 0
+    assert cloud.calls == [("azure", "deploy", None)] and cloud.asked == []
+    assert config.deployed_platform(APP) == recorded
+    out = " ".join(capsys.readouterr().out.split())
+    assert said in out and f"pdt deploy {APP} --yes --old-place {old_place}" in out
 
 
 def test_a_plan_shows_the_move_and_asks_destroys_and_records_nothing(project, monkeypatch, capsys):
@@ -330,7 +390,7 @@ def test_a_destroy_with_a_record_needs_the_recorded_azure_subscription(project, 
     assert stopped.value.code == 1
     out = capsys.readouterr().out
     assert "is deployed to Azure subscription sub-1" in out
-    assert "\n  pdt az login" in out and f"\n  pdt destroy {APP}" in out
+    assert "\n  pdt az login" in out and f"\n  pdt deploy {APP} --old-place forget" in out
 
 
 def test_a_declined_deploy_keeps_a_found_key_and_restores_the_record(project, monkeypatch):
@@ -436,7 +496,8 @@ def test_a_deploy_goes_to_the_found_key_the_record_keeps(project, monkeypatch):
     assert config.deployed_places()[APP]["project"] == "project-a"
 
 
-@pytest.mark.parametrize("pressed,commands", [(["enter"], []), (["up", "enter"], ["destroy", "deploy"])])
+@pytest.mark.parametrize("pressed,commands", [(["enter"], []),
+                                              (["up", "up", "enter"], ["destroy", "deploy"])])
 def test_in_a_menu_the_marker_starts_on_cancel(project, monkeypatch, press, pressed, commands):
     old, new = MOVES["region"]
     deployed_to(project, old)

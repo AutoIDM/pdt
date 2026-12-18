@@ -630,7 +630,7 @@ pdt creates this folder in the project and keeps it out of git. Do not edit the 
 
 `.pdt/state` changes what pdt does in these ways:
 
-- When the config files name another place than the record, `pdt deploy` asks you to remove the app from the old place, or to cancel.
+- When the config files name another place than the record, `pdt deploy` asks you to remove the app from the old place, to forget the record when it is wrong, or to cancel. `--old-place remove` and `--old-place forget` give the answer with no question.
 - `pdt destroy` removes the app from the place in the record, whatever the config files say now.
 - When the file is missing or not valid, pdt treats every app as not deployed.
 
