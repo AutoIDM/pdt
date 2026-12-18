@@ -8,7 +8,8 @@ import time
 import pytest
 
 from conftest import add_app, plain
-from pdt import __version__, powershell
+from pdt import powershell
+from pdt.version import release
 from pdt.config import validate_app
 from pdt.deploy_common import (
     DOCKERFILE, ENTRYPOINT, POWERSHELL_DOCKERFILE, image_action, run_build,
@@ -143,10 +144,10 @@ def test_a_powershell_app_gets_the_powershell_dockerfile_with_its_modules(powers
     command = powershell.install_command(app["modules"])
     install = f'RUN {json.dumps(["pwsh", "-NoProfile", "-Command", command])}\n'
     assert text == POWERSHELL_DOCKERFILE.format(
-        app="my-report", version=__version__, modules=install, sync="",
+        app="my-report", version=release(), modules=install, sync="",
         start="/opt/pdt/bin/python -m pdt.run_powershell .")
     assert scans == ["aws"]
-    pdt_line = f'RUN uv venv /opt/pdt && uv pip install --python /opt/pdt "pdt-cli[apps]=={__version__}" && ln -s /opt/pdt/bin/pdt /usr/local/bin/pdt\n'
+    pdt_line = f'RUN uv venv /opt/pdt && uv pip install --python /opt/pdt "pdt-cli[apps]=={release()}" && ln -s /opt/pdt/bin/pdt /usr/local/bin/pdt\n'
     pwsh_line = 'RUN pwsh="$(XDG_DATA_HOME=/opt/pwsh-data /opt/pdt/bin/python -m pdt.pwsh)" && ln -s "$pwsh" /usr/local/bin/pwsh'
     assert text.index(pdt_line) < text.index(pwsh_line) < text.index(install)
     assert "curl" not in text

@@ -7,7 +7,8 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from pdt import __version__, config, console, deploy, powershell, pwsh, regions, watch
+from pdt import config, console, deploy, powershell, pwsh, regions, watch
+from pdt.version import release
 from pdt.config import (APP_FILE, PROJECT_FILE, ConfigError, app_name_problem, find_project,
                         merged_app, powershell_scripts)
 from pdt.utils.env_secret import private_file
@@ -651,7 +652,7 @@ def copy_example(root: Path, name: str, example: Path) -> None:
                     ignore=shutil.ignore_patterns("__pycache__", ".env"))
     run_py = destination / "run.py"
     if run_py.is_file():
-        run_py.write_text(run_py.read_text().replace("PDT_VERSION", __version__))
+        run_py.write_text(run_py.read_text().replace("PDT_VERSION", release()))
 
 
 def summary_of(example: Path) -> str:
@@ -733,7 +734,7 @@ def from_scripts(name: str) -> int:
         version = m.version or latest[m.name]
         lines.append(f"    {powershell.quoted(m.name)} = {powershell.quoted(version)}")
     (folder / "requirements.psd1").write_text("\n".join(lines + ["}", ""]))
-    (folder / "run.py").write_text(RUN_PY_TEXT.replace("PDT_VERSION", __version__))
+    (folder / "run.py").write_text(RUN_PY_TEXT.replace("PDT_VERSION", release()))
     console.done(f"Wrote {console.value('requirements.psd1')} and {console.value('run.py')} for the "
                  f"scripts in {console.value(f'{name}/')}.")
     console.columns([(f"{name}/requirements.psd1", "the modules pdt installs before the scripts run"),

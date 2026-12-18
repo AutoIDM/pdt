@@ -93,7 +93,9 @@ def provider_command(provider: str, command: str, app_name: str, assume_yes: boo
 
 def provider_env(extra: list[str] | None = None, rebuild: bool = False,
                  force: bool = False) -> dict[str, str]:
-    env = dict(os.environ, PDT_PROJECT=str(config.find_project()), PDT_CLI_VERSION=__version__)
+    from pdt import version
+    env = dict(os.environ, PDT_PROJECT=str(config.find_project()),
+               **{version.VERSION_ENV: __version__, version.RELEASE_ENV: version.release()})
     if "--json" in (extra or []):
         env["PDT_JSON_OUTPUT"] = "1"
     if rebuild:

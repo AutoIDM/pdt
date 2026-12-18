@@ -79,8 +79,15 @@ def main() -> int:
         console.error(f"could not read the newest pdt release from {console.value(PYPI_URL)}: "
                       f"{console.escape(str(e))}")
         return 1
+    from pdt import version
     receipt = Path(sys.prefix) / "uv-receipt.toml"
-    if __version__ == latest:
+    folder = version.source_dir()
+    if folder is not None:
+        # A reinstall from PyPI would drop the folder's code, which may be past the release.
+        console.note(f"pdt {console.value(__version__)} runs from the source in "
+                     f"{console.value(folder)}, so pdt upgrade leaves it; update that folder with "
+                     "git instead.")
+    elif __version__ == latest:
         console.done(f"pdt {console.value(__version__)} is the newest release.")
     elif not receipt.is_file():
         console.note(f"pdt runs from {console.value(sys.prefix)}, which is not a uv tool, "

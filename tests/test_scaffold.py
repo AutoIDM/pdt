@@ -8,7 +8,8 @@ import pytest
 import yaml
 
 from conftest import add_app
-from pdt import __version__, powershell, scaffold, watch
+from pdt import powershell, scaffold, watch
+from pdt.version import release
 from pdt.config import APP_FILE, PROJECT_FILE, ConfigError, find_apps, powershell_scripts, validate_app
 
 POSIX_SYSTEM_FOLDERS = ["/", "/usr", "/usr/local/bin", "/etc"]
@@ -165,7 +166,7 @@ def test_every_example_summary_is_whole(tmp_path):
 def test_new_app_copies_an_example_under_a_new_name(project):
     assert scaffold.new_app("my-report", "impossible-travel-report") == 0
     header = (project / "my-report" / "run.py").read_text()
-    assert f"pdt-cli[apps]=={__version__}" in header
+    assert f"pdt-cli[apps]=={release()}" in header
     assert "PDT_VERSION" not in header
     assert find_apps() == ["my-report"]
     assert not any("does not match directory" in p for p in validate_app("my-report"))
@@ -257,7 +258,7 @@ def test_from_scripts_writes_requirements_psd1_and_run_py(scripts_app, capsys):
         "    'not.on.the.gallery' = 'latest'\n"
         "}\n")
     run_py = (folder / "run.py").read_text()
-    assert f'"pdt-cli[apps]=={__version__}"' in run_py
+    assert f'"pdt-cli[apps]=={release()}"' in run_py
     assert "PDT_VERSION" not in run_py
     assert find_apps() == ["ad-report"]
     assert powershell_scripts(folder) == ["report.ps1"]
