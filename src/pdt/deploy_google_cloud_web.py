@@ -508,6 +508,15 @@ class Domain:
     def url(self) -> str:
         return f"https://{self.name}/"
 
+    @property
+    def page(self) -> str:
+        """Cloud Run's custom domains page, where Google shows each mapping's DNS and
+        certificate as it checks them."""
+        return f"https://console.cloud.google.com/run/domains?project={self.project}"
+
+    def show_page(self) -> None:
+        console.link("Google's progress", self.page)
+
     def again(self) -> str:
         return (f"Run {console.value(f'pdt deploy {self.app_name}')} again to check it; it "
                 "changes nothing while the app is unchanged")
@@ -579,6 +588,7 @@ def wait_for_certificate(domain: Domain) -> None:
     except KeyboardInterrupt:
         console.say()
         console.note(f"Stopped waiting. Google goes on issuing the certificate. {domain.again()}")
+        domain.show_page()
         return
     if mapping_ready(mapping):
         console.done(f"Certificate: issued for {console.value(domain.name)}.")
@@ -587,6 +597,7 @@ def wait_for_certificate(domain: Domain) -> None:
     console.note(f"Google has not issued the certificate for {console.value(domain.name)} in "
                  f"{console.value(CERTIFICATE_WAIT_SECONDS // 60)} minutes; it can take up to 24 hours. "
                  f"{domain.again()}")
+    domain.show_page()
 
 
 def show_domain(domain: Domain, mapping: dict) -> None:
@@ -608,6 +619,7 @@ def show_domain(domain: Domain, mapping: dict) -> None:
         console.done(f"DNS: set up properly. Public DNS sends {console.value(domain.name)} to "
                      f"Google ({console.value(wanted)}).")
         console.say(f"Certificate: {console.escape(certificate_state(mapping))}")
+        domain.show_page()
         console.say(f"Google usually issues it within 15 minutes, and at most in 24 hours. Until "
                     f"then the app is at {console.value(domain.service_address)}")
         try:
@@ -625,6 +637,7 @@ def show_domain(domain: Domain, mapping: dict) -> None:
                      f"{console.value(domain.name)}")
     for problem in problems or []:
         console.warn(f"DNS: {console.escape(problem)}")
+    domain.show_page()
     console.heading(f"Add {'this DNS record' if len(records) == 1 else 'these DNS records'} "
                     f"for {console.value(domain.name)} at your DNS host:")
     for record in records:

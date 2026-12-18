@@ -107,7 +107,7 @@ Then run `pdt deploy dashboards`. The cloud's own address keeps working too.
 Each deploy, including one that finds the app unchanged, reports where the domain stands, step by step, so run `pdt deploy <app>` again after you add the record:
 
 1. **DNS.** Either "set up properly", or what is wrong and the record to add.
-2. **Certificate.** Whether Google has issued it, in Google's own words. An interactive deploy then offers to wait for it, checking every 15 seconds for up to 30 minutes; Ctrl+C stops the wait, not the deploy, which is already done. A deploy with `--yes` or no terminal does not wait.
+2. **Certificate.** Whether Google has issued it, in Google's own words, with a link to Cloud Run's custom domains page in the Cloud console, where Google shows its own DNS and certificate checks. An interactive deploy then offers to wait for it, checking every 15 seconds for up to 30 minutes; Ctrl+C stops the wait, not the deploy, which is already done. A deploy with `--yes` or no terminal does not wait.
 3. **Live.** Once the certificate is on, pdt visits `https://<web.domain>/` as a visitor who is not signed in, and expects Identity-Aware Proxy to send it to Google's sign-in. It warns if the app answers instead.
 
 For the DNS step, pdt asks public DNS ([Google Public DNS](https://developers.google.com/speed/public-dns/docs/doh), over HTTPS) rather than this computer's cache, because public DNS is what Google's certificate authority sees. It says whether the record is there and right, whether a DNS host proxies the name (as Cloudflare's orange cloud does, which keeps Google from issuing the certificate), and whether a `CAA` record keeps Google's certificate authorities (`pki.goog`, `letsencrypt.org`) out.

@@ -1174,6 +1174,7 @@ def test_web_domain_maps_the_domain_after_the_service_and_prints_its_dns_record(
     out = " ".join(capsys.readouterr().out.split())
     assert f"Deployed dashboard: https://{DOMAIN}/" in out
     assert f"DNS: {DOMAIN} has no CNAME record yet" in out
+    assert f"Google's progress: https://console.cloud.google.com/run/domains?project={PROJECT}" in out
     assert "CNAME record, name dashboards, value ghs.googlehosted.com." in out
     assert "Run pdt deploy dashboard again to check it; it changes nothing" in out
     assert f"Until then the app is at https://pdt-dashboard-{NUMBER}.{REGION}.run.app/" in out
@@ -1402,6 +1403,7 @@ def test_good_dns_says_so_and_gives_the_certificate_state(capsys, monkeypatch):
     assert (f"DNS: set up properly. Public DNS sends {DOMAIN} to Google "
             "(CNAME ghs.googlehosted.com.).") in out
     assert f"Certificate: not issued yet. Google says: {WAITING}" in out
+    assert f"Google's progress: https://console.cloud.google.com/run/domains?project={PROJECT}" in out
     assert "Until then the app is at https://run.app/" in out
     assert "Run pdt deploy dashboard again to check it" in out
     assert "Add this DNS record" not in out
@@ -1437,6 +1439,7 @@ def test_the_wait_for_the_certificate_ends(capsys, monkeypatch):
     gweb.show_domain(a_domain(interactive=True), pending())
     out = " ".join(capsys.readouterr().out.split())
     assert f"Google has not issued the certificate for {DOMAIN} in 0 minutes" in out
+    assert "Google's progress: https://console.cloud.google.com/run/domains" in out
     assert "Run pdt deploy dashboard again to check it" in out
 
 
