@@ -12,6 +12,11 @@ app may ignore it.
 
 `web.auth.allowed_domains` and `web.auth.allowed_groups` say who may enter.
 
+`web.domain` serves the app at a host name of the user's own as well as at the platform's URL,
+behind the same sign-in, on the clouds in DOMAIN_PROVIDERS: a Cloud Run domain mapping on Google
+Cloud. Azure has no such step in pdt yet. The deploy prints the DNS record the user adds; pdt
+edits no DNS zone.
+
 The app's `resources:` sizes each instance, as it sizes a job (pdt.sizes). `web.timeout` (seconds
 a request may take), `web.min_instances`, `web.max_instances`, and `web.concurrency` (requests
 one instance serves at once) are what only a web app has: timeout takes the cloud's default
@@ -29,6 +34,7 @@ app has no such folder: it reads each file with `pdt storage <app> ls|get` or
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 
 from pdt import providers, sizes
@@ -38,7 +44,7 @@ from pdt.sizes import Size
 # How a deployed web app scales when web: does not say. Its timeout, when not set, is the
 # cloud's (pdt.providers).
 SCALE_DEFAULTS = {"min_instances": 0, "max_instances": 3, "concurrency": 80}
-WEB_KEYS = {"port", "health_path", "auth", "timeout", *SCALE_DEFAULTS}
+WEB_KEYS = {"port", "health_path", "auth", "timeout", "domain", *SCALE_DEFAULTS}
 AUTH_KEYS = {"provider", "allowed_domains", "allowed_groups", "allowed_users", "external_accounts"}
 # The deployer's own OAuth client for IAP on Google Cloud, never given to the app.
 # Its id lives in platform.oauth_client_id (or PDT_GOOGLE_OAUTH_CLIENT_ID in .env),
@@ -52,6 +58,11 @@ DEFAULT_HEALTH_PATH = "/"
 # The providers that can run this profile today. The others are refused at validation
 # time, so a deploy never gets as far as the cloud.
 PROVIDERS = tuple(provider for provider, cloud in providers.CLOUDS.items() if cloud.web)
+# The clouds where pdt can serve a web app at a domain of the user's own (web.domain).
+DOMAIN_PROVIDERS = tuple(provider for provider, cloud in providers.CLOUDS.items()
+                         if cloud.web and cloud.web.custom_domain)
+# One label of a host name: letters, digits, and hyphens, no hyphen at either end.
+DOMAIN_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 # Which sign-in gate each (provider, web.auth.provider) pair gets.
 GATES = {
     ("google-cloud", "google"): "Identity-Aware Proxy",
@@ -191,6 +202,28 @@ def scale_problems(app: dict, where: str, provider: str) -> list[str]:
     return problems
 
 
+def domain(app: dict) -> str:
+    """web.domain, the host name the app answers at besides the platform's own URL, or ""."""
+    return str(app["web"].get("domain") or "")
+
+
+def domain_problem(value: object) -> str:
+    """Why `value` is no host name such as dashboards.example.com, or ""."""
+    if not isinstance(value, str) or not value:
+        return "must be a host name, such as dashboards.example.com"
+    if "/" in value or ":" in value:
+        return (f"{value} must be a host name alone, such as dashboards.example.com, with no "
+                "https:// and no path or port")
+    if value != value.lower():
+        return f"write {value} in lower case: {value.lower()}"
+    labels = value.split(".")
+    if (len(labels) < 2 or len(value) > 253
+            or not all(DOMAIN_LABEL.fullmatch(label) for label in labels)):
+        return (f"{value} is not a host name: it needs at least one dot, and each part between "
+                "dots holds only letters, digits, and hyphens")
+    return ""
+
+
 def port(app: dict) -> int:
     return int(app["web"].get("port", DEFAULT_PORT))
 
@@ -250,5 +283,13 @@ def problems(app: dict, provider: str) -> list[str]:
             and not auth.get("allowed_users")):
         problems.append(f"{where}: web.auth: list who may enter in allowed_domains, "
                         "allowed_groups, or allowed_users")
+    if "domain" in web:
+        wrong = domain_problem(web["domain"])
+        if wrong:
+            problems.append(f"{where}: web.domain {wrong}")
+        elif provider in PROVIDERS and provider not in DOMAIN_PROVIDERS:
+            problems.append(f"{where}: web.domain: a custom domain is not yet available on the "
+                            f"{provider} provider; it works on {', '.join(DOMAIN_PROVIDERS)}. "
+                            "Remove the key, and use the address the deploy prints")
     problems.extend(scale_problems(app, where, provider))
     return problems

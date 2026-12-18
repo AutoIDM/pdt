@@ -30,7 +30,7 @@ ALLOWED = {
                                        "release.note"},
     "deploy_azure_web.py": {"lock.label", "release.note", "REGISTER_HINT", "DOMAIN_GROUP_HINT"},
     "deploy_google_cloud.py": {"wait", "label", "secret_state", "resource", "runner_kept", "later", "held_by_runs"},
-    "deploy_google_cloud_web.py": {"secret_state", "resource"},
+    "deploy_google_cloud_web.py": {"secret_state", "resource", "what", "domain.again()"},
     "deploy_windows.py": {"verb", "names"},
     "duckdb_wasm.py": {"size_text(size)"},
     "email_auth.py": {"_provider_name(provider)", "name"},

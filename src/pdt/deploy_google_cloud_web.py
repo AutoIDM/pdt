@@ -21,6 +21,20 @@ Resources per app, in the configured project and region:
                          and PDT_GOOGLE_OAUTH_CLIENT_SECRET are set, the service's IAP
                          settings sign visitors in with that client instead of the
                          Google-managed one
+  domain mapping         <web.domain> (label managed-by=pdt), when web.domain is set: Cloud
+                         Run routes the host name to the service, behind the same IAP, and
+                         issues its certificate once DNS points at Google. The deploy prints
+                         the DNS record; Google maps the domain only for an account that has
+                         verified it in Search Console, which the deploy walks through. A
+                         mapping pdt made that web.domain no longer names goes, and destroy
+                         removes them all. Each deploy (also an unchanged one) reports the
+                         domain step by step: its DNS, through Google Public DNS over HTTPS
+                         (the records Google named, a proxy in front of the name, CAA records
+                         that leave out Google's certificate authorities); Google's
+                         certificate, which an interactive deploy offers to wait for; and
+                         the live address, which must send a stranger to Google's sign-in.
+                         Domain mappings are a Preview feature that gcloud reaches only
+                         through its beta component, so pdt calls the API.
 resources: sets the instance size, and web: its scale and timeout; web_app.service fills in
 each key they do not set.
 Shared with the project's jobs: the Artifact Registry repo and the bucket
@@ -63,6 +77,7 @@ from __future__ import annotations
 import base64
 import datetime
 import hashlib
+import http.client
 import json
 import re
 import os
@@ -206,6 +221,443 @@ def iap_changes(current: list[str], wanted: list[str]) -> tuple[list[str], list[
     remove = [member for member in current
               if member not in wanted and member.split(":", 1)[0] in ("domain", "group", "user")]
     return add, remove
+
+
+# web.domain is a Cloud Run domain mapping: Google routes the host name to the service, behind
+# the same IAP, and issues its certificate once the host name's DNS record points at Google.
+# Domain mappings are a Preview feature that gcloud reaches only through its beta component, so
+# pdt calls the Cloud Run Admin API itself.
+RUN_V1 = "https://run.googleapis.com/v1"
+LAUNCH_STAGE = "run.googleapis.com/launch-stage"
+SEARCH_CONSOLE = "https://search.google.com/search-console/welcome"
+# Seconds between reads of a new mapping until Google names its DNS records: about a minute.
+MAPPING_WAITS = (2, 3, 5, 5, 10, 10, 15, 15)
+
+
+def mappings_url(project: str, region: str, domain: str = "") -> str:
+    base = f"{RUN_V1}/projects/{project}/locations/{region}/domainmappings"
+    return f"{base}/{domain}" if domain else base
+
+
+def domain_api(url: str, what: str, body: dict | None = None, method: str | None = None):
+    """The answer of the Cloud Run Admin API, or None when it answers 404. gcloud has no
+    fallback for domain mappings outside its beta component, so a failure stops the command
+    with Google's reason."""
+    try:
+        return gc.api_json(url, None if body is None else json.dumps(body).encode(), method)
+    except gc.ApiReadError as exc:
+        gc.main_thread_only()
+        reason = exc.message or (f"HTTP {exc.status}" if exc.status else "no answer")
+        fail(f"{what} failed: {console.escape(reason)}")
+
+
+def domain_mapping(project: str, region: str, domain: str) -> dict | None:
+    return domain_api(mappings_url(project, region, domain),
+                      f"reading domain mapping {console.value(domain)}")
+
+
+def held_mappings(project: str, region: str, service: str) -> list[dict] | None:
+    """The domain mappings pdt made for `service`, or None when the API does not answer (a
+    region where Cloud Run has no domain mappings may refuse the read)."""
+    try:
+        found = gc.api_json(mappings_url(project, region)) or {}
+    except gc.ApiReadError:
+        return None
+    return [item for item in found.get("items") or []
+            if gc.managed_by_pdt(item) and (item.get("spec") or {}).get("routeName") == service]
+
+
+def mapping_name(mapping: dict) -> str:
+    return (mapping.get("metadata") or {}).get("name") or ""
+
+
+def authorized_domains(project: str, region: str) -> list[str]:
+    """The domains the signed-in account has verified with Google (in Search Console)."""
+    domains, page = [], ""
+    while True:
+        answer = domain_api(f"{RUN_V1}/projects/{project}/locations/{region}/authorizeddomains"
+                            f"?pageToken={page}", "reading the domains you verified with Google"
+                            ) or {}
+        domains += [item["id"] for item in answer.get("domains") or [] if item.get("id")]
+        page = answer.get("nextPageToken")
+        if not page:
+            return domains
+
+
+def verified(domain: str, domains: list[str]) -> bool:
+    """Whether `domain` is one of `domains`, or a name under one of them."""
+    return any(domain == item or domain.endswith(f".{item}") for item in domains)
+
+
+def parent_domain(domain: str) -> str:
+    """The domain to verify for `domain`: its last two labels, such as example.com."""
+    return ".".join(domain.split(".")[-2:])
+
+
+def verify_steps(domain: str) -> str:
+    return (f"Google maps {domain} to the app only for a Google account that has verified that it "
+            f"owns {parent_domain(domain)} (or {domain} itself): in {SEARCH_CONSOLE}, signed in "
+            f"as the account that deploys, add the domain property {parent_domain(domain)}, add "
+            "the TXT record it shows at your DNS host, and click Verify; or have an owner of the "
+            "property add that account as an owner")
+
+
+def verify_domain(domain: str, project: str, region: str, interactive: bool) -> None:
+    """Have the deployer verify the domain in Search Console when the account has not: Google
+    has no API that does it. Stops the deploy when no one can be asked or it stays unverified."""
+    if not interactive:
+        fail(f"web.domain: {console.value(domain)} is not verified for the Google account that "
+             f"deploys; {console.escape(verify_steps(domain))}, then deploy again")
+    root = parent_domain(domain)
+    console.heading(f"Verify that you own {console.value(root)} (once per domain)")
+    console.say(f"Google serves the app at {console.value(domain)} only for a Google account that "
+                "has proved it owns the domain. That takes a few minutes in Google Search "
+                "Console. pdt waits here while you do it.")
+    console.link("   Open", SEARCH_CONSOLE)
+    console.bullet("Sign in with the Google account that pdt deploys with.", indent=3)
+    console.bullet(f"Under {console.value('Domain')}, enter {console.value(root)} and click "
+                   f"{console.value('Continue')}.", indent=3)
+    console.bullet("Add the TXT record it shows at your DNS host, then click "
+                   f"{console.value('Verify')}. DNS can take a few minutes to show the record.",
+                   indent=3)
+    try:
+        if console.confirm("Open Search Console in your browser now?", default=True):
+            webbrowser.open(SEARCH_CONSOLE)
+        while True:
+            console.read("Press Enter once Search Console says you own the domain: ")
+            if verified(domain, authorized_domains(project, region)):
+                console.done(f"Google lists {console.value(root)} as yours.")
+                return
+            console.warn(f"Google does not list {console.value(domain)} for this account yet")
+            if not console.confirm("Check again?", default=True):
+                break
+    except EOFError:
+        pass
+    fail(f"web.domain: {console.value(domain)} is not verified for the Google account that "
+         f"deploys; {console.escape(verify_steps(domain))}, then deploy again")
+
+
+def mapping_body(project: str, domain: str, service: str) -> dict:
+    return {"apiVersion": "domains.cloudrun.com/v1", "kind": "DomainMapping",
+            "metadata": {"name": domain, "namespace": project, "labels": {"managed-by": "pdt"},
+                         "annotations": {LAUNCH_STAGE: "BETA"}},
+            "spec": {"routeName": service, "certificateMode": "AUTOMATIC"}}
+
+
+def condition(mapping: dict | None, kind: str) -> dict:
+    return next((item for item in ((mapping or {}).get("status") or {}).get("conditions") or []
+                 if item.get("type") == kind), {})
+
+
+def mapping_ready(mapping: dict | None) -> bool:
+    """Whether the domain serves the app: its DNS points at Google and the certificate is on."""
+    return condition(mapping, "Ready").get("status") == "True"
+
+
+def mapping_records(mapping: dict | None) -> list[dict]:
+    return ((mapping or {}).get("status") or {}).get("resourceRecords") or []
+
+
+def create_mapping(project: str, region: str, domain: str, service: str) -> dict:
+    """Maps `domain` to `service` and waits until Google names the DNS records it needs."""
+    console.step(f"mapping {console.value(domain)} to {console.value(service)}")
+    domain_api(mappings_url(project, region), f"mapping {console.value(domain)}",
+               mapping_body(project, domain, service))
+    mapping = None
+    with console.wait_on(console.value(domain), "", "waiting: Google to name the DNS records of "
+                         f"{console.value(domain)}"):
+        for seconds in (*MAPPING_WAITS, None):
+            mapping = domain_mapping(project, region, domain)
+            ready = condition(mapping, "Ready")
+            if ready.get("status") == "False":
+                # A refused mapping stays as an object that serves nothing; the next deploy
+                # would take it for a working one.
+                domain_api(mappings_url(project, region, domain),
+                           f"removing domain mapping {console.value(domain)}", method="DELETE")
+                fail(f"Google did not map {console.value(domain)}: "
+                     f"{console.escape(ready.get('message') or ready.get('reason') or '')}")
+            if mapping_records(mapping) or seconds is None:
+                return mapping or {}
+            time.sleep(seconds)
+
+
+def delete_mapping(project: str, region: str, domain: str) -> None:
+    console.step(f"removing domain mapping {console.value(domain)}")
+    domain_api(mappings_url(project, region, domain),
+               f"removing domain mapping {console.value(domain)}", method="DELETE")
+
+
+# pdt asks public DNS what a domain points at, through Google Public DNS over HTTPS: that is
+# the view Google's certificate authority gets, not this computer's cache, and it needs no DNS
+# package. It is a plain HTTPS read with no token.
+PUBLIC_DNS = "https://dns.google/resolve"
+DNS_TYPES = {"A": 1, "AAAA": 28, "CNAME": 5, "CAA": 257}
+# The certificate authorities Google may issue a domain mapping's certificate from; a CAA record
+# set that names neither stops the certificate.
+GOOGLE_CAS = ("pki.goog", "letsencrypt.org")
+
+
+def dns_name(value: str) -> str:
+    return value.strip().rstrip(".").lower()
+
+
+def dns_answers(name: str, kind: str) -> list[str] | None:
+    """The values of the `kind` records public DNS holds for `name`, lower case and without a
+    trailing dot: [] when there are none, None when public DNS did not answer. An A or AAAA
+    answer for a name that is a CNAME holds the CNAME too, as `CNAME <target>` first."""
+    request = urllib.request.Request(
+        f"{PUBLIC_DNS}?{urllib.parse.urlencode({'name': name, 'type': kind})}",
+        headers={"Accept": "application/dns-json"})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            answer = json.load(response)
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    # 0 is NOERROR and 3 is NXDOMAIN, a name with no records at all.
+    if not isinstance(answer, dict) or answer.get("Status") not in (0, 3):
+        return None
+    chain = [item for item in answer.get("Answer") or [] if isinstance(item, dict)]
+    aliases = [f"CNAME {dns_name(str(item.get('data') or ''))}" for item in chain
+               if kind != "CNAME" and item.get("type") == DNS_TYPES["CNAME"]
+               and dns_name(str(item.get("name") or "")) == dns_name(name)]
+    return aliases + [dns_name(str(item.get("data") or "")) for item in chain
+                      if item.get("type") == DNS_TYPES[kind]]
+
+
+def caa_issuers(domain: str) -> list[str] | None:
+    """The certificate authorities the CAA records nearest `domain` allow, from the domain up to
+    its parent of two labels; [] when none of them has CAA records (any authority may issue),
+    None when public DNS did not answer."""
+    labels = domain.split(".")
+    for start in range(len(labels) - 1):
+        found = dns_answers(".".join(labels[start:]), "CAA")
+        if found is None:
+            return None
+        if found:
+            # A record reads `0 issue "pki.goog; ..."`. Only issue tags restrict a name that is
+            # not a wildcard, and a set with none restricts nothing (RFC 8659); `issue ";"`
+            # allows no authority.
+            return [dns_name(parts[2].strip('"').split(";")[0]) or "no authority" for parts in
+                    (record.split(None, 2) for record in found)
+                    if len(parts) == 3 and parts[1] == "issue"]
+    return []
+
+
+def dns_problems(domain: str, records: list[dict]) -> list[str] | None:
+    """What keeps public DNS from sending `domain` to Google as `records` ask, and from letting
+    Google issue its certificate: [] when nothing does, None when public DNS did not answer."""
+    problems = []
+    for kind in sorted({str(record.get("type") or "") for record in records} & set(DNS_TYPES)):
+        wanted = sorted({dns_name(str(record.get("rrdata") or "")) for record in records
+                         if record.get("type") == kind})
+        found = dns_answers(domain, kind)
+        if found is None:
+            return None
+        addresses = []
+        if kind == "CNAME" and not found:
+            # One Google Public DNS server may know a new CNAME before another; the A answer
+            # shows it too.
+            addresses = dns_answers(domain, "A") or []
+            found = [item.removeprefix("CNAME ") for item in addresses if item.startswith("CNAME ")]
+            addresses = [item for item in addresses if not item.startswith("CNAME ")]
+        else:
+            found = [item for item in found if not item.startswith("CNAME ")]
+        if sorted(set(found)) == wanted:
+            continue
+        if kind == "CNAME" and found:
+            problems.append(f"{domain} is a CNAME to {found[0]}, not to {wanted[0]}")
+        elif kind == "CNAME":
+            if addresses:
+                problems.append(f"{domain} has A records ({', '.join(addresses)}), not a CNAME to "
+                                f"{wanted[0]}. If your DNS host proxies the name (as "
+                                "Cloudflare's orange cloud does), turn the proxy off")
+            else:
+                problems.append(f"{domain} has no CNAME record yet")
+        else:
+            problems.append(f"{domain} has the {kind} records "
+                            f"{', '.join(found) if found else 'none'}; it needs exactly "
+                            f"{', '.join(wanted)}")
+    issuers = caa_issuers(domain)
+    if issuers and not set(issuers) & set(GOOGLE_CAS):
+        problems.append(f"the CAA records of {domain} allow only {', '.join(issuers)} to issue "
+                        f"its certificate; add a CAA record {' or '.join(GOOGLE_CAS)} as well, "
+                        "such as 0 issue \"pki.goog\"")
+    return problems
+
+
+# How long an interactive deploy waits for Google's certificate, and how often it asks.
+CERTIFICATE_WAIT_SECONDS = 30 * 60
+CERTIFICATE_POLL_SECONDS = 15
+# Where Identity-Aware Proxy sends a visitor with no sign-in.
+GOOGLE_SIGN_IN = "accounts.google.com"
+
+
+@dataclass(frozen=True)
+class Domain:
+    """A custom domain of a deploy, and what showing its state needs."""
+
+    name: str
+    project: str
+    region: str
+    # The app's run.app address, which works while the domain does not yet.
+    service_address: str
+    app_name: str
+    interactive: bool
+
+    @property
+    def url(self) -> str:
+        return f"https://{self.name}/"
+
+    @property
+    def page(self) -> str:
+        """Cloud Run's custom domains page, where Google shows each mapping's DNS and
+        certificate as it checks them."""
+        return f"https://console.cloud.google.com/run/domains?project={self.project}"
+
+    def show_page(self) -> None:
+        console.link("Google's progress", self.page)
+
+    def again(self) -> str:
+        return (f"Run {console.value(f'pdt deploy {self.app_name}')} again to check it; it "
+                "changes nothing while the app is unchanged")
+
+
+def certificate_state(mapping: dict) -> str:
+    """Google's own words for where the domain's certificate stands."""
+    certificate = condition(mapping, "CertificateProvisioned")
+    if certificate.get("status") == "True":
+        return "issued"
+    message = (certificate.get("message") or condition(mapping, "Ready").get("message")
+               or "Google has not started it yet")
+    return f"not issued yet. Google says: {message}"
+
+
+def https_answer(domain: str) -> tuple[str, str]:
+    """How https://<domain>/ answers a visitor with no sign-in: ("sign-in", where) when it sends
+    the visitor to Google's sign-in, ("open", status) when anything else answers, and
+    ("none", why) when nothing does, as before the certificate is on."""
+    connection = http.client.HTTPSConnection(domain, timeout=15)
+    try:
+        connection.request("GET", "/", headers={"User-Agent": "pdt"})
+        response = connection.getresponse()
+        location = response.getheader("Location") or ""
+    except (OSError, http.client.HTTPException) as exc:
+        return "none", str(exc) or type(exc).__name__
+    finally:
+        connection.close()
+    if (300 <= response.status < 400
+            and urllib.parse.urlsplit(location).hostname == GOOGLE_SIGN_IN):
+        return "sign-in", location
+    return "open", f"HTTP {response.status}"
+
+
+def report_live(domain: Domain) -> None:
+    """Visit the domain as a stranger would: it must answer, and send the visitor to sign in."""
+    with console.waiting(f"checking: {console.value(domain.url)}"):
+        kind, detail = https_answer(domain.name)
+    if kind == "sign-in":
+        console.done(f"{console.value(domain.url)} is live: it sends a visitor who is not "
+                     "signed in to Google's sign-in, as Identity-Aware Proxy does.")
+    elif kind == "open":
+        console.warn(f"{console.value(domain.url)} answered {console.escape(detail)} to a visitor "
+                     "who is not signed in, where Identity-Aware Proxy sends them to Google's "
+                     "sign-in; check the service's IAP setting in the Cloud console")
+    else:
+        console.note(f"Google says {console.value(domain.name)} is ready, but "
+                     f"{console.value(domain.url)} does not answer yet "
+                     f"({console.escape(detail)}); it can take a few more minutes. "
+                     f"{domain.again()}")
+
+
+def wait_for_certificate(domain: Domain) -> None:
+    """Ask Google every CERTIFICATE_POLL_SECONDS until the domain serves the app, for up to
+    CERTIFICATE_WAIT_SECONDS. Ctrl+C stops the wait and not the deploy, which is done."""
+    deadline = time.monotonic() + CERTIFICATE_WAIT_SECONDS
+    mapping = None
+    try:
+        with console.waiting(f"waiting: Google's certificate for {console.value(domain.name)} "
+                             "(Ctrl+C stops waiting; the deploy is done)"):
+            while time.monotonic() < deadline:
+                time.sleep(CERTIFICATE_POLL_SECONDS)
+                try:
+                    mapping = gc.api_json(mappings_url(domain.project, domain.region, domain.name))
+                except gc.ApiReadError:
+                    continue
+                if mapping_ready(mapping):
+                    break
+    except KeyboardInterrupt:
+        console.say()
+        console.note(f"Stopped waiting. Google goes on issuing the certificate. {domain.again()}")
+        domain.show_page()
+        return
+    if mapping_ready(mapping):
+        console.done(f"Certificate: issued for {console.value(domain.name)}.")
+        report_live(domain)
+        return
+    console.note(f"Google has not issued the certificate for {console.value(domain.name)} in "
+                 f"{console.value(CERTIFICATE_WAIT_SECONDS // 60)} minutes; it can take up to 24 hours. "
+                 f"{domain.again()}")
+    domain.show_page()
+
+
+def show_domain(domain: Domain, mapping: dict) -> None:
+    """Where the custom domain stands, step by step: Google's DNS records, public DNS, Google's
+    certificate, and the live address. An interactive deploy offers to wait for the
+    certificate."""
+    if mapping_ready(mapping):
+        report_live(domain)
+        return
+    records = mapping_records(mapping)
+    if not records:
+        console.note(f"Google has not named the DNS records for {console.value(domain.name)} "
+                     f"yet. {domain.again()}")
+        return
+    with console.waiting(f"checking: the public DNS of {console.value(domain.name)}"):
+        problems = dns_problems(domain.name, records)
+    wanted = ", ".join(f"{record.get('type')} {record.get('rrdata')}" for record in records)
+    if problems == []:
+        console.done(f"DNS: set up properly. Public DNS sends {console.value(domain.name)} to "
+                     f"Google ({console.value(wanted)}).")
+        console.say(f"Certificate: {console.escape(certificate_state(mapping))}")
+        domain.show_page()
+        console.say(f"Google usually issues it within 15 minutes, and at most in 24 hours. Until "
+                    f"then the app is at {console.value(domain.service_address)}")
+        try:
+            wait = domain.interactive and console.confirm(
+                "Wait here for Google's certificate?", default=True)
+        except EOFError:
+            wait = False
+        if wait:
+            wait_for_certificate(domain)
+        else:
+            console.note(domain.again())
+        return
+    if problems is None:
+        console.note(f"pdt could not ask public DNS ({console.value(PUBLIC_DNS)}) about "
+                     f"{console.value(domain.name)}")
+    for problem in problems or []:
+        console.warn(f"DNS: {console.escape(problem)}")
+    domain.show_page()
+    console.heading(f"Add {'this DNS record' if len(records) == 1 else 'these DNS records'} "
+                    f"for {console.value(domain.name)} at your DNS host:")
+    for record in records:
+        console.bullet(f"{console.value(record.get('type') or '')} record, name "
+                       f"{console.value(record.get('name') or '@')}, value "
+                       f"{console.value(record.get('rrdata') or '')}")
+    console.note(f"Once public DNS has the record, Google issues the certificate for "
+                 f"{console.value(domain.name)}, usually within 15 minutes and at most in 24 "
+                 f"hours. Until then the app is at {console.value(domain.service_address)}. "
+                 f"{domain.again()}")
+
+
+def domain_status(domain: Domain) -> None:
+    """show_domain for a deploy that changed nothing, so deploying again checks the domain."""
+    try:
+        mapping = gc.api_json(mappings_url(domain.project, domain.region, domain.name))
+    except gc.ApiReadError:
+        return
+    if mapping is not None:
+        show_domain(domain, mapping)
 
 
 @dataclass(frozen=True)
@@ -797,6 +1249,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     repo = repo_name()
     gate = web_app.gate(app, "google-cloud")
     interactive = not plan_only and not assume_yes and gc.can_ask()
+    domain = web_app.domain(app)
     client = oauth_client(app, interactive=interactive) if gate else None
     if client:
         check_client(app, client)
@@ -806,6 +1259,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     target = target_labels(app, "linux/amd64", values, settings)
     if skip_unchanged(app, gc.deployed_labels("services", service, region, project), target,
                       plan_only):
+        if domain and not plan_only:
+            domain_status(Domain(domain, project, region,
+                                 service_url(name, project_number(project), region), name,
+                                 interactive))
         return 0
     cloud = build_in_cloud(app, "Cloud Build", "linux/amd64")
     apis = (*APIS, *((IAP_API, RESOURCE_MANAGER_API) if gate else ()), *((gc.CLOUD_BUILD_API,) if cloud else ()))
@@ -885,6 +1342,11 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         value_read = gc.submit(pool, gc.secret_value, project, sid) if values else None
         members_read = (gc.submit(pool, iap_policy_members, project, number, region, service)
                         if gate else None)
+        mapping_read = (gc.submit(pool, domain_mapping, project, region, domain)
+                        if domain else None)
+        maps_read = gc.submit(pool, held_mappings, project, region, service)
+        domains_read = (gc.submit(pool, authorized_domains, project, region)
+                        if domain else None)
         repository = repository_read()
         gc.require_managed(repository, f"Artifact Registry repository {console.value(repo)}")
         repo_exists = repository is not None
@@ -932,6 +1394,25 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         set_oauth = gate and oauth_needs_setting(held_oauth, client)
 
         add_members, remove_members = iap_changes(members, iap_members(app) if gate else [])
+        mapping = mapping_read() if domain else None
+        held_maps = maps_read()
+        new_mapping = bool(domain) and mapping is None
+        owned = True
+        if new_mapping:
+            owned = verified(domain, domains_read())
+
+    if mapping is not None and (not gc.managed_by_pdt(mapping)
+                                or (mapping.get("spec") or {}).get("routeName") != service):
+        route = (mapping.get("spec") or {}).get("routeName") or "another service"
+        fail(f"web.domain: {console.value(domain)} is already mapped to Cloud Run service "
+             f"{console.value(route)} in {console.value(region)}"
+             + ("" if gc.managed_by_pdt(mapping) else ", which pdt did not map")
+             + "; remove that mapping, or choose another domain")
+    if held_maps is None:
+        console.note(f"pdt could not read the domain mappings of {console.value(region)}; it "
+                     "keeps any it made for this app")
+    stale_maps = [mapping_name(item) for item in held_maps or [] if mapping_name(item) != domain]
+    app_url = f"https://{domain}/" if domain else url
 
     actions = [console.Markup(("use existing" if repo_exists else "create")
                               + f" Artifact Registry repo {console.value(repo)}")]
@@ -985,6 +1466,21 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             actions.append(console.Markup(f"allow {console.value(member)} to enter"))
         for member in remove_members:
             actions.append(console.Markup(f"no longer allow {console.value(member)} to enter"))
+    if new_mapping:
+        actions.append(console.Markup(f"serve the app at {console.value(app_url)} too: map "
+                                      f"{console.value(domain)} to {console.value(service)} "
+                                      "(Cloud Run domain mapping, a Preview feature, no extra "
+                                      "cost)"))
+    elif domain:
+        actions.append(console.Markup(f"use existing domain mapping {console.value(domain)}"))
+    for other in stale_maps:
+        actions.append(console.Markup(f"remove domain mapping {console.value(other)}"))
+    if not owned:
+        if plan_only:
+            console.warn(f"web.domain: {console.value(domain)} is not verified for the Google "
+                         f"account that deploys; the deploy asks you to verify it first")
+        else:
+            verify_domain(domain, project, region, interactive)
     use = None
     if service_exists:
         try:
@@ -1078,7 +1574,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if any(c.get("name") == "storage-sync" for c in containers):
         fail(f"Cloud Run service {console.value(service)} still has the storage sidecar of an "
              f"earlier pdt; run {console.value(f'pdt destroy {name}')}, then deploy again")
-    args = deploy_args(app, project, region, sa, pinned, url, fingerprint,
+    args = deploy_args(app, project, region, sa, pinned, app_url, fingerprint,
                        sid if values else None, store.url if store else None, bucket)
     gc.run_quiet(*args, slow=f"deploying: Cloud Run service {console.value(service)}",
                  transient=gc.TRANSIENT if sa_exists else gc.NEW_ACCOUNT_TRANSIENT)
@@ -1110,9 +1606,15 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             gc.run_quiet("iap", "web", "remove-iam-policy-binding", "--resource-type=cloud-run",
                          "--service", service, "--region", region, "--project", project,
                          "--member", member, "--role", IAP_ROLE)
+    for other in stale_maps:
+        delete_mapping(project, region, other)
+    if new_mapping:
+        mapping = create_mapping(project, region, domain, service)
     gc.record_deploy("services", service, region, project, target)
-    console.done(f"Deployed {console.value(name)}: {console.value(url)}")
-    report_url(url)
+    console.done(f"Deployed {console.value(name)}: {console.value(app_url)}")
+    if domain:
+        show_domain(Domain(domain, project, region, url, name, interactive), mapping or {})
+    report_url(app_url)
     if app["pause"]:
         console.note(f"{console.value(name)} is paused; {console.value(f'pdt unpause {name}')} "
                      "starts it")
@@ -1139,6 +1641,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
         current = gc.read_json_or_none("run", "services", "describe", service,
                                        "--region", region, "--project", project)
         delete_service = gc.managed_by_pdt(current)
+        maps = held_mappings(project, region, service)
         if current is not None and not delete_service:
             console.note(f"Cloud Run service {console.value(service)} is not managed by PDT; "
                          "keeping it")
@@ -1208,7 +1711,12 @@ def destroy(app: dict, assume_yes: bool) -> int:
     if revoke_secret is None:
         console.note(f"Reading who may use secret {console.value(sid)} failed; keeping "
                      f"{console.value(sa)} and its access")
+    if maps is None:
+        console.note(f"pdt could not read the domain mappings of {console.value(region)}; it "
+                     "keeps any it made for this app")
     actions = []
+    for mapping in maps or []:
+        actions.append(console.Markup(f"delete domain mapping {console.value(mapping_name(mapping))}"))
     if revoke_folder or revoke_bucket:
         actions.append(console.Markup(f"remove {console.value(sa)} write access to "
                                       f"{console.value(f'{bucket}/{name}/')}"))
@@ -1268,6 +1776,8 @@ def destroy(app: dict, assume_yes: bool) -> int:
         console.warn("Aborted; nothing was changed.")
         return DECLINED
 
+    for mapping in maps or []:
+        delete_mapping(project, region, mapping_name(mapping))
     if revoke_folder or revoke_bucket:
         gc.revoke_store_access(bucket, name, sa, revoke_folder, revoke_bucket)
     gc.write_all([gc.revoke_store_read(bucket, other, sa) for other in revoke_reads])
@@ -1312,9 +1822,21 @@ def destroy(app: dict, assume_yes: bool) -> int:
     return 0
 
 
-def deployed_runs(project: str, region: str, service: str) -> list[runs_cli.Run]:
+def live_domain_url(project: str, region: str, domain: str) -> str:
+    """https://<domain>/ when `domain` serves the app, else ""."""
+    if not domain:
+        return ""
+    try:
+        mapping = gc.api_json(mappings_url(project, region, domain))
+    except gc.ApiReadError:
+        return ""
+    return f"https://{domain}/" if mapping_ready(mapping) else ""
+
+
+def deployed_runs(project: str, region: str, service: str, domain: str = ""
+                  ) -> list[runs_cli.Run]:
     """The deployed service as one run: started at its last deploy, running while it is
-    ready. [] when nothing is deployed."""
+    ready, at its custom domain once that serves it. [] when nothing is deployed."""
     current = gc.read_json_or_none("run", "services", "describe", service,
                                    "--region", region, "--project", project)
     if current is None:
@@ -1335,8 +1857,9 @@ def deployed_runs(project: str, region: str, service: str) -> list[runs_cli.Run]
     # status.urls holds the hash URL and the deterministic one that deploy prints
     # (https://SERVICE-NUMBER.REGION.run.app); status.url holds only the hash URL.
     urls = (current.get("status") or {}).get("urls") or []
-    url = next((url for url in urls if url.endswith(f".{region}.run.app")),
-               (current.get("status") or {}).get("url") or "")
+    url = (live_domain_url(project, region, domain)
+           or next((url for url in urls if url.endswith(f".{region}.run.app")),
+                   (current.get("status") or {}).get("url") or ""))
     return [runs_cli.Run(service, datetime.datetime.fromisoformat(when), None, status,
                          url=f"{url.rstrip('/')}/" if url else "")]
 
@@ -1388,7 +1911,8 @@ def runs(app: dict, rest: list[str], assume_yes: bool) -> int:
     project, region = gc.project_region(app)
     project = gc.preflight(app, project, assume_yes)
     service = service_name(app["name"])
-    return runs_cli.runs(lambda: deployed_runs(project, region, service), app["name"], rest,
+    return runs_cli.runs(lambda: deployed_runs(project, region, service, web_app.domain(app)),
+                         app["name"], rest,
                          page=service_page(project, region, service),
                          note="The deployed service; it started at its last deploy.")
 
@@ -1444,7 +1968,8 @@ def start(app: dict, assume_yes: bool, follow: bool = False) -> int:
     """`pdt run APP --deployed` opens the deployed app in the browser."""
     project, region = gc.project_region(app)
     project = gc.preflight(app, project, assume_yes)
-    url = service_url(app["name"], project_number(project), region)
+    url = (live_domain_url(project, region, web_app.domain(app))
+           or service_url(app["name"], project_number(project), region))
     console.done(f"Opening {console.value(url)}")
     webbrowser.open(url)
     return 0
