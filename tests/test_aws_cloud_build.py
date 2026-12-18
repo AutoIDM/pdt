@@ -240,7 +240,7 @@ def deploy(project, monkeypatch):
                  "definitions": definitions}
         monkeypatch.setattr(batch_deploy, "batch_clients", lambda session: fakes)
         app = {"name": "my-app", "dir": app_dir, "storage": False,
-               "storage_read": list(storage_read), "schedule": "0 6 * * *",
+               "storage_read": list(storage_read), "permissions_start": [], "schedule": "0 6 * * *",
                "timezone": "UTC", "pause": False, "platform": {"provider": "aws"}}
         try:
             code = batch_deploy.deploy(app, assume_yes=not plan, plan_only=plan)

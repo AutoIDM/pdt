@@ -122,7 +122,7 @@ def test_the_plan_names_the_build_place_and_the_build_follows_it(monkeypatch, tm
     monkeypatch.setattr(module, "build_in_cloud", lambda app, builder, image_platform: cloud)
     monkeypatch.setattr(module, "image_action", deploy_common.image_action)
     monkeypatch.setattr(module, "build_image", lambda *args: builds.append(args))
-    app = {"name": "report", "dir": tmp_path, "schedule": "0 0 * * *", "storage": False, "storage_read": [],
+    app = {"name": "report", "dir": tmp_path, "schedule": "0 0 * * *", "storage": False, "storage_read": [], "permissions_start": [],
            "platform": {}, "pause": False}
     assert module.deploy(app, True) == 0
     assert f"build and push image pdtregistry.azurecr.io/report:latest {where}" in plain(plans[0])
@@ -132,7 +132,7 @@ def test_the_plan_names_the_build_place_and_the_build_follows_it(monkeypatch, tm
 def test_an_unchanged_app_skips_the_build_and_the_job_keeps_its_image(project, monkeypatch,
                                                                        capsys):
     module = deploy_azure_container_apps
-    app = app_in(project) | {"schedule": "0 0 * * *", "storage": False, "storage_read": [], "pause": False}
+    app = app_in(project) | {"schedule": "0 0 * * *", "storage": False, "storage_read": [], "permissions_start": [], "pause": False}
     reconciled = []
 
     def deploy(answers):

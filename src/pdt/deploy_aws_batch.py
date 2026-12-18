@@ -63,8 +63,8 @@ from pdt.deploy_aws import (
 )
 from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, ensure_image, fail,
-    gather_secrets, image_action, only_secrets_changed, report_job_page, run_build, run_secrets,
-    secret_contents, skip_unchanged, ssh_build_args, store_kept_line, store_name,
+    gather_secrets, image_action, only_secrets_changed, report_job_page, require_start_jobs,
+    run_build, run_secrets, secret_contents, skip_unchanged, ssh_build_args, store_kept_line, store_name,
     store_plan_lines, store_suffix, target_labels, warn_if_locked,
 )
 
@@ -555,6 +555,36 @@ def shared_present(batch) -> list[SharedResource]:
     return [resource for resource, item in found.items() if item is not None and managed(item)]
 
 
+def start_statements(account: str, region: str, others: list[str]) -> list[dict]:
+    """What the job role may do for `permissions.start`: submit each named job, as its schedule
+    does, and tag the run it submits `managed-by=pdt`, as `pdt run APP --deployed` does."""
+    if not others:
+        return []
+    return [
+        {"Effect": "Allow", "Action": ["batch:SubmitJob"],
+         "Resource": sorted({resource for other in others
+                             for resource in submit_job_resources(resource_names(other),
+                                                                  account, region)})},
+        {"Effect": "Allow", "Action": ["batch:TagResource"],
+         "Resource": f"arn:aws:batch:{region}:{account}:job/*"},
+    ]
+
+
+def start_targets(region: str, others: list[str]) -> dict[str, dict]:
+    """PDT_START_TARGETS: what `pdt.utils.jobs.start` submits for each app it may start."""
+    return {other: {"provider": "aws", "region": region, "queue": JOB_QUEUE.name,
+                    "definition": resource_names(other)["job_definition"],
+                    "name": resource_names(other)["job_definition"], "tags": dict(MANAGED_TAGS)}
+            for other in others}
+
+
+def missing_start_jobs(batch, app: dict) -> list[str]:
+    """The apps under `permissions.start` that have no Batch job definition pdt made."""
+    return [other for other in app["permissions_start"]
+            if not [item for item in active_job_definitions(
+                batch, resource_names(other)["job_definition"]) if managed(item)]]
+
+
 def submit_job_target(names: dict[str, str]) -> dict:
     # A universal target's input names the API parameters in PascalCase,
     # whatever casing the service's own API uses.
@@ -918,6 +948,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         }
         if store or read_apps:
             reads["store"] = pool.submit(store_state)
+        if app["permissions_start"]:
+            reads["starts"] = pool.submit(missing_start_jobs, clients["batch"], app)
         if cloud:
             reads["project"] = pool.submit(build_project, clients["codebuild"])
             reads["build_role"] = pool.submit(resource_exists, clients["iam"], "get_role",
@@ -925,6 +957,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             reads["uploads"] = pool.submit(store_exists, clients["s3"], uploads)
             reads["build_log"] = pool.submit(find_log_group, clients["logs"], BUILD_LOG_GROUP)
         found = {key: future.result() for key, future in reads.items()}
+    require_start_jobs(app, found.get("starts") or [], "Batch job definition", plan_only)
     vpc_id, subnets, group = found["network"]
     group_id = group["GroupId"] if group else None
     environment_groups = environment_security_groups(found["environment"])
@@ -988,6 +1021,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     actions += [console.Markup(f"grant {console.value(names['job_role'])} read access to "
                                f"{console.value(f'{other}/')} in bucket {console.value(bucket)}")
                 for other in read_apps]
+    actions += [console.Markup(f"allow {console.value(names['job_role'])} to start Batch job "
+                               f"{console.value(resource_names(other)['job_definition'])} "
+                               "(batch:SubmitJob)")
+                for other in app["permissions_start"]]
     estimate = cost_estimate_for(clients["logs"], names, region, cron, schedule_exists, usage,
                                  regions.local_currency(), size)
     wait_for_permissions()
@@ -1021,6 +1058,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         environment["PDT_STORAGE_READ_URLS"] = json.dumps(
             {other: store_url(bucket, other) for other in read_apps}, sort_keys=True)
         grants += store_read_statements(bucket, read_apps)
+    if app["permissions_start"]:
+        environment["PDT_START_TARGETS"] = json.dumps(
+            start_targets(region, app["permissions_start"]), sort_keys=True)
+        grants += start_statements(account, region, app["permissions_start"])
     execution, job_role, scheduler_role = ensure_roles(
         clients["iam"], names, account, region, secret_arn, grants)
     image = f"{repository_uri}:{names['image_tag']}"

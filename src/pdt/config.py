@@ -58,12 +58,15 @@ SCHEDULE_SHORTHAND = {
 ROOT_KEYS = {"platform", "apps", "docker-build", "alerts", "error-watch", "pdt_migration"}
 APP_KEYS = {"name", "app_profile", "schedule", "timezone", "platform", "config", "env", "storage",
             "enabled", "run_scripts", "continue_on_error", "pause", "docker-build", "alerts",
-            "web", "job", "resources"}
+            "web", "job", "resources", "permissions"}
 # The keys of a job's `job:` section. `schedule` and `timezone` also work at the top level of
 # the app, where older apps have them.
 JOB_KEYS = {"schedule", "timezone"}
 # `storage:` is `true`, `false`, or a mapping with these keys.
 STORAGE_KEYS = {"enabled", "read"}
+# `permissions:` is a mapping with these keys: `start` lists the jobs of the project this app
+# may start a run of.
+PERMISSIONS_KEYS = {"start"}
 # Where a cloud provider builds the image: with Docker on this computer when
 # `docker info` answers, else with the provider's cloud builder (auto), only
 # with Docker (local), or only in the cloud (cloud).
@@ -100,6 +103,7 @@ KEY_HOME = {
     "config": APP_LEVEL,
     "env": APP_LEVEL,
     "storage": APP_LEVEL,
+    "permissions": APP_LEVEL,
     "enabled": APP_LEVEL,
     "run_scripts": APP_LEVEL,
     "continue_on_error": APP_LEVEL,
@@ -112,6 +116,7 @@ KEY_HOME = {
     "timezone": f"the platform: section, or {APP_LEVEL}",
     **{key: "the env: section" for key in ENV_KEYS},
     **{key: "the storage: section" for key in STORAGE_KEYS},
+    **{key: "the permissions: section" for key in PERMISSIONS_KEYS},
 }
 # Keys that belong nowhere any more. The message says what to do instead.
 RETIRED_KEYS = {
@@ -379,6 +384,8 @@ def merged_app(name: str) -> dict:
     if isinstance(storage, dict):
         storage_read = storage.get("read") or []
         storage = storage.get("enabled", True)
+    permissions = own.get("permissions", entry.get("permissions"))
+    starts = permissions.get("start") if isinstance(permissions, dict) else None
     return {
         "name": name,
         "dir": app_dir,
@@ -396,6 +403,9 @@ def merged_app(name: str) -> dict:
         "env": mapping(own, "env", own_where) or mapping(entry, "env", entry_where),
         "storage": storage,
         "storage_read": storage_read,
+        # The jobs of the project this app may start a run of (`permissions.start`).
+        "permissions_start": [name for name in starts if isinstance(name, str)]
+                             if isinstance(starts, list) else [],
         "web": mapping(own, "web", own_where) or mapping(entry, "web", entry_where),
         "resources": (mapping(own, "resources", own_where)
                       or mapping(entry, "resources", entry_where)),
@@ -1298,6 +1308,8 @@ def validate_app(name: str) -> list[str]:
         problems.append(f"{name}: app_profile must be one of: job, web")
     problems.extend(f"{where}: {problem}" for problem in
                     storage_problems(app, own.get("storage", entry.get("storage", True))))
+    problems.extend(f"{where}: {problem}" for problem in
+                    permissions_problems(app, own.get("permissions", entry.get("permissions"))))
     if not isinstance(app["enabled"], bool):
         problems.append(f"{where}: enabled must be true or false")
     if not isinstance(app["continue_on_error"], bool):
@@ -1364,6 +1376,56 @@ def storage_problems(app: dict, storage) -> list[str]:
             if provider in PROVIDERS and other_provider in PROVIDERS and other_provider != provider:
                 problems.append(f"storage.read names {name!r}, which uses the {other_provider} "
                                 f"provider, so its folder is not in the {STORE_NAMES[provider]} store")
+    return problems
+
+
+# The providers on which an app may start another app's job: each cloud provider.
+START_PROVIDERS = ("aws", "azure", "google-cloud")
+
+
+def permissions_problems(app: dict, permissions) -> list[str]:
+    """The problems of the app's raw `permissions:` value: missing, or a mapping whose `start`
+    lists other jobs of the project on the same cloud provider."""
+    if permissions is None:
+        return []
+    if not isinstance(permissions, dict):
+        return ["permissions must be a map, such as permissions: start: [other-app]"]
+    problems = key_problems("permissions", permissions, PERMISSIONS_KEYS)
+    names = permissions.get("start")
+    if names is None:
+        return problems
+    if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
+        return problems + ["permissions.start must be a list of app names"]
+    provider = app["platform"].get("provider")
+    if names and provider in PROVIDERS and provider not in START_PROVIDERS:
+        return problems + [f"permissions.start works with the {', '.join(START_PROVIDERS[:-1])}, "
+                           f"and {START_PROVIDERS[-1]} providers only, and this app uses "
+                           f"{provider}; remove the key"]
+    apps = app_folders()
+    for name in dict.fromkeys(names):
+        if names.count(name) > 1:
+            problems.append(f"permissions.start names {name!r} more than once; keep one")
+        if app_name_problem(name) != "":
+            problems.append(f"permissions.start: {app_name_problem(name)}")
+        elif name == app["name"]:
+            problems.append(f"permissions.start names {name!r}, which is this app; an app "
+                            "cannot start itself, so remove the name")
+        elif name not in apps:
+            problems.append(f"permissions.start names {name!r}, which is not an app of this "
+                            "project")
+        else:
+            try:
+                other = merged_app(name)
+            except ConfigError:
+                continue
+            if other["app_profile"] != "job":
+                problems.append(f"permissions.start names {name!r}, which is a "
+                                f"{other['app_profile']} app; only a job has runs to start")
+            other_provider = other["platform"].get("provider")
+            if provider in PROVIDERS and other_provider in PROVIDERS and other_provider != provider:
+                problems.append(f"permissions.start names {name!r}, which uses the "
+                                f"{other_provider} provider; an app can start only jobs on its "
+                                f"own provider, {provider}")
     return problems
 
 

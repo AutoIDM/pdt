@@ -175,6 +175,7 @@ Put these keys at the top level of the app's `pdt.yml`, or in its entry in the `
 | `config` | A block of your own keys. See [`config:` keys](#config-keys). | Empty. | Holds the settings that your app reads. |
 | `env` | A block with [`env:` keys](#env-keys). | Empty. | Names the env vars that the app needs. |
 | `storage` | `true`, `false`, or a block of [`storage:` keys](#storage-keys). | `true` | Gives the app a storage folder. See [Keeping files between runs](storage.md). |
+| `permissions` | A block of [`permissions:` keys](#permissions-keys). | Empty. | Lets the app start runs of other jobs of the project. |
 | `web` | A block of [`web:` keys](#web-keys). | Empty. | Sets the port, the health check, the sign-in, the request timeout, and the instance limits of a web app. Only a web app takes it. |
 | `resources` | A block of [`resources:` keys](#resources-keys). | The provider's default size. | Sets the vCPU and memory of the app's container: each run of a job, or each instance of a web app. The `windows` provider refuses it. |
 | `enabled` | `true` or `false`. | `true` | With `false`, every command except `pdt list` acts as if the app is not there. `pdt destroy` still accepts the app while it is deployed. A deployed schedule keeps running. Run `pdt pause` or `pdt destroy` first. |
@@ -269,6 +270,29 @@ storage:
   enabled: false
   read: [github-data]
 ```
+
+### `permissions:` keys
+
+| Key | Allowed values | Default | What it does |
+| --- | --- | --- | --- |
+| `start` | A list of other job names in the project. | Empty. | Lets the app start a run of each named job, with [`jobs.start`](writing-apps.md#starting-another-job-pdtutilsjobs) or `pdt run JOB --deployed`. Run `pdt deploy APP` after changing the list. `pdt validate` rejects unknown names, the app's own name, web apps, and apps on another provider. The `windows` provider refuses this key. |
+
+```yaml
+# dashboard/pdt.yml
+app_profile: web
+permissions:
+  start: [github-data]
+```
+
+A deploy gives the app's own identity the right to start each named job, and takes it back from a job that left the list:
+
+| Provider | What the app gets |
+| --- | --- |
+| Google Cloud | The role [`roles/run.jobsExecutorWithOverrides`](https://cloud.google.com/run/docs/reference/iam/roles) on the job's Cloud Run job. |
+| Azure | The role [Container Apps Jobs Operator](https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/containers#container-apps-jobs-operator) on the job's Container Apps Job. |
+| AWS | `batch:SubmitJob` on the job's Batch job definition and the `pdt` queue, and `batch:TagResource` on the runs it submits. |
+
+The named job must be deployed first: a deploy stops before any change when it is not. `pdt deploy --all` deploys each job before the apps that may start it.
 
 ### `web:` keys
 
@@ -684,6 +708,7 @@ Do not set these env vars yourself.
 | `PDT_STORAGE_URL` | The app's [storage folder](storage.md). When it is not set, `pdt.utils.storage` uses `.pdt/storage/<app>/` in the project. |
 | `PDT_STORAGE_READ_URLS` | JSON of the storage folder URL of each app in `storage.read`. |
 | `PDT_STORAGE_READ_DIR` | For a Google Cloud web app, the folder holding read-only mounts for each app in `storage.read` (`/pdt/storage` when deployed). Not set on Azure. |
+| `PDT_START_TARGETS` | JSON of what `jobs.start` starts for each job in `permissions.start`: the deployed job, or a run on this computer during `pdt run`. |
 | `PDT_PORT` | A web app: the port to listen on, from `web.port`. During `pdt run` with [sign-in](#signing-in-during-pdt-run), a free port behind the sign-in. |
 | `PDT_HOST` | Set only during `pdt run` with [sign-in](#signing-in-during-pdt-run), to `127.0.0.1`: the address to listen on. When it is not set, listen on `0.0.0.0`. |
 | `PDT_URL` | A deployed web app: its URL. Google Cloud sets `https://pdt-<app>-<project number>.<region>.run.app/`, or `https://<web.domain>/` when the app has a [custom domain](types-of-apps.md#custom-domains). Azure sets `https://pdt-<app>-<hash>.<environment domain>/`. |

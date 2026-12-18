@@ -59,6 +59,8 @@ class Cloud:
         self.registered = None
         self.store = False
         self.plan = []
+        # The Container Apps Jobs the app's identity may start now.
+        self.held_starts = []
 
     def record(self, *event):
         self.events.append(event)
@@ -154,6 +156,7 @@ def cloud(project, monkeypatch):
         "remove_old_signin_secrets": lambda registered, signin, previous: cloud.record(
             "remove_old", signin["keyId"], (previous or {}).get("keyId")),
         "disable_secret_version": lambda version: cloud.record("disable", version),
+        "held_starts": lambda settings, principal: list(cloud.held_starts),
     }
     for name, fake in patches.items():
         monkeypatch.setattr(web_az, name, fake)

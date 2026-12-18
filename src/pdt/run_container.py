@@ -64,6 +64,12 @@ def run(app: dict, local_url: str, started: Callable[[], object] = lambda: None,
         read_urls = {other: Path(web_app.STORAGE_READ_DIR, other).as_uri() + "/"
                      for other in app["storage_read"]}
         command += ["-e", f"PDT_STORAGE_READ_URLS={json.dumps(read_urls, sort_keys=True)}"]
+    if app["permissions_start"]:
+        # A run in the container cannot reach this computer's pdt, so `jobs.start` there names
+        # the `pdt run` to start by hand.
+        targets = {other: {"provider": "local", "container": True}
+                   for other in app["permissions_start"]}
+        command += ["-e", f"PDT_START_TARGETS={json.dumps(targets, sort_keys=True)}"]
     for other in app["storage_read"]:
         folder = read_root() / other
         folder.mkdir(parents=True, exist_ok=True)

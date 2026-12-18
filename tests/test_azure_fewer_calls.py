@@ -10,7 +10,7 @@ from pdt.deploy_common import CLOUD_NAME_ENV, DEPLOY_TAG, FORCE_ENV, REBUILD_ENV
 
 SUBSCRIPTION = "11111111-1111-1111-1111-111111111111"
 SHARED = deploy_azure.Environment("pdt-shared", "pdt-eastus2", True)
-APP = {"name": "report", "schedule": "0 0 * * *", "storage": False, "storage_read": [],
+APP = {"name": "report", "schedule": "0 0 * * *", "storage": False, "storage_read": [], "permissions_start": [],
        "platform": {}, "pause": False}
 MANAGED = {"tags": {"managed-by": "pdt"}}
 GROUP = MANAGED | {"location": "eastus2"}

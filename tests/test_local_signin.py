@@ -237,7 +237,7 @@ def test_local_sign_in_needs_both_the_client_id_and_its_secret(monkeypatch):
 
 def web_app_dict(tmp_path, port):
     (tmp_path / "run.py").write_text("")
-    return {"name": "dash", "dir": tmp_path, "app_profile": "web", "storage_read": [],
+    return {"name": "dash", "dir": tmp_path, "app_profile": "web", "storage_read": [], "permissions_start": [],
             "web": {"port": port}, "auth": {"provider": "google", "allowed_users": ["a@b.c"]},
             "platform": {"oauth_client_id": CLIENT}}
 

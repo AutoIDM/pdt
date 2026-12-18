@@ -415,6 +415,23 @@ def fail(message: str) -> None:
     raise SystemExit(1)
 
 
+def require_start_jobs(app: dict, missing: list[str], what: str, plan_only: bool) -> None:
+    """Stop before any change when a job under the app's `permissions.start` is not deployed
+    (`missing`): the deploy grants the right to start it on the job, so the job must exist
+    first. `what` names the resource that is missing, such as "Cloud Run job in us-east4". A
+    plan says so and goes on."""
+    if not missing:
+        return
+    names = ", ".join(console.value(other) for other in missing)
+    deploys = " and ".join(console.value(f"pdt deploy {other}") for other in missing)
+    message = (f"permissions.start names {names}, which has no {console.escape(what)} yet; "
+               f"deploy it first with {deploys}")
+    if plan_only:
+        console.warn(message)
+        return
+    fail(f"{message}, then run {console.value(f'pdt deploy {app['name']}')} again")
+
+
 def run_main(main: Callable[[], int]) -> None:
     """Exit with main's code, or with 130 at once after a Ctrl+C. A normal exit waits for
     every worker thread, and a worker that waits on the network keeps the script running.
