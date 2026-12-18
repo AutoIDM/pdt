@@ -465,7 +465,7 @@ def desired_job_definition(names: dict[str, str], image: str, region: str,
             "image": image,
             "jobRoleArn": job_role,
             "executionRoleArn": execution_role,
-            "resourceRequirements": [{"type": "VCPU", "value": f"{size.cpu:g}"},
+            "resourceRequirements": [{"type": "VCPU", "value": size.cpu_text()},
                                      {"type": "MEMORY", "value": str(size.memory_mib)}],
             "environment": [{"name": name, "value": value}
                             for name, value in environment.items()],
@@ -785,7 +785,8 @@ def cost_estimate_for(logs, names: dict[str, str], region: str, cron: str,
         seconds = max(seconds, FARGATE_MIN_SECONDS)
         vcpu_hour = list_price("AmazonECS", region, "Fargate-ARM-vCPU-Hours:perCPU")
         gib_hour = list_price("AmazonECS", region, "Fargate-ARM-GB-Hours")
-        compute = runs * seconds / 3600 * (size.cpu * vcpu_hour + size.memory_gib * gib_hour)
+        compute = runs * seconds / 3600 * (size.cpu_millicores / 1000 * vcpu_hour
+                                           + size.memory_mib / 1024 * gib_hour)
         secret = list_price("AWSSecretsManager", region, "AWSSecretsManager-Secrets")
         items = [
             (f"Batch on Fargate (arm64): ~{runs:.0f} runs x {basis} x {size.describe()}",
