@@ -425,6 +425,16 @@ def plan_only():
             os.environ[PLAN_ENV] = previous
 
 
+# A command on an app that is already deployed (`logs`, `runs`, `storage`, `deployed`) changes
+# no config file: a provider script that this variable marks stops where a deploy would choose
+# and save a value, because that value would move the app's next deploy.
+READ_ONLY_ENV = "PDT_READ_ONLY"
+
+
+def read_only() -> bool:
+    return bool(os.environ.get(READ_ONLY_ENV))
+
+
 def unsaved() -> dict | None:
     raw = os.environ.get(PLAN_ENV)
     return None if raw is None else json.loads(raw)

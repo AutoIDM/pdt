@@ -779,7 +779,7 @@ def preflight(app: dict, project: str, assume_yes: bool) -> str:
 
 
 def choose_project(app: dict, requested: str) -> str:
-    if not can_ask():
+    if not can_ask() or config.read_only():
         fail(f"no Google Cloud project to deploy to; set {console.value('platform.project')} in "
              f"{console.value('pdt.yml')}, or set the {console.value('PDT_GOOGLE_CLOUD_PROJECT')} "
              "environment variable")

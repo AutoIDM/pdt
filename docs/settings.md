@@ -102,7 +102,7 @@ Put these keys under `platform:` in the project's `pdt.yml`, in an `apps:` entry
 | Key | Allowed values | Default | What it does |
 | --- | --- | --- | --- |
 | `account` | A 12-digit AWS account ID in quotes, for example `"123456789012"`. | The first deploy reads it from your credentials and saves it. | Each later deploy checks that your credentials match this account. |
-| `profile` | The name of a profile in `~/.aws`. | The default sign-in of the AWS SDK: `AWS_PROFILE`, the `default` profile, or `AWS_ACCESS_KEY_ID`. When that sign-in has no credentials, pdt uses the only profile on the computer. With several profiles, pdt asks at a terminal and saves the answer. On a build server, it stops. | Selects the sign-in that pdt uses. |
+| `profile` | The name of a profile in `~/.aws`. | The default sign-in of the AWS SDK: `AWS_PROFILE`, the `default` profile, or `AWS_ACCESS_KEY_ID`. When that sign-in has no credentials, pdt uses the only profile on the computer. With several profiles, pdt asks at a terminal and saves the answer. On a build server, it stops. A command that only reads (`pdt logs`, `pdt runs`, `pdt health`, `pdt storage`) also stops, and saves nothing. | Selects the sign-in that pdt uses. |
 
 ```yaml
 # pdt.yml
@@ -117,7 +117,7 @@ platform:
 
 | Key | Allowed values | Default | What it does |
 | --- | --- | --- | --- |
-| `subscription` | An Azure subscription ID. | The active subscription of the Azure CLI (`az account show`). A deploy at a terminal saves it; a deploy with no one to ask (CI) uses it and does not save it. pdt asks nothing. When you are not logged in, pdt asks at a terminal to open the browser login, and a deploy with no one to ask stops. | Selects the subscription. When the Azure CLI uses another subscription, the deploy switches the Azure CLI to this one. |
+| `subscription` | An Azure subscription ID. | The active subscription of the Azure CLI (`az account show`). A deploy at a terminal saves it; a deploy with no one to ask (CI) uses it and does not save it. A command that only reads (`pdt logs`, `pdt runs`, `pdt health`, `pdt storage`) never saves it; when the login cannot use the subscription in `pdt.yml`, the command stops and names the login. pdt asks nothing. When you are not logged in, pdt asks at a terminal to open the browser login, and a deploy with no one to ask stops. | Selects the subscription. When the Azure CLI uses another subscription, the deploy switches the Azure CLI to this one. |
 | `resource_group` | A resource group name. | `pdt` | Names the resource group that holds the project's resources. |
 | `environment` | An environment you already own, written as `<resource-group>/<name>`. | The shared environment `pdt-<region>` in the resource group `pdt-shared`. | Selects the Container Apps environment. pdt never creates, changes, or deletes an environment that you name here. See [Azure environment trust boundary](platforms.md#azure-environment-trust-boundary). |
 
@@ -135,7 +135,7 @@ platform:
 
 | Key | Allowed values | Default | What it does |
 | --- | --- | --- | --- |
-| `project` | A Google Cloud project ID. | The deploy lists your projects, asks you to choose one, and saves the answer. | Selects the project. |
+| `project` | A Google Cloud project ID. | The deploy lists your projects, asks you to choose one, and saves the answer. A command that only reads (`pdt logs`, `pdt runs`, `pdt health`, `pdt storage`) asks nothing, saves nothing, and stops. | Selects the project. |
 
 ```yaml
 # pdt.yml

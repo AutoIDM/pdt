@@ -93,6 +93,16 @@ def test_an_unattended_run_with_no_project_names_the_key_to_set(project, monkeyp
     assert "PDT_GOOGLE_CLOUD_PROJECT" in message
 
 
+def test_a_read_command_chooses_and_saves_no_project(project, monkeypatch, capsys):
+    _, saved = create_answering(project, monkeypatch, [], ONE_ACCOUNT)
+    refuse_prompt(monkeypatch)
+    monkeypatch.setenv(config.READ_ONLY_ENV, "1")
+    with pytest.raises(SystemExit):
+        deploy_google_cloud.choose_project({"name": "my-report"}, "")
+    assert "platform.project" in capsys.readouterr().out
+    assert saved == []
+
+
 LISTED = Result(0, "first-project\tFirst\nsecond-project\tSecond\n")
 ONE_ACCOUNT = '[{"name": "billingAccounts/AAAA-1111", "displayName": "Main"}]'
 TWO_ACCOUNTS = ('[{"name": "billingAccounts/AAAA-1111", "displayName": "Main"},'

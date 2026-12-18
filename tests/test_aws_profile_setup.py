@@ -364,6 +364,33 @@ def test_in_a_menu_the_marked_profile_is_saved(aws, project, monkeypatch, press)
     assert config.load_yaml(project / "pdt.yml")["platform"]["profile"] == "two"
 
 
+def test_a_read_command_chooses_and_saves_no_profile(aws, project, monkeypatch, capsys):
+    config_file = Path(os.environ["AWS_CONFIG_FILE"])
+    config_file.parent.mkdir()
+    config_file.write_text("[profile one]\nregion = eu-west-1\n[profile two]\nregion = eu-west-1\n")
+    monkeypatch.setenv(config.READ_ONLY_ENV, "1")
+    text = (project / "pdt.yml").read_text()
+    with pytest.raises(SystemExit):
+        deploy_aws.choose_profile(app(project), boto3.Session())
+    assert "no AWS profile selected" in capsys.readouterr().out
+    assert (project / "pdt.yml").read_text() == text
+
+
+def test_a_read_command_uses_the_account_of_the_login_and_saves_it_nowhere(aws, project,
+                                                                           monkeypatch):
+    class Session:
+        def client(self, *args, **kwargs):
+            return self
+
+        def get_caller_identity(self):
+            return {"Account": "123456789012", "Arn": "arn:aws:iam::123456789012:user/me"}
+
+    monkeypatch.setenv(config.READ_ONLY_ENV, "1")
+    text = (project / "pdt.yml").read_text()
+    assert deploy_aws.adopt_account(app(project), Session()) == "123456789012"
+    assert (project / "pdt.yml").read_text() == text
+
+
 def test_the_last_line_of_the_menu_takes_a_typed_profile(aws, project, monkeypatch, press, capsys):
     config_file = Path(os.environ["AWS_CONFIG_FILE"])
     config_file.parent.mkdir()

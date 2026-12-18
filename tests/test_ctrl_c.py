@@ -27,7 +27,7 @@ def test_ctrl_c_ends_the_provider_script_that_uv_started(monkeypatch, tmp_path):
     script.write_text(PROVIDER)
     monkeypatch.setattr(deploy, "provider_command",
                         lambda *args: ["uv", "run", "--script", str(script), str(beats)])
-    monkeypatch.setattr(deploy, "provider_env", lambda *args: dict(os.environ))
+    monkeypatch.setattr(deploy, "provider_env", lambda *args, **kwargs: dict(os.environ))
     monkeypatch.setattr(deploy, "STOP_SECONDS", 0.2)
     interrupted, communicate = [], subprocess.Popen.communicate
 
@@ -76,7 +76,7 @@ def test_ctrl_c_ends_a_provider_script_that_fills_its_output_pipe(
     script.write_text(WRITER.format(on_sigterm=on_sigterm))
     monkeypatch.setattr(deploy, "provider_command",
                         lambda *args: [sys.executable, str(script)])
-    monkeypatch.setattr(deploy, "provider_env", lambda *args: dict(os.environ))
+    monkeypatch.setattr(deploy, "provider_env", lambda *args, **kwargs: dict(os.environ))
     monkeypatch.setattr(deploy, "STOP_SECONDS", 0.5)
     procs, communicate = [], subprocess.Popen.communicate
 
