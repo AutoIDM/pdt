@@ -44,14 +44,7 @@ A migration leaves a file without its old setting as it is, so running it again 
 
 ## Writing a migration
 
-For pdt contributors. Each migration is one module, `src/pdt/migrations/m<id>_<what>.py`:
-
-- **One migration, one change.** A migration retires, renames, or moves one setting or one file, such as `web.resources` or an app's old settings file name. Two changes are two migrations, even when one release makes both. Its `<what>` names the change, and its summary fits on one line.
-- **Its id is the time you write it.** Take `date -u +%s`. Migrations run in id order. If another migration with a newer id reaches the main branch before yours, rename yours to a newer id, so a project that already went through that one still runs yours.
-- **It describes the old shape, and nothing else does.** The module's docstring shows the old and the new shape, and its row in the table below says where each key went. pdt keeps no message or table for the old shape anywhere else: once the migration ships, `pdt validate` gives the old key only the message any unknown or misplaced key gets.
-- **It is safe to run again.** It finds the old shape in each file by itself, and leaves a file without it as it is. When it finds a value it cannot move, it leaves that file as it is and returns a note that names the file, the line, and what to do by hand.
-- **It edits the text.** Use `base.edit_config_files`, which keeps comments, key order, and each file's line endings.
-- **It is listed and tested.** Add it last to `MIGRATIONS` in `migrations/__init__.py`, add its row to the table below, and add a `tests/test_migration_<what>.py`.
+For pdt contributors: the rules for a new migration are in [Migrations](../AGENTS.md#migrations) in AGENTS.md. In short, one migration makes one change, its id is the time it was written, and its docstring is the only place that describes the old shape.
 
 ## Every migration
 

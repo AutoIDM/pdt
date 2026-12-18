@@ -17,7 +17,7 @@ pdt, which this pdt cannot read, so `run` stops with a ConfigError that says to 
 
 Each migration is one module of this package, `m<id>_<what>.py`, that defines one `MIGRATION`
 (pdt.migrations.base), and MIGRATIONS lists them, oldest first. One migration makes one change
-(docs/migrations.md says what counts as one). A migration finds the old shape in the files and
+("Migrations" in AGENTS.md has the rules). A migration finds the old shape in the files and
 leaves a file without it as it is, so running it again changes nothing: `pdt migrate` runs every
 migration, for a file that a branch made before a migration brought back. When a migration finds
 a value it cannot move, `run` stops there and saves no newer id, so the next command tries
