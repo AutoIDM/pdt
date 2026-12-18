@@ -126,9 +126,10 @@ def test_a_file_without_web_resources_is_left_as_it_is(text):
 
 
 def test_migrate_rewrites_the_files_and_names_each(project, capsys):
-    (project / "pdt.yml").write_text("platform:\r\n  provider: google-cloud\r\n")
+    (project / "pdt.yml").write_bytes(b"platform:\r\n  provider: google-cloud\r\n")
     add_app(project, "warehouse", "schedule: hourly\n")
-    add_app(project, "dashboard", APP.replace("\n", "\r\n"))
+    add_app(project, "dashboard")
+    (project / "dashboard" / "pdt.yml").write_bytes(APP.replace("\n", "\r\n").encode())
     assert migrations.migrate() == [project / "dashboard" / "pdt.yml"]
     assert (project / "dashboard" / "pdt.yml").read_bytes() == moved(APP).replace("\n", "\r\n").encode()
     out = " ".join(capsys.readouterr().out.split())
@@ -136,7 +137,10 @@ def test_migrate_rewrites_the_files_and_names_each(project, capsys):
             "resources:, and its other keys into web:") in out
     assert validate_app("dashboard") == []
     assert migrations.migrate() == []
-    assert not (project / "warehouse" / "pdt.yml.lock").exists()
+    (project / "warehouse" / "pdt.yml").write_bytes(b"web:\n  resources:\n    cpu: 1\n")
+    assert migrations.migrate() == [project / "warehouse" / "pdt.yml"]
+    assert (project / "warehouse" / "pdt.yml").read_bytes() == b"web:\nresources:\n  cpu: 1\n"
+    assert not (project / "pdt.yml.lock").exists()
 
 
 def test_validate_migrates_first_and_a_deploy_plan_does_not(project, monkeypatch, capsys):

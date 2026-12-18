@@ -54,8 +54,10 @@ def migrate(project: Path | None = None) -> list[Path]:
                     raw = path.read_bytes()
                     text, done, notes = _migrated(raw)
                     if done:
+                        # The file's own line endings, also on Windows, where the default
+                        # would turn \n into \r\n.
                         config.write_text_atomically(
-                            path, text, newline="\r\n" if b"\r\n" in raw else None)
+                            path, text, newline="\r\n" if b"\r\n" in raw else "\n")
         except (OSError, UnicodeError) as e:
             console.warn(f"could not migrate {console.value(shown)}: {console.escape(str(e))}")
             continue
