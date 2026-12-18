@@ -62,7 +62,9 @@ each start of the app and then once a day, while the app serves on. `pdt run` ca
 it, and the Windows task and every cloud image (a copy at
 /opt/pdt-lifecycle, deploy_common.LIFECYCLE_MODULES) run this file as a
 script around the app's command, from the app folder, so the events land in
-the run's log. A SIGKILL, a Windows task that Task Scheduler ends, or a
+the run's log. `main` starts that log with `pdt: version X`, the pdt that runs the
+lifecycle: the one that deployed a cloud image (deploy_common.version_env), or the one installed
+on the computer of a Windows task. The app's own `import pdt` is the version its run.py pins. A SIGKILL, a Windows task that Task Scheduler ends, or a
 power loss stops pdt at once, so no event fires.
 """
 
@@ -89,7 +91,7 @@ if "pdt" not in sys.modules:
                                                    submodule_search_locations=[str(_package)])
     sys.modules["pdt"] = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(sys.modules["pdt"])
-from pdt import alert_message, config, console, slack, teams
+from pdt import alert_message, config, console, slack, teams, version
 from pdt.utils import storage
 
 JOB_RUN_STARTED = "job:run-started"
@@ -399,6 +401,8 @@ def main(argv: list[str]) -> int:
         provider, server = merged["platform"].get("provider", ""), merged["app_profile"] == "web"
     except config.ConfigError:
         provider, server = "", False
+    if version.current() != version.UNKNOWN:
+        console.say(f"pdt: version {console.value(version.current())}")
     return run_job(app, provider, argv[1:], Path.cwd(), deployed=True, server=server)
 
 

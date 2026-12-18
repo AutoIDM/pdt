@@ -85,7 +85,7 @@ from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, convert_from_usd,
     ensure_image, fail, gather_secrets, image_action, only_secrets_changed, report_cloud_name,
     report_job_page, run_build, run_secrets, secret_contents, skip_unchanged, ssh_build_args,
-    store_cost_label, store_kept_line, target_labels, warn_if_locked)
+    store_cost_label, store_kept_line, target_labels, version_env, warn_if_locked)
 
 PROVIDERS = ("Microsoft.App", "Microsoft.ContainerRegistry",
              "Microsoft.OperationalInsights")
@@ -370,6 +370,7 @@ def job_body(registry: str, job: str, image: str, cron: str, identity_id: str,
         env.append({"name": "PDT_STORAGE_URL", "value": storage_url})
     if read_urls:
         env.append({"name": "PDT_STORAGE_READ_URLS", "value": json.dumps(read_urls, sort_keys=True)})
+    env += [{"name": name, "value": value} for name, value in version_env().items()]
     secrets = [{"name": "pdt-env", "keyVaultUrl": secret_uri, "identity": identity_id}]
     return {
         "identity": {"type": "SystemAssigned,UserAssigned",

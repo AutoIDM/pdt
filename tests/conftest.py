@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from rich.text import Text
 
-from pdt import console, deploy, deploy_common, deploy_google_cloud, google_oauth, watch
+from pdt import console, deploy, deploy_common, deploy_google_cloud, google_oauth, version, watch
 
 # verify/scripts holds the live verification framework. It ships with the
 # user's project, not with the wheel, so it is not importable as a package.
@@ -29,6 +29,13 @@ def google_knows_every_oauth_client(monkeypatch):
     monkeypatch.setattr(google_oauth, "_location",
                         lambda url: "https://accounts.google.com/v3/signin/identifier?x=1")
     monkeypatch.setattr(google_oauth, "_token_error", lambda body: google_oauth.SECRET_RIGHT)
+
+
+@pytest.fixture(autouse=True)
+def version_known():
+    """pdt's version is read before a test fakes subprocess.run, since a deploy reads it
+    (deploy_common.version_env) and a clone finds it with git; tests/test_version.py clears it."""
+    version.current()
 
 
 @pytest.fixture(autouse=True)

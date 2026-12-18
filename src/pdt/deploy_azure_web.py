@@ -100,7 +100,7 @@ from pdt.deploy_azure_container_apps import (
 from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, FORCE_ENV, CostEstimate, build_in_cloud, convert_from_usd, ensure_image, fail, gather_secrets,
     image_action, report_cloud_name, report_url, run_secrets, skip_unchanged, store_cost_label, target_labels,
-    warn_if_locked)
+    version_env, warn_if_locked)
 
 APP_CONTAINER = "app"
 ENV_SECRET = "pdt-env"
@@ -195,6 +195,7 @@ def app_body(settings: dict, app: dict, image: str, identity_id: str, secret_uri
         env.append({"name": "PDT_STORAGE_READ_URLS", "value": json.dumps(read_urls, sort_keys=True)})
     if signin_ends:
         env.append({"name": lifecycle.SIGNIN_ENDS_ENV, "value": signin_ends})
+    env += [{"name": name, "value": value} for name, value in version_env().items()]
     secrets = []
     if secret_uri:
         secrets.append({"name": ENV_SECRET, "keyVaultUrl": secret_uri, "identity": identity_id})

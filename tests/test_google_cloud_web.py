@@ -12,7 +12,7 @@ from rich.text import Text
 from conftest import add_app, built_image
 from pdt import config, deploy_google_cloud as gc, deploy_google_cloud_web as gweb
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, FORCE_ENV, REBUILD_ENV, SECRET_TAG, target_labels)
+    BUILD_TAG, DEPLOY_TAG, FORCE_ENV, REBUILD_ENV, SECRET_TAG, target_labels, version_env)
 
 PROJECT = "my-project"
 REGION = "us-central1"
@@ -241,6 +241,7 @@ def test_deploy_builds_the_service_behind_iap_with_a_mounted_read_folder(google,
     assert other == "warehouse" and folder.startswith("gs://pdt-data-") and folder.endswith("/warehouse/")
     assert env["PDT_ENV_SECRET_RESOURCE"] == f"projects/{PROJECT}/secrets/pdt-dashboard-env"
     assert "PDT_STORAGE_URL" in env
+    assert env.items() >= version_env().items()
     assert [call[2] for call in fake.ran("docker", "build")] == [IMAGE]
     reads = [c for c in fake.ran("storage", "managed-folders", "add-iam-policy-binding")
              if "/warehouse/" in c[3]]

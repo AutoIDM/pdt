@@ -466,3 +466,17 @@ def test_pdt_alert_with_no_text_or_no_name_exits_1_and_sends_nothing(project, mo
     assert cli.main() == 1
     assert f"error: {error}" in capsys.readouterr().out
     assert seen == []
+
+
+@pytest.mark.parametrize(("found", "line"), [
+    ("0.1.20.dev3+gabc1234", "pdt: version 0.1.20.dev3+gabc1234\n"),
+    ("0.0.0.dev0", ""),
+])
+def test_a_deployed_run_starts_its_log_with_the_pdt_version(project, monkeypatch, capsys,
+                                                            found, line):
+    add_app(project, "report")
+    monkeypatch.chdir(project / "report")
+    monkeypatch.setattr(lifecycle.version, "current", lambda: found)
+    monkeypatch.setattr(lifecycle, "run_job", lambda *args, **kwargs: 0)
+    assert lifecycle.main(["--", sys.executable, "-c", ""]) == 0
+    assert capsys.readouterr().out == line

@@ -51,6 +51,8 @@ pdt runs my-report
 pdt health
 ```
 
+Each run's log starts with a line such as `pdt: version 0.1.20`. It names the pdt that last deployed the app (for a Windows task, the pdt installed on that computer), so when a run behaves differently from your computer you can see at a glance whether the deployed app is behind. A `pdt deploy` with a newer pdt updates it. The `pdt` library that a Python app imports is the version its `run.py` pins in `pdt-cli[apps]==...`.
+
 To compare or update a deployed app's secrets without running a full deploy:
 
 ```

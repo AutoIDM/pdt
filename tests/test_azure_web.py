@@ -9,6 +9,7 @@ from concurrent.futures import Future
 import pytest
 
 from conftest import add_app
+from pdt.deploy_common import version_env
 from pdt import config, deploy_azure, deploy_azure_container_apps, deploy_azure_web as web_az
 
 SETTINGS = {
@@ -84,7 +85,7 @@ def test_the_app_body_sets_ingress_size_scale_and_probe(site):
            for var in container["env"]}
     assert env == {"PDT_PORT": "8050", "PDT_URL": URL, "PDT_ENV_JSON": "secret:pdt-env",
                    "PDT_ENV_SECRET_RESOURCE": "https://vault/secrets/pdt-site-env",
-                   "PDT_STORAGE_URL": "abfs://store/site"}
+                   "PDT_STORAGE_URL": "abfs://store/site", **version_env()}
     assert container["resources"] == {"cpu": 2.0, "memory": "4.0Gi"}
     assert container["probes"][0]["httpGet"] == {"path": "/health", "port": 8050}
     assert props["template"]["scale"] == {
@@ -96,7 +97,7 @@ def test_an_app_with_no_env_values_and_no_storage_gets_no_secret(site):
     body = web_az.app_body(SETTINGS, site_app(), "image", IDENTITY, None, None, "f" * 32, URL)
     assert body["properties"]["configuration"]["secrets"] == []
     container, = body["properties"]["template"]["containers"]
-    assert [var["name"] for var in container["env"]] == ["PDT_PORT", "PDT_URL"]
+    assert [var["name"] for var in container["env"]] == ["PDT_PORT", "PDT_URL", *version_env()]
     assert container["resources"] == {"cpu": 1.0, "memory": "2.0Gi"}
 
 

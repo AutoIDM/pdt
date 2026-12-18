@@ -40,7 +40,8 @@ same way. An app's own
 .dockerignore is rewritten to the context root too, so its patterns keep
 meaning paths inside the app directory. The generated image ends every
 run's output with the line `pdt: exit N`, which `pdt runs` reads for the
-run's status.
+run's status. lifecycle.py starts it with `pdt: version X`, the pdt that
+deployed the app, from the env var of `version_env` on the job or service.
 
 Every cloud provider builds the image from the same staged context, the
 same Dockerfile, the same pinned BASE_IMAGE, and the same target platform,
@@ -92,7 +93,7 @@ from typing import Any, Callable
 
 import backoff
 
-from pdt import config, console, lifecycle
+from pdt import config, console, lifecycle, version
 from pdt.utils.email_auth import can_prompt
 from pdt.utils.env_secret import private_file
 
@@ -143,7 +144,7 @@ WORKDIR /workspace/{{app}}
 # The PEP 723 script block, with the reference regex of the PEP.
 SCRIPT_HEADER = re.compile(r"(?m)^# /// script$\s(?:^#(?:| .*)$\s)+^# ///$")
 LIFECYCLE_MODULES = ("__init__.py", "alert_message.py", "config.py", "console.py", "lifecycle.py",
-                     "slack.py", "teams.py", "utils/__init__.py", "utils/storage.py")
+                     "slack.py", "teams.py", "utils/__init__.py", "utils/storage.py", "version.py")
 # Secret shapes and local state that never belong in an image. The version-control names are
 # the ones `az acr build` always leaves out, so every build place gets the same context.
 BUILD_EXCLUDES = (
@@ -967,6 +968,14 @@ def runtime_config(cfg: dict, app_name: str) -> dict:
         entry = config.root_app_entry(cfg, app_name)
         kept["apps"] = [runtime_config(entry, app_name)] if entry else []
     return kept
+
+
+def version_env() -> dict[str, str]:
+    """The env var that tells lifecycle.py in the image which pdt deployed it, so each run's
+    log starts with `pdt: version X`. It is set on the job or service, not written into the
+    image, so a newer pdt builds no new image by itself; DEPLOY_TAG already hashes pdt's
+    version, so a newer pdt does the full deploy that sets it."""
+    return {version.VERSION_ENV: version.current()}
 
 
 def stage_build_context(app: dict, note: bool = True) -> Path:

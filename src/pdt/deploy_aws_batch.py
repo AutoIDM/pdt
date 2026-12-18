@@ -65,7 +65,7 @@ from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, ensure_image, fail,
     gather_secrets, image_action, only_secrets_changed, report_job_page, run_build, run_secrets,
     secret_contents, skip_unchanged, ssh_build_args, store_kept_line, store_name,
-    store_plan_lines, store_suffix, target_labels, warn_if_locked,
+    store_plan_lines, store_suffix, target_labels, version_env, warn_if_locked,
 )
 
 REPOSITORY = "pdt"
@@ -1010,7 +1010,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     ensure_job_queue(clients["batch"], environment_arn)
     ensure_log_group(clients["logs"], names["log_group"])
     secret_arn = ensure_secret(clients["secretsmanager"], names["secret"], payload)
-    environment = {"PDT_ENV_SECRET_RESOURCE": secret_arn}
+    environment = {"PDT_ENV_SECRET_RESOURCE": secret_arn, **version_env()}
     grants = []
     if store or read_apps:
         ensure_store(clients["s3"], bucket, region)

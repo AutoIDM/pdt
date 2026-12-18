@@ -104,7 +104,7 @@ from pdt.deploy_common import (
     convert_from_usd, ensure_image, fail, fetch_json, gather_secrets, image_action,
     only_secrets_changed, report_job_page, run_build, run_main, run_secrets, secret_contents,
     skip_unchanged, ssh_build_args, store_cost_label, store_kept_line, store_name,
-    store_plan_lines, store_suffix, target_labels, warn_if_locked)
+    store_plan_lines, store_suffix, target_labels, version_env, warn_if_locked)
 from pdt import runs_cli
 from pdt import storage_cli
 from pdt.utils import email_auth
@@ -2130,6 +2130,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if app["storage_read"]:
         env_vars.append(("PDT_STORAGE_READ_URLS", json.dumps(
             {other: store_url(bucket, other) for other in app["storage_read"]}, sort_keys=True)))
+    env_vars += version_env().items()
     labels = {"managed-by": "pdt", BUILD_TAG: fingerprint}
     body = run_job_body(run_job, job, project, pinned, sa, labels, env_vars,
                         sid if values else "", size)

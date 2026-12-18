@@ -8,6 +8,7 @@ import urllib.response
 import pytest
 
 from pdt import deploy_azure, sizes
+from pdt.deploy_common import version_env
 from pdt import deploy_azure_container_apps as azure
 
 SETTINGS = {"resource_group": "pdt", "subscription": "sub-1", "registry": "pdtregistry",
@@ -18,6 +19,7 @@ IMAGE = "pdtregistry.azurecr.io/report@sha256:aaa"
 SECRET = "https://pdt-vault.vault.azure.net/secrets/pdt-report"
 STORAGE = "abfs://pdt-data@pdtdata.dfs.core.windows.net/report/"
 FINGERPRINT = "f" * 32
+VERSION = [{"name": name, "value": value} for name, value in version_env().items()]
 
 # A job as `az containerapp job show` returns it after a deploy: Azure's own forms of the
 # values deploy sent (ids in lower case, "1Gi", 0.5, a space in the identity type).
@@ -47,7 +49,7 @@ CURRENT = {
             "name": JOB, "image": IMAGE,
             "env": [{"name": "PDT_ENV_JSON", "secretRef": "pdt-env"},
                     {"name": "PDT_ENV_SECRET_RESOURCE", "value": SECRET},
-                    {"name": "PDT_STORAGE_URL", "value": STORAGE}],
+                    {"name": "PDT_STORAGE_URL", "value": STORAGE}, *VERSION],
             "resources": {"cpu": 0.5, "memory": "1Gi", "ephemeralStorage": ""},
         }], "initContainers": None, "volumes": None},
     },
@@ -147,7 +149,7 @@ def test_a_removed_secret_is_written_with_no_secrets_and_no_secret_env(monkeypat
     sent = json.loads(write[write.index("--body") + 1])
     assert sent["properties"]["configuration"]["secrets"] == []
     assert sent["properties"]["template"]["containers"][0]["env"] == [
-        {"name": "PDT_STORAGE_URL", "value": STORAGE}]
+        {"name": "PDT_STORAGE_URL", "value": STORAGE}, *VERSION]
 
 
 @pytest.mark.parametrize("path, value", [
@@ -193,7 +195,7 @@ def test_a_new_job_is_created_with_the_cli(monkeypatch):
     assert create[create.index("--image") + 1] == IMAGE
     assert create[create.index("--env-vars") + 1:] == (
         "PDT_ENV_JSON=secretref:pdt-env", f"PDT_ENV_SECRET_RESOURCE={SECRET}",
-        f"PDT_STORAGE_URL={STORAGE}")
+        f"PDT_STORAGE_URL={STORAGE}", *(f"{var['name']}={var['value']}" for var in VERSION))
     tags = create[create.index("--tags") + 1:create.index("--environment")]
     assert tags == ("managed-by=pdt", "pdt-app=report", f"pdt-build={FINGERPRINT}")
 
