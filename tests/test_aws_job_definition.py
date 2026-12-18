@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from pdt import job_resources
 from pdt.deploy_common import BUILD_TAG
 from pdt.deploy_aws_batch import (
     desired_job_definition, ensure_job_definition, resource_names,
@@ -18,7 +19,7 @@ def desired(environment=None):
     return desired_job_definition(
         NAMES, "1.dkr.ecr.us-east-1.amazonaws.com/pdt:my-app-latest", "us-east-1",
         "arn:execution", "arn:job", "arn:secret",
-        environment or {"PDT_ENV_SECRET_RESOURCE": "arn:secret"})
+        environment or {"PDT_ENV_SECRET_RESOURCE": "arn:secret"}, job_resources.DEFAULTS["aws"])
 
 
 def described(definition, revision=1, digest=DIGEST, tags=None, fingerprint=FINGERPRINT):

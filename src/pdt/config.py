@@ -1377,9 +1377,10 @@ def storage_problems(app: dict, storage) -> list[str]:
 
 def job_problems(app: dict, provider: str) -> list[str]:
     """The checks of a job's `job:` section and schedule."""
+    from pdt import job_resources
+
     name = app["name"]
     problems = key_problems(f"{name}/{APP_FILE}: job", app["job"], JOB_KEYS)
-    from pdt import job_resources
     problems.extend(job_resources.problems(app, provider, f"{name}/{APP_FILE}"))
     if app["schedule"] is not None:
         try:

@@ -5,7 +5,7 @@ Batch compute environment `pdt` (managed, Fargate, on demand), one job queue
 `pdt`, the security group `pdt` in the default VPC (no inbound rules, all
 outbound), the ECR repository `pdt`, the schedule group `pdt`, and the store
 bucket. Per app: one job definition `pdt-<app>` (the app's image, arm64,
-the vCPU and memory of job.resources, see job_resources, the env secret through containerProperties.secrets,
+the job_resources size, the env secret through containerProperties.secrets,
 an execution role and a job role; its newest revision carries the tags
 DEPLOY_TAG and SECRET_TAG, see deploy_common), one log group `/pdt/<app>`,
 and one schedule `pdt-<app>` whose target is the universal target
@@ -456,8 +456,7 @@ def submit_job_resources(names: dict[str, str], account: str, region: str) -> li
 
 def desired_job_definition(names: dict[str, str], image: str, region: str,
                            execution_role: str, job_role: str, secret_arn: str,
-                           environment: dict[str, str],
-                           size: job_resources.Size = job_resources.DEFAULTS["aws"]) -> dict:
+                           environment: dict[str, str], size: job_resources.Size) -> dict:
     return {
         "jobDefinitionName": names["job_definition"],
         "type": "container",
@@ -774,8 +773,7 @@ def delete_build_bucket(s3, name: str) -> None:
 
 def cost_estimate_for(logs, names: dict[str, str], region: str, cron: str,
                       schedule_exists: bool, usage: tuple[int, int] | None,
-                      local_currency: str,
-                      size: job_resources.Size = job_resources.DEFAULTS["aws"]) -> CostEstimate:
+                      local_currency: str, size: job_resources.Size) -> CostEstimate:
     try:
         runs = config.runs_per_month(cron)
         recent = None
@@ -785,10 +783,9 @@ def cost_estimate_for(logs, names: dict[str, str], region: str, cron: str,
                 recent = recent_stream_seconds(logs, names["log_group"])
         seconds, basis = run_basis(recent)
         seconds = max(seconds, FARGATE_MIN_SECONDS)
-        vcpu, gib = size.cpu, size.memory_gib
         vcpu_hour = list_price("AmazonECS", region, "Fargate-ARM-vCPU-Hours:perCPU")
         gib_hour = list_price("AmazonECS", region, "Fargate-ARM-GB-Hours")
-        compute = runs * seconds / 3600 * (vcpu * vcpu_hour + gib * gib_hour)
+        compute = runs * seconds / 3600 * (size.cpu * vcpu_hour + size.memory_gib * gib_hour)
         secret = list_price("AWSSecretsManager", region, "AWSSecretsManager-Secrets")
         items = [
             (f"Batch on Fargate (arm64): ~{runs:.0f} runs x {basis} x {size.describe()}",
