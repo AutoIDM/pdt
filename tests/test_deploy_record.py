@@ -209,7 +209,7 @@ def test_destroy_at_the_same_place_says_nothing_extra(project, monkeypatch, caps
     assert "pdt destroys it where it is deployed" not in capsys.readouterr().out
 
 
-def test_an_app_config_yml_that_names_another_provider_is_a_move(project, monkeypatch):
+def test_an_app_pdt_yml_that_names_another_provider_is_a_move(project, monkeypatch):
     recorded = deployed_to(project, AWS)
     (project / APP / config.APP_FILE).write_text(
         "schedule: daily\nplatform:\n  provider: google-cloud\n  region: europe-west1\n"

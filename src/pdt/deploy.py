@@ -55,7 +55,7 @@ def _load(app_name: str):
         raise ConfigError(
             f"platform.provider must be one of: {', '.join(PROVIDERS)}. "
             f"Set it under platform: in {config.PROJECT_FILE}, or in "
-            f"{app_name}/{config.app_file(app['dir']).name}.")
+            f"{app_name}/{config.APP_FILE}.")
     return app, provider
 
 
@@ -268,7 +268,7 @@ def choose_schedule(app: dict, assume_yes: bool) -> str:
     if app["schedule"] is not None:
         return ""
     name = app["name"]
-    where = f"{name}/{config.app_file(app['dir']).name}"
+    where = f"{name}/{config.APP_FILE}"
     words = config.describe_schedule(DEFAULT_SCHEDULE)
     schedule = DEFAULT_SCHEDULE
     if assume_yes:

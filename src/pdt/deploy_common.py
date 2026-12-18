@@ -987,8 +987,8 @@ def stage_build_context(app: dict, note: bool = True) -> Path:
         shutil.copytree(app_dir, stage / app["name"], ignore=skip, symlinks=True)
         project_file = config.find_project() / config.PROJECT_FILE
         for source, target in [(project_file, stage / config.PROJECT_FILE),
-                               *((app_dir / name, stage / app["name"] / name)
-                                 for name in (config.APP_FILE, config.OLD_APP_FILE))]:
+                               (app_dir / config.APP_FILE,
+                                stage / app["name"] / config.APP_FILE)]:
             if source.is_file() and not target.is_symlink():
                 target.write_text(yaml.safe_dump(
                     runtime_config(config.load_yaml(source), app["name"]), sort_keys=True))

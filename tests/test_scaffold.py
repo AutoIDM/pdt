@@ -608,7 +608,7 @@ def test_keep_pins_every_setting_an_app_with_its_own_provider_inherits(project, 
 
 
 @pytest.mark.parametrize("text", ["{}\n", "platform: {region: westus2}\n"])
-def test_a_config_yml_that_pdt_cannot_pin_stops_init_before_any_change(project, monkeypatch, text):
+def test_an_app_pdt_yml_that_pdt_cannot_pin_stops_init_before_any_change(project, monkeypatch, text):
     before = moving_project(project, names=("alpha",))
     (project / "alpha" / APP_FILE).write_text(text)
     cloud = Cloud(monkeypatch)
