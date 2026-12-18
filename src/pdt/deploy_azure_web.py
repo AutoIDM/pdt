@@ -75,6 +75,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 from pdt import config, console, lifecycle, regions, runs_cli, web_app
+from pdt.providers import azure as azure_facts
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_azure import (
     COMMON_PROVIDERS, JOBS_API_VERSION, MANAGEMENT_API, READ_ROLES, SECRET_ROLE, STORAGE_RESOURCE,
@@ -162,7 +163,7 @@ def redirect_uri(url: str) -> str:
 
 
 def memory_gib(app: dict) -> int:
-    return web_app.resources(app, "azure")["cpu"] * web_app.AZURE_MIB_A_CPU // 1024
+    return web_app.resources(app, "azure")["cpu"] * azure_facts.MIB_A_CPU // 1024
 
 
 def signin_secret_name(app_name: str) -> str:
@@ -762,9 +763,9 @@ def web_cost(app: dict, settings: dict, price_read: Future, usage: tuple[int, in
             label = (f"Container App: {seconds / 3600:,.0f} h a month of requests (new app; at "
                      "the active rate)")
         else:
-            seconds = visits * (web_app.SECONDS_A_VISIT + web_app.AZURE_COOL_DOWN)
+            seconds = visits * (web_app.SECONDS_A_VISIT + azure_facts.WEB_COOL_DOWN)
             label = (f"Container App: {seconds / 3600:,.0f} h a month (new app; an instance runs "
-                     f"{web_app.AZURE_COOL_DOWN} s more after its last request)")
+                     f"{azure_facts.WEB_COOL_DOWN} s more after its last request)")
         items = [(label, seconds * (cpu * unit["vCPU"] + gib * unit["memory"]))]
         if kept or requests > FREE_REQUESTS:
             extra = web_prices(settings["region"], shown)

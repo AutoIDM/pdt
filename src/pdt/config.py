@@ -730,26 +730,6 @@ def cached_apps() -> list[str]:
     return apps
 
 
-def aws_account_problem(account: str) -> str:
-    # Deploy reads the account from the credentials and writes it back, so
-    # validate only judges a value the user already set.
-    account = account.strip()
-    if account == "" or (len(account) == 12 and account.isdigit()):
-        return ""
-    return "That is not an AWS account ID. It is 12 digits, for example 123456789012."
-
-
-def azure_environment_problem(environment: str) -> str:
-    environment = environment.strip()
-    if environment == "":
-        return ""
-    group, _, name = environment.partition("/")
-    if group and name and "/" not in name and " " not in environment:
-        return ""
-    return ("That is not a Container Apps environment. Write it as "
-            "<resource-group>/<name>, for example my-group/my-environment.")
-
-
 def cron_expression(schedule) -> str:
     if not isinstance(schedule, str) or schedule.strip() == "":
         raise ConfigError("schedule is missing")
@@ -1284,17 +1264,20 @@ def validate_app(name: str) -> list[str]:
         if str(e) not in problems:
             problems.append(str(e))
         return problems
+    from pdt import providers
+
     provider = app["platform"].get("provider")
     if provider not in PROVIDERS:
         problems.append(
             f"{name}: platform.provider must be one of: {', '.join(PROVIDERS)}. "
             f"Set it under platform: in the project's {PROJECT_FILE}, or in {where}.")
     if provider == "aws":
-        problem = aws_account_problem(str(app["platform"].get("account") or ""))
+        problem = providers.aws.account_problem(str(app["platform"].get("account") or ""))
         if problem != "":
             problems.append(f"{name}: platform.account: {problem}")
     if provider == "azure":
-        problem = azure_environment_problem(str(app["platform"].get("environment") or ""))
+        problem = providers.azure.environment_problem(
+            str(app["platform"].get("environment") or ""))
         if problem != "":
             problems.append(f"{name}: platform.environment: {problem}")
     if app["app_profile"] == "web":
