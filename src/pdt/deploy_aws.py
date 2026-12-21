@@ -84,6 +84,10 @@ LOG_RETENTION_DAYS = 30
 RETRIES = Config(retries={"mode": "standard", "total_max_attempts": 8})
 PREFLIGHT_PASSES = "aws_preflight_passes"
 PREFLIGHT_VALID_SECONDS = 24 * 3600
+GRANT_POLICY = "pdt-deployer"
+MANAGED_POLICY_SIZE = 6144
+ACCESS_DENIED = {"AccessDenied", "AccessDeniedException"}
+PROBE = Config(connect_timeout=5, read_timeout=10, retries={"total_max_attempts": 1})
 SSO_OIDC = Config(signature_version=UNSIGNED, connect_timeout=5, read_timeout=10,
                   retries={"mode": "standard", "total_max_attempts": 2})
 # boto3.client shares one default session, which is not safe to use from two threads at once.
@@ -437,6 +441,10 @@ def print_permission_help(identity: str, detail: str, actions: list[str],
     console.say("Send the policy below to the person who manages your AWS account.")
     console.say("Ask them to add it to this login, then run the same command again.")
     console.say(console.escape(json.dumps(deployer_policy(actions, account, region), indent=2)))
+
+
+def not_allowed(denied: set[str]) -> str:
+    return "These required actions are not allowed: " + ", ".join(sorted(denied))
 
 
 def principal_arn(identity_arn: str, account: str) -> str:
@@ -898,6 +906,137 @@ def denied_actions(iam, source_arn: str, requests: list[dict]) -> set[str]:
     return denied
 
 
+def grant_target(source_arn: str) -> tuple[str, str] | None:
+    """The kind ("role" or "user") and the name of a login that IAM can add a policy to.
+    AWS owns the roles of IAM Identity Center and refuses a change to them."""
+    kind, _, name = source_arn.rsplit(":", 1)[-1].partition("/")
+    name = name.rsplit("/", 1)[-1]
+    if kind not in {"role", "user"} or name.startswith("AWSReservedSSO_"):
+        return None
+    return kind, name
+
+
+def grant_requests(kind: str, source_arn: str, account: str) -> list[dict]:
+    if kind == "role":
+        return [{"ActionNames": ["iam:PutRolePolicy"], "ResourceArns": [source_arn]}]
+    return [{"ActionNames": ["iam:AttachUserPolicy"], "ResourceArns": [source_arn]},
+            {"ActionNames": ["iam:CreatePolicy", "iam:CreatePolicyVersion",
+                             "iam:DeletePolicyVersion", "iam:ListPolicyVersions"],
+             "ResourceArns": [f"arn:aws:iam::{account}:policy/{GRANT_POLICY}-*"]}]
+
+
+def administrators(account: str, source_arn: str, requests: list[dict]) -> list[tuple]:
+    """Each other AWS profile on this computer that is signed in to the account and may make
+    `requests`, with its IAM client. A profile that needs a sign-in or a code is not tried."""
+    found = []
+    for name, settings in botocore.session.Session().full_config["profiles"].items():
+        if settings.get("sso_account_id", account) != account or "mfa_serial" in settings:
+            continue
+        try:
+            session = boto3.Session(profile_name=name)
+            identity = session.client("sts", config=PROBE).get_caller_identity()
+            arn = principal_arn(identity["Arn"], account)
+            admin = session.client("iam", config=PROBE)
+            if (identity["Account"] != account or arn == source_arn
+                    or not arn.endswith(":root") and denied_actions(admin, arn, requests)):
+                continue
+        except Exception:  # noqa: BLE001 - credential providers raise several types
+            continue
+        found.append((name, admin))
+    return found
+
+
+def policy_parts(policy: dict) -> list[dict]:
+    """`policy` as the fewest policies that each fit in one IAM managed policy."""
+    parts: list[list[dict]] = [[]]
+    for statement in policy["Statement"]:
+        if parts[-1] and len(compact({**policy, "Statement": [*parts[-1], statement]})) \
+                > MANAGED_POLICY_SIZE:
+            parts.append([])
+        parts[-1].append(statement)
+    return [{**policy, "Statement": statements} for statements in parts]
+
+
+def compact(policy: dict) -> str:
+    return json.dumps(policy, separators=(",", ":"))
+
+
+def grant(admin, kind: str, name: str, account: str, policy: dict) -> None:
+    if kind == "role":
+        admin.put_role_policy(RoleName=name, PolicyName=GRANT_POLICY,
+                              PolicyDocument=compact(policy))
+        return
+    for number, part in enumerate(policy_parts(policy), start=1):
+        policy_name = f"{GRANT_POLICY}-{number}"
+        arn = f"arn:aws:iam::{account}:policy/{policy_name}"
+        try:
+            admin.create_policy(PolicyName=policy_name, PolicyDocument=compact(part))
+        except ClientError as exc:
+            if not already_exists(exc):
+                raise
+            for version in admin.list_policy_versions(PolicyArn=arn)["Versions"]:
+                if not version["IsDefaultVersion"]:
+                    admin.delete_policy_version(PolicyArn=arn, VersionId=version["VersionId"])
+            admin.create_policy_version(PolicyArn=arn, PolicyDocument=compact(part),
+                                        SetAsDefault=True)
+        admin.attach_user_policy(UserName=name, PolicyArn=arn)
+
+
+def offer_grant(source_arn: str, account: str, policy: dict, detail: str) -> bool:
+    """Ask to add `policy` to the login with another AWS profile of this computer. True after
+    the policy is written."""
+    target = grant_target(source_arn)
+    if target is None or not can_ask():
+        return False
+    kind, name = target
+    with console.waiting("checking: the other AWS profiles on this computer"):
+        found = administrators(account, source_arn, grant_requests(kind, source_arn, account))
+    if not found:
+        return False
+    console.warn("The current AWS login lacks a permission that pdt needs.")
+    console.say(f"AWS said: {console.escape(detail)}")
+    profile, admin = found[0]
+    if len(found) > 1:
+        console.heading("These AWS profiles on this computer may add the permissions:")
+        answer = choose([*(profile for profile, _ in found), "None of these"])
+        if not answer.isdigit() or int(answer) > len(found):
+            return False
+        profile, admin = found[int(answer) - 1]
+    else:
+        console.say(f"AWS profile {console.value(profile)} on this computer may add the "
+                    "permissions.")
+    console.say(f"pdt will write the policy {console.value(GRANT_POLICY)} on "
+                f"{console.escape(kind)} {console.value(name)} in AWS account {console.value(account)}.")
+    try:
+        if not console.confirm(f"Add the permissions with {profile}?"):
+            return False
+        grant(admin, kind, name, account, policy)
+    except EOFError:
+        return False
+    except ClientError as exc:
+        console.warn(f"AWS refused the change: {console.escape(str(exc))}")
+        return False
+    console.done(f"Added the permissions to {console.escape(kind)} {console.value(name)}.")
+    return True
+
+
+def denied_after_grant(iam, source_arn: str, requests: list[dict], sleep=time.sleep) -> set[str]:
+    """The actions the login still lacks. IAM applies a new policy some seconds after the
+    write."""
+    denied = {"iam:SimulatePrincipalPolicy"}
+    with console.waiting("verifying: AWS permissions"):
+        for delay in ROLE_PROPAGATION_DELAYS:
+            sleep(delay)
+            try:
+                denied = denied_actions(iam, source_arn, requests)
+            except ClientError as exc:
+                if error_code(exc) not in ACCESS_DENIED:
+                    raise
+            if not denied:
+                break
+    return denied
+
+
 def forget_preflight_passes() -> None:
     with config.state_locked():
         state = config.read_state()
@@ -945,14 +1084,16 @@ def preflight(sts, iam, expected_account: str, region: str,
                 result.exception()
         try:
             denied = result.result()
+            detail = not_allowed(denied)
         except ClientError as exc:
-            if error_code(exc) in {"AccessDenied", "AccessDeniedException"}:
-                print_permission_help(identity_arn, str(exc), actions, account, region)
-                raise SystemExit(1) from exc
-            raise
+            if error_code(exc) not in ACCESS_DENIED:
+                raise
+            denied, detail = {"iam:SimulatePrincipalPolicy"}, str(exc)
+        if denied and offer_grant(source_arn, account, policy, detail):
+            denied = denied_after_grant(iam, source_arn, requests)
+            detail = not_allowed(denied)
         if denied:
-            print_permission_help(identity_arn, "These required actions are not allowed: "
-                                  + ", ".join(sorted(denied)), actions, account, region)
+            print_permission_help(identity_arn, detail, actions, account, region)
             raise SystemExit(1)
         with config.state_locked():
             state = config.read_state()
