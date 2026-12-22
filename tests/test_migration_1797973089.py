@@ -6,7 +6,7 @@ import pytest
 from pdt import cli, migrations, scaffold
 from pdt.config import ConfigError
 
-ID = 1797956098
+ID = 1797973089
 MIGRATION = importlib.import_module(f"pdt.migrations.{ID}")
 
 FROM_PDT_0_1_19 = """\
@@ -76,7 +76,7 @@ def test_a_plan_leaves_the_old_file_and_stops_but_a_missing_file_is_fine(project
 
 def test_the_migration_gets_a_newer_id_when_the_text_changes():
     text = hashlib.sha256(scaffold.AGENTS_TEXT.encode()).hexdigest()[:12]
-    assert text == "a09c20f2610e", (
+    assert text == "3cf886123fbe", (
         f"AGENTS_TEXT changed, so projects must go through migration {ID} again: rename it and "
         "this file to the output of `date -u +%s`, and set ID, this hash, and its row in "
         "docs/migrations.md.")
