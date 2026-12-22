@@ -134,13 +134,13 @@ def test_the_migration_rewrites_each_app_file_with_its_own_line_endings(project,
     add_app(project, "warehouse", "schedule: hourly\n")
     add_app(project, "dashboard")
     (project / "dashboard" / "pdt.yml").write_bytes(APP.replace("\n", "\r\n").encode())
-    assert [m.id for m in migrations.run(project)] == [1797609708]
+    assert migrations.run(project)[0].id == 1797609708
     assert (project / "dashboard" / "pdt.yml").read_bytes() == moved(APP).replace("\n", "\r\n").encode()
     out = " ".join(capsys.readouterr().out.split())
     assert ("Migrated dashboard/pdt.yml: Moved cpu and memory of web.resources to "
             "resources:, and its other keys into web:") in out
     assert validate_app("dashboard") == []
     assert (project / "pdt.yml").read_bytes() == (
-        migrations.COMMENT.encode() + b"\r\npdt_migration: 1797609708\r\n\r\n"
+        f"{migrations.COMMENT}\r\npdt_migration: {migrations.NEWEST}\r\n\r\n".encode() +
         b"platform:\r\n  provider: google-cloud\r\n")
     assert not (project / "warehouse" / "pdt.yml.lock").exists()

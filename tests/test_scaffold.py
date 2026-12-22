@@ -11,6 +11,7 @@ from conftest import add_app
 from pdt import powershell, scaffold, watch
 from pdt.version import release
 from pdt.config import APP_FILE, PROJECT_FILE, ConfigError, find_apps, powershell_scripts, validate_app
+from pdt.deploy_common import DOCKERFILE
 
 POSIX_SYSTEM_FOLDERS = ["/", "/usr", "/usr/local/bin", "/etc"]
 WINDOWS_SYSTEM_FOLDERS = ["C:\\", "C:\\Windows", "C:\\Windows\\System32", "C:\\Program Files"]
@@ -205,6 +206,18 @@ def test_new_app_copies_an_examples_data_files(project):
     assert (app / "LicenseWasteAudit.ps1").is_file()
     assert (app / "license-prices.csv").read_text().startswith("SkuPartNumber,")
     assert find_apps() == ["license-audit"]
+
+
+def test_the_integration_starter_adds_two_steps_to_the_generated_dockerfile(project):
+    assert scaffold.new_app("my-sync", "starter-integration") == 0
+    assert validate_app("my-sync") == []
+    generated = DOCKERFILE.format(app="my-sync").replace(".pdt-script .", "my-sync/run.py .").splitlines()
+    lines = (project / "my-sync" / "Dockerfile").read_text().splitlines()
+    assert [line for line in lines if line in generated] == generated
+    git, plugins = [line for line in lines if line not in generated]
+    assert "apt-get install" in git and lines.index(git) < lines.index("USER pdt")
+    assert plugins == "RUN uv run --script run.py --install-only"
+    assert lines.index(plugins) > lines.index("COPY --chown=pdt:pdt . /workspace")
 
 
 def test_new_app_refuses_an_unknown_example(project):
@@ -552,6 +565,16 @@ def test_ctrl_c_at_the_remove_question_changes_nothing(project, monkeypatch):
                         lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt))
     with pytest.raises(KeyboardInterrupt):
         scaffold.init(None, assume_yes=False)
+    assert (project / PROJECT_FILE).read_text() == before
+
+
+def test_init_again_adds_only_a_missing_agents_file(project):
+    before = (project / PROJECT_FILE).read_text()
+    assert scaffold.init(None, assume_yes=True) == 0
+    assert (project / "AGENTS.md").read_text(encoding="utf-8") == scaffold.AGENTS_TEXT
+    (project / "AGENTS.md").write_text("# Ours\n")
+    assert scaffold.init(None, assume_yes=True) == 0
+    assert (project / "AGENTS.md").read_text() == "# Ours\n"
     assert (project / PROJECT_FILE).read_text() == before
 
 

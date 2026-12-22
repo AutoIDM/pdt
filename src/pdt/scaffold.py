@@ -93,15 +93,30 @@ ENV_TEXT = """\
 """
 
 AGENTS_TEXT = """\
+<!-- pdt:begin pdt writes the text from here to pdt:end, and replaces it when pdt changes. Write your own rules below pdt:end. -->
 # AGENTS.md
 
 This folder is a pdt project: a set of apps—scheduled jobs (`app_profile: job`, the default) and web apps (`app_profile: web`). Every folder holding a `pdt.yml` and a `run.py` is a Python app; a folder holding a `pdt.yml` and `.ps1` files with no `run.py` is a PowerShell job; a web app folder may hold a `Dockerfile` and `pdt.yml` with no `run.py`. The `pdt.yml` at the top of the project holds settings shared by every app.
 
+## Deciding what to build
+
+Start from what the user wants to achieve. They describe a goal, not a design, and they should not need to learn how it works to get it. Make the technical choices yourself, describe the result in their words, and ask about what only they know, such as which system is right when two disagree. If they have a view on the design, follow it.
+
+**What belongs in one app.** An app is a body of work that the user would recognize as one thing, because it achieves a goal of theirs. Steps that serve the same goal and draw on the same data usually belong together, rather than in several small apps that each connect to the same systems. Look at the apps the project already has, too: extending one can serve the user better than adding another. A goal can still need more than one app, such as a scheduled job and the page that shows its results, because an app is either a job or a web app.
+
+**How the data moves.** Behind most goals is a data pipeline, even when nobody calls it one: data comes out of one or more systems, gets combined or compared, and ends up where a person or another system can use it. Work that out before you choose tools. Which systems hold the data, and how much of it is there? Does each run need all of it, or only what changed? Does it have to be joined, compared, or kept as history? Does anything get written back to a system people rely on? Will the next request probably need the same data?
+
+It is best to organize data pulls and loads as a [Meltano app](https://github.com/AutoIDM/pdt/blob/main/docs/platforms.md#meltano-apps), whether the user asked for an integration, a report, an alert, or a dashboard. Its connectors (taps and targets) take care of paging, schemas, and remembering what was already read, and later work can reuse them. DuckDB and dbt give joins and comparisons a place where they can be inspected and tested. Whatever the goal needs beyond that, such as an email or a workbook, can be ordinary Python in the same app that reads the prepared data.
+
+Not every request needs this. A script that makes a few calls and acts on the answer, with nothing to match, compare, or remember, is easier to live with as a script. Look at what the script would have to contain: once you plan code that matches records between systems, works out what changed, or keeps track of what it already wrote, you are building a data pipeline by hand, even for a small amount of data. Judge by what the user will rely on and ask for next, more than by how many files the first version takes.
+
+Read [Meltano apps](https://github.com/AutoIDM/pdt/blob/main/docs/platforms.md#meltano-apps) in the pdt docs before you design or build one, and again before you change one. pdt runs Meltano in its own way: a set folder layout, the source of the taps and targets in the app folder, DuckDB and dbt between them, versions that work together, and state that pdt keeps between runs. A project set up from Meltano's own docs or tutorials does not have these parts.
+
 ## Working here
 
-- Start a new app with `pdt new <name> --from <example>`; `pdt examples` lists the starting points. Do not copy an app folder by hand.
+- Start a new app with `pdt new <name> --from <example>`; `pdt examples` lists the starting points. An example gives you working files to replace, not a design to follow. Do not copy an app folder by hand.
 - An app declares its Python dependencies in the script header at the top of its `run.py`. Its `pdt-cli` pin is the pdt version the app runs with. Keep it at the newest pdt release with `pdt upgrade`, which also upgrades pdt itself, and run `pdt deploy <name>` after it raises the pin so the deployed app uses it too.
-- `pdt_migration:` in the top `pdt.yml` is the id of the newest pdt migration the project went through; never edit it. When a newer pdt moves or renames a setting, pdt rewrites the project's `pdt.yml` files itself before the next command and prints a `Migrated` line for each; commit those changes. Write settings only in the shape the docs show now.
+- `pdt_migration:` in the top `pdt.yml` is the id of the newest pdt migration the project went through; never edit it. When a newer pdt moves or renames a setting, or has newer rules for this file, pdt rewrites the project's `pdt.yml` files and its own part of this file before the next command and prints a `Migrated` line for each; commit those changes. Write settings only in the shape the docs show now.
 - List the env vars an app reads under `env:` in its own `pdt.yml`. Their values go in `.env`, which is never committed; `pdt deploy` and `pdt secrets <name> save` upload the ones that are set as cloud secrets. Never print `.env` secret values; use `pdt secrets <name> diff` to inspect drift and pipe single values to `pdt secrets <name> set NAME`. Each `$env:NAME` a PowerShell job's scripts read is required even when `pdt.yml` does not list it; list it under `env: optional:` when the scripts work without it. The same holds for each `os.environ["NAME"]` a Python app's `.py` files read; `os.environ.get("NAME")` and `os.getenv("NAME")` make it optional. Names starting with `PDT_` are skipped by the scanner, so always list any `PDT_` env vars your app needs under `env:`.
 - Safe workflow: check apps with `pdt list --json` and `pdt validate [<name>] --json`, test locally with `pdt run <name>`, preview any deploy with `pdt deploy <name> --plan` and show the plan and monthly cost estimate before running `pdt deploy <name> --yes`. Never edit `.pdt/state`.
 - Respect app profiles: a scheduled job (`app_profile: job`, default) sets `job.schedule` and runs on AWS, Azure, Google Cloud, or Windows; a web app (`app_profile: web`) must not set `schedule`, requires `web.auth` (`provider: google` on Google Cloud, `provider: microsoft` on Azure, with `allowed_domains` and/or `allowed_groups`), listens on `0.0.0.0` at `PDT_PORT`, reads the signed-in visitor via `pdt.utils.auth.current_user(headers)`, links Sign out to `pdt.utils.auth.sign_out_url()` (see the `web-hello` example), and deploys to Google Cloud or Azure.
@@ -111,8 +126,8 @@ This folder is a pdt project: a set of apps—scheduled jobs (`app_profile: job`
 - Built-in Python helpers (`pdt.utils`): `pdt.utils.log` (`log`, `die`), `pdt.utils.alerts` (`send`), `pdt.utils.storage` (`store`, `sync`, `read_only`), `pdt.utils.send_email` (`send_email`), `pdt.utils.auth` (`current_user`, `sign_out_url`), `pdt.utils.entra` (`graph_token`, `graph_pages`), and `pdt.utils.web` (`http_json`).
 - A PowerShell job reads its `config:` section from `$env:PDT_CONFIG_JSON | ConvertFrom-Json`, writes files to keep into `$env:PDT_OUTPUT_DIR`, and keeps cross-run state in `$env:PDT_STATE_DIR`. A `run.ps1` file is the only entry script; otherwise use `run_scripts` (never with `run.ps1`) or let pdt run each unreferenced `.ps1` in name order. `pdt new <name> --from-scripts` writes pinned `requirements.psd1` and `run.py` files to customize modules or execution.
 - An app folder holding a `Dockerfile` is built from that file instead of the generated one when it deploys to a cloud provider. The build context is the app folder under its own name next to `pdt.yml`; a `.dockerignore` in the app folder, with patterns relative to it, keeps files out of the image.
-- An app that runs Meltano follows "Meltano apps" in the platforms guide (https://github.com/AutoIDM/pdt/blob/main/docs/platforms.md#meltano-apps): connectors with fixed versions in the app folder, a `run.py` that only starts Meltano, a `Dockerfile` that runs `run.py --install-only`, bookmarks in `state/`, and a run that writes to no other system unless `PDT_STEPS` names the load job.
 - A deploy to AWS, Azure, or Google Cloud builds the image with Docker on this computer when `docker info` answers, else in the cloud (ACR Tasks, Cloud Build, CodeBuild). `docker-build: local` or `docker-build: cloud` at the top level of the project's `pdt.yml` or of an app's own `pdt.yml` forces one place. A build with Docker forwards this computer's SSH agent, so a `RUN --mount=type=ssh` step in an app's `Dockerfile` can install a private git dependency. A build in the cloud has no agent, so it stops on such a step and names it.
+<!-- pdt:end -->
 """
 
 RUN_PY_TEXT = '''\
@@ -586,6 +601,10 @@ def init(directory: str | None, assume_yes: bool) -> int:
         raise ConfigError(f"{target} is an app folder: its {APP_FILE} holds that app's settings. "
                           "Run pdt init in the project folder above it.")
     if marker.is_file():
+        agents = target / "AGENTS.md"
+        if not agents.exists():
+            agents.write_text(AGENTS_TEXT, encoding="utf-8")
+            console.done(f"Added the missing {console.value('AGENTS.md')}.")
         if assume_yes:
             console.say(f"{console.value(target)} is already a pdt project.")
             return 0
@@ -607,7 +626,7 @@ def init(directory: str | None, assume_yes: bool) -> int:
                        ("AGENTS.md", AGENTS_TEXT), ("CLAUDE.md", CLAUDE_TEXT)):
         path = target / name
         if not path.exists():
-            path.write_text(body)
+            path.write_text(body, encoding="utf-8")
     private_file(target / ".env")
     if starting_fresh:
         copy_example(target, STARTER, EXAMPLES / STARTER)
@@ -655,9 +674,11 @@ def copy_example(root: Path, name: str, example: Path) -> None:
     destination = root / name
     shutil.copytree(example, destination,
                     ignore=shutil.ignore_patterns("__pycache__", ".env"))
-    run_py = destination / "run.py"
-    if run_py.is_file():
-        run_py.write_text(run_py.read_text().replace("PDT_VERSION", release()))
+    for file, placeholder, value in (("run.py", "PDT_VERSION", release()),
+                                     ("Dockerfile", "APP_NAME", name)):
+        path = destination / file
+        if path.is_file():
+            path.write_text(path.read_text().replace(placeholder, value))
 
 
 def summary_of(example: Path) -> str:

@@ -1,17 +1,18 @@
 # Using pdt with AI agents
 
-This guide is for AI coding agents and LLM workflows interacting with a pdt project. (When you run `pdt init`, pdt also writes a compact `AGENTS.md` and `CLAUDE.md` directly into your project folder. Note that the `AGENTS.md` at the root of the `AutoIDM/pdt` source repository is for contributors developing `pdt-cli`, not for user projects.)
+This guide is for AI coding agents and LLM workflows interacting with a pdt project. (When you run `pdt init`, pdt also writes a compact `AGENTS.md` and `CLAUDE.md` directly into your project folder, and a newer pdt [keeps that `AGENTS.md` up to date](migrations.md#agentsmd). Note that the `AGENTS.md` at the root of the `AutoIDM/pdt` source repository is for contributors developing `pdt-cli`, not for user projects.)
 
 ## Safe agent workflow
 
 Follow this loop whenever creating, modifying, or deploying an app:
 
 1. **Discover the project:** Run `pdt list --json` to see every app, its `profile` (`job` or `web`), `schedule`, `platform`, `enabled`, `paused`, and any config `error`.
-2. **Scaffold instead of copying folders by hand:** Run `pdt examples`, then `pdt new APP --from EXAMPLE` (or `pdt new APP --from-scripts` to generate `requirements.psd1` and `run.py` for an existing PowerShell app).
-3. **Validate before running:** Run `pdt validate --json` to catch YAML key mistakes, missing env vars, PowerShell module problems, and email config issues with zero cloud calls.
-4. **Test locally first:** Run `pdt run APP` to verify behavior on the local machine with local storage (`.pdt/storage/APP/`).
-5. **Always preview deploys before applying:** Run `pdt deploy APP --plan` and present the resource plan and monthly cost estimate to the human before deploying. Only pass `pdt deploy APP --yes` (or `--yes --run` for a job) after explicit user approval.
-6. **Verify after deploy:** Check `pdt health --json`, `pdt runs APP --json`, and `pdt logs APP --failed --json` (or `pdt logs APP --json`).
+2. **Decide what to build from the user's goal:** Work out what data the goal needs and what has to happen to it, then choose the design for the user. It is best to organize data pulls and loads as a [Meltano app](platforms.md#meltano-apps); a script suits a job with nothing to match, compare, or remember. The project's `AGENTS.md` explains how to weigh this.
+3. **Scaffold instead of copying folders by hand:** Run `pdt examples`, then `pdt new APP --from EXAMPLE` (or `pdt new APP --from-scripts` to generate `requirements.psd1` and `run.py` for an existing PowerShell app).
+4. **Validate before running:** Run `pdt validate --json` to catch YAML key mistakes, missing env vars, PowerShell module problems, and email config issues with zero cloud calls.
+5. **Test locally first:** Run `pdt run APP` to verify behavior on the local machine with local storage (`.pdt/storage/APP/`).
+6. **Always preview deploys before applying:** Run `pdt deploy APP --plan` and present the resource plan and monthly cost estimate to the human before deploying. Only pass `pdt deploy APP --yes` (or `--yes --run` for a job) after explicit user approval.
+7. **Verify after deploy:** Check `pdt health --json`, `pdt runs APP --json`, and `pdt logs APP --failed --json` (or `pdt logs APP --json`).
 
 ## Machine-readable output (`--json`) and exit codes
 

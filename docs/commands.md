@@ -30,7 +30,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 
 ## Get started
 
-- **`pdt init [DIR] [--yes]`** — Create a project in `DIR` (or the current folder) with `pdt.yml`, `.env`, `.gitignore`, `AGENTS.md`, and `CLAUDE.md`. In an empty folder, also adds the `hello-world` starter app. Running `pdt init` in an existing project lets you switch providers and choose which deployed apps to move. `--yes` accepts defaults without asking.
+- **`pdt init [DIR] [--yes]`** — Create a project in `DIR` (or the current folder) with `pdt.yml`, `.env`, `.gitignore`, `AGENTS.md`, and `CLAUDE.md`. In an empty folder, also adds the `hello-world` starter app. Running `pdt init` in an existing project lets you switch providers and choose which deployed apps to move, and writes `AGENTS.md` again when it is missing. `--yes` accepts defaults without asking.
 - **`pdt examples`** — List every example app bundled with pdt and its summary.
 - **`pdt new APP [--from EXAMPLE | --from-scripts]`** — Copy an example (default `hello-world`) into `APP/`. With `--from-scripts`, scans existing `.ps1` files in `APP/` and writes pinned `requirements.psd1` and `run.py` files so you can customize module versions or execution.
 - **`pdt upgrade`** — Upgrade `pdt-cli` to the newest PyPI release (when installed via `uv tool`, the MSI, or winget) and raise the `pdt-cli` version pinned in each app's `run.py`, then [migrates](migrations.md) the project's settings. On Windows the upgrade finishes in a new window once the command exits. Deployed apps pick up the new version on their next `pdt deploy`.

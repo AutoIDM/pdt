@@ -33,6 +33,8 @@ WHEEL_MUST_HOLD = (
     "pdt/examples/hello-world/pdt.yml",
     "pdt/examples/powershell-hello-world/hello.ps1",
     "pdt/examples/powershell-hello-world/pdt.yml",
+    "pdt/examples/starter-integration/Dockerfile",
+    "pdt/examples/starter-integration/extract/tap-example/tap_example/__init__.py",
     "pdt/gui_server.py",
     "pdt/gui/templates/gui/base.html",
     "pdt/gui/static/pdt.css",

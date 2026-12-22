@@ -36,7 +36,7 @@ Each cloud job builds container images with Docker on the GitHub Actions runner 
 
 ## GitHub Actions settings
 
-`.github/workflows/verify.yml` runs one job per provider. Each cloud job runs in the GitHub environment `verify`. Set these in the repository settings under Environments > `verify`.
+`.github/workflows/verify.yml` runs one job per provider, and a `meltano` job that runs the `starter-integration` example, a Meltano app, on Windows and Linux and deploys nothing (`scripts/meltano.py`). Each cloud job runs in the GitHub environment `verify`. Set these in the repository settings under Environments > `verify`.
 
 | Name | Kind | Job | Value |
 | --- | --- | --- | --- |

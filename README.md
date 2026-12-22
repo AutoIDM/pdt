@@ -145,6 +145,10 @@ A PowerShell job whose one script, `hello.ps1`, writes "Hello, world!". It is th
 
 PowerShell job. Writes a small CSV report with `Export-Csv`, and pdt keeps the file in the app's data store.
 
+### starter-integration
+
+A [Meltano app](docs/platforms.md#meltano-apps) to build an integration from. It reads customers from a CSV file, prepares the changes with dbt in DuckDB, and loads them into a local file, so it runs before you connect a system.
+
 ### web-hello
 
 A web app (`app_profile: web`) that greets the person who signed in.
