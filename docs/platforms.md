@@ -94,7 +94,7 @@ The Windows provider never builds an image, so `pdt validate` reports a Dockerfi
 
 ## Meltano apps
 
-A Meltano app is a pdt job that pulls data from other systems, combines or compares it, and can load the result into another system. [Meltano](https://docs.meltano.com/) runs the steps, and pdt starts it, gives it the env vars, and keeps its files between runs. A Meltano project made for another setup needs these parts before it runs in pdt:
+A Meltano app is a pdt job that pulls data from other systems, combines or compares it, and can load the result into another system. [Meltano](https://docs.meltano.com/) runs the steps, and pdt starts it, gives it the env vars, and keeps its files between runs. Start one with `pdt new my-sync --from starter-integration`. The [starter](../src/pdt/examples/starter-integration/) runs as it is, with a CSV file and a local file in place of the two systems, so you replace its connectors and its dbt model and keep the rest. A Meltano project made for another setup needs the same parts before it runs in pdt:
 
 ```text
 my-sync/
@@ -111,92 +111,25 @@ The data goes from the taps into one [DuckDB](https://duckdb.org/) file, dbt joi
 
 - **The app folder is a complete Meltano project.** `meltano run` works in the folder without pdt.
 - **The source of the taps and targets is in the app folder.** Look for an existing connector in the project, then on [Meltano Hub](https://hub.meltano.com), and check that it covers the records you need. Copy its source into `extract/` or `load/` with its license, or write a small one there with the [Meltano Singer SDK](https://sdk.meltano.com). Then you can read and fix it, and every run installs the same code. A connector you will not change can be a pinned release from PyPI instead (`pip_url: target-jsonl==0.1.4`). A connector needs `namespace`, `executable`, and `capabilities` in `meltano.yml`; without `state` in `capabilities`, Meltano gives it no bookmark.
-- **The versions around DuckDB belong together.** `target-duckdb`, `tap-duckdb`, and dbt open the same file, and some other combinations do not install or run. The versions in the example below work together on Python 3.13 with `meltano==4.4.1`. Test the whole app again when you change one.
+- **The versions around DuckDB belong together.** `target-duckdb`, `tap-duckdb`, and dbt open the same file, and some other combinations do not install or run. The versions in the starter's `meltano.yml` and `run.py` work together, so use them in an existing project too. Keep the `sqlalchemy` pin of `tap-duckdb`: with SQLAlchemy 2.0.55 or newer it fails with `Type with name REGCLASS does not exist`. Test the whole app again when you change a version.
 - **dbt stores what another job reads as a table.** Set `+materialized: table` for those models. `tap-duckdb` skips a view, and the run still succeeds with no rows.
 - **`run.py` only starts Meltano.** Its script header pins `pdt-cli` and `meltano`. It checks the env vars, starts `meltano run <jobs>` in the app folder, and gives Meltano's exit code back. With `--install-only` it runs `meltano install` and stops. Keep each API call in a tap or a target, and each rule in the transform, not in `run.py`.
-- **A cloud app has a `Dockerfile` that installs the plugins when the image builds.** Start from the generated file in [Bringing your own Dockerfile](#bringing-your-own-dockerfile), copy `run.py` from the app folder in place of `.pdt-script`, and add these lines, the first one before any `USER` line and the second one after `COPY . /workspace`:
-
-  ```dockerfile
-  RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
-  RUN uv run --script run.py --install-only
-  ```
-
-  The DuckDB connectors install from GitHub, which needs `git`. Without the second line the app still runs, because `meltano run` installs a plugin that is missing, but a cloud run starts from the image, so it installs every plugin again in each run. Keep the user, the `lifecycle.py` lines, and the `ENTRYPOINT` of the generated file, and compare the file with the generated one after `pdt upgrade`. Put `.meltano` in the app's `.dockerignore`. An app on the Windows provider needs no `Dockerfile`; its first run installs the plugins.
+- **A cloud app has a `Dockerfile` that installs the plugins when the image builds.** The starter's `Dockerfile` is the one pdt generates, with two more steps: it installs `git`, because the DuckDB connectors install from GitHub, and it runs `run.py --install-only`. Without the second step the app still runs, but a cloud run starts from the image, so it installs every plugin again in each run. The file names the app folder, so change it when you rename the folder. An app on the Windows provider needs no `Dockerfile`; its first run installs the plugins.
 - **Bookmarks and other files between runs go in `state/`.** Pull `state/` with `pdt.utils.storage` before Meltano starts (see [Keeping files between runs](storage.md)), and push it back after the run. `state/` holds two databases. The DuckDB file has the app's data; give its path to the plugins as `DUCKDB_PATH`. Meltano also has a database of its own, in SQLite, for the bookmarks. It is in `.meltano/` by default, which a cloud run does not keep, so set `MELTANO_DATABASE_URI` to `"sqlite:///" + (state_dir / "meltano.db").as_posix()`. A `file://` folder in `MELTANO_STATE_BACKEND_URI` fails on Windows. Push after a failed run too, so the bookmarks of the jobs that succeeded stay and the state lock is released.
 - **A run with no `PDT_STEPS` changes nothing outside pdt.** `PDT_STEPS` names the Meltano jobs to run, for example `extract transform load`. With no `PDT_STEPS`, `run.py` runs each job that only reads (`extract`, `transform`) on a copy of `state/`, does not run a job that writes to another system (`load`), and does not push `state/` back. So `pdt run <name>` on your computer is a test run by default. List `PDT_STEPS` under `env: optional:` in the app's `pdt.yml`, leave it out of `.env`, and give the deployed job its value with `pdt secrets <name> set PDT_STEPS`. An app that only reads, and writes only to its own data store, has no job to leave out and needs no `PDT_STEPS`.
 
-A `meltano.yml` with all of these parts:
+### Testing a Meltano app
 
-```yaml
-send_anonymous_usage_stats: false
-python: '3.13' # The Python of the plugins. Use the image's version, and one that DuckDB has a build for.
-plugins:
-  extractors:
-  - name: tap-example # Reads a system. Its source is in this folder.
-    namespace: tap_example
-    pip_url: -e ./extract/tap-example
-    executable: tap-example
-    capabilities: [state, catalog, discover]
-    settings:
-    - name: api_key # Meltano reads it from the env var TAP_EXAMPLE_API_KEY.
-      sensitive: true
-  - name: tap-duckdb # Reads the rows that dbt prepared for target-example.
-    namespace: tap_duckdb
-    pip_url: git+https://github.com/MeltanoLabs/tap-duckdb.git@ba2a6cca5a1c5d3961a8a9975056920f2135078e duckdb==1.5.5 setuptools==80.9.0 sqlalchemy==2.0.54
-    executable: tap-duckdb
-    capabilities: [state, catalog, discover]
-    settings:
-    - name: path
-    config:
-      path: $DUCKDB_PATH
-    metadata:
-      '*':
-        replication-method: FULL_TABLE
-    select:
-    - '*\.main-planned_changes.*'
-  loaders:
-  - name: target-duckdb
-    namespace: target_duckdb
-    pip_url: git+https://github.com/MeltanoLabs/target-duckdb.git@004c2f2c41be738ce9e726c3609571776478686d duckdb==1.5.5
-    executable: target-duckdb
-    settings:
-    - name: filepath
-    - name: default_target_schema
-    config:
-      filepath: $DUCKDB_PATH
-      default_target_schema: $MELTANO_EXTRACT__LOAD_SCHEMA
-  - name: target-example # Writes to a system. Its source is in this folder.
-    namespace: target_example
-    pip_url: -e ./load/target-example
-    executable: target-example
-    settings:
-    - name: api_key
-      sensitive: true
-  transformers:
-  - name: dbt
-    namespace: dbt_duckdb
-    pip_url: dbt-core==1.10.1 dbt-duckdb==1.11.0 duckdb==1.5.5
-    executable: dbt
-    settings:
-    - name: project_dir
-      env: DBT_PROJECT_DIR
-    - name: profiles_dir
-      env: DBT_PROFILES_DIR
-    config:
-      project_dir: $MELTANO_PROJECT_ROOT/transform
-      profiles_dir: $MELTANO_PROJECT_ROOT/transform/profile
-    commands:
-      build: build
-environments:
-- name: prod
-jobs:
-- name: extract
-  tasks: [tap-example target-duckdb]
-- name: transform
-  tasks: [dbt:build]
-- name: load
-  tasks: [tap-duckdb target-example]
+A full run calls every system again, so test each part alone first. In the app folder:
+
+```bash
+uvx --env-file ../.env --python 3.13 meltano==4.4.1 invoke tap-example
+DUCKDB_PATH=<state>/data.duckdb uvx --env-file ../.env --python 3.13 meltano==4.4.1 invoke dbt:build
 ```
+
+The first command prints the records of one tap. The second one builds the dbt models from the data of an earlier run: `<state>` is the folder that `pdt run` prints as `state=`. To try a rule on cases the real data does not have, build it on a small DuckDB file with rows you wrote.
+
+When each part gives the right result, use `pdt run my-sync` for the whole app. Start one run at a time in an app folder, because on Windows two runs lock each other's files.
 
 ## Windows Task Scheduler
 
