@@ -114,7 +114,21 @@ The data goes from the taps into one [DuckDB](https://duckdb.org/) file, dbt joi
 - **The versions around DuckDB belong together.** `target-duckdb`, `tap-duckdb`, and dbt open the same file, and some other combinations do not install or run. The versions in the starter's `meltano.yml` and `run.py` work together, so use them in an existing project too. Keep the `sqlalchemy` pin of `tap-duckdb`: with SQLAlchemy 2.0.55 or newer it fails with `Type with name REGCLASS does not exist`. Test the whole app again when you change a version.
 - **dbt stores what another job reads as a table.** Set `+materialized: table` for those models. `tap-duckdb` skips a view, and the run still succeeds with no rows.
 - **`run.py` only starts Meltano.** Its script header pins `pdt-cli` and `meltano`. It checks the env vars, starts `meltano run <jobs>` in the app folder, and gives Meltano's exit code back. With `--install-only` it runs `meltano install` and stops. Keep each API call in a tap or a target, and each rule in the transform, not in `run.py`.
-- **A cloud app has a `Dockerfile` that installs the plugins when the image builds.** The starter's `Dockerfile` is the one pdt generates, with two more steps: it installs `git`, because the DuckDB connectors install from GitHub, and it runs `run.py --install-only`. Without the second step the app still runs, but a cloud run starts from the image, so it installs every plugin again in each run. The file names the app folder, so change it when you rename the folder. An app on the Windows provider needs no `Dockerfile`; its first run installs the plugins.
+- **A cloud app has a `Dockerfile` that installs the plugins when the image builds.** Start from the generated file in [Bringing your own Dockerfile](#bringing-your-own-dockerfile), copy `run.py` from the app folder in place of `.pdt-script`, and add one line after `COPY . /workspace`:
+
+  ```dockerfile
+  RUN uv run --script run.py --install-only
+  ```
+
+  Without this line the app still runs, because `meltano run` installs a plugin that is missing, but a cloud run starts from the image, so it installs every plugin again in each run. Keep the user, the `lifecycle.py` lines, and the `ENTRYPOINT` of the generated file, and compare the file with the generated one after `pdt upgrade`. An app on the Windows provider needs no `Dockerfile`; its first run installs the plugins.
+
+  The DuckDB connectors install from GitHub, so the image also needs `git`. Add this line before `USER pdt`:
+
+  ```dockerfile
+  RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+  ```
+
+  The starter's `Dockerfile` has both lines.
 - **Bookmarks and other files between runs go in `state/`.** Pull `state/` with `pdt.utils.storage` before Meltano starts (see [Keeping files between runs](storage.md)), and push it back after the run. `state/` holds two databases. The DuckDB file has the app's data; give its path to the plugins as `DUCKDB_PATH`. Meltano also has a database of its own, in SQLite, for the bookmarks. It is in `.meltano/` by default, which a cloud run does not keep, so set `MELTANO_DATABASE_URI` to `"sqlite:///" + (state_dir / "meltano.db").as_posix()`. A `file://` folder in `MELTANO_STATE_BACKEND_URI` fails on Windows. Push after a failed run too, so the bookmarks of the jobs that succeeded stay and the state lock is released.
 - **A run with no `PDT_STEPS` changes nothing outside pdt.** `PDT_STEPS` names the Meltano jobs to run, for example `extract transform load`. With no `PDT_STEPS`, `run.py` runs each job that only reads (`extract`, `transform`) on a copy of `state/`, does not run a job that writes to another system (`load`), and does not push `state/` back. So `pdt run <name>` on your computer is a test run by default. List `PDT_STEPS` under `env: optional:` in the app's `pdt.yml`, leave it out of `.env`, and give the deployed job its value with `pdt secrets <name> set PDT_STEPS`. An app that only reads, and writes only to its own data store, has no job to leave out and needs no `PDT_STEPS`.
 
