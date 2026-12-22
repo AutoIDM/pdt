@@ -1,6 +1,6 @@
 """Renamed config.yml to pdt.yml.
 
-Old shape (pdt 0.1.19 and older): an app folder's own settings file may be named `config.yml`,
+Old shape (pdt 0.1.20 and older): an app folder's own settings file may be named `config.yml`,
 which pdt read when the folder had no `pdt.yml`:
 
     my-report/
@@ -49,4 +49,3 @@ def run(project: Path, write: bool) -> Done:
                 if not new.exists():
                     old.rename(new)
     return done
-

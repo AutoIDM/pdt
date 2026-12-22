@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from pdt import local_signin
+from pdt import console, local_signin
 
 CLIENT = "123-abc.apps.googleusercontent.com"
 
@@ -150,10 +150,15 @@ def test_an_allowed_account_reaches_the_app_with_iap_headers_only(running):
     assert headers["cookie"] == "theme=dark" and headers["host"] == f"127.0.0.1:{gate.port}"
 
 
-def test_an_account_web_auth_does_not_name_is_refused(running):
+def test_an_account_web_auth_does_not_name_is_refused(running, capsys):
     gate, tokens = running
     response, data = sign_in(gate, tokens, email="eve@example.com")
     assert response.status == 403 and b"eve@example.com" in data
+    # The visitor learns nothing about how the app is set up.
+    assert b"web.auth" not in data and b"pdt.yml" not in data and b"allowed_" not in data
+    console.drain()  # the proxy's thread queued the note for the main thread
+    said = " ".join(capsys.readouterr().out.split())
+    assert "eve@example.com may not sign in: web.auth in dash's pdt.yml does not name it" in said
     assert gate.session_cookie not in set_cookies(response)
 
 

@@ -56,7 +56,7 @@ Each kind of setting merges in its own way:
 | `apps` | A list of [app entries](#app-keys). Each entry needs `name`. | No list. | Holds settings for each app. pdt finds an app from its folder, so an app does not need an entry. |
 | `docker-build` | `auto`, `local`, or `cloud`. | `auto` | Sets where a deploy builds the image. See [`docker-build`](#app-keys). |
 | `alerts` | A list of [alert entries](#alerts-entries), or `false`. | No list. | Sets where pdt sends events. An app can replace the list. |
-| `error-watch` | `true` or `false`. | `true` | After a command fails at a terminal, pdt prints one line with a link to the pdt community. `false` turns off that line. pdt sends nothing anywhere. |
+| `error-watch` | `true` or `false`. | `true` | After a command fails at a terminal, pdt prints one line with a link to the AutoIDM help page. `false` turns off that line. pdt sends nothing anywhere. |
 | `pdt_migration` | The id of a pdt migration, such as `1797609708`. | No migration. | Records the newest pdt migration the project went through. pdt writes it and moves it forward; see [Migrations](migrations.md). |
 
 This `pdt.yml` shows every key at the top level:
@@ -283,6 +283,7 @@ These keys apply only to an app with `app_profile: web`.
 | `min_instances` | A whole number from 0 to `max_instances`. | `0` | Sets the minimum running instances. Running instances bill continuously. Setting `0` scales to zero when idle and cold-starts on the next request. |
 | `max_instances` | A whole number from 1 to 1000 on Google Cloud. 1 to 300 on Azure. | `3` | Sets the maximum concurrent instances. |
 | `concurrency` | A whole number from 1 to 1000. | `80` | Sets the maximum concurrent requests per instance. |
+| `domain` | A host name of your own, such as `dashboards.example.com`. Google Cloud only for now. | None. | Serves the app at that domain too, behind the same sign-in. The deploy prints the DNS record to add. See [Custom domains](types-of-apps.md#custom-domains). |
 
 The size of each instance is the app's [`resources:`](#resources-keys).
 
@@ -685,7 +686,7 @@ Do not set these env vars yourself.
 | `PDT_STORAGE_READ_DIR` | For a Google Cloud web app, the folder holding read-only mounts for each app in `storage.read` (`/pdt/storage` when deployed). Not set on Azure. |
 | `PDT_PORT` | A web app: the port to listen on, from `web.port`. During `pdt run` with [sign-in](#signing-in-during-pdt-run), a free port behind the sign-in. |
 | `PDT_HOST` | Set only during `pdt run` with [sign-in](#signing-in-during-pdt-run), to `127.0.0.1`: the address to listen on. When it is not set, listen on `0.0.0.0`. |
-| `PDT_URL` | A deployed web app: its URL. Google Cloud sets `https://pdt-<app>-<project number>.<region>.run.app/`. Azure sets `https://pdt-<app>-<hash>.<environment domain>/`. |
+| `PDT_URL` | A deployed web app: its URL. Google Cloud sets `https://pdt-<app>-<project number>.<region>.run.app/`, or `https://<web.domain>/` when the app has a [custom domain](types-of-apps.md#custom-domains). Azure sets `https://pdt-<app>-<hash>.<environment domain>/`. |
 | `PDT_RUN_ID` | The ID of this run. |
 | `PDT_CONFIG_JSON` | The app's merged `config:` block as JSON, for a PowerShell script. |
 | `PDT_OUTPUT_DIR` | The folder for a PowerShell script's files. pdt keeps each file in the storage folder. |

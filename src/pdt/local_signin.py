@@ -42,7 +42,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from pdt import web_app
+from pdt import console, web_app
 
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -357,15 +357,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                        "<p><a href='/'>Try again</a></p>", [clear_state])
             return
         if not allowed(gate.app, claims):
+            # The visitor sees only that their account has no access; why, and how to let them
+            # in, goes to the terminal of whoever runs `pdt run`.
             groups = gate.app["auth"].get("allowed_groups") or []
-            note = ("<p>pdt cannot see who is in <code>allowed_groups</code> on this computer, "
-                    "so a group member signs in here only when <code>allowed_users</code> "
-                    "names them too.</p>") if groups else ""
-            self._send(403, "Not allowed",
-                       f"<p>{html.escape(claims['email'])} may not use this app: "
-                       "<code>web.auth</code> in its <code>pdt.yml</code> does not name it.</p>"
-                       f"{note}<p><a href='/?{SIGN_OUT_QUERY[0]}={SIGN_OUT_QUERY[1]}'>"
-                       "Sign in as someone else</a></p>", [clear_state])
+            console.note(f"{console.value(claims['email'])} may not sign in: web.auth in "
+                         f"{console.value(gate.app['name'])}'s pdt.yml does not name it"
+                         + ("; pdt cannot see who is in allowed_groups on this computer, so a "
+                            "group member signs in here only when allowed_users names them too"
+                            if groups else ""))
+            self._send(403, "No access",
+                       f"<p>{html.escape(claims['email'])} does not have access to this app.</p>"
+                       f"<p><a href='/?{SIGN_OUT_QUERY[0]}={SIGN_OUT_QUERY[1]}'>"
+                       "Sign in with another account</a></p>", [clear_state])
             return
         value = gate.sessions.make(claims["email"], claims["sub"], time.time())
         self.send_response(302)

@@ -145,6 +145,10 @@ A PowerShell job whose one script, `hello.ps1`, writes "Hello, world!". It is th
 
 PowerShell job. Writes a small CSV report with `Export-Csv`, and pdt keeps the file in the app's data store.
 
+### starter-integration
+
+A [Meltano app](docs/platforms.md#meltano-apps) to build an integration from. It reads customers from a CSV file, prepares the changes with dbt in DuckDB, and loads them into a local file, so it runs before you connect a system.
+
 ### web-hello
 
 A web app (`app_profile: web`) that greets the person who signed in.
@@ -153,8 +157,9 @@ A web app (`app_profile: web`) that greets the person who signed in.
 
 [AutoIDM](https://www.autoidm.com/service?utm_source=pdt_readme&utm_medium=referral&utm_campaign=pdt) makes pdt. Any issues, questions, ideas, or concerns? Use any of these methods to get a hold of us:
 
-1. [Discord](https://autoidm.com/discord)
-2. Report a problem at https://github.com/AutoIDM/pdt/issues.
+1. Run `pdt help` to book a call, ask on Discord, or send us a message.
+2. [Discord](https://autoidm.com/discord)
+3. Report a problem at https://github.com/AutoIDM/pdt/issues.
 
 ## Documentation
 

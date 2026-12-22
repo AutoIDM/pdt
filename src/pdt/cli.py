@@ -27,8 +27,8 @@ from pdt import completion, config, watch
 from pdt.config import ConfigError
 
 if not completion.COMPLETING:
-    from pdt import (alerts_cli, console, deploy, gui_cli, lifecycle, migrations, powershell,
-                     pwsh, runs_cli, scaffold, storage_cli, upgrade)
+    from pdt import (alerts_cli, console, deploy, gui_cli, help_cli, lifecycle, migrations,
+                     powershell, pwsh, runs_cli, scaffold, storage_cli, upgrade)
     from pdt.utils import alerts
     from pdt.utils.email_auth import can_prompt
     from pdt.utils.send_email import auth_env_file, email_problems, prepare_email_auth
@@ -694,6 +694,10 @@ def cmd_upgrade(_args) -> int:
     return upgrade.main()
 
 
+def cmd_help(_args) -> int:
+    return help_cli.main()
+
+
 def cmd_completion(args) -> int:
     return completion.install(args.shell, print_only=args.script)
 
@@ -758,7 +762,7 @@ class HelpFormatter(rich_argparse.RawDescriptionRichHelpFormatter):
 
 
 COMMAND_GROUPS = {
-    "Get started": ["init", "examples", "new", "upgrade", "completion"],
+    "Get started": ["init", "examples", "new", "upgrade", "completion", "help"],
     "Run and validate": ["list", "validate", "run"],
     "Deploy": ["deploy", "destroy", "login", "pause", "unpause"],
     "Check a deployed app": ["health", "runs", "logs", "alerts", "alert", "gui"],
@@ -771,7 +775,7 @@ def build_parser() -> argparse.ArgumentParser:
     summary, _, note = __doc__.strip().partition("\n\n")
     parser = Parser(
         prog="pdt", description=summary,
-        epilog=f"{note}\n\n{watch.COMMUNITY} {watch.SUPPORT_URL}",
+        epilog=f"{note}\n\n{watch.SUPPORT} {watch.SUPPORT_URL}",
         usage="pdt [-h] [--version] <command> ...",
         formatter_class=HelpFormatter)
     parser.add_argument("--version", action="version")
@@ -972,6 +976,7 @@ def build_parser() -> argparse.ArgumentParser:
                            "already moves the project's settings to those this pdt reads. It "
                            "is for an old setting that a branch made before a migration brought "
                            "back.").set_defaults(func=cmd_migrate)
+    add_parser("help", help="get help from AutoIDM").set_defaults(func=cmd_help)
     p = add_parser("completion", help="turn on tab completion in your shell")
     p.add_argument("shell", nargs="?", choices=completion.SHELLS,
                    help="which shell; pdt works it out when left off")

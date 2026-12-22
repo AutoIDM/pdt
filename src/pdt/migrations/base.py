@@ -35,7 +35,7 @@ class Migration:
     run: Callable[[Path, bool], Done]
 
 
-# The old name of an app's own settings file, which migration 1797610251 renames to pdt.yml. Only migrations read it, so an older migration edits an app's config.yml first.
+# The old name of an app's own settings file, which migration 1797967828 renames to pdt.yml. Only migrations read it, so an older migration edits an app's config.yml first.
 OLD_APP_FILE = "config.yml"
 
 

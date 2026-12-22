@@ -113,6 +113,28 @@ def test_each_cloud_gate_is_a_known_pair(project):
     assert any("not yet available on the aws provider" in p for p in validate_app("dashboard"))
 
 
+def test_web_domain_takes_a_host_name_on_google_cloud_only(project):
+    add_app(project, "warehouse", "schedule: hourly\n")
+
+    def problems(domain, platform=GOOGLE_CLOUD):
+        (project / "pdt.yml").write_text(platform)
+        add_app(project, "dashboard", CLOUD_WEB_APP.replace("web:\n", f"web:\n  domain: {domain}\n"))
+        return validate_app("dashboard")
+
+    assert problems("dashboards.example.com") == []
+    assert web_app.domain(merged_app("dashboard")) == "dashboards.example.com"
+    assert any("no https:// and no path" in p for p in problems("https://dashboards.example.com"))
+    assert any("no https:// and no path" in p for p in problems("example.com/app"))
+    assert any("in lower case: dashboards.example.com" in p
+               for p in problems("Dashboards.example.com"))
+    assert any("needs at least one dot" in p for p in problems("dashboards"))
+    assert any("needs at least one dot" in p for p in problems("-bad.example.com"))
+    assert any("web.domain must be a host name" in p for p in problems("[]"))
+    azure = problems("dashboards.example.com", "platform:\n  provider: azure\n")
+    assert any("web.domain: a custom domain is not yet available on the azure provider; it "
+               "works on google-cloud" in p for p in azure)
+
+
 def test_a_container_with_a_config_file_is_a_web_app(project):
     (project / "pdt.yml").write_text(GOOGLE_CLOUD)
     folder = project / "site"

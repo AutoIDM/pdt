@@ -9,7 +9,7 @@ from pdt.config import ConfigError, find_apps, merged_app
 from pdt.migrations.base import Done
 
 # A module name that starts with a digit takes import_module, not an import statement.
-RENAME = importlib.import_module("pdt.migrations.1797610251")
+RENAME = importlib.import_module("pdt.migrations.1797967828")
 WEB_RESOURCES = 1797609708
 
 
@@ -26,7 +26,7 @@ def test_an_app_config_yml_becomes_its_pdt_yml(project, capsys):
     before_the_rename(project)
     folder = add_app(project, "report")
     (folder / "config.yml").write_bytes(b"# nightly\r\nschedule: daily\r\n")
-    assert 1797610251 in [m.id for m in migrations.run(project)]
+    assert 1797967828 in [m.id for m in migrations.run(project)]
     assert not (folder / "config.yml").exists()
     assert (folder / "pdt.yml").read_bytes() == b"# nightly\r\nschedule: daily\r\n"
     assert merged_app("report")["schedule"] == "daily"
@@ -60,10 +60,10 @@ def test_a_folder_with_both_files_keeps_both_and_gets_a_note(project, capsys):
     before_the_rename(project)
     folder = add_app(project, "report", "schedule: daily\n")
     (folder / "config.yml").write_text("schedule: weekly\n")
-    assert 1797610251 not in [m.id for m in migrations.run(project)]
+    assert 1797967828 not in [m.id for m in migrations.run(project)]
     assert (folder / "pdt.yml").read_text() == "schedule: daily\n"
     assert (folder / "config.yml").read_text() == "schedule: weekly\n"
-    assert stamp(project) < 1797610251
+    assert stamp(project) < 1797967828
     out = " ".join(capsys.readouterr().out.split())
     assert ("report/config.yml: report holds both pdt.yml and config.yml, and pdt reads only "
             "report/pdt.yml; move what you need from config.yml into pdt.yml, then delete "
@@ -94,7 +94,7 @@ def test_an_older_migration_edits_the_config_yml_before_the_rename(project, caps
     (folder / "config.yml").write_text(
         "app_profile: web\nweb:\n  resources:\n    cpu: 2\n    timeout: 60\n")
     ran = [m.id for m in migrations.run(project)]
-    assert ran.index(WEB_RESOURCES) < ran.index(1797610251)
+    assert ran.index(WEB_RESOURCES) < ran.index(1797967828)
     assert (folder / "pdt.yml").read_text() == (
         "app_profile: web\nweb:\n  timeout: 60\nresources:\n  cpu: 2\n")
     assert not (folder / "config.yml").exists()

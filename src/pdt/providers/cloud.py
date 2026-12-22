@@ -29,6 +29,8 @@ class Web:
     timeout: range
     default_timeout: int
     max_instances: int
+    # Whether pdt can serve the app at a domain of the user's own (web.domain) on this cloud.
+    custom_domain: bool = False
 
 
 @dataclass(frozen=True)

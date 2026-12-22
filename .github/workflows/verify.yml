@@ -1,5 +1,6 @@
-# The apps: list in verify/pdt.yml is the matrix. One job here per provider.
-# Each job deploys to a real cloud account and destroys what it made. A
+# The apps: list in verify/pdt.yml is the matrix. One job here per provider,
+# and one that runs a Meltano app without a deploy.
+# Each provider job deploys to a real cloud account and destroys what it made. A
 # cancelled run leaks what it made, so no job here is ever cancelled by a
 # newer run.
 #
@@ -67,7 +68,7 @@ jobs:
           path: dist/
       - run: uv run --no-project --with pyyaml python verify/scripts/sync_apps.py --wheel dist/*.whl
       - run: uv tool install dist/*.whl && echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           role-session-name: verify-${{ github.run_id }}
@@ -171,3 +172,25 @@ jobs:
         with:
           name: verify-windows
           path: verify-windows.xml
+
+  # Deploys nothing, so it needs no cloud credentials and no environment. The
+  # daily run finds a new release of a dependency that breaks the starter-integration example.
+  meltano:
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - run: uv tool install dist/*.whl && uv tool dir --bin >> "$GITHUB_PATH"
+      - run: uv run --no-project python verify/scripts/meltano.py dist/*.whl

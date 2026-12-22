@@ -92,6 +92,7 @@ Starting a run of hello-world-example...
 Started hello-world-example: execution pdt-hello-world-example-b4b1561-mgkps9k.
 run 1 of hello-world-example: started 2026-10-21 22:18:17
 watching for log output for hello-world-example; press Ctrl+C to stop, the run keeps going
+22:18:33         pdt: version 0.1.20
 22:18:33         [alert] Run of hello-world-example started
 22:18:34 INFO    Hello, world!  app=hello-world-example
 22:18:34         [alert] Run of hello-world-example completed
@@ -105,6 +106,7 @@ Next steps:
 
 visch@ubuntu:~/pdt-examples$ pdt logs hello-world-example
 run 1 of hello-world-example: started 2026-10-21 22:18:17, 26s, succeeded, exit 0
+22:18:33         pdt: version 0.1.20
 22:18:33         [alert] Run of hello-world-example started
 22:18:34 INFO    Hello, world!  app=hello-world-example
 22:18:34         [alert] Run of hello-world-example completed

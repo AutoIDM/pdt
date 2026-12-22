@@ -23,8 +23,11 @@ MEMORY_MIB_BY_VCPU = {
 }
 # A request may take up to an hour, and a service may have 1000 instances
 # (https://docs.cloud.google.com/run/docs/configuring/request-timeout).
-# A web app that sets no size gets 1 vCPU, Cloud Run's own default, as a job does.
-WEB = Web(cpu=Decimal(1), timeout=range(1, 3601), default_timeout=300, max_instances=1000)
+# A web app that sets no size gets 1 vCPU, Cloud Run's own default, as a job does. web.domain
+# becomes a Cloud Run domain mapping
+# (https://docs.cloud.google.com/run/docs/mapping-custom-domains).
+WEB = Web(cpu=Decimal(1), timeout=range(1, 3601), default_timeout=300, max_instances=1000,
+          custom_domain=True)
 
 
 def platform_problems(platform: Mapping[str, object]) -> list[str]:

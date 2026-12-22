@@ -1,0 +1,4 @@
+id,name,email,updated_at
+1,Ada Example,Ada@example.com,2026-01-05T09:00:00+00:00
+2,Ben Example,ben@example.com,2026-01-06T10:30:00+00:00
+3,Cy Example,,2026-01-07T11:45:00+00:00

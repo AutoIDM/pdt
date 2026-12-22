@@ -1,0 +1,12 @@
+[project]
+name = "tap-example"
+version = "0.0.1"
+requires-python = ">=3.12"
+dependencies = ["singer-sdk~=0.54.9"]
+
+[project.scripts]
+tap-example = "tap_example:TapExample.cli"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
