@@ -56,7 +56,7 @@ def deploy_plan() -> None:
 
 def messages() -> None:
     console.field("Log", URL)
-    console.error(f"{console.value('report/config.yml')}: {console.value('schedule')} must be a "
+    console.error(f"{console.value('report/pdt.yml')}: {console.value('schedule')} must be a "
                   "cron expression with five fields, such as \"0 6 * * 1\" for every Monday.")
     console.note("this login cannot read the data store yet; the deploy grants it the role")
     console.log_line("10:15:30", "WARNING", "Skipped user someone.with.a.long.name@contoso.com: "

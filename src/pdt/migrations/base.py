@@ -35,12 +35,26 @@ class Migration:
     run: Callable[[Path, bool], Done]
 
 
+# The old name of an app's own settings file, which migration 1797967828 renames to pdt.yml. Only migrations read it, so an older migration edits an app's config.yml first.
+OLD_APP_FILE = "config.yml"
+
+
+def app_folders(project: Path) -> list[Path]:
+    """Each app folder of the project, also one whose settings file is still a config.yml."""
+    return [child for child in sorted(project.iterdir())
+            if not child.name.startswith(".") and child.is_dir()
+            and (config.is_app(child)
+                 or ((child / "Dockerfile").is_file() and (child / OLD_APP_FILE).is_file()))]
+
+
 def config_files(project: Path) -> list[Path]:
-    """The project's pdt.yml and the settings file of each app folder that has one."""
+    """The project's pdt.yml and the settings file of each app folder that has one: its
+    pdt.yml, else its config.yml."""
     files = [project / config.PROJECT_FILE]
-    for name in config.app_folders():
-        path = config.app_file(project / name)
-        if path.is_file():
+    for folder in app_folders(project):
+        path = next((folder / name for name in (config.APP_FILE, OLD_APP_FILE)
+                     if (folder / name).is_file()), None)
+        if path is not None:
             files.append(path)
     return files
 

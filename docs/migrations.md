@@ -58,3 +58,4 @@ For pdt contributors: the rules for a new migration are in [Migrations](../AGENT
 | --- | --- | --- |
 | [`1797609708`](../src/pdt/migrations/1797609708.py) | 2026-12-18 | `web.resources.cpu` and `web.resources.memory` move to [`resources:`](settings.md#resources-keys), in the same file and app. `web.resources.timeout`, `min_instances`, `max_instances`, and `concurrency` move into [`web:`](settings.md#web-keys). |
 | [`1797956098`](../src/pdt/migrations/1797956098.py) | 2026-12-22 | pdt replaces its own text in the project's `AGENTS.md` with the newest version. The user's own rules stay. See [AGENTS.md](#agentsmd). |
+| [`1797967828`](../src/pdt/migrations/1797967828.py) | 2026-12-22 | An app folder's `config.yml`, the old name of its own settings file, is renamed to `pdt.yml`. A folder that holds both files keeps both: pdt reads only `pdt.yml`, so move what you need from `config.yml` into it and delete `config.yml`. |
