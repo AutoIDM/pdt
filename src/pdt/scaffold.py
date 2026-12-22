@@ -674,9 +674,11 @@ def copy_example(root: Path, name: str, example: Path) -> None:
     destination = root / name
     shutil.copytree(example, destination,
                     ignore=shutil.ignore_patterns("__pycache__", ".env"))
-    run_py = destination / "run.py"
-    if run_py.is_file():
-        run_py.write_text(run_py.read_text().replace("PDT_VERSION", release()))
+    for file, placeholder, value in (("run.py", "PDT_VERSION", release()),
+                                     ("Dockerfile", "APP_NAME", name)):
+        path = destination / file
+        if path.is_file():
+            path.write_text(path.read_text().replace(placeholder, value))
 
 
 def summary_of(example: Path) -> str:

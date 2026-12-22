@@ -1,0 +1,80 @@
+send_anonymous_usage_stats: false
+default_environment: prod
+python: '3.13' # The Python of the plugins. Use the image's version, and one that DuckDB has a build for.
+plugins:
+  extractors:
+  - name: tap-example # Reads a system. Its source is in this folder.
+    namespace: tap_example
+    pip_url: -e ./extract/tap-example
+    executable: tap-example
+    capabilities: [state, catalog, discover]
+    settings:
+    - name: path
+    # For a secret, add `- name: api_key` with `sensitive: true`. Meltano reads
+    # it from the env var TAP_EXAMPLE_API_KEY.
+    config:
+      path: $MELTANO_PROJECT_ROOT/data/customers.csv
+  - name: tap-duckdb # Reads the rows that dbt prepared for target-example.
+    namespace: tap_duckdb
+    # SQLAlchemy 2.0.55 and newer make this tap fail with "Type with name REGCLASS does not exist".
+    pip_url: git+https://github.com/MeltanoLabs/tap-duckdb.git@ba2a6cca5a1c5d3961a8a9975056920f2135078e duckdb==1.5.5 setuptools==80.9.0 sqlalchemy==2.0.54
+    executable: tap-duckdb
+    capabilities: [state, catalog, discover]
+    settings:
+    - name: path
+    config:
+      path: $DUCKDB_PATH
+    metadata:
+      '*':
+        replication-method: FULL_TABLE
+    select:
+    - '*\.main-planned_changes.*'
+  loaders:
+  - name: target-duckdb
+    namespace: target_duckdb
+    pip_url: git+https://github.com/MeltanoLabs/target-duckdb.git@004c2f2c41be738ce9e726c3609571776478686d duckdb==1.5.5
+    executable: target-duckdb
+    settings:
+    - name: filepath
+    - name: default_target_schema
+    config:
+      filepath: $DUCKDB_PATH
+      default_target_schema: $MELTANO_EXTRACT__LOAD_SCHEMA
+  - name: target-example # Writes to a system. Its source is in this folder.
+    namespace: target_example
+    pip_url: -e ./load/target-example
+    executable: target-example
+    settings:
+    - name: path
+    config:
+      path: $MELTANO_PROJECT_ROOT/.pdt/loaded.jsonl
+  transformers:
+  - name: dbt
+    namespace: dbt_duckdb
+    pip_url: dbt-core==1.10.1 dbt-duckdb==1.11.0 duckdb==1.5.5
+    executable: dbt
+    settings:
+    - name: project_dir
+      env: DBT_PROJECT_DIR
+    - name: profiles_dir
+      env: DBT_PROFILES_DIR
+    - name: target_path
+      env: DBT_TARGET_PATH
+    - name: log_path
+      env: DBT_LOG_PATH
+    config:
+      project_dir: $MELTANO_PROJECT_ROOT/transform
+      profiles_dir: $MELTANO_PROJECT_ROOT/transform/profile
+      target_path: $MELTANO_PROJECT_ROOT/.meltano/dbt/target
+      log_path: $MELTANO_PROJECT_ROOT/.meltano/dbt/logs
+    commands:
+      build: build
+environments:
+- name: prod
+jobs:
+- name: extract
+  tasks: [tap-example target-duckdb]
+- name: transform
+  tasks: [dbt:build]
+- name: load
+  tasks: [tap-duckdb target-example]
