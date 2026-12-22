@@ -42,6 +42,12 @@ pdt migrate
 
 A migration leaves a file without its old setting as it is, so running it again is safe.
 
+## The rules for AI agents
+
+`pdt init` writes an `AGENTS.md` that tells an AI agent how to work in the project. pdt owns the text between its `pdt:begin` and `pdt:end` lines. Before any command that works on a project, a pdt with a newer text replaces that part and prints an `Updated AGENTS.md` line. Commit the file. Write your own rules below `pdt:end`; pdt never changes them.
+
+An `AGENTS.md` from before pdt had these lines gets them the first time, and each line you added or changed moves below `pdt:end`. pdt leaves an `AGENTS.md` that it did not write as it is, and does not bring back one you deleted. An older pdt leaves a newer text as it is and keeps working. `pdt deploy --plan` does not change the file.
+
 ## Writing a migration
 
 For pdt contributors: the rules for a new migration are in [Migrations](../AGENTS.md#migrations) in AGENTS.md. In short, one migration makes one change in one file, `src/pdt/migrations/<id>.py`, named for the time it was written, and its docstring is the only place that describes the old shape.

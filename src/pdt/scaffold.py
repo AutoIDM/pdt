@@ -92,14 +92,45 @@ ENV_TEXT = """\
 # Each app folder has an env.template listing the names it needs.
 """
 
+# When AGENTS_TEXT last changed, from `date -u +%s`. A pdt with an older text leaves a newer
+# one in a project as it is (pdt.agents_file).
+AGENTS_ID = 1797952640
+
 AGENTS_TEXT = """\
 # AGENTS.md
 
 This folder is a pdt project: a set of apps—scheduled jobs (`app_profile: job`, the default) and web apps (`app_profile: web`). Every folder holding a `pdt.yml` and a `run.py` is a Python app; a folder holding a `pdt.yml` and `.ps1` files with no `run.py` is a PowerShell job; a web app folder may hold a `Dockerfile` and `pdt.yml` with no `run.py`. The `pdt.yml` at the top of the project holds settings shared by every app.
 
+## Choose how to build an app
+
+The user describes a problem, not a design. Choose the design yourself with the rules below, and tell the user in one plain sentence what the app will do. Do not ask the user to choose a tool, and do not expect them to know Meltano, taps, targets, or dbt. Ask only what they know: which systems and records, which system is right when two disagree, how often it runs, and what it must never change.
+
+- **An integration is a Meltano app**, built as [Integrations](#integrations) says. An integration moves records from one system to another, or keeps the records of two systems the same: an HR system to a calendar, a CRM to an ERP, a directory to a ticket system, an API to a database. This holds when the user says "sync", "connect", "import", "tap", "target", or "sink", and when the job looks small enough for one script: it still has to compare both systems, read what changed, and show its changes before it makes them.
+- **Any other job is a plain `run.py` or PowerShell app**: a report, an alert, an export to a file, a check, or a cleanup inside one system.
+- **A page or a tool that people open is a web app.**
+- When the user asks for another design, or wants to extend an integration that the project already has, follow that design instead.
+
+## Integrations
+
+Start from a working integration, not from an empty folder. The model is `salesforce-netsuite-customer-sync`: use that folder when this project has it, or else read it at https://github.com/AutoIDM/pdt-examples/tree/main/salesforce-netsuite-customer-sync. Read its `run.py`, `meltano.yml`, `Dockerfile`, and `transform/` before you write anything. Copy its structure into a new app folder, and replace the two systems, the dbt models, and the names. Leave out what belongs only to Salesforce or NetSuite, such as the refresh token scripts. Where the model and the rules below differ, follow the rules.
+
+- **Files.** The app folder is a complete Meltano project: `run.py`, `pdt.yml`, `env.template`, `meltano.yml`, `Dockerfile` and `.dockerignore` (not on the `windows` provider), `extract/` and `load/` for connectors kept in the folder, and `transform/` for dbt.
+- **`run.py` only starts Meltano.** It checks the env vars, pulls `state/`, runs `meltano run <jobs>`, and pushes `state/` back, also after a failed run. With `--install-only` it runs `meltano install` and stops; the `Dockerfile` runs that when the image builds. Keep each API call in a tap or a target, and each business rule in dbt.
+- **Four Meltano jobs.** `extract` copies the records of both systems into DuckDB. `transform` runs dbt, which compares them and builds one table for each kind of change, such as create and update. `artifacts` writes those tables as CSV files to review. `load` sends them to the target system. Only `load` changes another system.
+- **Safe by default.** `PDT_STEPS` names the jobs of a run. Without it, a run does everything but `load` and does not save `state/`, so `pdt run <name>` shows the planned changes and makes none. List `PDT_STEPS` under `env: optional:`, keep it out of `.env`, and set it on the deployed job with `pdt secrets <name> set PDT_STEPS`. Show the user the planned changes in plain words before the first run with `load`.
+- **Connectors.** For each system, use the first that exists: a connector already in this project, one on https://hub.meltano.com, or a new one that you write with the Meltano Singer SDK in `extract/tap-<system>` or `load/target-<system>`. Check that it reads or writes the records you need. Pin it to a release or a full commit. A connector in the app folder needs `namespace`, `executable`, and `capabilities` in `meltano.yml`.
+- **Versions.** These work together, so use them as they are. Python 3.13 (`python: '3.13'` in `meltano.yml`, and a Python 3.13 image in the `Dockerfile`, with `git` installed), `meltano==4.4.1` in the header of `run.py`, and these `pip_url` values:
+  - `target-duckdb`: `git+https://github.com/MeltanoLabs/target-duckdb.git@004c2f2c41be738ce9e726c3609571776478686d duckdb==1.5.5`
+  - `tap-duckdb`: `git+https://github.com/MeltanoLabs/tap-duckdb.git@ba2a6cca5a1c5d3961a8a9975056920f2135078e duckdb==1.5.5 setuptools==80.9.0 sqlalchemy==2.0.54`
+  - `target-csv`: `git+https://github.com/MeltanoLabs/target-csv.git@b720f4facaabcb70d0920856c69000d5d2191468 tzdata`
+  - `dbt`: `dbt-core==1.10.1 dbt-duckdb==1.11.0 duckdb==1.5.5`
+- **Bookmarks.** Keep them in `state/`: set `MELTANO_DATABASE_URI` to `"sqlite:///" + (state_dir / "meltano.db").as_posix()`. Do not use `MELTANO_STATE_BACKEND_URI` with a `file://` folder, which fails on Windows.
+- **Check it** with `uv run --script run.py --install-only` in the app folder, then `pdt validate <name>`, then `pdt run <name>`.
+- The reasons, and more detail: https://github.com/AutoIDM/pdt/blob/main/docs/platforms.md#meltano-apps
+
 ## Working here
 
-- Start a new app with `pdt new <name> --from <example>`; `pdt examples` lists the starting points. Do not copy an app folder by hand.
+- Start a new app that is not an integration with `pdt new <name> --from <example>`; `pdt examples` lists the starting points. Do not copy an app folder by hand, except to start an integration.
 - An app declares its Python dependencies in the script header at the top of its `run.py`. Its `pdt-cli` pin is the pdt version the app runs with. Keep it at the newest pdt release with `pdt upgrade`, which also upgrades pdt itself, and run `pdt deploy <name>` after it raises the pin so the deployed app uses it too.
 - `pdt_migration:` in the top `pdt.yml` is the id of the newest pdt migration the project went through; never edit it. When a newer pdt moves or renames a setting, pdt rewrites the project's `pdt.yml` files itself before the next command and prints a `Migrated` line for each; commit those changes. Write settings only in the shape the docs show now.
 - List the env vars an app reads under `env:` in its own `pdt.yml`. Their values go in `.env`, which is never committed; `pdt deploy` and `pdt secrets <name> save` upload the ones that are set as cloud secrets. Never print `.env` secret values; use `pdt secrets <name> diff` to inspect drift and pipe single values to `pdt secrets <name> set NAME`. Each `$env:NAME` a PowerShell job's scripts read is required even when `pdt.yml` does not list it; list it under `env: optional:` when the scripts work without it. The same holds for each `os.environ["NAME"]` a Python app's `.py` files read; `os.environ.get("NAME")` and `os.getenv("NAME")` make it optional. Names starting with `PDT_` are skipped by the scanner, so always list any `PDT_` env vars your app needs under `env:`.
@@ -111,7 +142,6 @@ This folder is a pdt project: a set of apps—scheduled jobs (`app_profile: job`
 - Built-in Python helpers (`pdt.utils`): `pdt.utils.log` (`log`, `die`), `pdt.utils.alerts` (`send`), `pdt.utils.storage` (`store`, `sync`, `read_only`), `pdt.utils.send_email` (`send_email`), `pdt.utils.auth` (`current_user`, `sign_out_url`), `pdt.utils.entra` (`graph_token`, `graph_pages`), and `pdt.utils.web` (`http_json`).
 - A PowerShell job reads its `config:` section from `$env:PDT_CONFIG_JSON | ConvertFrom-Json`, writes files to keep into `$env:PDT_OUTPUT_DIR`, and keeps cross-run state in `$env:PDT_STATE_DIR`. A `run.ps1` file is the only entry script; otherwise use `run_scripts` (never with `run.ps1`) or let pdt run each unreferenced `.ps1` in name order. `pdt new <name> --from-scripts` writes pinned `requirements.psd1` and `run.py` files to customize modules or execution.
 - An app folder holding a `Dockerfile` is built from that file instead of the generated one when it deploys to a cloud provider. The build context is the app folder under its own name next to `pdt.yml`; a `.dockerignore` in the app folder, with patterns relative to it, keeps files out of the image.
-- An app that runs Meltano follows "Meltano apps" in the platforms guide (https://github.com/AutoIDM/pdt/blob/main/docs/platforms.md#meltano-apps): connectors with fixed versions in the app folder, a `run.py` that only starts Meltano, a `Dockerfile` that runs `run.py --install-only`, bookmarks in `state/`, and a run that writes to no other system unless `PDT_STEPS` names the load job.
 - A deploy to AWS, Azure, or Google Cloud builds the image with Docker on this computer when `docker info` answers, else in the cloud (ACR Tasks, Cloud Build, CodeBuild). `docker-build: local` or `docker-build: cloud` at the top level of the project's `pdt.yml` or of an app's own `pdt.yml` forces one place. A build with Docker forwards this computer's SSH agent, so a `RUN --mount=type=ssh` step in an app's `Dockerfile` can install a private git dependency. A build in the cloud has no agent, so it stops on such a step and names it.
 """
 
@@ -603,11 +633,12 @@ def init(directory: str | None, assume_yes: bool) -> int:
     platform = ask_platform(assume_yes)
     target.mkdir(parents=True, exist_ok=True)
     marker.write_text(project_yaml(platform))
+    from pdt import agents_file
     for name, body in ((".gitignore", GITIGNORE_TEXT), (".env", ENV_TEXT),
-                       ("AGENTS.md", AGENTS_TEXT), ("CLAUDE.md", CLAUDE_TEXT)):
+                       (agents_file.NAME, agents_file.block()), ("CLAUDE.md", CLAUDE_TEXT)):
         path = target / name
         if not path.exists():
-            path.write_text(body)
+            path.write_text(body, encoding="utf-8")
     private_file(target / ".env")
     if starting_fresh:
         copy_example(target, STARTER, EXAMPLES / STARTER)

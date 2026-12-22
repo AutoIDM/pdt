@@ -118,8 +118,9 @@ def main() -> int:
     except ConfigError:
         return 0
     changed, failed = raise_pins(latest)
-    from pdt import migrations
+    from pdt import agents_file, migrations
     migrations.run(config.find_project())
+    agents_file.refresh(config.find_project())
     deployed = [name for name in changed if config.is_deployed(name)]
     if deployed:
         console.next_steps([(f"pdt deploy {name}", "ship the new pdt to the deployed job")

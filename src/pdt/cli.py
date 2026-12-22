@@ -27,8 +27,8 @@ from pdt import completion, config, watch
 from pdt.config import ConfigError
 
 if not completion.COMPLETING:
-    from pdt import (alerts_cli, console, deploy, gui_cli, help_cli, lifecycle, migrations,
-                     powershell, pwsh, runs_cli, scaffold, storage_cli, upgrade)
+    from pdt import (agents_file, alerts_cli, console, deploy, gui_cli, help_cli, lifecycle,
+                     migrations, powershell, pwsh, runs_cli, scaffold, storage_cli, upgrade)
     from pdt.utils import alerts
     from pdt.utils.email_auth import can_prompt
     from pdt.utils.send_email import auth_env_file, email_problems, prepare_email_auth
@@ -1035,19 +1035,24 @@ def run() -> int:
 
 
 def migrate_project(plan: bool = False) -> None:
-    """Move the project's settings to those this pdt reads (pdt.migrations)."""
+    """Move the project's settings to those this pdt reads (pdt.migrations), and its AGENTS.md
+    to the text this pdt writes (pdt.agents_file)."""
     try:
         project = config.find_project()
     except ConfigError:
         return  # the command says there is no project
     migrations.run(project, plan=plan)
+    if not plan:
+        agents_file.refresh(project)
 
 
 def cmd_migrate(args) -> int:
     """Run every migration, not only those newer than the project: each leaves a file without
     its old shape as it is, so this moves only what a branch made before a migration brought
     back."""
-    finished = migrations.run(config.find_project(), everything=True)
+    project = config.find_project()
+    finished = migrations.run(project, everything=True)
+    agents_file.refresh(project)
     if len(finished) < len(migrations.MIGRATIONS):
         return 1
     console.done("This project has the settings this pdt reads.")

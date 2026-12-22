@@ -1,17 +1,18 @@
 # Using pdt with AI agents
 
-This guide is for AI coding agents and LLM workflows interacting with a pdt project. (When you run `pdt init`, pdt also writes a compact `AGENTS.md` and `CLAUDE.md` directly into your project folder. Note that the `AGENTS.md` at the root of the `AutoIDM/pdt` source repository is for contributors developing `pdt-cli`, not for user projects.)
+This guide is for AI coding agents and LLM workflows interacting with a pdt project. (When you run `pdt init`, pdt also writes a compact `AGENTS.md` and `CLAUDE.md` directly into your project folder, and a newer pdt [keeps that `AGENTS.md` up to date](migrations.md#the-rules-for-ai-agents). Note that the `AGENTS.md` at the root of the `AutoIDM/pdt` source repository is for contributors developing `pdt-cli`, not for user projects.)
 
 ## Safe agent workflow
 
 Follow this loop whenever creating, modifying, or deploying an app:
 
 1. **Discover the project:** Run `pdt list --json` to see every app, its `profile` (`job` or `web`), `schedule`, `platform`, `enabled`, `paused`, and any config `error`.
-2. **Scaffold instead of copying folders by hand:** Run `pdt examples`, then `pdt new APP --from EXAMPLE` (or `pdt new APP --from-scripts` to generate `requirements.psd1` and `run.py` for an existing PowerShell app).
-3. **Validate before running:** Run `pdt validate --json` to catch YAML key mistakes, missing env vars, PowerShell module problems, and email config issues with zero cloud calls.
-4. **Test locally first:** Run `pdt run APP` to verify behavior on the local machine with local storage (`.pdt/storage/APP/`).
-5. **Always preview deploys before applying:** Run `pdt deploy APP --plan` and present the resource plan and monthly cost estimate to the human before deploying. Only pass `pdt deploy APP --yes` (or `--yes --run` for a job) after explicit user approval.
-6. **Verify after deploy:** Check `pdt health --json`, `pdt runs APP --json`, and `pdt logs APP --failed --json` (or `pdt logs APP --json`).
+2. **Choose the design for the user:** Build an integration (records that move between two systems, or stay the same in both) as a [Meltano app](platforms.md#meltano-apps), and any other job as a plain `run.py` or PowerShell app. The user describes the problem and does not need to know these tools. The project's `AGENTS.md` has the full rules.
+3. **Scaffold any other app instead of copying folders by hand:** Run `pdt examples`, then `pdt new APP --from EXAMPLE` (or `pdt new APP --from-scripts` to generate `requirements.psd1` and `run.py` for an existing PowerShell app).
+4. **Validate before running:** Run `pdt validate --json` to catch YAML key mistakes, missing env vars, PowerShell module problems, and email config issues with zero cloud calls.
+5. **Test locally first:** Run `pdt run APP` to verify behavior on the local machine with local storage (`.pdt/storage/APP/`).
+6. **Always preview deploys before applying:** Run `pdt deploy APP --plan` and present the resource plan and monthly cost estimate to the human before deploying. Only pass `pdt deploy APP --yes` (or `--yes --run` for a job) after explicit user approval.
+7. **Verify after deploy:** Check `pdt health --json`, `pdt runs APP --json`, and `pdt logs APP --failed --json` (or `pdt logs APP --json`).
 
 ## Machine-readable output (`--json`) and exit codes
 
@@ -40,5 +41,5 @@ Exit codes: `0` success, `1` operational/validation/health error, `2` CLI usage 
   - `app_profile: web` runs an HTTP server on `0.0.0.0` at `PDT_PORT`. Omit `schedule:`, deploy only to `google-cloud` or `azure`, and configure `web.auth` (`provider: google` on Google Cloud or `provider: microsoft` on Azure, plus `allowed_domains`, `allowed_groups`, or `allowed_users`). The cloud platform handles sign-in. Neither pdt nor your image runs sign-in code once deployed; `pdt run` signs you in with Google the same way when the project has its own OAuth client, and then sets `PDT_HOST=127.0.0.1`, which the app listens on instead of `0.0.0.0`. On Google Cloud, `web.domain: <host name>` also serves the app at a domain of the user's own; the deploy prints the DNS record to add, and Azure does not support it yet (see [Custom domains](types-of-apps.md#custom-domains)). On Google Cloud, accounts from outside the project's organization (another company's group) require `web.auth.external_accounts: true` with `platform.oauth_client_id` in `pdt.yml` and `PDT_GOOGLE_OAUTH_CLIENT_SECRET` in `.env`; see [Your own OAuth client on Google Cloud](settings.md#your-own-oauth-client-on-google-cloud). See [Web apps](types-of-apps.md#web-apps) and [Who can sign in](settings.md#who-can-sign-in).
 - **Never edit `.pdt/state`:** pdt manages `.pdt/state` to know where each app is deployed. To move an app to another provider or region, destroy it first (`pdt destroy APP`) or run `pdt init` in the project root.
 - **Keep `pdt.yml` clean:** App-level settings go in `<app>/pdt.yml` (the deprecated `config.yml` name should be renamed to `pdt.yml`). Never set `name:` inside an example or unless it matches the app folder name.
-- **Build a Meltano app the standard way:** Follow [Meltano apps](platforms.md#meltano-apps) for the connectors, `run.py`, the `Dockerfile`, bookmarks, and `PDT_STEPS`.
+- **Build an integration the standard way:** Follow [Meltano apps](platforms.md#meltano-apps) for the connectors, `run.py`, the `Dockerfile`, bookmarks, and `PDT_STEPS`.
 - **No pdt server:** Standalone pdt needs no external server—everything runs locally or inside the user's own cloud account.
