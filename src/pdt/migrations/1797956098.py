@@ -81,7 +81,9 @@ def updated(text: str) -> str:
         return "\n".join([*lines[:begin], *scaffold.AGENTS_TEXT.splitlines(), *lines[end + 1:]])
     if not any(line.startswith(UNMARKED_INTRO) for line in lines):
         return text
-    own = "\n".join(line for line in lines if _fingerprint(line) not in UNMARKED_LINES)
+    current = set(scaffold.AGENTS_TEXT.splitlines()) - {""}
+    own = "\n".join(line for line in lines
+                    if line not in current and _fingerprint(line) not in UNMARKED_LINES)
     own = re.sub(r"\n{3,}", "\n\n", own).strip("\n")
     return scaffold.AGENTS_TEXT + (f"\n{own}\n" if own.strip() else "")
 

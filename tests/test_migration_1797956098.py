@@ -45,6 +45,12 @@ def test_text_between_the_markers_is_replaced_and_the_text_around_it_stays():
     assert MIGRATION.updated(text) == f"# Ours\n\n{scaffold.AGENTS_TEXT}\n- Ask Ada first.\n"
 
 
+@pytest.mark.parametrize("deleted", ["<!-- pdt:begin", "<!-- pdt:"], ids=["begin", "both"])
+def test_a_deleted_marker_comes_back_without_a_second_copy_of_the_text(deleted):
+    text = "\n".join(line for line in scaffold.AGENTS_TEXT.split("\n") if not line.startswith(deleted))
+    assert MIGRATION.updated(text + "\n- Ask Ada first.\n") == f"{scaffold.AGENTS_TEXT}\n- Ask Ada first.\n"
+
+
 @pytest.mark.parametrize("text", [
     "# AGENTS.md\n\nOur own rules.\n",
     "<!-- pdt:begin old -->\nold rules, and no end line\n",
