@@ -6,7 +6,7 @@ import pytest
 from pdt import cli, migrations, scaffold
 from pdt.config import ConfigError
 
-ID = 1797954563
+ID = 1797954889
 MIGRATION = importlib.import_module(f"pdt.migrations.{ID}")
 
 # Lines that pdt 0.1.19 wrote, before AGENTS.md had markers.
@@ -71,6 +71,6 @@ def test_a_plan_leaves_the_old_file_and_stops_but_a_missing_file_is_fine(project
 
 def test_the_migration_gets_a_newer_id_when_the_text_changes():
     text = hashlib.sha256(scaffold.AGENTS_TEXT.encode()).hexdigest()[:12]
-    assert text == "543b1367820c", (
+    assert text == "8fc43da26289", (
         f"AGENTS_TEXT changed, so projects must go through migration {ID} again: rename it and "
         "this file to the output of `date -u +%s`, and set ID and this hash.")

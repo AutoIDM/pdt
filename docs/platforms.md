@@ -94,7 +94,7 @@ The Windows provider never builds an image, so `pdt validate` reports a Dockerfi
 
 ## Meltano apps
 
-A Meltano app is a Python app whose `run.py` starts [Meltano](https://docs.meltano.com/). It is the standard way to build an integration, which moves records from one system to another or keeps them the same in both. The `AGENTS.md` that pdt writes into each project tells an AI agent to build one this way, and lists connector versions that work together. The [Salesforce to NetSuite example](https://github.com/AutoIDM/pdt-examples/tree/main/salesforce-netsuite-customer-sync) is a complete one. Build each one the same way:
+A Meltano app is a Python app whose `run.py` starts [Meltano](https://docs.meltano.com/). It suits an app that pulls data from other systems or loads data into them. The `AGENTS.md` that pdt writes into each project lists connector versions that work together. Build each one the same way:
 
 - **The app folder is a complete Meltano project.** It holds `run.py`, `pdt.yml`, `meltano.yml`, and the connectors (taps and targets) that have no release on PyPI. `meltano run` works in the folder without pdt.
 - **Each connector has a fixed version.** Use a pinned release from PyPI (`pip_url: target-jsonl==0.1.4`), or keep a copy of the connector in the app folder (`pip_url: -e ./extract/tap-example`). A connector in the app folder needs `namespace`, `executable`, and `capabilities` in `meltano.yml`; without `state` in `capabilities`, Meltano gives it no bookmark. A `pip_url` that names a git repository needs `git` in the image, which the generated Dockerfile does not install.
