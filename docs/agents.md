@@ -1,6 +1,6 @@
 # Using pdt with AI agents
 
-This guide is for AI coding agents and LLM workflows interacting with a pdt project. (When you run `pdt init`, pdt also writes a compact `AGENTS.md` and `CLAUDE.md` directly into your project folder, and a newer pdt [keeps that `AGENTS.md` up to date](migrations.md#the-rules-for-ai-agents). Note that the `AGENTS.md` at the root of the `AutoIDM/pdt` source repository is for contributors developing `pdt-cli`, not for user projects.)
+This guide is for AI coding agents and LLM workflows interacting with a pdt project. (When you run `pdt init`, pdt also writes a compact `AGENTS.md` and `CLAUDE.md` directly into your project folder, and a newer pdt [keeps that `AGENTS.md` up to date](migrations.md#agentsmd). Note that the `AGENTS.md` at the root of the `AutoIDM/pdt` source repository is for contributors developing `pdt-cli`, not for user projects.)
 
 ## Safe agent workflow
 

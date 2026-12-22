@@ -42,7 +42,7 @@ pdt migrate
 
 A migration leaves a file without its old setting as it is, so running it again is safe.
 
-## The rules for AI agents
+## AGENTS.md
 
 `pdt init` writes an `AGENTS.md` that tells an AI agent how to work in the project. pdt owns the text between its `pdt:begin` and `pdt:end` lines, and a migration replaces that text when pdt changes it. Write your own rules below `pdt:end`; pdt never changes them.
 
@@ -57,4 +57,4 @@ For pdt contributors: the rules for a new migration are in [Migrations](../AGENT
 | Id | Written | What moves |
 | --- | --- | --- |
 | [`1797609708`](../src/pdt/migrations/1797609708.py) | 2026-12-18 | `web.resources.cpu` and `web.resources.memory` move to [`resources:`](settings.md#resources-keys), in the same file and app. `web.resources.timeout`, `min_instances`, `max_instances`, and `concurrency` move into [`web:`](settings.md#web-keys). |
-| [`1797956098`](../src/pdt/migrations/1797956098.py) | 2026-12-22 | pdt's text in the project's `AGENTS.md` becomes the newest one, [between two marker lines](#the-rules-for-ai-agents). |
+| [`1797956098`](../src/pdt/migrations/1797956098.py) | 2026-12-22 | pdt's text in the project's `AGENTS.md` becomes the newest one, [between two marker lines](#agentsmd). |
