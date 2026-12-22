@@ -643,8 +643,9 @@ def secret_scope(settings: dict[str, str], sid: str) -> str:
     return resource_id(settings, "Microsoft.KeyVault", "vaults", settings["vault"]) + f"/secrets/{sid}"
 
 
-def recover_deleted_secret(vault: str, name: str, app_name: str) -> None:
-    """A soft-deleted secret still owns its name, so a write fails until it is recovered."""
+def purge_deleted_secret(vault: str, name: str, app_name: str, assume_yes: bool) -> None:
+    """A soft-deleted secret still owns its name, so a write fails until it is purged. The
+    plan does not list the purge and nothing undoes it, so --yes does not agree to it."""
     where = ("--vault-name", vault, "--name", name)
     deleted = az_json("keyvault", "secret", "show-deleted", *where)
     if not deleted:
@@ -652,13 +653,26 @@ def recover_deleted_secret(vault: str, name: str, app_name: str) -> None:
     if not owned_by(deleted, app_name):
         fail(f"a soft-deleted Key Vault secret named {console.value(name)} exists but is not owned "
              f"by PDT app {console.value(app_name)}; recover or purge it, then re-run")
-    console.step(f"recovering soft-deleted Key Vault secret {console.value(name)}")
-    with console.waiting(f"recovering: Key Vault secret {console.value(name)}"):
-        run_quiet("keyvault", "secret", "recover", *where, retry_access=True)
+    console.warn(f"Key Vault secret {console.value(name)} was deleted earlier, and Azure keeps "
+                 "its name until it is purged, so pdt cannot write a new secret with that name.")
+    if assume_yes or not can_prompt(None) or not agreed_to_purge():
+        command = " ".join(("pdt az keyvault secret purge", *where))
+        fail(f"the deleted Key Vault secret {console.value(name)} was not purged. To purge it "
+             f"yourself, run `{console.value(command)}`, then re-run")
+    console.step(f"purging deleted Key Vault secret {console.value(name)}")
+    with console.waiting(f"purging: Key Vault secret {console.value(name)}"):
+        run_quiet("keyvault", "secret", "purge", *where, retry_access=True)
         for _ in range(30):
-            if az_json("keyvault", "secret", "show", *where, "--query", "id"):
+            if not az_json("keyvault", "secret", "show-deleted", *where):
                 break
             time.sleep(2)
+
+
+def agreed_to_purge() -> bool:
+    try:
+        return console.confirm("Purge the deleted secret for good and continue?")
+    except EOFError:
+        return False
 
 
 def set_key_vault_secret(vault: str, name: str, payload: str, app_name: str) -> str:
@@ -1027,7 +1041,8 @@ def workspace_keys(settings: dict) -> tuple[str, str]:
 
 
 def ensure_secret(settings: dict[str, str], sid: str, values: dict,
-                  payload: str, current: str | None, app_name: str) -> str | None:
+                  payload: str, current: str | None, app_name: str,
+                  assume_yes: bool) -> str | None:
     """Write the secret when it changed; return its URI without a version.
 
     A URI that names a version pins the job to that version, so a later
@@ -1037,7 +1052,7 @@ def ensure_secret(settings: dict[str, str], sid: str, values: dict,
         return None
     if current != payload:
         if current is None:
-            recover_deleted_secret(settings["vault"], sid, app_name)
+            purge_deleted_secret(settings["vault"], sid, app_name, assume_yes)
         console.step(f"writing Key Vault secret {console.value(sid)}")
         uri = set_key_vault_secret(settings["vault"], sid, payload, app_name)
     else:

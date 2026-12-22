@@ -83,7 +83,7 @@ from pdt.deploy_azure import (
     cost_estimate, deleted_vault, destroy_group, disable_secret_version, ensure_group_and_vault,
     ensure_secret, ensure_store, exchange_rate, group_can_be_deleted, held_token_store,
     list_remaining, managed_by_pdt, managed_secret, note_if_unreadable, other_pdt_apps, owned_by,
-    portal_url, preflight, purge_secret, purge_vault, recover_deleted_secret,
+    portal_url, preflight, purge_deleted_secret, purge_secret, purge_vault,
     refuse_profile_change, report_shared_kept, require_managed, resource_id, retail_price,
     revoke_role, run_quiet, secret_actions, secret_name, secret_owned, secret_reads, secret_scope,
     secret_state, secret_versions, set_key_vault_secret, store_condition, store_description,
@@ -651,8 +651,6 @@ def ensure_signin_secret(settings: dict, name: str, sid: str, app_name: str, obj
     `held` until its end, and None when there is none."""
     if keep:
         return held
-    if held is None:
-        recover_deleted_secret(settings["vault"], sid, app_name)
     console.step(f"creating a client secret for the sign-in on application {console.value(name)}")
     answer = add_signin_secret(object_id, SIGNIN_DAYS)
     if answer.returncode != 0 and permitted_days(answer.stderr):
@@ -1116,7 +1114,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
 
     fingerprint = ensure_image(app, image, "linux/amd64", "ACR Tasks" if cloud else "",
                                held_tags.get(BUILD_TAG), image_current, build)
-    secret_uri = ensure_secret(settings, sid, values, payload, current_secret, name)
+    secret_uri = ensure_secret(settings, sid, values, payload, current_secret, name,
+                               assume_yes)
+    if held is None:
+        purge_deleted_secret(settings["vault"], signin_sid, name, assume_yes)
     if whole_tenant:
         groups = None
         users = None
@@ -1324,7 +1325,8 @@ def secrets(app: dict, settings: dict, action: str, assume_yes: bool,
 
     def write(values: dict[str, str]) -> None:
         payload = json.dumps(values, sort_keys=True)
-        secret_uri = ensure_secret(settings, sid, values, payload, current, app_name)
+        secret_uri = ensure_secret(settings, sid, values, payload, current, app_name,
+                                   assume_yes)
         if current_app is not None:
             props = current_app.get("properties") or {}
             listed = (props.get("configuration") or {}).get("secrets") or []

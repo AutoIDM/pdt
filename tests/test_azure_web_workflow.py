@@ -138,14 +138,14 @@ def cloud(project, monkeypatch):
         "revoke_role": lambda scope, principal, role: cloud.record("revoke", role, principal),
         "ensure_store": lambda *args: None,
         "ensure_image": lambda *args: "f" * 32,
-        "ensure_secret": lambda settings, sid, values, payload, current, name: (
+        "ensure_secret": lambda settings, sid, values, payload, current, name, yes: (
             ENV_URI if values else None),
         "ensure_domain_group": lambda domain, existing: f"domain-{domain}",
         "ensure_registration": lambda name, url, existing: cloud.registered or {
             "id": "object-1", "appId": "client-1", "passwordCredentials": []},
         "add_signin_secret": lambda object_id, days: type("Answer", (), {
             "returncode": 0, "stdout": json.dumps(created), "stderr": ""})(),
-        "recover_deleted_secret": lambda *args: None,
+        "purge_deleted_secret": lambda *args: None,
         "set_key_vault_secret": lambda vault, sid, value, app: cloud.record("vault", sid, value),
         "put_app": put_event(cloud),
         "set_stopped": lambda settings, name, stopped, resource: cloud.record("stopped", stopped),
@@ -201,6 +201,19 @@ def test_a_first_deploy_puts_the_sign_in_in_front_before_the_app_is_public(cloud
     assert tags["pdt-signin-secret-ends"] == day(365)
     assert tags["pdt-signin-secret-renews"] == day(305)
     assert ("restart", "rev-2") not in cloud.events
+
+
+def test_a_deleted_sign_in_secret_that_stays_stops_the_deploy_before_a_client_secret(
+        cloud, monkeypatch):
+    def not_purged(vault, name, app_name, assume_yes):
+        assert name == "pdt-site-signin"
+        raise SystemExit(1)
+
+    monkeypatch.setattr(web_az, "purge_deleted_secret", not_purged)
+    monkeypatch.setattr(web_az, "add_signin_secret", lambda *args: pytest.fail("created"))
+    with pytest.raises(SystemExit):
+        web_az.deploy(site(), True)
+    assert "put" not in cloud.names()
 
 
 def test_a_deploy_again_after_a_first_deploy_failed_before_the_sign_in_keeps_the_app_private(
