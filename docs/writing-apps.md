@@ -64,6 +64,8 @@ storage:
 
 Put either a `run.py` file or a `Dockerfile` next to `pdt.yml`. Listen on `0.0.0.0` (or on `PDT_HOST` when it is set) at the port in `PDT_PORT`, and return a 2xx or 3xx status on `health_path` within 90 seconds of startup.
 
+A deployed app gets the values of its `env:` names in one env var, `PDT_ENV_JSON`. Call `load_env(Path(__file__).resolve().parent)` from `pdt.config` before your code reads them. It sets each name as its own env var, and reads `.env` during `pdt run`. In a `Dockerfile` app that does not use Python, parse the JSON object in `PDT_ENV_JSON` yourself.
+
 Your app needs no sign-in code. Call `pdt.utils.auth.current_user(headers)` to get the signed-in visitor's email or Microsoft Entra sign-in name (during `pdt run` it returns the email of the visitor who [signed in](settings.md#signing-in-during-pdt-run), or `""` when pdt serves the app with no sign-in). See [`web.auth:` keys](settings.md#webauth-keys) for the exact headers and claims each cloud sends.
 
 `pdt run APP` serves the app on `http://127.0.0.1:<port>/` and opens your browser. With `provider: google` and your own OAuth client, it signs you in with Google first, as the deployed app does; `--no-sign-in` skips that. Press `Ctrl+C` to stop it. `pdt run APP --deployed` opens the deployed URL.
