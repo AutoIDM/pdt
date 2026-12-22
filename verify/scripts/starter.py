@@ -1,6 +1,8 @@
-"""Run the starter-integration example for real, with the pdt of this checkout.
+"""Run the starter-integration example on this computer, with the pdt on the PATH.
 
-It needs the network, so it is not in tests/. A test run must leave nothing for
+    starter.py <wheel>
+
+The app's run.py installs pdt-cli from the wheel. A test run must leave nothing for
 the next run, and a second real run must start from the bookmark of the first.
 """
 
@@ -14,14 +16,13 @@ import sys
 import tempfile
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent.parent
 APP = "my-sync"
 LOADED = [{"id": 1, "name": "Ada Example", "email": "ada@example.com"},
           {"id": 2, "name": "Ben Example", "email": "ben@example.com"}]
 
 
 def pdt(project: Path, *args: str, steps: str = "") -> str:
-    done = subprocess.run(["uv", "run", "--project", str(REPO), "pdt", *args], cwd=project,
+    done = subprocess.run(["pdt", *args], cwd=project,
                           env={**os.environ, "NO_COLOR": "1", "PDT_STEPS": steps},
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
     print(done.stdout, flush=True)
@@ -37,12 +38,14 @@ def check(ok: bool, label: str) -> None:
 
 
 def main() -> None:
+    wheel = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         pdt(Path(folder), "init", "project", "--yes")
         project = Path(folder) / "project"
         pdt(project, "new", APP, "--from", "starter-integration")
         run_py = project / APP / "run.py"
-        run_py.write_text(re.sub(r"(pdt-cli\[apps\])==[^\"]+", rf"\1 @ {REPO.as_uri()}", run_py.read_text()))
+        run_py.write_text(re.sub(r"(pdt-cli\[apps\])==[^\"]+", rf"\1 @ {wheel.as_uri()}",
+                                 run_py.read_text()))
         loaded = project / APP / ".pdt" / "loaded.jsonl"
 
         test = pdt(project, "run", APP)
