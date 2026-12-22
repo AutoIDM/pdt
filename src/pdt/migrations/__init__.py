@@ -1,4 +1,4 @@
-"""Move a project's settings, and the text pdt wrote into its AGENTS.md, to those of this pdt.
+"""Move a project's settings to the shape this pdt reads.
 
 pdt reads only the newest shape of its settings. When pdt moves, renames, or retires a setting,
 a migration moves the project's files to the new shape, and pdt reads the old shape nowhere

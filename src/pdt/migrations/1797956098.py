@@ -17,11 +17,6 @@ between them, and the user owns the rest of the file:
     <!-- pdt:end -->
 
     The user's own lines.
-
-An AGENTS.md that pdt did not write stays as it is, and a project without one stays without.
-
-Every change of AGENTS_TEXT gives this file a newer id ("Migrations" in AGENTS.md), so each project
-goes through it again.
 """
 
 from __future__ import annotations
@@ -35,10 +30,9 @@ from pdt.migrations.base import Done
 
 BEGIN = re.compile(r"<!-- pdt:begin\b.*-->")
 END = "<!-- pdt:end -->"
-UNMARKED_INTRO = "This folder is a pdt project: "
-# Each line of the texts that pdt wrote before it had markers, as the start of its SHA-256. A line
-# of such a file that is not here is the user's own. Texts with markers never need a new entry.
-UNMARKED_LINES = frozenset("""
+PDT_INTRO = "This folder is a pdt project: "
+OLD_WINDOWS_ENCODING = "cp1252"
+PDT_LINE_HASHES_BEFORE_MARKERS = frozenset("""
 059591b2479e 12356c7a4260 1b7e2d0e93f2 1c5ca75039f7 1d7d3c52e345 1f2f7943811a 204aa1e75dc7
 23502c4bd080 29a0d3e2bee7 29f4ff788e47 3a04b804fd28 3a7566bf977c 3b58a1205f8d 446be7dd288f
 508ebc739ac7 52b75b0929ff 532995509bec 58999399ba4b 61e4e605e216 65aa1b231a15 6884692ca0ea
@@ -59,8 +53,7 @@ def run(project: Path, write: bool) -> Done:
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
-        # On Windows, `pdt init` wrote this file in the code page of the computer.
-        text = raw.decode("cp1252", errors="replace")
+        text = raw.decode(OLD_WINDOWS_ENCODING, errors="replace")
     text = text.replace("\r\n", "\n")
     new = updated(text)
     if new == text:
@@ -71,7 +64,6 @@ def run(project: Path, write: bool) -> Done:
 
 
 def updated(text: str) -> str:
-    """The text of an AGENTS.md with pdt's part at this pdt's text."""
     lines = text.split("\n")
     begin = next((i for i, line in enumerate(lines) if BEGIN.fullmatch(line.strip())), None)
     if begin is not None:
@@ -79,14 +71,14 @@ def updated(text: str) -> str:
         if end is None:
             return text
         return "\n".join([*lines[:begin], *scaffold.AGENTS_TEXT.splitlines(), *lines[end + 1:]])
-    if not any(line.startswith(UNMARKED_INTRO) for line in lines):
+    if not any(line.startswith(PDT_INTRO) for line in lines):
         return text
     current = set(scaffold.AGENTS_TEXT.splitlines()) - {""}
     own = "\n".join(line for line in lines
-                    if line not in current and _fingerprint(line) not in UNMARKED_LINES)
+                    if line not in current and _line_hash(line) not in PDT_LINE_HASHES_BEFORE_MARKERS)
     own = re.sub(r"\n{3,}", "\n\n", own).strip("\n")
     return scaffold.AGENTS_TEXT + (f"\n{own}\n" if own.strip() else "")
 
 
-def _fingerprint(line: str) -> str:
+def _line_hash(line: str) -> str:
     return hashlib.sha256(line.strip().encode()).hexdigest()[:12]
