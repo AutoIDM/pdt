@@ -92,11 +92,8 @@ ENV_TEXT = """\
 # Each app folder has an env.template listing the names it needs.
 """
 
-# When AGENTS_TEXT last changed, from `date -u +%s`. A pdt with an older text leaves a newer
-# one in a project as it is (pdt.agents_file).
-AGENTS_ID = 1797952640
-
 AGENTS_TEXT = """\
+<!-- pdt:begin pdt writes the text from here to pdt:end, and replaces it when pdt changes. Write your own rules below pdt:end. -->
 # AGENTS.md
 
 This folder is a pdt project: a set of apps—scheduled jobs (`app_profile: job`, the default) and web apps (`app_profile: web`). Every folder holding a `pdt.yml` and a `run.py` is a Python app; a folder holding a `pdt.yml` and `.ps1` files with no `run.py` is a PowerShell job; a web app folder may hold a `Dockerfile` and `pdt.yml` with no `run.py`. The `pdt.yml` at the top of the project holds settings shared by every app.
@@ -132,7 +129,7 @@ Start from a working integration, not from an empty folder. The model is `salesf
 
 - Start a new app that is not an integration with `pdt new <name> --from <example>`; `pdt examples` lists the starting points. Do not copy an app folder by hand, except to start an integration.
 - An app declares its Python dependencies in the script header at the top of its `run.py`. Its `pdt-cli` pin is the pdt version the app runs with. Keep it at the newest pdt release with `pdt upgrade`, which also upgrades pdt itself, and run `pdt deploy <name>` after it raises the pin so the deployed app uses it too.
-- `pdt_migration:` in the top `pdt.yml` is the id of the newest pdt migration the project went through; never edit it. When a newer pdt moves or renames a setting, pdt rewrites the project's `pdt.yml` files itself before the next command and prints a `Migrated` line for each; commit those changes. Write settings only in the shape the docs show now.
+- `pdt_migration:` in the top `pdt.yml` is the id of the newest pdt migration the project went through; never edit it. When a newer pdt moves or renames a setting, or has newer rules for this file, pdt rewrites the project's `pdt.yml` files and its own part of this file before the next command and prints a `Migrated` line for each; commit those changes. Write settings only in the shape the docs show now.
 - List the env vars an app reads under `env:` in its own `pdt.yml`. Their values go in `.env`, which is never committed; `pdt deploy` and `pdt secrets <name> save` upload the ones that are set as cloud secrets. Never print `.env` secret values; use `pdt secrets <name> diff` to inspect drift and pipe single values to `pdt secrets <name> set NAME`. Each `$env:NAME` a PowerShell job's scripts read is required even when `pdt.yml` does not list it; list it under `env: optional:` when the scripts work without it. The same holds for each `os.environ["NAME"]` a Python app's `.py` files read; `os.environ.get("NAME")` and `os.getenv("NAME")` make it optional. Names starting with `PDT_` are skipped by the scanner, so always list any `PDT_` env vars your app needs under `env:`.
 - Safe workflow: check apps with `pdt list --json` and `pdt validate [<name>] --json`, test locally with `pdt run <name>`, preview any deploy with `pdt deploy <name> --plan` and show the plan and monthly cost estimate before running `pdt deploy <name> --yes`. Never edit `.pdt/state`.
 - Respect app profiles: a scheduled job (`app_profile: job`, default) sets `job.schedule` and runs on AWS, Azure, Google Cloud, or Windows; a web app (`app_profile: web`) must not set `schedule`, requires `web.auth` (`provider: google` on Google Cloud, `provider: microsoft` on Azure, with `allowed_domains` and/or `allowed_groups`), listens on `0.0.0.0` at `PDT_PORT`, reads the signed-in visitor via `pdt.utils.auth.current_user(headers)`, links Sign out to `pdt.utils.auth.sign_out_url()` (see the `web-hello` example), and deploys to Google Cloud or Azure.
@@ -143,6 +140,7 @@ Start from a working integration, not from an empty folder. The model is `salesf
 - A PowerShell job reads its `config:` section from `$env:PDT_CONFIG_JSON | ConvertFrom-Json`, writes files to keep into `$env:PDT_OUTPUT_DIR`, and keeps cross-run state in `$env:PDT_STATE_DIR`. A `run.ps1` file is the only entry script; otherwise use `run_scripts` (never with `run.ps1`) or let pdt run each unreferenced `.ps1` in name order. `pdt new <name> --from-scripts` writes pinned `requirements.psd1` and `run.py` files to customize modules or execution.
 - An app folder holding a `Dockerfile` is built from that file instead of the generated one when it deploys to a cloud provider. The build context is the app folder under its own name next to `pdt.yml`; a `.dockerignore` in the app folder, with patterns relative to it, keeps files out of the image.
 - A deploy to AWS, Azure, or Google Cloud builds the image with Docker on this computer when `docker info` answers, else in the cloud (ACR Tasks, Cloud Build, CodeBuild). `docker-build: local` or `docker-build: cloud` at the top level of the project's `pdt.yml` or of an app's own `pdt.yml` forces one place. A build with Docker forwards this computer's SSH agent, so a `RUN --mount=type=ssh` step in an app's `Dockerfile` can install a private git dependency. A build in the cloud has no agent, so it stops on such a step and names it.
+<!-- pdt:end -->
 """
 
 RUN_PY_TEXT = '''\
@@ -633,9 +631,8 @@ def init(directory: str | None, assume_yes: bool) -> int:
     platform = ask_platform(assume_yes)
     target.mkdir(parents=True, exist_ok=True)
     marker.write_text(project_yaml(platform))
-    from pdt import agents_file
     for name, body in ((".gitignore", GITIGNORE_TEXT), (".env", ENV_TEXT),
-                       (agents_file.NAME, agents_file.block()), ("CLAUDE.md", CLAUDE_TEXT)):
+                       ("AGENTS.md", AGENTS_TEXT), ("CLAUDE.md", CLAUDE_TEXT)):
         path = target / name
         if not path.exists():
             path.write_text(body, encoding="utf-8")
