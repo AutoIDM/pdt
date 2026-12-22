@@ -145,6 +145,7 @@ def cloud(project, monkeypatch):
             "id": "object-1", "appId": "client-1", "passwordCredentials": []},
         "add_signin_secret": lambda object_id, days: type("Answer", (), {
             "returncode": 0, "stdout": json.dumps(created), "stderr": ""})(),
+        "recover_deleted_secret": lambda *args: None,
         "set_key_vault_secret": lambda vault, sid, value, app: cloud.record("vault", sid, value),
         "put_app": put_event(cloud),
         "set_stopped": lambda settings, name, stopped, resource: cloud.record("stopped", stopped),

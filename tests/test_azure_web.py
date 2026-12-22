@@ -348,6 +348,7 @@ def new_secret(monkeypatch, answers, created=None):
     monkeypatch.setattr(web_az, "az", lambda *args: calls.append(args) or answers.pop(0))
     monkeypatch.setattr(web_az, "set_key_vault_secret",
                         lambda vault, name, payload, app: stored.append((vault, name, payload, app)))
+    monkeypatch.setattr(web_az, "recover_deleted_secret", lambda vault, name, app: None)
     return calls, stored
 
 
@@ -363,6 +364,18 @@ def test_a_new_or_replaced_client_secret_is_kept_in_key_vault(monkeypatch, held)
     assert wanted["displayName"] == "pdt-signin"
     assert wanted["endDateTime"][:10] == ends_in(365)[:10]
     assert stored == [("pdt-abc1234def", "pdt-site-signin", "s3cret", "site")]
+
+
+def test_no_client_secret_is_created_when_its_key_vault_name_is_taken(monkeypatch):
+    calls, _ = new_secret(monkeypatch, [])
+
+    def taken(vault, name, app):
+        raise SystemExit(1)
+
+    monkeypatch.setattr(web_az, "recover_deleted_secret", taken)
+    with pytest.raises(SystemExit):
+        web_az.ensure_signin_secret(SETTINGS, NAME, "pdt-site-signin", "site", "object-1", None, False)
+    assert calls == []
 
 
 def test_a_client_secret_the_app_holds_is_kept_and_none_is_created(monkeypatch):

@@ -643,6 +643,24 @@ def secret_scope(settings: dict[str, str], sid: str) -> str:
     return resource_id(settings, "Microsoft.KeyVault", "vaults", settings["vault"]) + f"/secrets/{sid}"
 
 
+def recover_deleted_secret(vault: str, name: str, app_name: str) -> None:
+    """A soft-deleted secret still owns its name, so a write fails until it is recovered."""
+    where = ("--vault-name", vault, "--name", name)
+    deleted = az_json("keyvault", "secret", "show-deleted", *where)
+    if not deleted:
+        return
+    if not owned_by(deleted, app_name):
+        fail(f"a soft-deleted Key Vault secret named {console.value(name)} exists but is not owned "
+             f"by PDT app {console.value(app_name)}; recover or purge it, then re-run")
+    console.step(f"recovering soft-deleted Key Vault secret {console.value(name)}")
+    with console.waiting(f"recovering: Key Vault secret {console.value(name)}"):
+        run_quiet("keyvault", "secret", "recover", *where, retry_access=True)
+        for _ in range(30):
+            if az_json("keyvault", "secret", "show", *where, "--query", "id"):
+                break
+            time.sleep(2)
+
+
 def set_key_vault_secret(vault: str, name: str, payload: str, app_name: str) -> str:
     fd, filename = tempfile.mkstemp(prefix="pdt-secret-")
     try:
@@ -1018,6 +1036,8 @@ def ensure_secret(settings: dict[str, str], sid: str, values: dict,
     if not values:
         return None
     if current != payload:
+        if current is None:
+            recover_deleted_secret(settings["vault"], sid, app_name)
         console.step(f"writing Key Vault secret {console.value(sid)}")
         uri = set_key_vault_secret(settings["vault"], sid, payload, app_name)
     else:
