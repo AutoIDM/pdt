@@ -78,4 +78,5 @@ def test_the_migration_gets_a_newer_id_when_the_text_changes():
     text = hashlib.sha256(scaffold.AGENTS_TEXT.encode()).hexdigest()[:12]
     assert text == "a09c20f2610e", (
         f"AGENTS_TEXT changed, so projects must go through migration {ID} again: rename it and "
-        "this file to the output of `date -u +%s`, and set ID and this hash.")
+        "this file to the output of `date -u +%s`, and set ID, this hash, and its row in "
+        "docs/migrations.md.")
