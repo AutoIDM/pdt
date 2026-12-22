@@ -1242,8 +1242,7 @@ def secrets(app: dict, action: str, assume_yes: bool, name: str | None = None) -
 
     def write(values: dict[str, str]) -> None:
         payload = json.dumps(values, sort_keys=True)
-        secret_uri = ensure_secret(settings, sid, values, payload, current, app_name,
-                                   assume_yes)
+        secret_uri = ensure_secret(settings, sid, values, payload, current, app_name)
         identity_id = az_tsv("identity", "show", "--name", settings["identity"],
                              "--resource-group", settings["resource_group"], "--query", "id")
         set_job_secret(job, settings["resource_group"], secret_uri, identity_id)
@@ -1472,8 +1471,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
 
     fingerprint = ensure_image(app, image, "linux/amd64", "ACR Tasks" if cloud else "",
                                deployed, current, build)
-    secret_uri = ensure_secret(settings, sid, values, payload, current_secret, name,
-                               assume_yes)
+    secret_uri = ensure_secret(settings, sid, values, payload, current_secret, name)
     if legacy_job:
         retire_job(settings, legacy, legacy_job, store, sid)
     console.step(f"reconciling Container Apps Job {console.value(job)}")

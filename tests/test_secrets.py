@@ -30,8 +30,7 @@ def test_a_long_value_shows_two_chars_at_each_end_and_a_short_one_shows_none():
 
 def test_the_job_gets_a_secret_uri_without_a_version(monkeypatch):
     monkeypatch.setattr(deploy_azure, "az_tsv", lambda *args: f"{URI}/0123abcd")
-    uri = deploy_azure.ensure_secret(SETTINGS, "pdt-demo-env", {"A": "1"}, "same", "same", "demo",
-                                     False)
+    uri = deploy_azure.ensure_secret(SETTINGS, "pdt-demo-env", {"A": "1"}, "same", "same", "demo")
     assert uri == URI
 
 
