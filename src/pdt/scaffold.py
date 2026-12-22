@@ -106,23 +106,11 @@ Start from what the user wants to achieve. They describe a goal, not a design, a
 
 **How the data moves.** Behind most goals is a data pipeline, even when nobody calls it one: data comes out of one or more systems, gets combined or compared, and ends up where a person or another system can use it. Work that out before you choose tools. Which systems hold the data, and how much of it is there? Does each run need all of it, or only what changed? Does it have to be joined, compared, or kept as history? Does anything get written back to a system people rely on? Will the next request probably need the same data?
 
-It is best to organize data pulls and loads as a [Meltano](https://docs.meltano.com/) project, whether the user asked for an integration, a report, an alert, or a dashboard. Its connectors (taps and targets) take care of paging, schemas, and remembering what was already read, and later work can reuse them. DuckDB and dbt give joins and comparisons a place where they can be inspected and tested. Whatever the goal needs beyond that, such as an email or a workbook, can be ordinary Python in the same app that reads the prepared data.
+It is best to organize data pulls and loads as a [Meltano app](https://github.com/AutoIDM/pdt/blob/main/docs/platforms.md#meltano-apps), whether the user asked for an integration, a report, an alert, or a dashboard. Its connectors (taps and targets) take care of paging, schemas, and remembering what was already read, and later work can reuse them. DuckDB and dbt give joins and comparisons a place where they can be inspected and tested. Whatever the goal needs beyond that, such as an email or a workbook, can be ordinary Python in the same app that reads the prepared data.
 
 Not every request needs this. A script that makes a few calls and acts on the answer, with nothing to match, compare, or remember, is easier to live with as a script. Look at what the script would have to contain: once you plan code that matches records between systems, works out what changed, or keeps track of what it already wrote, you are building a data pipeline by hand, even for a small amount of data. Judge by what the user will rely on and ask for next, more than by how many files the first version takes.
 
-## Working with Meltano
-
-This is what has worked well in pdt apps. Adapt it to the goal. The [Meltano guide](https://github.com/AutoIDM/pdt/blob/main/docs/platforms.md#meltano-apps) has the details, including the `Dockerfile`.
-
-- **Shape.** The app folder is a complete Meltano project, and `run.py` checks the env vars and starts it. API calls live in taps and targets, and the logic that joins and compares lives in dbt, so each part can be run and checked by itself. If the project already has a Meltano app, stay consistent with it.
-- **Connectors.** Look for an existing one before you write one: in this project, then on https://hub.meltano.com. Check that it covers the records you need and is maintained. When none fits, the Meltano Singer SDK is the way to write one, kept in the app folder. Pin each connector to a release or a full commit, so a later run installs the same code.
-- **Changes to other systems.** Keep the Meltano job that writes to another system apart from the jobs that read and compare, so a run can show what it would change before it changes anything. By convention `PDT_STEPS` names the jobs of a run, and a run without it leaves the writing job out. Show the user the planned changes in plain words before the first real run.
-- **State.** Keep bookmarks in the app's `state/`, with `MELTANO_DATABASE_URI` set to `"sqlite:///" + (state_dir / "meltano.db").as_posix()`. A `file://` folder in `MELTANO_STATE_BACKEND_URI` fails on Windows.
-- **Versions.** DuckDB and the packages around it break easily when their versions do not match. This set has been run together on Python 3.13, with `meltano==4.4.1`. Start from the parts you need, and test again if you change one. Set `python: '3.13'` in `meltano.yml`, so the plugins do not get a Python that has no DuckDB build yet.
-  - `target-duckdb`: `git+https://github.com/MeltanoLabs/target-duckdb.git@004c2f2c41be738ce9e726c3609571776478686d duckdb==1.5.5`
-  - `tap-duckdb`: `git+https://github.com/MeltanoLabs/tap-duckdb.git@ba2a6cca5a1c5d3961a8a9975056920f2135078e duckdb==1.5.5 setuptools==80.9.0 sqlalchemy==2.0.54`
-  - `target-csv`: `git+https://github.com/MeltanoLabs/target-csv.git@b720f4facaabcb70d0920856c69000d5d2191468 tzdata`
-  - `dbt`: `dbt-core==1.10.1 dbt-duckdb==1.11.0 duckdb==1.5.5`
+Read [Meltano apps](https://github.com/AutoIDM/pdt/blob/main/docs/platforms.md#meltano-apps) in the pdt docs before you design or build one, and again before you change one. pdt runs Meltano in its own way: a set folder layout, the source of the taps and targets in the app folder, DuckDB and dbt between them, versions that work together, and state that pdt keeps between runs. A project set up from Meltano's own docs or tutorials does not have these parts.
 
 ## Working here
 
