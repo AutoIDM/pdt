@@ -601,6 +601,10 @@ def init(directory: str | None, assume_yes: bool) -> int:
         raise ConfigError(f"{target} is an app folder: its {APP_FILE} holds that app's settings. "
                           "Run pdt init in the project folder above it.")
     if marker.is_file():
+        agents = target / "AGENTS.md"
+        if not agents.exists():
+            agents.write_text(AGENTS_TEXT, encoding="utf-8")
+            console.done(f"Added the missing {console.value('AGENTS.md')}.")
         if assume_yes:
             console.say(f"{console.value(target)} is already a pdt project.")
             return 0

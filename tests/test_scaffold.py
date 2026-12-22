@@ -555,6 +555,16 @@ def test_ctrl_c_at_the_remove_question_changes_nothing(project, monkeypatch):
     assert (project / PROJECT_FILE).read_text() == before
 
 
+def test_init_again_adds_only_a_missing_agents_file(project):
+    before = (project / PROJECT_FILE).read_text()
+    assert scaffold.init(None, assume_yes=True) == 0
+    assert (project / "AGENTS.md").read_text(encoding="utf-8") == scaffold.AGENTS_TEXT
+    (project / "AGENTS.md").write_text("# Ours\n")
+    assert scaffold.init(None, assume_yes=True) == 0
+    assert (project / "AGENTS.md").read_text() == "# Ours\n"
+    assert (project / PROJECT_FILE).read_text() == before
+
+
 def test_init_again_puts_pdt_project_back(project, monkeypatch):
     answer(monkeypatch, ["5"])
     assert scaffold.init(None, assume_yes=False) == 0

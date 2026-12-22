@@ -46,7 +46,7 @@ A migration leaves a file without its old setting as it is, so running it again 
 
 `pdt init` writes an `AGENTS.md` that tells an AI agent how to work in the project. pdt owns the text between its `pdt:begin` and `pdt:end` lines, and a migration replaces that text when pdt changes it. Write your own rules below `pdt:end`; pdt never changes them.
 
-pdt leaves an `AGENTS.md` that it did not write as it is, and does not bring back one you deleted.
+pdt leaves an `AGENTS.md` that it did not write as it is, and a migration does not bring back one you deleted. To get it back, run `pdt init` in the project.
 
 ## Writing a migration
 
