@@ -1,5 +1,5 @@
 # The apps: list in verify/pdt.yml is the matrix. One job here per provider,
-# and one that runs the starter-integration example without a deploy.
+# and one that runs a Meltano app without a deploy.
 # Each provider job deploys to a real cloud account and destroys what it made. A
 # cancelled run leaks what it made, so no job here is ever cancelled by a
 # newer run.
@@ -174,8 +174,8 @@ jobs:
           path: verify-windows.xml
 
   # Deploys nothing, so it needs no cloud credentials and no environment. The
-  # daily run finds a new release of a dependency that breaks the example.
-  starter:
+  # daily run finds a new release of a dependency that breaks the starter-integration example.
+  meltano:
     needs: build
     runs-on: ${{ matrix.os }}
     strategy:
@@ -193,4 +193,4 @@ jobs:
           name: dist
           path: dist/
       - run: uv tool install dist/*.whl && uv tool dir --bin >> "$GITHUB_PATH"
-      - run: uv run --no-project python verify/scripts/starter.py dist/*.whl
+      - run: uv run --no-project python verify/scripts/meltano.py dist/*.whl

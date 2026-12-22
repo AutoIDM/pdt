@@ -1,6 +1,6 @@
-"""Run the starter-integration example on this computer, with the pdt on the PATH.
+"""Run the starter-integration example, a Meltano app, on this computer, with the pdt on the PATH.
 
-    starter.py <wheel>
+    meltano.py <wheel>
 
 The app's run.py installs pdt-cli from the wheel. A test run must leave nothing for
 the next run, and a second real run must start from the bookmark of the first.
