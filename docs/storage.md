@@ -49,6 +49,8 @@ pdt storage my-report get runs/2026-10-21-abc/report.csv
 pdt storage my-report --open
 ```
 
+Add `--local` to any of these to use the files of `pdt run` on this computer instead.
+
 To query CSV, Parquet, or JSON files directly with DuckDB SQL, put storage-relative paths or glob patterns in single quotes inside the query. pdt downloads the matching files into a temporary folder, rewrites the paths, and prints the result as a table:
 
 ```

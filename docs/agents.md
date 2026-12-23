@@ -23,9 +23,9 @@ Pass `--json` to keep stdout strictly valid JSON (all prompts, status lines, and
 | `pdt list --json` | `[{"name", "profile", "schedule", "platform", "enabled", "paused", "error", "url"}]` (`url` is `null` for a job) |
 | `pdt validate [APP] [--all] --json` | `{"ok": bool, "problems": [{"app": str \| null, "message": str}]}` |
 | `pdt health [APP] [--all] --json` | `[{"app", "deployed", "status", "last_run", "succeeded", "runs", "url"}]` (exits `1` when any checked app failed or pdt could not read it; `deployed` is `null` when pdt could not read the app; `status` is `null` for an app that is not deployed; `url` is `null` for a job) |
-| `pdt runs APP [--count N] [--since ...] [--span ...] --json` | List of run records (newest first; `[]` if project has no enabled apps) |
-| `pdt logs APP [N] [--failed] [--id ID] [--errors] [--full] --json` | Log payload for the selected run (or object keyed by run ID when `--id` is repeated) |
-| `pdt storage APP ls [PATH] [--recursive] --json` | `[{"name", "files", "size", "type"}]` |
+| `pdt runs APP [--include-local] [--count N] [--since ...] [--span ...] --json` | List of run records (newest first; `[]` if project has no enabled apps). With `--include-local`, each record has `"local": bool` |
+| `pdt logs APP [N] [--include-local] [--failed] [--id ID] [--errors] [--full] --json` | Log payload for the selected run (or object keyed by run ID when `--id` is repeated) |
+| `pdt storage APP ls [PATH] [--recursive] [--local] --json` | `[{"name", "files", "size", "type"}]` |
 
 Exit codes: `0` success, `1` operational/validation/health error, `2` CLI usage error, `130` interrupted.
 

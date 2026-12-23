@@ -32,8 +32,8 @@ from pathlib import Path
 from time import monotonic
 from typing import Iterator
 
-from pdt import (__version__, alerts_cli, config, console, lifecycle, powershell, pwsh, regions,
-                 runs_cli)
+from pdt import (__version__, alerts_cli, config, console, lifecycle, local_runs, powershell, pwsh,
+                 regions, runs_cli)
 from pdt.config import ConfigError
 from pdt.deploy_common import (
     CLOUD_NAME_ENV, FORCE_ENV, JOB_PAGE_ENV, REBUILD_ENV, URL_ENV, CostEstimate)
@@ -611,8 +611,27 @@ def storage(app_name: str, rest: list[str]) -> int:
     return dispatch(provider, "storage", app_name, False, ["--", *rest])
 
 
+def local_storage(app_name: str, rest: list[str]) -> int:
+    script = Path(__file__).with_name("local_storage.py")
+    return run_provider(["uv", "run", "--project", str(Path.cwd()), "--script", str(script),
+                         app_name, *rest], env=provider_env(rest)).returncode
+
+
+def _only_local(app_name: str, rest: list[str]) -> bool:
+    """With no provider set, the app is not deployed, so --include-local shows local runs only."""
+    return ("--include-local" in rest
+            and not config.merged_app(app_name)["platform"].get("provider"))
+
+
+def _not_deployed(app_name: str) -> runs_cli.RunHistory:
+    return runs_cli.RunHistory(lambda: [], lambda run, since: [],
+                               place=local_runs.history(app_name).place)
+
+
 def runs(app_name: str, rest: list[str]) -> int:
     try:
+        if _only_local(app_name, rest):
+            return runs_cli.runs(_not_deployed(app_name), app_name, rest)
         app, provider = _load(app_name)
     except ConfigError as e:
         console.error(console.escape(str(e)))
@@ -623,6 +642,8 @@ def runs(app_name: str, rest: list[str]) -> int:
 
 def logs(app_name: str, rest: list[str]) -> int:
     try:
+        if _only_local(app_name, rest):
+            return runs_cli.logs(_not_deployed(app_name), app_name, rest)
         app, provider = _load(app_name)
     except ConfigError as e:
         console.error(console.escape(str(e)))

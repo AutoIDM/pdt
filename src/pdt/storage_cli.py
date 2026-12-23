@@ -14,7 +14,8 @@ from pdt import config, console, runs_cli
 from pdt.utils import storage
 
 USAGE = ("usage: pdt storage <app> ls [path] [--recursive] [--json] | get <path> [dest] [--open] "
-         "| query <sql> | unlock [--yes] | destroy [--yes] | --open")
+         "| query <sql> | unlock [--yes] | destroy [--yes] | --open; "
+         "add --local for the files of `pdt run` on this computer")
 READ_USAGE = "usage: pdt storage <app> ls [path] [--recursive] [--json] | get <path> [dest]"
 
 
@@ -179,7 +180,7 @@ def read_app(other: str | None, rest: list[str]) -> int:
 
 
 def run(store, app: dict, rest: list[str], assume_yes: bool, page: str = "",
-        note: str = "") -> int:
+        note: str = "", local: bool = False) -> int:
     name = app["name"]
     if not app["storage"]:
         console.error(f"storage is turned off for {console.value(name)}; "
@@ -203,7 +204,7 @@ def run(store, app: dict, rest: list[str], assume_yes: bool, page: str = "",
                                     show)),
         "query": (1, lambda args: query(store, args[0])),
         "unlock": (0, lambda args: unlock(store, name, assume_yes)),
-        "destroy": (0, lambda args: destroy(store, name, assume_yes)),
+        "destroy": (0, lambda args: destroy(store, page if local else name, assume_yes)),
     }
     subcommand, *args = rest or [""]
     if subcommand not in handlers:
@@ -221,12 +222,14 @@ def run(store, app: dict, rest: list[str], assume_yes: bool, page: str = "",
         return 1
     code = handler(args)
     if code == 0 and not as_json and not show and subcommand in ("ls", "get"):
+        where = ["--local"] if local else []
         console.say()
         if subcommand == "ls":
-            console.next_steps([(f"pdt storage {name} --open",
+            console.next_steps([(runs_cli.command_text(["pdt", "storage", name, *where, "--open"]),
                                  "open the storage in the cloud console" if page.startswith("https://")
                                  else "open the storage folder")])
         else:
-            console.next_steps([(runs_cli.command_text(["pdt", "storage", name, "get", *args, "--open"]),
+            console.next_steps([(runs_cli.command_text(["pdt", "storage", name, "get", *args, *where,
+                                                        "--open"]),
                                  "save the file again and open it")])
     return code

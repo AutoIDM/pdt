@@ -55,7 +55,7 @@ class FakeBatch:
 
 class FakeSession:
     def __init__(self, scheduler, batch=None):
-        self.clients = {"scheduler": scheduler, "batch": batch}
+        self.clients = {"scheduler": scheduler, "batch": batch, "logs": None}
 
     def client(self, name, config=None):
         return self.clients[name]

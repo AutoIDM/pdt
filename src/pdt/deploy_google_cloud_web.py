@@ -1907,34 +1907,34 @@ def service_page(project: str, region: str, service: str, tab: str = "") -> str:
             f"?project={project}")
 
 
-def runs(app: dict, rest: list[str], assume_yes: bool) -> int:
+def history(app: dict, assume_yes: bool, domain: str = "") -> runs_cli.RunHistory:
+    """The run's URL is at `domain` once that serves the app."""
     project, region = gc.project_region(app)
     project = gc.preflight(app, project, assume_yes)
     service = service_name(app["name"])
-    return runs_cli.runs(lambda: deployed_runs(project, region, service, web_app.domain(app)),
-                         app["name"], rest,
-                         page=service_page(project, region, service),
-                         note="The deployed service; it started at its last deploy.")
+    return runs_cli.RunHistory(
+        lambda: deployed_runs(project, region, service, domain),
+        lambda run, since: read_lines(project, service, since or run.started),
+        page=lambda: service_page(project, region, service),
+        note="The deployed service; it started at its last deploy.",
+        store="Cloud Logging", delay=runs_cli.LOG_DELAY, hold=gc.HOLD,
+        stream=lambda run, follow: stream_lines(project, service, run, follow),
+        place=runs_cli.LogPlace(
+            "Cloud Logging", f"project {project}, by service name", "Service",
+            lambda runs: [run.id for run in runs],
+            lambda: service_page(project, region, service, "logs"),
+            lambda revision: "https://console.cloud.google.com/logs/query;query="
+            f"{urllib.parse.quote(service_filter(service), safe='')}"
+            f"?project={project}"))
+
+
+def runs(app: dict, rest: list[str], assume_yes: bool) -> int:
+    return runs_cli.runs(history(app, assume_yes, web_app.domain(app)), app["name"], rest)
 
 
 def logs(app: dict, rest: list[str], assume_yes: bool,
          new: Callable[[runs_cli.Run], bool] | None = None) -> int:
-    project, region = gc.project_region(app)
-    project = gc.preflight(app, project, assume_yes)
-    service = service_name(app["name"])
-    return runs_cli.logs(lambda: deployed_runs(project, region, service),
-                         lambda run, since: read_lines(project, service, since or run.started),
-                         app["name"], rest, store="Cloud Logging", delay=runs_cli.LOG_DELAY,
-                         hold=gc.HOLD,
-                         stream=lambda run, follow: stream_lines(project, service, run, follow),
-                         new=new,
-                         place=runs_cli.LogPlace(
-                             "Cloud Logging", f"project {project}, by service name", "Service",
-                             lambda runs: [run.id for run in runs],
-                             lambda: service_page(project, region, service, "logs"),
-                             lambda revision: "https://console.cloud.google.com/logs/query;query="
-                             f"{urllib.parse.quote(service_filter(service), safe='')}"
-                             f"?project={project}"))
+    return runs_cli.logs(history(app, assume_yes), app["name"], rest, new=new)
 
 
 def deployed(app: dict, assume_yes: bool) -> int:

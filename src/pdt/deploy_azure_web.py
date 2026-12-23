@@ -1249,25 +1249,29 @@ def app_page(settings: dict, name: str, tab: str = "") -> str:
                                                            "containerApps", name) + tab)
 
 
-def runs(app: dict, settings: dict, rest: list[str]) -> int:
+def history(app: dict, settings: dict, warn: bool = False) -> runs_cli.RunHistory:
+    """With `warn`, the run list also warns when the client secret of the sign-in ends soon."""
     name = job_name(settings, app["name"])
-    return runs_cli.runs(lambda: deployed_runs(settings, name, app["name"]), app["name"], rest,
-                         page=app_page(settings, name),
-                         note="The deployed app; it started at its last deploy.")
+    return runs_cli.RunHistory(
+        lambda: deployed_runs(settings, name, app["name"] if warn else ""),
+        lambda run, since: read_lines(settings, name, since or run.started),
+        page=lambda: app_page(settings, name),
+        note="The deployed app; it started at its last deploy.",
+        store="Azure Log Analytics", delay=runs_cli.LOG_DELAY,
+        hold=datetime.timedelta(seconds=150),
+        place=runs_cli.LogPlace(
+            "Log Analytics workspace", f"{settings['workspace']}, by app name", "App",
+            lambda runs: [run.id for run in runs],
+            lambda: app_page(settings, name, "/logs"),
+            lambda revision: app_page(settings, name, "/logs")))
+
+
+def runs(app: dict, settings: dict, rest: list[str]) -> int:
+    return runs_cli.runs(history(app, settings, warn=True), app["name"], rest)
 
 
 def logs(app: dict, settings: dict, rest: list[str]) -> int:
-    name = job_name(settings, app["name"])
-    return runs_cli.logs(lambda: deployed_runs(settings, name),
-                         lambda run, since: read_lines(settings, name, since or run.started),
-                         app["name"], rest, store="Azure Log Analytics", delay=runs_cli.LOG_DELAY,
-                         hold=datetime.timedelta(seconds=150),
-                         place=runs_cli.LogPlace(
-                             "Log Analytics workspace",
-                             f"{settings['workspace']}, by app name", "App",
-                             lambda runs: [run.id for run in runs],
-                             lambda: app_page(settings, name, "/logs"),
-                             lambda revision: app_page(settings, name, "/logs")))
+    return runs_cli.logs(history(app, settings), app["name"], rest)
 
 
 def deployed(app: dict, settings: dict) -> int:

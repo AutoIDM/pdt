@@ -60,12 +60,12 @@ def test_list_runs_sorts_newest_first_and_a_missing_job_is_empty(monkeypatch):
         "status": {"startTime": "2026-09-23T10:00:00Z", "completionTime": "2026-09-23T10:00:05Z",
                    "conditions": [{"type": "Completed", "status": "True"}]},
     }
-    monkeypatch.setattr(deploy_google_cloud, "describe_json",
-                        lambda *a: [older, newer] if a[0] == "run" else [])
+    monkeypatch.setattr(deploy_google_cloud, "read_json_or_none", lambda *a: [older, newer])
+    monkeypatch.setattr(deploy_google_cloud, "describe_json", lambda *a: [])
     found = deploy_google_cloud.list_runs("p", "us-central1", "pdt-app")
     assert [run.id for run in found] == ["pdt-app-new", "pdt-app-old"]
 
-    monkeypatch.setattr(deploy_google_cloud, "describe_json", lambda *a: None)
+    monkeypatch.setattr(deploy_google_cloud, "read_json_or_none", lambda *a: None)
     assert deploy_google_cloud.list_runs("p", "us-central1", "pdt-app") == []
 
 
@@ -74,7 +74,8 @@ def test_a_redirected_run_list_holds_no_line_of_a_retried_read(monkeypatch, caps
                     subprocess.CompletedProcess([], 0, "[]", "")])
     monkeypatch.setattr(deploy_google_cloud.subprocess, "run", lambda *a, **kw: next(answers))
     monkeypatch.setattr(deploy_google_cloud.time, "sleep", lambda seconds: None)
-    assert runs_cli.runs(lambda: deploy_google_cloud.list_runs("p", "us-central1", "pdt-app"),
+    assert runs_cli.runs(runs_cli.RunHistory(
+        lambda: deploy_google_cloud.list_runs("p", "us-central1", "pdt-app"), None),
                          "app", []) == 0
     out, err = capsys.readouterr()
     assert out.splitlines()[0] == "app has not run yet."
@@ -97,11 +98,11 @@ def test_list_runs_reads_every_exit_code_in_one_logging_read(monkeypatch):
     ]
     calls = []
 
-    def describe_json(*args):
-        calls.append(args)
-        return executions if args[0] == "run" else markers
+    def answer(result):
+        return lambda *args: calls.append(args) or result
 
-    monkeypatch.setattr(deploy_google_cloud, "describe_json", describe_json)
+    monkeypatch.setattr(deploy_google_cloud, "read_json_or_none", answer(executions))
+    monkeypatch.setattr(deploy_google_cloud, "describe_json", answer(markers))
     found = deploy_google_cloud.list_runs("p", "us-central1", "pdt-app")
     assert [run.exit_code for run in found] == [0, 2, None]
     [logging_call] = [call for call in calls if call[0] == "logging"]

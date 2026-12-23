@@ -31,6 +31,8 @@ def fake_az(monkeypatch, execs, marker_rows=()):
 
     def az(*args):
         calls.append(args)
+        if args[:4] == ("containerapp", "job", "execution", "list"):
+            return subprocess.CompletedProcess(args, 0, json.dumps(execs), "")
         rows = {"tables": [{"rows": [list(row) for row in marker_rows]}]}
         return subprocess.CompletedProcess(args, 0, json.dumps(rows), "")
 
@@ -38,6 +40,7 @@ def fake_az(monkeypatch, execs, marker_rows=()):
     monkeypatch.setattr(deploy_azure_container_apps, "arm_get",
                         lambda token, url, az_command: {"name": az_command[-1]})
     monkeypatch.setattr(deploy_azure_container_apps, "az", az)
+    monkeypatch.setattr(deploy_azure_container_apps, "run_quiet", lambda *args: az(*args).stdout)
     monkeypatch.setattr(deploy_azure_container_apps, "az_tsv", lambda *args: "workspace-id")
     return calls
 

@@ -57,7 +57,6 @@ import shutil
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterator
 
@@ -67,12 +66,12 @@ if "pdt" not in sys.modules:
                                                    submodule_search_locations=[str(_package)])
     sys.modules["pdt"] = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(sys.modules["pdt"])
-from pdt import config, console, regions, runs_cli
+from pdt import config, console, regions, run_files, runs_cli
 from pdt import powershell as ps
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_common import CostEstimate, run_main, warn_if_locked
 from pdt.pwsh import ensure_pwsh
-from pdt.run_windows_task import EVENT_SOURCE, LINE_TIME, MANUAL_START
+from pdt.run_windows_task import EVENT_SOURCE, MANUAL_START
 
 
 class WindowsDeployError(Exception):
@@ -89,8 +88,6 @@ FORBIDDEN_TASK_NAME_CHARS = set('\\/:*?"<>|')
 RUNNER = Path(__file__).resolve().with_name("run_windows_task.py")
 # The same limit as --replica-timeout on Azure Container Apps.
 RUN_TIME_LIMIT = "PT30M"
-FOLLOW_POLL_SECONDS = 0.25
-EXIT_LINE_BYTES = 256
 
 
 def _number_set(field: str) -> list[int]:
@@ -593,13 +590,22 @@ def deployed(app: dict) -> int:
     return 0
 
 
+def history(app: dict) -> runs_cli.RunHistory:
+    folder = logs_folder(app["name"])
+    return runs_cli.RunHistory(
+        lambda: list_runs(app["name"]), lambda run, since: list(read_lines(app["name"], run)),
+        deployed=lambda: has_task(app), page=lambda: "taskschd.msc",
+        note=f"Find the task {console.value(_task_name(app['name']))} in Task Scheduler Library.",
+        store="the run's log file",
+        stream=lambda run, follow: read_lines(app["name"], run, follow),
+        place=runs_cli.LogPlace("Logs folder", str(folder), "Log File",
+                                lambda runs: [f"{run.id}.log" for run in runs],
+                                lambda: str(folder), lambda item: str(folder / item), folder))
+
+
 def runs(app: dict, rest: list[str]) -> int:
     try:
-        return runs_cli.runs(lambda: list_runs(app["name"]), app["name"], rest,
-                             page="taskschd.msc",
-                             note=f"Find the task {console.value(_task_name(app['name']))} "
-                                  "in Task Scheduler Library.",
-                             deployed=lambda: has_task(app))
+        return runs_cli.runs(history(app), app["name"], rest)
     except WindowsDeployError as exc:
         console.error(console.escape(str(exc)))
         return 1
@@ -637,20 +643,12 @@ def start(app: dict, follow: bool = False) -> int:
     deadline = time.monotonic() + runs_cli.NEW_RUN_TRIES * runs_cli.FOLLOW_SECONDS
     while (time.monotonic() < deadline and all(
             file.stem in before for file in logs_folder(app["name"]).glob("*.log"))):
-        time.sleep(FOLLOW_POLL_SECONDS)
+        time.sleep(run_files.FOLLOW_POLL_SECONDS)
     return logs(app, ["--follow"], new=lambda run: run.id not in before)
 
 
 def logs(app: dict, rest: list[str], new: Callable[[runs_cli.Run], bool] | None = None) -> int:
-    return runs_cli.logs(lambda: list_runs(app["name"]),
-                         lambda run, since: list(read_lines(app["name"], run)), app["name"], rest,
-                         store="the run's log file",
-                         stream=lambda run, follow: read_lines(app["name"], run, follow), new=new,
-                         place=runs_cli.LogPlace("Logs folder", str(logs_folder(app["name"])),
-                                                 "Log File", lambda runs: [f"{run.id}.log" for run in runs],
-                                                 lambda: str(logs_folder(app["name"])),
-                                                 lambda item: str(logs_folder(app["name"]) / item),
-                                                 logs_folder(app["name"])))
+    return runs_cli.logs(history(app), app["name"], rest, new=new)
 
 
 def _kept_storage_line(app_name: str) -> str:
@@ -672,82 +670,17 @@ def storage(app: dict, rest: list[str], assume_yes: bool) -> int:
                            str(storage_folder(app["name"])))
 
 
-def parse_line(raw: bytes) -> runs_cli.Line:
-    text = raw.decode("utf-8-sig", "replace")
-    match = LINE_TIME.match(text)
-    if match is None:
-        return runs_cli.parse_line(text, None)
-    return runs_cli.parse_line(text[match.end():].removeprefix("\ufeff"),
-                               datetime.fromisoformat(match.group(1)))
-
-
 def read_lines(app_name: str, run: runs_cli.Run, follow: bool = False) -> Iterator[runs_cli.Line]:
-    try:
-        file = (logs_folder(app_name) / f"{run.id}.log").open("rb")
-    except FileNotFoundError:
-        return
-    with file:
-        rest = b""
-        heard = time.monotonic()
-        while True:
-            chunk = file.read()
-            *complete, rest = (rest + chunk).split(b"\n")
-            for raw in complete:
-                line = parse_line(raw)
-                yield line
-                if line.message.startswith(runs_cli.EXIT_MARKER):
-                    return
-            if not follow:
-                return
-            if chunk:
-                heard = time.monotonic()
-            elif time.monotonic() - heard >= runs_cli.STREAM_QUIET:
-                return
-            time.sleep(FOLLOW_POLL_SECONDS)
-
-
-def _tail(file: Path) -> tuple[list[runs_cli.Line], float] | None:
-    """The log's last whole lines, enough to hold its exit line, and its write time."""
-    try:
-        handle = file.open("rb")
-    except FileNotFoundError:
-        return None
-    with handle:
-        facts = os.fstat(handle.fileno())
-        start = max(0, facts.st_size - EXIT_LINE_BYTES)
-        handle.seek(start)
-        tail = handle.read()
-    if start > 0:
-        tail = tail.partition(b"\n")[2]
-    return [parse_line(raw) for raw in tail.splitlines()], facts.st_mtime
+    return run_files.read_lines(logs_folder(app_name) / f"{run.id}.log", follow)
 
 
 def list_runs(app_name: str) -> list[runs_cli.Run]:
     folder = logs_folder(app_name)
-    if not folder.is_dir():
-        return []
-    files = sorted(folder.glob("*.log"), key=lambda file: file.name, reverse=True)
     powershell = shutil.which("powershell.exe") or shutil.which("powershell")
-    task_name = _task_name(app_name)
-    found = []
-    newest = files[0] if files else None
-    for file in files:
-        started = datetime.strptime(file.stem, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
-        read = _tail(file)
-        if read is None:
-            continue
-        lines, mtime = read
-        running = False
-        if file == newest and runs_cli.exit_code(lines) is None:
-            running = powershell is not None and _task_running(powershell, task_name)
-            if not running:
-                # The run can write its exit line and end while _task_running waits for powershell.
-                lines, mtime = _tail(file) or read
-        status = runs_cli.marker_status(lines, lambda: running)
-        code = runs_cli.exit_code(lines)
-        ended = datetime.fromtimestamp(mtime, tz=timezone.utc) if code is not None else None
-        found.append(runs_cli.Run(file.stem, started, ended, status, code))
-    return found
+    newest = max(folder.glob("*.log"), key=lambda file: file.name, default=None)
+    return run_files.list_runs(
+        folder, lambda file: (file == newest and powershell is not None
+                              and _task_running(powershell, _task_name(app_name))))
 
 
 def main() -> int:

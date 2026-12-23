@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import pytest
 
 from conftest import add_app
-from pdt import config, deploy_windows, runs_cli
+from pdt import config, deploy_windows, run_files, runs_cli
 
 
 @pytest.fixture
@@ -80,7 +80,7 @@ def test_start_with_follow_waits_for_the_new_log_before_it_reads_the_run_list(
         or 0)
 
     assert deploy_windows.start({"name": "my-report"}, follow=True) == 0
-    assert naps == [deploy_windows.FOLLOW_POLL_SECONDS] * 3
+    assert naps == [run_files.FOLLOW_POLL_SECONDS] * 3
     assert followed == [["20260923T100000Z"]]
 
 

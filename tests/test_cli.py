@@ -117,7 +117,7 @@ def record_app(monkeypatch, command):
     picked = []
     if command == "run":
         monkeypatch.setattr(lifecycle.subprocess, "Popen", started(
-            lambda argv, cwd, env: picked.append(cwd.name) or subprocess.CompletedProcess(argv, 0)))
+            lambda argv, cwd, **_: picked.append(cwd.name) or subprocess.CompletedProcess(argv, 0)))
     else:
         target = "pause" if command == "unpause" else command
         monkeypatch.setattr(deploy, target, lambda app, *a, **k: picked.append(app) or 0)
@@ -235,7 +235,7 @@ def test_run_starts_a_powershell_app_through_the_wrapper(project, monkeypatch):
                        str(Path(cli.__file__).with_name("run_powershell.py")), str(folder)]
     assert kwargs["cwd"] == folder
     assert os.environ["PSModulePath"] == "MODULE-PATH"
-    assert kwargs["env"] == dict(os.environ, PDT_PROJECT=str(project),
+    assert kwargs["env"] == dict(os.environ, PDT_PROJECT=str(project), PYTHONUNBUFFERED="1",
                                  PDT_RUN_ID=lifecycle.storage.RUN_ID)
 
 
@@ -266,8 +266,10 @@ def test_run_starts_the_run_py_that_replaces_the_wrapper(project, monkeypatch):
     monkeypatch.setattr(lifecycle.subprocess, "Popen", started(lambda command, **kwargs: calls.append(
         (command, kwargs)) or subprocess.CompletedProcess(command, 0)))
     assert run_cli(monkeypatch, "run", "ps-report") == 0
-    assert calls == [(["uv", "run", "--script", "run.py"],
-                      {"cwd": folder, "env": dict(os.environ, PDT_RUN_ID=lifecycle.storage.RUN_ID)})]
+    (command, kwargs), = calls
+    assert command == ["uv", "run", "--script", "run.py"]
+    assert kwargs["cwd"] == folder
+    assert kwargs["env"]["PDT_RUN_ID"] == lifecycle.storage.RUN_ID
     assert os.environ["PSModulePath"] == "MODULE-PATH"
 
 

@@ -63,6 +63,7 @@ from pdt import config, console, storage_cli
 from pdt.deploy_common import (
     STORE_PREFIX, STORE_TAGS, CostEstimate, cached_price, convert_from_usd, fail, fetch_json,
     run_main, store_cost_label, store_name)
+from pdt.runs_cli import LOG_RETENTION_DAYS
 from pdt.utils import email_auth
 from pdt.utils.env_secret import private_file
 from pdt.utils.storage import Store
@@ -78,7 +79,6 @@ CONFLICT_CODES = {"ConcurrentModification", "ConcurrentModificationException",
                   "OperationAborted"}
 CONFLICT_DELAYS = (1, 2, 4, 8)
 NEW_BUCKET_DELAYS = (1, 2, 4)
-LOG_RETENTION_DAYS = 30
 # preflight alone sends one SimulatePrincipalPolicy per policy statement, and IAM
 # throttles that burst. The default legacy mode waits at most 15 seconds in all.
 RETRIES = Config(retries={"mode": "standard", "total_max_attempts": 8})

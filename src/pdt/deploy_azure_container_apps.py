@@ -772,11 +772,28 @@ def stream_lines(settings: dict, job: str, run: runs_cli.Run,
         raise runs_cli.StreamError(f"Azure sent a log stream pdt cannot read: {exc!r}") from exc
 
 
-def runs(app: dict, settings: dict, rest: list[str]) -> int:
+def history(app: dict, settings: dict) -> runs_cli.RunHistory:
     job, current = find_job(settings, app["name"])
-    return runs_cli.runs(lambda: list_runs(settings, job, required=current is not None),
-                         app["name"], rest, page=job_history_url(settings, job),
-                         deployed=lambda: current is not None)
+    return runs_cli.RunHistory(
+        lambda: list_runs(settings, job, required=current is not None),
+        lambda run, since: read_lines(settings, job, run.id, since),
+        deployed=current is not None, page=lambda: job_history_url(settings, job),
+        store="Azure Log Analytics", delay=runs_cli.LOG_DELAY,
+        # Measured in October 2026: Log Analytics showed a line up to 133 s
+        # after the write. Only a run with no live log reads it.
+        hold=datetime.timedelta(seconds=150),
+        read_many=lambda chosen: read_many(settings, job, [run.id for run in chosen]),
+        stream=lambda run, follow: stream_lines(settings, job, run, follow),
+        place=runs_cli.LogPlace(
+            "Log Analytics workspace",
+            f"{settings['workspace']}, by execution name", "Execution",
+            lambda runs: [run.id for run in runs],
+            lambda: logs_query_url(settings, job),
+            lambda execution: logs_query_url(settings, job, execution)))
+
+
+def runs(app: dict, settings: dict, rest: list[str]) -> int:
+    return runs_cli.runs(history(app, settings), app["name"], rest)
 
 
 def job_url(settings: dict, job: str, action: str = "") -> str:
@@ -852,23 +869,7 @@ def start(app: dict, settings: dict, follow: bool = False) -> int:
 
 def logs(app: dict, settings: dict, rest: list[str],
          new: Callable[[runs_cli.Run], bool] | None = None) -> int:
-    job, _current = find_job(settings, app["name"])
-    return runs_cli.logs(lambda: list_runs(settings, job),
-                         lambda run, since: read_lines(settings, job, run.id, since),
-                         app["name"], rest,
-                         store="Azure Log Analytics", delay=runs_cli.LOG_DELAY,
-                         # Measured in October 2026: Log Analytics showed a line up to 133 s
-                         # after the write. Only a run with no live log reads it.
-                         hold=datetime.timedelta(seconds=150),
-                         read_many=lambda chosen: read_many(settings, job,
-                                                            [run.id for run in chosen]),
-                         stream=lambda run, follow: stream_lines(settings, job, run, follow),
-                         new=new, place=runs_cli.LogPlace(
-                             "Log Analytics workspace",
-                             f"{settings['workspace']}, by execution name", "Execution",
-                             lambda runs: [run.id for run in runs],
-                             lambda: logs_query_url(settings, job),
-                             lambda execution: logs_query_url(settings, job, execution)))
+    return runs_cli.logs(history(app, settings), app["name"], rest, new=new)
 
 
 def unit_prices(region: str, currency: str, secrets: bool, storage: bool) -> dict[str, float]:

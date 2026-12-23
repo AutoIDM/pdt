@@ -1,8 +1,9 @@
 """CLI helpers behind `pdt runs`, `pdt logs`, and `pdt health`.
 
-Azure, Google Cloud, and AWS pass a live `stream`; the store reads are for ended
-runs and for the fallback. A run's number is its place in the full list, so a
-window never renumbers.
+Each place that holds runs gives a RunHistory. `stream` reads a running run; `read_lines` is
+for ended runs and for the fallback. A run's number is its place in the full list, so a
+window never renumbers. With --include-local, the full list holds the runs of
+`pdt run` on this computer too (pdt.local_runs).
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import sys
 import time
 import webbrowser
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
@@ -32,6 +34,8 @@ NEW_RUN_TRIES = 6
 STREAM_QUIET = 60
 # https://learn.microsoft.com/en-us/azure/azure-monitor/logs/data-ingestion-time
 LOG_DELAY = timedelta(minutes=5)
+# How long pdt keeps a log, on AWS and on this computer. Google Cloud and Azure keep one as long.
+LOG_RETENTION_DAYS = 30
 SINCE_UNITS = {"h": "hours", "d": "days", "w": "weeks"}
 SINCE_FORMS = ("a count with a unit (12h, 3d, 2w), a date (2026-09-20), "
                "or a date and time (2026-09-20T14:00)")
@@ -53,6 +57,8 @@ class Run:
     exit_code: int | None = None
     number: int = 0
     url: str = ""
+    # None in a list that holds deployed runs only.
+    local: bool | None = None
 
 
 @dataclasses.dataclass
@@ -72,6 +78,31 @@ class LogPlace:
     link: Callable[[str], str]
     folder: Path | None = None
     note: str = ""
+
+
+@dataclasses.dataclass
+class RunHistory:
+    """One place that holds runs of an app: a cloud, Task Scheduler, or this computer. Each
+    place builds one, and it is all that `pdt runs`, `pdt logs`, and `pdt health` know of the
+    place. A new place needs no change here.
+
+    `deployed` says whether the app's job exists, or reads it. A web app leaves it out: its one
+    row is its deployed service, so no row means not deployed. `stream` gives a running run's
+    lines as they arrive, and `read_many` reads several runs at once; a place that cannot do
+    one leaves it out."""
+    list_runs: Callable[[], list[Run]]
+    read_lines: Callable[[Run, datetime | None], list[Line]]
+    deployed: bool | Callable[[], bool] | None = None
+    page: Callable[[], str] | None = None
+    note: str = ""
+    # The name of what `read_lines` reads, how long it can take to show a run's last line, and
+    # how old a line is before every earlier line shows.
+    store: str = "the log"
+    delay: timedelta = timedelta(0)
+    hold: timedelta = timedelta(0)
+    read_many: Callable[[list[Run]], dict[str, list[Line]]] | None = None
+    stream: Callable[[Run, bool], Iterable[Line]] | None = None
+    place: LogPlace | None = None
 
 
 class StreamError(Exception):
@@ -136,7 +167,8 @@ def marker_status(lines: list[Line], running: Callable[[], bool]) -> str:
 def run_json(run: Run) -> dict:
     return {"id": run.id, "started": run.started.isoformat(),
             "ended": run.ended.isoformat() if run.ended else None, "status": run.status,
-            "exit_code": run.exit_code, "number": run.number, **({"url": run.url} if run.url else {})}
+            "exit_code": run.exit_code, "number": run.number, **({"url": run.url} if run.url else {}),
+            **({} if run.local is None else {"local": run.local})}
 
 
 def last_json(output: str):
@@ -269,7 +301,7 @@ def open_runs_text(local: bool) -> str:
 
 def open_place(target: str, note: str = "") -> int:
     if Path(target).is_absolute() and not Path(target).exists():
-        console.error(f"{console.value(target)} does not exist yet; deploy and run the app first")
+        console.error(f"{console.value(target)} does not exist yet; run the app first")
         return 1
     try:
         if target.startswith("https://"):
@@ -292,36 +324,62 @@ def open_place(target: str, note: str = "") -> int:
     return 0
 
 
-def numbered(list_runs: Callable[[], list[Run]]) -> list[Run]:
-    return [dataclasses.replace(run, number=number) for number, run in enumerate(list_runs(), 1)]
+def numbered(found: list[Run]) -> list[Run]:
+    return [dataclasses.replace(run, number=number) for number, run in enumerate(found, 1)]
 
 
-def runs(list_runs: Callable[[], list[Run]], app_name: str, rest: list[str],
-         resolve: Callable[[list[Run]], None] | None = None, page: str = "",
-         note: str = "", deployed: Callable[[], bool] | None = None) -> int:
-    """`deployed` says whether the app's job exists. A web app leaves it out: its one row is
-    its deployed service, so no row means not deployed."""
+def together(first: Callable, second: Callable) -> tuple:
+    """Both answers, read at the same time. `second` runs on a worker thread. When it fails
+    there, it runs again on this thread, the only one that may ask the user a question."""
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(second)
+        answer = first()
+    return answer, second() if future.exception() is not None else future.result()
+
+
+def with_local(list_runs: Callable[[], list[Run]],
+               list_local: Callable[[], list[Run]]) -> Callable[[], list[Run]]:
+    def both() -> list[Run]:
+        deployed, local = together(list_runs, list_local)
+        return sorted([*(dataclasses.replace(run, local=False) for run in deployed),
+                       *(dataclasses.replace(run, local=True) for run in local)],
+                      key=lambda run: run.started, reverse=True)
+    return both
+
+
+def runs(history: RunHistory, app_name: str, rest: list[str]) -> int:
     parser = argparse.ArgumentParser(prog=f"pdt runs {app_name}")
     add_window_arguments(parser)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--health", action="store_true")
     parser.add_argument("--open", action="store_true")
+    parser.add_argument("--include-local", action="store_true")
     args = parser.parse_args(rest)
     if args.open and args.json:
         console.error("--open does not print JSON; leave out --json")
         return 1
+    if args.open and history.page is None:
+        console.error(f"{console.value(app_name)} has no {console.value('platform.provider')}, "
+                      "so it has no runs page to open")
+        return 1
     if args.open:
-        return open_place(page, note)
+        return open_place(history.page(), history.note)
     try:
         since, span, count = parse_window(args, datetime.now(UTC))
     except ValueError as exc:
         console.error(console.escape(str(exc)))
         return 1
+    list_runs = history.list_runs
+    if args.include_local:
+        from pdt import local_runs
+        list_runs = with_local(list_runs, local_runs.history(app_name).list_runs)
+    exists = history.deployed if args.health else None
     with console.waiting("reading: run list"):
-        exists = deployed() if args.health and deployed is not None else None
-        found = [] if exists is False else window(numbered(list_runs), since, span, count)
-        if resolve is not None:
-            resolve(found)
+        if callable(exists):
+            found, exists = together(list_runs, exists)
+        else:
+            found = [] if exists is False else list_runs()
+        found = [] if exists is False else window(numbered(found), since, span, count)
     if args.health:
         console.data(json.dumps({"deployed": bool(found) if exists is None else exists,
                                  "runs": [run_json(run) for run in found]}))
@@ -336,25 +394,25 @@ def runs(list_runs: Callable[[], list[Run]], app_name: str, rest: list[str],
              "-" if run.exit_code is None else str(run.exit_code), run.id] for run in found]
     row_styles = [["bold", "", "", console.RUN_STATUS_COLOURS[run.status], "", "bold"]
                   for run in found]
-    console.table(["#", "Started", "Duration", "Status", "Exit Code", "Id"], rows,
-                  row_styles=row_styles)
-    if page:
+    headers = ["#", "Started", "Duration", "Status", "Exit Code", "Id"]
+    if args.include_local:
+        headers.append("Where")
+        for run, row in zip(found, rows):
+            row.append(where_text(run))
+    console.table(headers, rows, row_styles=row_styles)
+    if history.page is not None:
         console.say()
         console.next_steps([(f"pdt runs {app_name} --open",
-                             open_runs_text(not page.startswith("https://")))])
+                             open_runs_text(not history.page().startswith("https://")))])
     return 0
 
 
-def logs(list_runs: Callable[[], list[Run]],
-         read_lines: Callable[[Run, datetime | None], list[Line]],
-         app_name: str, rest: list[str],
-         resolve: Callable[[list[Run]], None] | None = None,
-         store: str = "the log", delay: timedelta = timedelta(0),
-         hold: timedelta = timedelta(0),
-         read_many: Callable[[list[Run]], dict[str, list[Line]]] | None = None,
-         stream: Callable[[Run, bool], Iterable[Line]] | None = None,
-         new: Callable[[Run], bool] | None = None,
-         place: LogPlace | None = None) -> int:
+def where_text(run: Run) -> str:
+    return "local" if run.local else "deployed"
+
+
+def logs(deployed: RunHistory, app_name: str, rest: list[str],
+         new: Callable[[Run], bool] | None = None) -> int:
     """`new` picks the run a start just made; the list may show it a few seconds late."""
     parser = argparse.ArgumentParser(prog=f"pdt logs {app_name}")
     parser.add_argument("number", nargs="?", type=int)
@@ -367,6 +425,7 @@ def logs(list_runs: Callable[[], list[Run]],
     parser.add_argument("--follow", action=argparse.BooleanOptionalAction)
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--open", action="store_true")
+    parser.add_argument("--include-local", action="store_true")
     add_window_arguments(parser)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(rest)
@@ -374,7 +433,7 @@ def logs(list_runs: Callable[[], list[Run]],
         console.error("--open does not print JSON; leave out --json")
         return 1
     if args.open and args.number is None and not args.id and not args.failed:
-        return open_place(place.page(), place.note)
+        return open_place(deployed.place.page(), deployed.place.note)
     if args.list and (args.follow or args.id or args.failed):
         console.error("--list lists the log files; drop --follow, --id, and --failed")
         return 1
@@ -395,18 +454,28 @@ def logs(list_runs: Callable[[], list[Run]],
     except ValueError as exc:
         console.error(console.escape(str(exc)))
         return 1
+    local = None
+    list_runs = deployed.list_runs
+    if args.include_local:
+        from pdt import local_runs
+        local = local_runs.history(app_name)
+        list_runs = with_local(list_runs, local.list_runs)
+
+    def history(run: Run) -> RunHistory:
+        return local if run.local else deployed
+
     if args.list:
         with console.waiting("reading: run list"):
-            return list_logs(window(numbered(list_runs), since, span, count), place, app_name,
+            return list_logs(window(numbered(list_runs()), since, span, count), history, app_name,
                              args, since, span)
     chosen = []
     with console.waiting("reading: run list") as wait:
-        found = numbered(list_runs)
+        found = numbered(list_runs())
         for attempt in range(NEW_RUN_TRIES if new is not None else 0):
             if attempt > 0:
                 wait.now("waiting: new run in the run list")
                 time.sleep(FOLLOW_SECONDS)
-                found = numbered(list_runs)
+                found = numbered(list_runs())
             chosen = [run for run in found if new(run)][:1]
             if chosen:
                 break
@@ -416,8 +485,6 @@ def logs(list_runs: Callable[[], list[Run]],
             console.note("the run list does not show the new run yet.")
             console.command(f"pdt logs {app_name} --follow", "print its lines as they arrive")
             return 0
-        if resolve is not None:
-            resolve(chosen)
     elif args.id:
         chosen = []
         for wanted in args.id:
@@ -427,16 +494,12 @@ def logs(list_runs: Callable[[], list[Run]],
                               f"{console.value(wanted)}")
                 return 1
             chosen.append(run)
-        if resolve is not None:
-            resolve(chosen)
     elif not shown and (not found or args.failed or args.number is None):
         say_not_run(app_name, args, since, span)
         if args.json:
             console.data("[]")
         return 0
     elif args.failed:
-        if resolve is not None:
-            resolve(shown)
         failed = [run for run in shown if run.status == "failed"]
         if not failed:
             console.say(f"{console.value(app_name)} has no failed run in its last "
@@ -451,29 +514,31 @@ def logs(list_runs: Callable[[], list[Run]],
                           f"pick a number from 1 to {len(found)}")
             return 1
         chosen = [shown[0] if args.number is None else found[args.number - 1]]
-        if resolve is not None:
-            resolve(chosen)
     if args.open:
-        return max(open_place(place.link(item), place.note) for item in place.items(chosen))
-    if place is not None and place.folder is not None:
-        for item in place.items(chosen):
-            console.status(f"reading {console.value(place.folder / item)}")
+        return max(open_place(place.link(item), place.note)
+                   for place, item in log_places(chosen, history))
+    for run in chosen:
+        place = history(run).place
+        if place is not None and place.folder is not None:
+            console.status(f"reading {console.value(place.folder / place.items([run])[0])}")
     lines_by_id = {}
     live = set()
     with console.waiting("reading: log"):
         for run in chosen:
-            if stream is not None and run.status == "running":
+            source = history(run)
+            if source.stream is not None and run.status == "running":
                 try:
-                    lines_by_id[run.id] = list(stream(run, False))
+                    lines_by_id[run.id] = list(source.stream(run, False))
                     live.add(run.id)
                 except StreamError as exc:
-                    console.warn(f"pdt cannot read the run's live log, so it reads {store}: "
+                    console.warn(f"pdt cannot read the run's live log, so it reads {source.store}: "
                                  f"{console.escape(str(exc))}")
         stored = [run for run in chosen if run.id not in live]
-        if stored and read_many is not None:
-            lines_by_id.update(read_many(stored))
-        else:
-            lines_by_id.update({run.id: read_lines(run, None) for run in stored})
+        many = [run for run in stored if history(run).read_many is not None]
+        if many:
+            lines_by_id.update(deployed.read_many(many))
+        lines_by_id.update({run.id: history(run).read_lines(run, None) for run in stored
+                            if history(run).read_many is None})
     now = datetime.now(UTC)
     output = {}
     results = []
@@ -482,10 +547,11 @@ def logs(list_runs: Callable[[], list[Run]],
     watch = (args.follow is None and len(chosen) == 1 and not args.json and not args.head
              and watching())
     for run in chosen:
+        source = history(run)
         raw = lines_by_id.get(run.id, [])
         follows = args.follow or (watch and run.status == "running")
         if follows and run.id not in live:
-            raw = [line for line in raw if line.time is None or line.time <= now - hold]
+            raw = [line for line in raw if line.time is None or line.time <= now - source.hold]
         run = ended_by(run, last_exit_line(raw))
         results.append(run)
         lines = log_lines(raw, args.errors)
@@ -499,7 +565,7 @@ def logs(list_runs: Callable[[], list[Run]],
                               for line in lines]
             continue
         finished = exit_code(raw) is not None
-        settled = settles(run, finished, delay)
+        settled = settles(run, finished, source.delay)
         following = follows and (run.status == "running"
                                  or (settled is not None and now < settled))
         console.heading(console.escape(run_heading(run, app_name, outcome=not following)))
@@ -507,8 +573,8 @@ def logs(list_runs: Callable[[], list[Run]],
             console.status(f"watching for log output for {console.value(app_name)}; "
                            "press Ctrl+C to stop, the run keeps going")
         elif following:
-            console.status(f"the run ended at {local_text(run.ended, '%H:%M:%S')}, and {store} "
-                           f"can take up to {minutes_text(delay)} to show its last lines, so pdt "
+            console.status(f"the run ended at {local_text(run.ended, '%H:%M:%S')}, and {source.store} "
+                           f"can take up to {minutes_text(source.delay)} to show its last lines, so pdt "
                            f"waits until {local_text(settled, '%H:%M:%S')} at the latest; "
                            "press Ctrl+C to stop")
         if len(lines) < total:
@@ -517,26 +583,42 @@ def logs(list_runs: Callable[[], list[Run]],
         for line in lines:
             print_line(line)
         if following:
-            return follow(list_runs, read_lines, resolve, run, args.errors, delay, raw,
-                          hold=hold, stream=stream, store=store)
-        say_lag(run, app_name, total, None if run.id in live else store, delay, finished,
+            return follow(source, run, args.errors, raw)
+        say_lag(run, app_name, total, None if run.id in live else source.store, source.delay, finished,
                 args.errors)
     if args.json:
         console.data(json.dumps(output if len(args.id or []) > 1 else output[chosen[0].id]))
-    elif place is not None and new is None:
+    elif history(chosen[0]).place is not None and new is None:
         selector = ([part for wanted in args.id for part in ("--id", wanted)] if args.id
                     else ["--failed", *window_options(args)] if args.failed else [str(args.number)])
         console.say()
+        if args.include_local:
+            selector.append("--include-local")
         console.next_steps([(command_text(["pdt", "logs", app_name, *selector, "--open"]),
-                             "open the log in the cloud console" if place.folder is None
+                             "open the log in the cloud console"
+                             if history(chosen[0]).place.folder is None
                              else "open the log file")])
     return 1 if any(run.status == "failed" for run in results) else 0
 
 
-def list_logs(found: list[Run], place: LogPlace, app_name: str, args: argparse.Namespace,
-              since: datetime | None, span: timedelta | None) -> int:
+def log_places(found: list[Run],
+               history: Callable[[Run], RunHistory]) -> list[tuple[LogPlace, str]]:
+    """Where each run's log is. A cloud names the logs of all its runs in one read."""
+    items = {}
+    for local in (False, True):
+        some = [run for run in found if bool(run.local) == local]
+        if some:
+            items[local] = iter(history(some[0]).place.items(some))
+    return [(history(run).place, next(items[bool(run.local)])) for run in found]
+
+
+def list_logs(found: list[Run], history: Callable[[Run], RunHistory], app_name: str,
+              args: argparse.Namespace, since: datetime | None, span: timedelta | None) -> int:
     records = []
-    for run, item in zip(found, place.items(found)):
+    places = []
+    for run, (place, item) in zip(found, log_places(found, history)):
+        if place not in places:
+            places.append(place)
         record = dict(run_json(run), location=item)
         if place.folder is not None:
             path = place.folder / item
@@ -552,17 +634,24 @@ def list_logs(found: list[Run], place: LogPlace, app_name: str, args: argparse.N
     if not found:
         say_not_run(app_name, args, since, span)
         return 0
-    console.field(place.label, place.shared)
-    headers = ["#", place.column, "Started", "Exit Code"]
-    if place.folder is not None:
+    for place in places:
+        console.field(place.label, place.shared)
+    headers = ["#", " or ".join(dict.fromkeys(place.column for place in places)), "Started",
+               "Exit Code"]
+    sizes = any(place.folder is not None for place in places)
+    if sizes:
         headers.append("Size")
+    if args.include_local:
+        headers.append("Where")
     rows = []
     for run, record in zip(found, records):
         code = "-" if run.exit_code is None else str(run.exit_code)
         row = [str(run.number), record["location"], started_text(run),
                "running" if run.exit_code is None and run.status == "running" else code]
-        if place.folder is not None:
-            row.append(console.size(record["size"]))
+        if sizes:
+            row.append(console.size(record["size"]) if "size" in record else "-")
+        if args.include_local:
+            row.append(where_text(run))
         rows.append(row)
     console.table(headers, rows, ["bold", "bold"])
     return 0
@@ -576,7 +665,7 @@ def log_lines(lines: list[Line], errors: bool) -> list[Line]:
 
 
 def run_heading(run: Run, app_name: str, outcome: bool = True) -> str:
-    heading = f"run {run.number} of {app_name}: started {started_text(run)}"
+    heading = f"run {run.number} of {app_name}{' (local)' if run.local else ''}: started {started_text(run)}"
     if not outcome:
         return heading
     exit_part = "" if run.exit_code is None else f", exit {run.exit_code}"
@@ -610,7 +699,7 @@ def settles(run: Run, finished: bool, delay: timedelta) -> datetime | None:
 
 def say_lag(run: Run, app_name: str, total: int, store: str | None, delay: timedelta,
             finished: bool, errors: bool = False) -> None:
-    again = f"pdt logs {app_name} {run.number}"
+    again = f"pdt logs {app_name} {run.number}{'' if run.local is None else ' --include-local'}"
     kind = "warning or error lines" if errors else "lines"
     if run.status == "running":
         if total == 0 and store is None:
@@ -639,14 +728,11 @@ def say_lag(run: Run, app_name: str, total: int, store: str | None, delay: timed
         console.note(f"{store} has no {kind} from run {console.value(run.number)}.")
 
 
-def latest(list_runs: Callable[[], list[Run]], resolve: Callable[[list[Run]], None] | None,
-           run: Run) -> Run:
-    current = next((item for item in list_runs() if item.id == run.id), None)
+def latest(history: RunHistory, run: Run) -> Run:
+    current = next((item for item in history.list_runs() if item.id == run.id), None)
     if current is None:
         return run
-    if resolve is not None:
-        resolve([current])
-    return dataclasses.replace(current, number=run.number)
+    return dataclasses.replace(current, number=run.number, local=run.local)
 
 
 def line_key(line: Line) -> tuple:
@@ -700,21 +786,14 @@ def store_and_tail(read: Callable[[datetime | None], list[Line]], tail: Iterable
         yield from unseen(read(opened - hold), False, printed)
 
 
-def follow(list_runs: Callable[[], list[Run]],
-           read_lines: Callable[[Run, datetime | None], list[Line]],
-           resolve: Callable[[list[Run]], None] | None, run: Run, errors: bool,
-           delay: timedelta, shown: list[Line], hold: timedelta = timedelta(0),
-           stream: Callable[[Run, bool], Iterable[Line]] | None = None,
-           store: str = "the log") -> int:
+def follow(history: RunHistory, run: Run, errors: bool, shown: list[Line]) -> int:
     # Counts, not a set: a line the job wrote twice prints twice; a reconnected stream's replay prints once.
     seen = Counter(line_key(line) for line in shown)
     try:
         with console.waiting("waiting: run's next line") as wait:
-            streamed = (follow_stream(list_runs, resolve, run, errors, stream, store, seen,
-                                      last_exit_line(shown), wait)
-                        if stream is not None and run.status == "running" else None)
-            run = streamed or follow_store(list_runs, read_lines, resolve, run, errors, delay,
-                                           hold, store, seen, wait)
+            streamed = (follow_stream(history, run, errors, seen, last_exit_line(shown), wait)
+                        if history.stream is not None and run.status == "running" else None)
+            run = streamed or follow_store(history, run, errors, seen, wait)
     except KeyboardInterrupt:
         console.say()
         return 130
@@ -722,10 +801,8 @@ def follow(list_runs: Callable[[], list[Run]],
     return 1 if run.status == "failed" else 0
 
 
-def follow_stream(list_runs: Callable[[], list[Run]],
-                  resolve: Callable[[list[Run]], None] | None, run: Run, errors: bool,
-                  stream: Callable[[Run, bool], Iterable[Line]], store: str,
-                  seen: Counter, exit_line: Line | None, wait: console.Wait) -> Run | None:
+def follow_stream(history: RunHistory, run: Run, errors: bool, seen: Counter,
+                  exit_line: Line | None, wait: console.Wait) -> Run | None:
     """Prints the run's live log until the run ends; the ended run, or None when the live
     log failed or showed no line of it. The live log is read once more after the run is
     seen to end, so a short run that starts and ends between two reads still shows."""
@@ -735,7 +812,7 @@ def follow_stream(list_runs: Callable[[], list[Run]],
             wait.now("waiting: run's next line in its live log")
             opened = time.monotonic()
             now_seen = Counter()
-            for line in stream(run, not ended):
+            for line in history.stream(run, not ended):
                 key = line_key(line)
                 now_seen[key] += 1
                 if now_seen[key] <= seen[key]:
@@ -747,12 +824,12 @@ def follow_stream(list_runs: Callable[[], list[Run]],
                     print_line(line)
             if ended:
                 break
-            run = latest(list_runs, resolve, run)
+            run = latest(history, run)
             if (run.status == "running" and exit_line is None
                     and time.monotonic() - opened < FOLLOW_SECONDS):
                 time.sleep(FOLLOW_SECONDS)
     except StreamError as exc:
-        console.warn(f"pdt cannot read the run's live log, so it reads {store}: "
+        console.warn(f"pdt cannot read the run's live log, so it reads {history.store}: "
                      f"{console.escape(str(exc))}")
         return None
     return ended_by(run, exit_line) if seen else None
@@ -771,20 +848,18 @@ def ended_by(run: Run, exit_line: Line | None) -> Run:
     return run
 
 
-def follow_store(list_runs: Callable[[], list[Run]],
-                 read_lines: Callable[[Run, datetime | None], list[Line]],
-                 resolve: Callable[[list[Run]], None] | None, run: Run, errors: bool,
-                 delay: timedelta, hold: timedelta, store: str, seen: Counter,
+def follow_store(history: RunHistory, run: Run, errors: bool, seen: Counter,
                  wait: console.Wait) -> Run:
     """A line prints once it is `hold` old, so a line the store shows late still prints
     in time order. The extra read after the exit line catches a line later than `hold`."""
+    store, delay, hold = history.store, history.delay, history.hold
     held = []
     since = None
     first = True
     while True:
         wait.now(f"reading: {store} every {FOLLOW_SECONDS}s for the run's next line"
                  if run.status == "running" else f"waiting: run's last lines in {store}")
-        raw = read_lines(run, since)
+        raw = history.read_lines(run, since)
         now = datetime.now(UTC)
         exit_line = last_exit_line(raw)
         done = (exit_line is not None and (
@@ -808,7 +883,7 @@ def follow_store(list_runs: Callable[[], list[Run]],
             if exit_line is not None and hold and not first:
                 wait.now(f"waiting: {FOLLOW_SECONDS}s for lines {store} shows late")
                 time.sleep(FOLLOW_SECONDS)
-                for line in unseen(read_lines(run, since), errors, seen):
+                for line in unseen(history.read_lines(run, since), errors, seen):
                     print_line(line)
             if exit_line is None:
                 console.note(f"{store} does not show the run's exit line, so its log may "
@@ -816,7 +891,7 @@ def follow_store(list_runs: Callable[[], list[Run]],
             return ended_by(run, exit_line)
         first = False
         time.sleep(FOLLOW_SECONDS)
-        run = latest(list_runs, resolve, run)
+        run = latest(history, run)
 
 
 def health_row(app_name: str, found: list[Run] | None, service: bool = False,

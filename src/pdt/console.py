@@ -152,6 +152,9 @@ _errors = MainThreadConsole(stderr=True, highlight=False, soft_wrap=True, emoji=
 # The real stdout, for `data`, once `json_output` has moved stdout to stderr.
 _data = None
 
+# What `copied` gives each line to.
+_copy: Callable[[str], None] | None = None
+
 # Each message `warn_once` or `waiting` has printed in this process.
 _warned: set[str] = set()
 
@@ -205,7 +208,21 @@ def _wrap(line: Text, hang: int, room: int = 0) -> list[Text]:
     return lines
 
 
+@contextmanager
+def copied(write: Callable[[str], None]) -> Iterator[None]:
+    """Give `write` each line that prints meanwhile too, as plain text."""
+    global _copy
+    _copy = write
+    try:
+        yield
+    finally:
+        _copy = None
+
+
 def _print(message: str | Text, hang: int | None = None, stderr: bool = False) -> None:
+    if _copy is not None:
+        _copy(Text.from_markup(message, emoji=False).plain if isinstance(message, str)
+              else message.plain)
     out = _errors if stderr else _console
     if not out.is_terminal:
         out.print(message)
