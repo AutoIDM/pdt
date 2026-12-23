@@ -145,6 +145,7 @@ def cloud(project, monkeypatch):
             "id": "object-1", "appId": "client-1", "passwordCredentials": []},
         "add_signin_secret": lambda object_id, days: type("Answer", (), {
             "returncode": 0, "stdout": json.dumps(created), "stderr": ""})(),
+        "recover_deleted_secret": lambda *args: None,
         "set_key_vault_secret": lambda vault, sid, value, app: cloud.record("vault", sid, value),
         "put_app": put_event(cloud),
         "set_stopped": lambda settings, name, stopped, resource: cloud.record("stopped", stopped),
@@ -200,6 +201,19 @@ def test_a_first_deploy_puts_the_sign_in_in_front_before_the_app_is_public(cloud
     assert tags["pdt-signin-secret-ends"] == day(365)
     assert tags["pdt-signin-secret-renews"] == day(305)
     assert ("restart", "rev-2") not in cloud.events
+
+
+def test_a_sign_in_secret_name_that_is_taken_stops_the_deploy_before_a_client_secret(
+        cloud, monkeypatch):
+    def taken(vault, name, app_name):
+        assert name == "pdt-site-signin"
+        raise SystemExit(1)
+
+    monkeypatch.setattr(web_az, "recover_deleted_secret", taken)
+    monkeypatch.setattr(web_az, "add_signin_secret", lambda *args: pytest.fail("created"))
+    with pytest.raises(SystemExit):
+        web_az.deploy(site(), True)
+    assert "put" not in cloud.names()
 
 
 def test_a_deploy_again_after_a_first_deploy_failed_before_the_sign_in_keeps_the_app_private(
