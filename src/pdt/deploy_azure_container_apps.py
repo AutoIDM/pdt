@@ -67,7 +67,7 @@ from pdt import config, console, lifecycle, regions, runs_cli, sizes
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_azure import (
     COMMON_PROVIDERS, ENVIRONMENT_TYPE, JOBS_API_VERSION, MANAGEMENT_API, READ_OPENER, RECENT_RUNS,
-    SECRET_ROLE, ReadError,
+    ROLE_IDS, ROLES_API_VERSION, SECRET_ROLE, START_ROLE,
     STORAGE_RESOURCE, STORE_ROLE, VAULT_RESOURCE, access_token, arm_get, arm_list, arm_url,
     assign_role, az, az_json, az_tsv,
     azure_settings, check_condition_size, check_shared_names, clean_name, cli_credential_store, cost_estimate,
@@ -77,7 +77,7 @@ from pdt.deploy_azure import (
     managed_by_pdt, note_if_unreadable, other_pdt_apps, owned_by, preflight,
     portal_url, purge_secret, purge_vault, report_shared_kept, refuse_profile_change, require_managed,
     resource_id, retail_price,
-    read_json, read_roles, revoke_role, run_basis, run_quiet, secret_actions, secret_name,
+    ReadError, read_json, read_roles, revoke_role, run_basis, run_quiet, secret_actions, secret_name,
     secret_owned, secret_reads, secret_scope, secret_state, set_key_vault_secret,
     store_condition, store_description, store_exists, store_plan, store_reads, store_settings,
     store_url, store_usage, workspace_keys, workspace_resource,
@@ -85,7 +85,8 @@ from pdt.deploy_azure import (
 from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, convert_from_usd,
     ensure_image, fail, gather_secrets, image_action, only_secrets_changed, report_cloud_name,
-    report_job_page, run_build, run_secrets, secret_contents, skip_unchanged, ssh_build_args,
+    report_job_page, require_start_jobs, run_build, run_secrets, secret_contents, skip_unchanged,
+    ssh_build_args,
     store_cost_label, store_kept_line, target_labels, warn_if_locked)
 
 PROVIDERS = ("Microsoft.App", "Microsoft.ContainerRegistry",
@@ -413,7 +414,8 @@ def azure_memory(size: sizes.Size) -> str:
 def job_body(registry: str, job: str, image: str, cron: str, identity_id: str,
              secret_uri: str | None, storage_url: str | None, app_name: str,
              fingerprint: str, size: sizes.Size,
-             read_urls: dict[str, str] | None = None) -> dict:
+             read_urls: dict[str, str] | None = None,
+             start_targets: dict[str, dict] | None = None) -> dict:
     """The parts of the job resource that deploy sets, as the resource manager API takes them."""
     env = []
     if secret_uri:
@@ -423,6 +425,9 @@ def job_body(registry: str, job: str, image: str, cron: str, identity_id: str,
         env.append({"name": "PDT_STORAGE_URL", "value": storage_url})
     if read_urls:
         env.append({"name": "PDT_STORAGE_READ_URLS", "value": json.dumps(read_urls, sort_keys=True)})
+    if start_targets:
+        env.append({"name": "PDT_START_TARGETS",
+                    "value": json.dumps(start_targets, sort_keys=True)})
     secrets = [{"name": "pdt-env", "keyVaultUrl": secret_uri, "identity": identity_id}]
     return {
         "identity": {"type": "SystemAssigned,UserAssigned",
@@ -491,11 +496,12 @@ def reconcile_job(settings: dict[str, str], job: str, image: str, cron: str,
                   identity_id: str, secret_uri: str | None, storage_url: str | None,
                   current: dict | None, app_name: str, fingerprint: str,
                   size: sizes.Size,
-                  read_urls: dict[str, str] | None = None) -> dict | None:
+                  read_urls: dict[str, str] | None = None,
+                  start_targets: dict[str, dict] | None = None) -> dict | None:
     """Create or update the job. Return it as Azure now holds it, or None after a create."""
     rg = settings["resource_group"]
     body = job_body(settings["registry"], job, image, cron, identity_id, secret_uri,
-                    storage_url, app_name, fingerprint, size, read_urls)
+                    storage_url, app_name, fingerprint, size, read_urls, start_targets)
     if current is None:
         env = body["properties"]["template"]["containers"][0]["env"]
         args = [
@@ -1088,6 +1094,69 @@ def legacy_job_name(app_name: str) -> str:
     return clean_name(f"pdt-{app_name}")
 
 
+def start_jobs(settings: dict[str, str], others: list[str]) -> dict[str, str]:
+    """The resource id of the Container Apps Job of each app `permissions.start` names, or ""
+    for one that is not deployed."""
+    found = {}
+    for other in others:
+        job, current = find_job(settings, other)
+        found[other] = (resource_id(settings, "Microsoft.App", "jobs", job)
+                        if current is not None and owned_by(current, other) else "")
+    return found
+
+
+def start_targets(found: dict[str, str]) -> dict[str, dict]:
+    """PDT_START_TARGETS: the Container Apps Job of each app `pdt.utils.jobs.start` may start."""
+    return {other: {"provider": "azure", "job": job_id, "api_version": JOBS_API_VERSION}
+            for other, job_id in found.items() if job_id}
+
+
+def held_starts(settings: dict[str, str], principal: str) -> list[str]:
+    """The Container Apps Jobs of the resource group on which `principal` holds START_ROLE:
+    what a deploy or a destroy must check, whatever the config says now."""
+    if not principal:
+        return []
+    query = urllib.parse.quote(f"principalId eq '{principal}'")
+    url = (f"{MANAGEMENT_API}/subscriptions/{settings['subscription']}/resourceGroups/"
+           f"{settings['resource_group']}/providers/Microsoft.Authorization/roleAssignments"
+           f"?$filter={query}&api-version={ROLES_API_VERSION}")
+    try:
+        found = arm_list(settings["token"], url, ("role", "assignment", "list",
+                                                   "--assignee-object-id", principal, "--all"))
+    except ReadError as exc:
+        console.note(f"pdt could not read which Container Apps Jobs {console.value(principal)} "
+                     f"may start ({console.escape(str(exc))}); it keeps those roles")
+        return []
+    found = found or []
+    # The resource manager API nests each assignment's fields in properties; the CLI does not.
+    assignments = [item.get("properties") or item for item in found]
+    return [item["scope"] for item in assignments
+            if str(item.get("roleDefinitionId") or "").endswith(f"/{ROLE_IDS[START_ROLE]}")
+            and "/providers/microsoft.app/jobs/" in str(item.get("scope") or "").lower()]
+
+
+def stale_starts(held: list[str], found: dict[str, str]) -> list[str]:
+    wanted = {job_id.lower() for job_id in found.values() if job_id}
+    return [scope for scope in held if scope.lower() not in wanted]
+
+
+def start_plan_lines(who: str, found: dict[str, str], stale: list[str]) -> list:
+    return ([console.Markup(f"allow {console.value(who)} to start Container Apps Job "
+                            f"{console.value(job_id.rsplit('/', 1)[-1])} "
+                            f"({console.value(START_ROLE)})")
+             for job_id in found.values() if job_id]
+            + [console.Markup(f"remove {console.value(who)} access to start Container Apps Job "
+                              f"{console.value(scope.rsplit('/', 1)[-1])}") for scope in stale])
+
+
+def grant_starts(principal: str, found: dict[str, str], stale: list[str]) -> None:
+    for job_id in found.values():
+        if job_id:
+            assign_role(job_id, principal, START_ROLE)
+    for scope in stale:
+        revoke_role(scope, principal, START_ROLE)
+
+
 def find_job(settings: dict[str, str], app_name: str) -> tuple[str, dict | None]:
     """The app's job under its current name, else under the name pdt used before `job_name`."""
     job = job_name(settings, app_name)
@@ -1375,6 +1444,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
 
     image = f"{settings['registry']}.azurecr.io/{name}:latest"
     deployed = ((current_job or {}).get("tags") or {}).get(BUILD_TAG)
+    starts = start_jobs(settings, app.get("permissions_start", []))
+    require_start_jobs(app, [other for other, job_id in starts.items() if not job_id],
+                       "Container Apps Job", plan_only)
+    held_principal = ((current_job or {}).get("identity") or {}).get("principalId") or ""
     actions = ["register required Azure resource providers"]
     actions += environment_actions(settings, environment_exists, logs_exist,
                                    shared_group_exists)
@@ -1408,6 +1481,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if values:
         actions.append(console.Markup(f"allow {console.value(job)} to update its own Key Vault "
                                       f"secret {console.value(sid)}"))
+    actions += start_plan_lines(job, starts,
+                                stale_starts(held_starts(settings, held_principal), starts))
     actions.append(console.Markup(("update, if it changed," if current_job else "create")
                                   + f' Container Apps Job {console.value(job)} '
                                   f'({console.value(size.describe())}): '
@@ -1491,7 +1566,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         resource = reconcile_job(settings, job, pinned, cron, identity_id, secret_uri,
                                  store_url(store, name) if has_own_store else None, current_job,
                                  name, fingerprint, size,
-                                 {other: store_url(store, other) for other in read_apps})
+                                 {other: store_url(store, other) for other in read_apps},
+                                 start_targets(starts))
     except SystemExit:
         report_job_failure(settings, job)
         raise
@@ -1506,6 +1582,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if store:
         assign_role(store["container_id"], principal, STORE_ROLE,
                     condition=store_condition(name, read_apps, write=has_own_store))
+    grant_starts(principal, starts, stale_starts(held_starts(settings, principal), starts))
     for lock in locks:
         lock.remove()
     delete_old_images(settings, name, pinned)
@@ -1737,6 +1814,10 @@ def destroy(app: dict, assume_yes: bool) -> int:
     actions = unlock[:]
     if grant:
         actions.append(grant)
+    # The jobs this one may start (permissions.start) lose its identity's role, which would
+    # outlive the identity.
+    revoke_starts = held_starts(settings, principal_id) if managed_job and principal_id else []
+    actions += start_plan_lines(job, {}, revoke_starts)
     if managed_job:
         actions.append(console.Markup(f"delete Container Apps Job {console.value(job)}"))
     if image_exists:
@@ -1755,6 +1836,8 @@ def destroy(app: dict, assume_yes: bool) -> int:
         lock.remove()
     if grant:
         revoke_role(store["container_id"], principal_id, STORE_ROLE)
+    for scope in revoke_starts:
+        revoke_role(scope, principal_id, START_ROLE)
     remove_app(settings, name, job, sid, managed_job, owned_secret, principal_id, image_exists)
     report_shared_kept(rg, others)
     if deployer:

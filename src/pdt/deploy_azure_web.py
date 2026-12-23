@@ -77,8 +77,8 @@ from pathlib import Path
 from pdt import config, console, lifecycle, regions, runs_cli, web_app
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_azure import (
-    COMMON_PROVIDERS, JOBS_API_VERSION, MANAGEMENT_API, READ_ROLES, SECRET_ROLE, STORAGE_RESOURCE,
-    STORE_ROLE, VAULT_RESOURCE, access_token, arm_get, arm_list, arm_url, assign_role, az, az_json,
+    COMMON_PROVIDERS, JOBS_API_VERSION, MANAGEMENT_API, READ_ROLES, SECRET_ROLE, START_ROLE,
+    STORAGE_RESOURCE, STORE_ROLE, VAULT_RESOURCE, access_token, arm_get, arm_list, arm_url, assign_role, az, az_json,
     azure_settings, check_condition_size, check_shared_names, clean_name, cli_credential_store,
     cost_estimate, deleted_vault, destroy_group, disable_secret_version, ensure_group_and_vault,
     ensure_secret, ensure_store, exchange_rate, group_can_be_deleted, held_token_store,
@@ -93,14 +93,15 @@ from pdt.deploy_azure_container_apps import (
     PROVIDERS, READ_THREADS, NoRedirect, acr_arm_auth_enabled, azure_memory, build_image,
     check_environment,
     enable_acr_arm_auth, ensure_environment, environment_actions, environment_release,
-    environment_resource, has_image, job_name, job_tags, kept_line, lock_owner, log_query,
-    place_values, pushed_image, read_held_roles, read_state, registry_reader, registry_resource,
-    release_actions, release_environment, shared_locks, without_target,
+    environment_resource, grant_starts, has_image, held_starts, job_name, job_tags, kept_line,
+    lock_owner, log_query, place_values, pushed_image, read_held_roles, read_state,
+    registry_reader, registry_resource, release_actions, release_environment,
+    shared_locks, stale_starts, start_jobs, start_plan_lines, start_targets, without_target,
 )
 from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, FORCE_ENV, CostEstimate, build_in_cloud, convert_from_usd, ensure_image, fail, gather_secrets,
     image_action, report_cloud_name, report_url, run_secrets, skip_unchanged, store_cost_label, target_labels,
-    warn_if_locked)
+    require_start_jobs, warn_if_locked)
 
 APP_CONTAINER = "app"
 ENV_SECRET = "pdt-env"
@@ -178,7 +179,8 @@ def vault_secret_url(settings: dict, sid: str) -> str:
 def app_body(settings: dict, app: dict, image: str, identity_id: str, secret_uri: str | None,
              storage_url: str | None, fingerprint: str, url: str,
              signin_uri: str | None = None, signin_ends: str = "",
-             read_urls: dict[str, str] | None = None) -> dict:
+             read_urls: dict[str, str] | None = None,
+             starts: dict[str, dict] | None = None) -> dict:
     """The Container App as the resource manager API takes it. `signin_uri` is the Key Vault
     secret that holds the value of the sign-in's client secret (the body holds no secret
     value), and `signin_ends` the date it ends."""
@@ -193,6 +195,8 @@ def app_body(settings: dict, app: dict, image: str, identity_id: str, secret_uri
         env.append({"name": "PDT_STORAGE_URL", "value": storage_url})
     if read_urls:
         env.append({"name": "PDT_STORAGE_READ_URLS", "value": json.dumps(read_urls, sort_keys=True)})
+    if starts:
+        env.append({"name": "PDT_START_TARGETS", "value": json.dumps(starts, sort_keys=True)})
     if signin_ends:
         env.append({"name": lifecycle.SIGNIN_ENDS_ENV, "value": signin_ends})
     secrets = []
@@ -953,6 +957,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     read_held_roles(settings, sid, values, store, store_present, vault_exists, identity, current,
                     stale)
     stale = [key for key in stale if READ_ROLES.get(key)]
+    starts = start_jobs(settings, app.get("permissions_start", []))
+    require_start_jobs(app, [other for other, job_id in starts.items() if not job_id],
+                       "Container Apps Job", plan_only)
     url = site_url(resource_name, default_domain(environment))
     shown_url = url or f"https://{resource_name}.<environment domain>/"
 
@@ -994,6 +1001,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if (old_store["container_id"], principal, STORE_ROLE) in stale:
         actions.append(console.Markup(f"revoke {console.value(resource_name)}'s write access to "
                                       f"{store_description(old_store)} (storage is off now)"))
+    actions += start_plan_lines(resource_name, starts,
+                                stale_starts(held_starts(settings, principal or ""), starts))
     size = web_app.service(app, "azure")
     actions.append(console.Markup(
         ("update" if current else "create")
@@ -1111,6 +1120,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         if store:
             assign_role(store["container_id"], app_principal, STORE_ROLE,
                         condition=store_condition(name, read_apps, write=has_own_store))
+        grant_starts(app_principal, starts,
+                     stale_starts(held_starts(settings, app_principal), starts))
 
     fingerprint = ensure_image(app, image, "linux/amd64", "ACR Tasks" if cloud else "",
                                held_tags.get(BUILD_TAG), image_current, build)
@@ -1130,7 +1141,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     body = app_body(settings, app, pinned, identity_id, secret_uri,
                     store_url(store, name) if has_own_store else None, fingerprint, url,
                     vault_secret_url(settings, signin_sid) if signin else None,
-                    signin["endDateTime"][:10] if signin else "", read_urls)
+                    signin["endDateTime"][:10] if signin else "", read_urls,
+                    start_targets(starts))
     gate_body = json.dumps(auth_body(settings, client_id, groups, bool(signin), users))
     ingress = body["properties"]["configuration"]["ingress"]
     public = is_public(current)
@@ -1442,6 +1454,10 @@ def destroy(app: dict, assume_yes: bool) -> int:
                for lock in held]
     if grant:
         actions.append(grant)
+    # The jobs this app may start (permissions.start) lose its identity's role, which would
+    # outlive the identity.
+    revoke_starts = held_starts(settings, principal_id) if managed and principal_id else []
+    actions += start_plan_lines(resource_name, {}, revoke_starts)
     if registered:
         actions.append(console.Markup(f"delete Microsoft Entra application "
                                       f"{console.value(resource_name)}"))
@@ -1489,6 +1505,8 @@ def destroy(app: dict, assume_yes: bool) -> int:
         lock.remove()
     if grant:
         revoke_role(store["container_id"], principal_id, STORE_ROLE)
+    for scope in revoke_starts:
+        revoke_role(scope, principal_id, START_ROLE)
     if registered:
         run_quiet("ad", "app", "delete", "--id", registered["id"])
     if domain_deletes:

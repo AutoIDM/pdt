@@ -27,9 +27,10 @@ from pdt import completion, config, watch
 from pdt.config import ConfigError
 
 if not completion.COMPLETING:
-    from pdt import (alerts_cli, console, deploy, gui_cli, help_cli, lifecycle, local_runs,
-                     migrations, powershell, pwsh, runs_cli, scaffold, storage_cli, upgrade)
-    from pdt.utils import alerts
+    from pdt import (alerts_cli, console, deploy, gui_cli, help_cli, jobs_cli, lifecycle,
+                     local_runs, migrations, powershell, pwsh, runs_cli, scaffold, storage_cli,
+                     upgrade)
+    from pdt.utils import alerts, jobs
     from pdt.utils.email_auth import can_prompt
     from pdt.utils.send_email import auth_env_file, email_problems, prepare_email_auth
 
@@ -321,6 +322,9 @@ def run_web(app: dict, sign_in: bool = True, popen: Callable = subprocess.Popen)
             read_urls = {other: (run_container.read_root() / other).as_uri() + "/"
                          for other in app["storage_read"]}
             extra["PDT_STORAGE_READ_URLS"] = json.dumps(read_urls, sort_keys=True)
+        if app.get("permissions_start", []):
+            extra[jobs.START_TARGETS_ENV] = json.dumps(jobs_cli.local_targets(app),
+                                                       sort_keys=True)
         env = dict(os.environ, **extra)
         # The OAuth client's secret is pdt's, never the app's, here as on the platform.
         env.pop(web_app.ENV_OAUTH_CLIENT_SECRET, None)
@@ -333,6 +337,8 @@ def run_web(app: dict, sign_in: bool = True, popen: Callable = subprocess.Popen)
 
 
 def cmd_run(args) -> int:
+    if args.deployed and os.environ.get(jobs.START_TARGETS_ENV):
+        return jobs_cli.start_from_app(args.app)
     name = choose_app(args.app, "run")
     if name is None:
         return 1
@@ -371,6 +377,8 @@ def cmd_run(args) -> int:
         read_urls = {other: (project_root / ".pdt" / "storage" / other).as_uri() + "/"
                      for other in app["storage_read"]}
         run_env["PDT_STORAGE_READ_URLS"] = json.dumps(read_urls, sort_keys=True)
+    if app.get("permissions_start", []):
+        run_env[jobs.START_TARGETS_ENV] = json.dumps(jobs_cli.local_targets(app), sort_keys=True)
     if (app["dir"] / "run.py").is_file():
         command = ["uv", "run", "--script", "run.py"]
     else:
@@ -429,6 +437,8 @@ def deploy_all(assume_yes: bool, skip_failures: bool, run: bool = False,
     if not names:
         say_no_apps()
         return 1
+    # A job deploys before an app that may start it, since that deploy grants the right on it.
+    names = deploy.start_order(names)
     parallel = None
     if len(names) > 1 and (assume_yes or not can_prompt(None)):
         first = deploy.first_alone(names)

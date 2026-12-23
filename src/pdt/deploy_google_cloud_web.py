@@ -98,8 +98,8 @@ from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, SECRET_HASH_ITERATIONS, STORE_TAGS, CostEstimate, build_in_cloud,
     cached_price, ensure_image, fail, fetch_json, gather_secrets, image_action, report_url,
-    secret_contents, skip_unchanged, store_kept_line, store_plan_lines, target_labels,
-    warn_if_locked)
+    require_start_jobs, secret_contents, skip_unchanged, store_kept_line, store_plan_lines,
+    target_labels, warn_if_locked)
 from pdt import google_oauth, local_signin, web_app
 from pdt.utils.env_secret import private_file
 from pdt.web_app import (
@@ -1057,6 +1057,9 @@ def deploy_args(app: dict, project: str, region: str, sa: str, image: str, url: 
            (web_app.ENV_STORAGE_READ_DIR, web_app.STORAGE_READ_DIR)]
     if app["storage_read"]:
         env.append(("PDT_STORAGE_READ_URLS", json.dumps(read_urls(app, bucket), sort_keys=True)))
+    if app.get("permissions_start", []):
+        env.append(("PDT_START_TARGETS", json.dumps(
+            gc.start_targets(project, region, app.get("permissions_start", [])), sort_keys=True)))
     if sid:
         env.append(("PDT_ENV_SECRET_RESOURCE", f"projects/{project}/secrets/{sid}"))
     if store_url:
@@ -1333,6 +1336,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         builds_read = gc.submit(pool, gc.bucket_or_none, builds) if cloud else None
         bucket_read = gc.submit(pool, gc.bucket_or_none, bucket)
         held_read = gc.submit(pool, gc.held_reads, bucket, sa, name)
+        starts_read = gc.submit(pool, gc.held_starts, project, region, name, sa,
+                                bool(app.get("permissions_start", [])))
         usage_read = gc.submit(pool, gc.store_usage, project, name) if store else None
         folder_read = (gc.submit(pool, gc.folder_grant_exists, bucket, name, sa)
                        if not app["storage"] else None)
@@ -1374,6 +1379,12 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             fail(f"reading who may use {console.value(f'{bucket}/{unread}/')} failed; fix the "
                  "problem above and re-run the deploy")
         stale_reads = [other for other in held if other not in app["storage_read"]]
+        start_jobs, held_start = starts_read()
+        require_start_jobs(app, [other for other in app.get("permissions_start", [])
+                                 if other not in start_jobs],
+                           f"Cloud Run job in {region}", plan_only)
+        stale_starts = [other for other in held_start
+                        if other not in app.get("permissions_start", [])]
         stale_folder = bucket_exists and not app["storage"] and folder_read()
         usage = (usage_read() if bucket_exists else (0, 0)) if store else None
         gc.refuse_profile_change(app, other_read(), "deploy")
@@ -1443,6 +1454,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     for other in stale_reads:
         actions.append(console.Markup(f"remove {console.value(sa)} read access to "
                                       f"{console.value(f'{bucket}/{other}/')}"))
+    actions += gc.start_plan_lines(sa, app.get("permissions_start", []), stale_starts)
     if stale_folder:
         actions.append(console.Markup(f"remove {console.value(sa)} write access to "
                                       f"{console.value(f'{bucket}/{name}/')}"))
@@ -1550,7 +1562,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                      ",".join(f"{key}={value}" for key, value in STORE_TAGS.items()))
     gc.write_all([*((gc.grant_store_access(bucket, name, sa),) if store else ()),
                   *(gc.grant_store_read(bucket, other, sa) for other in app["storage_read"]),
-                  *(gc.revoke_store_read(bucket, other, sa) for other in stale_reads)])
+                  *(gc.revoke_store_read(bucket, other, sa) for other in stale_reads),
+                  *(gc.grant_start(project, region, other, sa)
+                    for other in app.get("permissions_start", [])),
+                  *(gc.revoke_start(project, region, other, sa) for other in stale_starts)])
     if stale_folder:
         gc.revoke_store_access(bucket, name, sa, True, False)
     if secret_state == "create":
@@ -1698,6 +1713,8 @@ def destroy(app: dict, assume_yes: bool) -> int:
         # An account whose read grants cannot all be read stays, with what it holds.
         revoke_reads = [] if unread else [other for other in held if (sa, other) not in pairs]
         delete_account = delete_account and not unread
+        # The jobs the account may start (permissions.start) go with it.
+        revoke_starts = [] if incomplete else gc.held_starts(project, region, name, sa)[1]
         if unread:
             revoke_folder = revoke_bucket = False
             revoke_secret = []
@@ -1726,6 +1743,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
     for other in revoke_reads:
         actions.append(console.Markup(f"remove {console.value(sa)} read access to "
                                       f"{console.value(f'{bucket}/{other}/')}"))
+    actions += gc.start_plan_lines(sa, [], revoke_starts)
     if delete_service:
         actions.append(console.Markup(f"delete Cloud Run service {console.value(service)} and "
                                       "its sign-in bindings"))
@@ -1780,7 +1798,8 @@ def destroy(app: dict, assume_yes: bool) -> int:
         delete_mapping(project, region, mapping_name(mapping))
     if revoke_folder or revoke_bucket:
         gc.revoke_store_access(bucket, name, sa, revoke_folder, revoke_bucket)
-    gc.write_all([gc.revoke_store_read(bucket, other, sa) for other in revoke_reads])
+    gc.write_all([*(gc.revoke_store_read(bucket, other, sa) for other in revoke_reads),
+                  *(gc.revoke_start(project, region, other, sa) for other in revoke_starts)])
     if revoke_secret:
         console.step(f"removing {console.value(sa)} access to secret {console.value(sid)}")
         for role in revoke_secret:
