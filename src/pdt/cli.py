@@ -184,6 +184,11 @@ def cmd_validate(args) -> int:
         names = [chosen]
     if not args.json:
         console.styled(config.project_line())
+        for name in names:
+            try:
+                scaffold.fix_provider(name)
+            except ConfigError:
+                continue
     problems = config.validate_by_app(names)
     original_env = os.environ.copy()
     try:
