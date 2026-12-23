@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -72,6 +73,18 @@ def test_a_corrupt_state_file_means_not_deployed(tmp_path, monkeypatch, capsys, 
     assert not config.is_deployed("hello")
     out = capsys.readouterr().out
     assert out.count(".pdt/state is not valid; treating every app as not deployed") == 1
+
+
+def test_a_damaged_section_of_the_state_file_leaves_the_others(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("PDT_PROJECT", str(tmp_path))
+    (tmp_path / "pdt.yml").write_text("platform: {}\n")
+    (tmp_path / ".pdt").mkdir()
+    (tmp_path / ".pdt" / "state").write_text(json.dumps(
+        {"deployed": 3, "urls": "x", "platforms": {"a": None, "b": {"provider": "windows"}}}))
+    assert not config.is_deployed("b")
+    assert config.deployed_url("b") is None
+    assert config.deployed_places() == {"b": {"provider": "windows"}}
+    assert "deployed in .pdt/state is not valid; pdt ignores it" in capsys.readouterr().out
 
 
 def test_mark_deployed_rewrites_a_corrupt_state_file(tmp_path, monkeypatch):

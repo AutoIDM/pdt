@@ -22,6 +22,16 @@ def execution(name: str, status: str, start: str, end: str | None) -> dict:
     return {"name": name, "properties": props}
 
 
+def with_workspace(query):
+    """`az` that answers the workspace read, and `query` for every other command."""
+    def az(*args):
+        if args[0] == "monitor":
+            return subprocess.CompletedProcess(args, 0, "workspace-id\n", "")
+        return query(*args)
+
+    return az
+
+
 def fake_az(monkeypatch, execs, marker_rows=()):
     calls = []
 
@@ -39,9 +49,8 @@ def fake_az(monkeypatch, execs, marker_rows=()):
     monkeypatch.setattr(deploy_azure_container_apps, "az_json", az_json)
     monkeypatch.setattr(deploy_azure_container_apps, "arm_get",
                         lambda token, url, az_command: {"name": az_command[-1]})
-    monkeypatch.setattr(deploy_azure_container_apps, "az", az)
+    monkeypatch.setattr(deploy_azure_container_apps, "az", with_workspace(az))
     monkeypatch.setattr(deploy_azure_container_apps, "run_quiet", lambda *args: az(*args).stdout)
-    monkeypatch.setattr(deploy_azure_container_apps, "az_tsv", lambda *args: "workspace-id")
     return calls
 
 
@@ -98,19 +107,16 @@ def test_list_runs_reads_every_exit_code_in_one_query(monkeypatch):
 def test_read_lines_queries_the_shared_workspace(monkeypatch):
     calls = []
 
-    def az_tsv(*args):
-        calls.append(args)
-        return "workspace-customer-id"
-
     def az(*args):
         calls.append(args)
+        if args[0] == "monitor":
+            return subprocess.CompletedProcess(args, 0, "workspace-customer-id\n", "")
         return subprocess.CompletedProcess(args, 0, json.dumps(
             {"tables": [{"columns": [{"name": "TimeGenerated"}, {"name": "Log_s"},
                                      {"name": "ContainerGroupName_s"}],
                          "rows": [["2026-09-23T10:00:01.1234567Z", "10:00:01 INFO    hello",
                                    "job-a-x1"]]}]}), "")
 
-    monkeypatch.setattr(deploy_azure_container_apps, "az_tsv", az_tsv)
     monkeypatch.setattr(deploy_azure_container_apps, "az", az)
     lines = deploy_azure_container_apps.read_lines(SETTINGS, "pdt-report", "job-a")
     assert lines == [runs_cli.Line(
@@ -179,9 +185,9 @@ def test_read_many_orders_lines_by_the_time_the_container_wrote_them(monkeypatch
 
 
 def test_a_failed_log_analytics_query_warns(monkeypatch, capsys):
-    monkeypatch.setattr(deploy_azure_container_apps, "az_tsv", lambda *args: "workspace-id")
-    monkeypatch.setattr(deploy_azure_container_apps, "az", lambda *args: subprocess.CompletedProcess(
-        args, 1, "", "ERROR: (BadArgumentError) Failed to resolve table or column expression"))
+    monkeypatch.setattr(deploy_azure_container_apps, "az", with_workspace(
+        lambda *args: subprocess.CompletedProcess(
+            args, 1, "", "ERROR: (BadArgumentError) Failed to resolve table or column expression")))
     assert deploy_azure_container_apps.read_lines(SETTINGS, "pdt-report", "job-a") == []
     assert deploy_azure_container_apps.read_lines(SETTINGS, "pdt-report", "job-a") == []
     assert capsys.readouterr().out.count(
@@ -189,13 +195,24 @@ def test_a_failed_log_analytics_query_warns(monkeypatch, capsys):
         "table or column expression") == 1
 
 
+def test_the_run_list_shows_when_someone_deleted_the_log_workspace(monkeypatch, capsys):
+    execs = [execution("job-a", "Succeeded", "2026-09-23T10:00:00Z", "2026-09-23T10:00:12Z"),
+             execution("job-b", "Processing", None, None)]
+    fake_az(monkeypatch, execs)
+    monkeypatch.setattr(deploy_azure_container_apps, "az", lambda *args: subprocess.CompletedProcess(
+        args, 3, "", "ERROR: (ResourceNotFound) The Resource was not found."))
+    (run,) = deploy_azure_container_apps.list_runs(SETTINGS, "pdt-report", required=True)
+    assert (run.id, run.status, run.exit_code) == ("job-a", "succeeded", None)
+    assert "pdt cannot read Log Analytics workspace pdt-logs" in capsys.readouterr().out
+
+
 def test_a_log_analytics_query_this_account_may_not_run_names_the_action_and_the_role(
         monkeypatch, capsys):
-    monkeypatch.setattr(deploy_azure_container_apps, "az_tsv", lambda *args: "workspace-id")
-    monkeypatch.setattr(deploy_azure_container_apps, "az", lambda *args: subprocess.CompletedProcess(
-        args, 1, "", 'ERROR: Forbidden({"error":{"message":"The provided credentials have '
-                     'insufficient access to perform the requested operation",'
-                     '"code":"InsufficientAccessError"}})'))
+    monkeypatch.setattr(deploy_azure_container_apps, "az", with_workspace(
+        lambda *args: subprocess.CompletedProcess(
+            args, 1, "", 'ERROR: Forbidden({"error":{"message":"The provided credentials have '
+                         'insufficient access to perform the requested operation",'
+                         '"code":"InsufficientAccessError"}})')))
     assert deploy_azure_container_apps.read_lines(SETTINGS, "pdt-report", "job-a") == []
     assert ("your Azure account may not query Log Analytics workspace "
             f"{SETTINGS['workspace']}; the role Log Analytics Reader on the workspace "

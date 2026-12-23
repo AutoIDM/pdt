@@ -110,6 +110,38 @@ def test_a_killed_run_is_failed(project):
     assert (found.status, found.exit_code, found.ended) == ("failed", None, None)
 
 
+def test_runs_shows_the_good_logs_beside_files_someone_changed(project, capsys):
+    good = old_log("report", NOW, "good")
+    old_log("report", NOW - timedelta(hours=1), "badtime",
+            "2026-99-99T10:00:00.000Z hello\n2026-99-99T10:00:00.000Z pdt: exit 0\n")
+    old_log("report", NOW - timedelta(hours=2), "empty", "")
+    (good.parent / "notes.log").write_text("my notes")
+    (good.parent / "20260923T110000Z-folder.log").mkdir()
+    assert runs_cli.runs(CLOUD, "report", ["--include-local", "--json"]) == 0
+    assert [(row["id"], row["status"]) for row in last_json(capsys)] == [
+        ("good", "succeeded"), ("cloud-1", "succeeded"), ("badtime", "failed"), ("empty", "failed")]
+    assert read_logs(["--id", "badtime"]) == 1
+    assert "2026-99-99T10:00:00.000Z hello" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="needs a file mode that refuses")
+def test_runs_leaves_out_a_log_it_may_not_read_and_says_so(project, capsys):
+    old_log("report", NOW, "good")
+    old_log("report", NOW - timedelta(hours=2), "secret").chmod(0)
+    assert runs_cli.runs(CLOUD, "report", ["--include-local"]) == 0
+    out = capsys.readouterr().out
+    assert "good" in out and "pdt leaves out a run whose log it cannot read" in out
+
+
+def test_runs_shows_deployed_runs_when_the_logs_folder_is_not_a_folder(project, capsys):
+    home = local_runs.folder("report")
+    home.parent.mkdir(parents=True)
+    home.write_text("")
+    assert runs_cli.runs(CLOUD, "report", ["--include-local"]) == 0
+    out = capsys.readouterr().out
+    assert "cloud-1" in out and "pdt cannot read the logs folder" in out
+
+
 def test_a_ctrl_c_ends_the_log_with_exit_130(project):
     def run(popen):
         raise KeyboardInterrupt

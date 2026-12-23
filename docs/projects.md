@@ -63,9 +63,27 @@ my-jobs/
 | the Google Cloud CLI pdt downloads | `~/.local/share/pdt/gcloud`, or `%LOCALAPPDATA%\pdt\gcloud` |
 | the PowerShell 7 pdt downloads | `~/.local/share/pdt/pwsh`, or `%ProgramData%\pdt\pwsh` |
 | the DuckDB files of the `pdt gui` SQL workbench | `~/.local/share/pdt/duckdb-wasm`, or `%LOCALAPPDATA%\pdt\duckdb-wasm` |
-| what `pdt gui` fetched | `.pdt/gui.sqlite3` in your project folder |
+| the PowerShell modules `pdt run` downloads, and pdt's list of module names | `powershell-modules` and `psgallery.json` in `~/.local/share/pdt`, or in `%LOCALAPPDATA%\pdt` |
+| the prices and exchange rates of a cost estimate, for 72 hours | `~/.local/share/pdt/prices`, or `%LOCALAPPDATA%\pdt\prices` |
+| what `pdt completion` installs | a script in `~/.local/share/pdt` or `%LOCALAPPDATA%\pdt` and a line in your shell's startup file, or for fish `~/.config/fish/completions/pdt.fish` |
+| the pdt that the Windows installer sets up | `%LOCALAPPDATA%\AutoIDM\pdt` |
+| where this computer deployed each app | `.pdt/state` in your project folder |
+| the files of a local `pdt run` | `.pdt/storage/<app>` in your project folder, and `.pdt/runs` in the folder of an app that calls `storage.sync()` |
+| the app names that tab completion offers | `.pdt/apps` in your project folder |
+| what `pdt gui` fetched, and the files that run it | `.pdt/gui.sqlite3` and the other `.pdt/gui.*` files in your project folder |
 | a Windows scheduled task's run logs and files | `%ProgramData%\pdt\<app>\logs` and `%ProgramData%\pdt\<app>\storage` |
 | the log of each local `pdt run`, for 30 days | `~/.local/state/pdt/logs/<project>-<code>/<app>`, or `%LOCALAPPDATA%\pdt\logs\<project>-<code>\<app>` |
 | cloud sign-in state | `~/.aws`, `~/.azure`, and `~/.config/gcloud`, as usual |
+
+If someone deletes one of these files, pdt works with what is left:
+
+| What is missing | What happens |
+| --- | --- |
+| a local run log | `pdt runs APP --include-local` no longer lists that run |
+| part of a local run log | the run stays in the list; with no exit line at its end it shows as `failed` |
+| a cloud log | the run stays in the list, and `pdt logs` has no lines for it |
+| `.pdt/state` | pdt asks the cloud whether each app is deployed. It no longer knows about an app deployed to a place other than the one in `pdt.yml`, so it does not warn you about that one or remove it |
+| a download or a price file | pdt gets it again when it needs it. If only part of a download is gone, delete its whole folder |
+| `.pdt/storage/<app>` | the files and saved state of the local runs are gone; the deployed app keeps its own |
 
 Set `PDT_PROJECT` to name the project folder directly, instead of letting pdt search upward. Deployed jobs get it set for them.

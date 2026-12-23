@@ -608,7 +608,8 @@ def list_runs(settings: dict, job: str, required: bool = False) -> list[runs_cli
                "--resource-group", settings["resource_group"])
     execs = (json.loads(run_quiet(*command, "--output", "json") or "null") if required
              else az_json(*command)) or []
-    found = [execution_run(execution) for execution in execs]
+    found = [execution_run(execution) for execution in execs
+             if (execution.get("properties") or {}).get("startTime")]
     found.sort(key=lambda run: run.started, reverse=True)
     if not found:
         return found
@@ -627,9 +628,16 @@ def list_runs(settings: dict, job: str, required: bool = False) -> list[runs_cli
 
 
 def log_query(settings: dict, query: str) -> list[list]:
-    workspace_id = az_tsv("monitor", "log-analytics", "workspace", "show",
-                          "--resource-group", settings["environment"].resource_group,
-                          "--workspace-name", settings["workspace"], "--query", "customerId")
+    workspace = az("monitor", "log-analytics", "workspace", "show",
+                   "--resource-group", settings["environment"].resource_group,
+                   "--workspace-name", settings["workspace"], "--query", "customerId",
+                   "--output", "tsv")
+    if workspace.returncode != 0:
+        console.warn_once(f"pdt cannot read Log Analytics workspace "
+                          f"{console.value(settings['workspace'])}, so it shows no logs or exit "
+                          f"codes: {console.escape(workspace.stderr.strip())}")
+        return []
+    workspace_id = workspace.stdout.strip()
     # `az monitor log-analytics query` needs an extension that pip cannot install
     # into pdt's uv environment, so this calls the query API directly.
     proc = az("rest", "--method", "post", "--resource", LOG_ANALYTICS_API,
@@ -646,7 +654,7 @@ def log_query(settings: dict, query: str) -> list[list]:
                               f"{console.escape(proc.stderr.strip())}")
         return []
     result = json.loads(proc.stdout or "null") or {}
-    return result.get("tables", [{}])[0].get("rows", [])
+    return (result.get("tables") or [{}])[0].get("rows") or []
 
 
 def read_lines(settings: dict, job: str, execution: str,

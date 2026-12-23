@@ -677,7 +677,7 @@ def read_lines(app_name: str, run: runs_cli.Run, follow: bool = False) -> Iterat
 def list_runs(app_name: str) -> list[runs_cli.Run]:
     folder = logs_folder(app_name)
     powershell = shutil.which("powershell.exe") or shutil.which("powershell")
-    newest = max(folder.glob("*.log"), key=lambda file: file.name, default=None)
+    newest = next(iter(run_files.log_files(folder)), None)
     return run_files.list_runs(
         folder, lambda file: (file == newest and powershell is not None
                               and _task_running(powershell, _task_name(app_name))))

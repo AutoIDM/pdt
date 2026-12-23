@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterator
 
-from pdt import runs_cli
+from pdt import console, runs_cli
 from pdt.run_windows_task import LINE_TIME
 
 START_FORM = "%Y%m%dT%H%M%SZ"
@@ -25,10 +25,13 @@ EXIT_LINE_BYTES = 256
 def parse_line(raw: bytes) -> runs_cli.Line:
     text = raw.decode("utf-8-sig", "replace")
     match = LINE_TIME.match(text)
-    if match is None:
+    try:
+        written = datetime.fromisoformat(match.group(1)) if match else None
+    except ValueError:
+        written = None
+    if written is None:
         return runs_cli.parse_line(text, None)
-    return runs_cli.parse_line(text[match.end():].removeprefix("\ufeff"),
-                               datetime.fromisoformat(match.group(1)))
+    return runs_cli.parse_line(text[match.end():].removeprefix("\ufeff"), written)
 
 
 def read_lines(path: Path, follow: bool = False) -> Iterator[runs_cli.Line]:
@@ -72,13 +75,39 @@ def _tail(file: Path) -> tuple[list[runs_cli.Line], float] | None:
     return [parse_line(raw) for raw in tail.splitlines()], facts.st_mtime
 
 
+def _started(file: Path) -> datetime | None:
+    """When the run of the log started, or None for a file that no run wrote."""
+    try:
+        return datetime.strptime(file.stem.partition("-")[0], START_FORM).replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def log_files(folder: Path) -> list[Path]:
+    """The runs' log files, newest first."""
+    try:
+        files = [file for file in folder.iterdir()
+                 if file.suffix == ".log" and _started(file) is not None and not file.is_dir()]
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        console.warn_once(f"pdt cannot read the logs folder: {console.escape(str(exc))}")
+        return []
+    return sorted(files, key=lambda file: file.name, reverse=True)
+
+
 def list_runs(folder: Path, is_running: Callable[[Path], bool]) -> list[runs_cli.Run]:
     """The runs of the folder, newest first. `is_running` answers for a file with no exit line."""
     found = []
-    for file in sorted(folder.glob("*.log"), key=lambda file: file.name, reverse=True):
+    for file in log_files(folder):
         stamp, _, run_id = file.stem.partition("-")
-        started = datetime.strptime(stamp, START_FORM).replace(tzinfo=timezone.utc)
-        read = _tail(file)
+        started = _started(file)
+        try:
+            read = _tail(file)
+        except OSError as exc:
+            console.warn_once(f"pdt leaves out a run whose log it cannot read: "
+                              f"{console.escape(str(exc))}")
+            continue
         if read is None:
             continue
         lines, mtime = read
