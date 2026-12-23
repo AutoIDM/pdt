@@ -123,7 +123,12 @@ ROLE_IDS = {
     "Key Vault Secrets Officer": "b86a8fe4-44ce-4948-aee5-eccb2c155cd7",
     "Key Vault Secrets User": "4633458b-17de-408a-b874-0445c86b69e6",
     "Storage Blob Data Contributor": "ba92f5b4-2d11-453d-a403-e96b0029c9fe",
+    "Container Apps Jobs Operator": "b9a307c4-5aa3-4b52-ba60-2b17c136cd7b",
 }
+# What an app's identity holds on each job its `permissions.start` names: read, start, and stop
+# that one job, the narrowest built-in role that starts a job with an env override.
+# https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/containers
+START_ROLE = "Container Apps Jobs Operator"
 STORE_TAG_ARGS = tuple(f"{key}={value}" for key, value in STORE_TAGS.items())
 STORE_METADATA_ARGS = tuple(
     f"{key.replace('-', '_')}={value}" for key, value in STORE_TAGS.items())
