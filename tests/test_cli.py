@@ -768,6 +768,26 @@ def test_health_shows_every_app_when_one_fails(project, monkeypatch, capsys):
     assert captured.err == "checking: 3 apps\nerror: not signed in\n"
 
 
+def test_health_shows_an_app_with_no_provider_as_not_deployed(project, monkeypatch, capsys):
+    (project / "pdt.yml").write_text("platform: {}\n")
+    add_app(project, "report")
+    monkeypatch.setattr(deploy, "read_health", lambda *args: pytest.fail("asked a provider"))
+    assert run_cli(monkeypatch, "health", "--json") == 0
+    (row,) = json.loads(capsys.readouterr().out)
+    assert (row["deployed"], row["status"]) == (False, None)
+
+
+def test_health_does_not_say_no_for_a_deployed_app_whose_provider_was_removed(
+        project, monkeypatch, capsys):
+    (project / "pdt.yml").write_text("platform: {}\n")
+    add_app(project, "report")
+    config.mark_deployed("report", {"provider": "aws"})
+    assert run_cli(monkeypatch, "health", "--json") == 1
+    answer = capsys.readouterr()
+    assert json.loads(answer.out)[0]["deployed"] is None
+    assert "platform.provider must be one of" in answer.err
+
+
 def test_health_runs_a_failed_app_again_alone_when_it_can_ask_for_a_login(project, monkeypatch,
                                                                           capsys):
     for name in ("app-a", "app-b", "app-c"):

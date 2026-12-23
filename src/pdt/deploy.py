@@ -617,10 +617,13 @@ def local_storage(app_name: str, rest: list[str]) -> int:
                          app_name, *rest], env=provider_env(rest)).returncode
 
 
+def _no_provider(app_name: str) -> bool:
+    return not config.merged_app(app_name)["platform"].get("provider")
+
+
 def _only_local(app_name: str, rest: list[str]) -> bool:
     """With no provider set, the app is not deployed, so --include-local shows local runs only."""
-    return ("--include-local" in rest
-            and not config.merged_app(app_name)["platform"].get("provider"))
+    return "--include-local" in rest and _no_provider(app_name)
 
 
 def _not_deployed(app_name: str) -> runs_cli.RunHistory:
@@ -728,8 +731,12 @@ def health(app_names: list[str], as_json: bool) -> int:
     order. It has no terminal, so it cannot ask for a login. When a person could answer, each app
     whose read failed runs again alone, as it did before, so its provider can ask."""
     providers, errors, services = {}, {}, set()
+    not_deployed = set()
     for app_name in app_names:
         try:
+            if _no_provider(app_name) and not config.is_deployed(app_name):
+                not_deployed.add(app_name)
+                continue
             app, providers[app_name] = _load(app_name)
             if app["app_profile"] == "web":
                 services.add(app_name)
@@ -746,7 +753,8 @@ def health(app_names: list[str], as_json: bool) -> int:
             lines[app_name] = stderr.read()
 
     message = f"checking: {len(providers)} apps"
-    with nullcontext(console.Wait(message)) if as_json else console.waiting(message) as wait:
+    with (nullcontext(console.Wait(message)) if as_json or not providers
+          else console.waiting(message)) as wait:
         with ThreadPoolExecutor(HEALTH_PARALLEL) as pool:
             futures = [pool.submit(read, app_name) for app_name in providers]
             for done, future in enumerate(as_completed(futures), 1):
@@ -758,6 +766,8 @@ def health(app_names: list[str], as_json: bool) -> int:
         if app_name in errors:
             console.error(console.escape(errors[app_name]))
             answers[app_name] = None
+        elif app_name in not_deployed:
+            answers[app_name] = (False, [])
         elif found[app_name] is None and can_ask:
             answers[app_name] = read_health(providers[app_name], app_name)
         else:
