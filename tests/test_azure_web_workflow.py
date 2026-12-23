@@ -12,6 +12,16 @@ from conftest import add_app, plain
 from pdt import config, deploy_azure, deploy_azure_web as web_az
 from pdt.deploy_azure_container_apps import Release
 
+
+@pytest.fixture(autouse=True)
+def azure_audit_logs_already_on(monkeypatch):
+    """The deploys here run where pdt's audit logs are already on, so they read and write only
+    what the test is about; tests/test_azure_audit_logs.py covers the audit logs."""
+    from pdt import deploy_azure_container_apps as apps, deploy_azure_web as web
+    monkeypatch.setattr(apps, "audit_reads", lambda settings: None)
+    monkeypatch.setattr(apps, "audit_kept", lambda settings: None)
+    monkeypatch.setattr(web, "audit_kept", lambda settings: None)
+
 SETTINGS = {
     "subscription": "sub-1", "resource_group": "pdt", "region": "eastus", "suffix": "abc1234def",
     "registry": "pdtabc1234def", "identity": "pdt-runner", "vault": "pdt-abc1234def",
@@ -85,7 +95,7 @@ def cloud(project, monkeypatch):
                        "USD", ""))
 
     def read_state(settings, name, wanted, vault_token, locks, store, deployer, currency,
-                   job=None):
+                   job=None, audit=False):
         assert vault_token == "vault-token" and job is None
         cloud.record("read_state")
         return {"resources": [], "group": MANAGED, "registry": MANAGED,

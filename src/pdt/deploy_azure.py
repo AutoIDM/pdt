@@ -35,6 +35,15 @@ pre-releases; without that, uv before 0.12 refuses to resolve it.
 The script headers stop below Python 3.15, because azure-cli needs pymsalruntime
 on macOS and Windows, and pymsalruntime has no Python 3.15 wheels.
 
+Audit logs (deploy_common.AUDIT_NAME) go to Log Analytics workspace pdt-audit in
+the data store's group pdt-data, which destroy keeps, so they outlive the last
+app as the data store does: the project group and pdt-shared, whose workspace
+pdt-logs holds the jobs' output, both go with the last app. Diagnostic settings
+named pdt-audit send it the Key Vault's audit log (each read of a secret), the
+read, write, and delete logs of the data store's blobs, and the subscription's
+Activity Log (each change, which Azure itself keeps only 90 days). A sign-in to
+a web app is in the Microsoft Entra sign-in log of its application already.
+
 Every app owns one tagged Key Vault secret holding its env vars as one
 json blob, exposed to the job as PDT_ENV_JSON. Secret values are sent to
 Azure through a protected temporary file, never on the command line.
@@ -91,8 +100,9 @@ if "pdt" not in sys.modules:
     _spec.loader.exec_module(sys.modules["pdt"])
 from pdt import config, console, storage_cli
 from pdt.deploy_common import (
-    STORE_TAGS, CostEstimate, FatalAPIError, RetriableAPIError, cached_price, fail, fetch_json,
-    run_main, secret_contents, store_plan_lines, store_suffix)
+    AUDIT_NAME, AUDIT_RETENTION_DAYS, STORE_TAGS, CostEstimate, FatalAPIError, RetriableAPIError,
+    audit_kept_line, cached_price, fail, fetch_json, run_main, secret_contents, store_plan_lines,
+    store_suffix)
 from pdt.utils.email_auth import can_prompt
 from pdt.utils.storage import Store
 
@@ -139,6 +149,8 @@ API_VERSIONS = {
     "Microsoft.App": JOBS_API_VERSION,
     "Microsoft.Authorization": "2016-09-01",
     "Microsoft.ContainerRegistry": "2025-04-01",
+    # Diagnostic settings: the first version with category groups, and the one the CLI uses.
+    "Microsoft.Insights": "2021-05-01-preview",
     "Microsoft.KeyVault": "2025-05-01",
     "Microsoft.ManagedIdentity": "2023-01-31",
     "Microsoft.OperationalInsights": "2025-02-01",
@@ -1043,6 +1055,183 @@ def delete_secret(settings: dict[str, str], sid: str) -> None:
               settings["vault"], "--name", sid, retry_access=True)
 
 
+DIAGNOSTICS = "providers/Microsoft.Insights/diagnosticSettings"
+# A failed audit write names the role it needs and the key that turns audit logs off.
+AUDIT_HINTS = {"AuthorizationFailed": "Sending audit logs to Log Analytics needs the role "
+                                      "Monitoring Contributor (or Contributor) on the "
+                                      "subscription; or set audit-logs: false in pdt.yml"}
+
+
+@dataclass
+class AuditSetting:
+    """A diagnostic setting named AUDIT_NAME that sends `logs` of the resource `scope` (or of
+    the subscription) to the audit workspace. `current` is the setting as read, or None."""
+    label: str
+    scope: str
+    logs: tuple[dict, ...]
+    current: dict | None
+
+    @property
+    def path(self) -> str:
+        return f"{self.scope}/{DIAGNOSTICS}/{AUDIT_NAME}"
+
+    def changed(self, workspace_id: str) -> bool:
+        if self.current is None:
+            return True
+        properties = self.current.get("properties") or {}
+        if str(properties.get("workspaceId") or "").lower() != workspace_id.lower():
+            return True
+        held = [entry for entry in properties.get("logs") or [] if entry.get("enabled")]
+        return any(not any(all(entry.get(key) == value for key, value in wanted.items())
+                           for entry in held)
+                   for wanted in self.logs)
+
+    def body(self, workspace_id: str) -> dict:
+        return {"properties": {"workspaceId": workspace_id, "logs": [
+            {**wanted, "enabled": True} for wanted in self.logs]}}
+
+
+def audit_logs(*categories: str) -> tuple[dict, ...]:
+    return tuple({"category": category} for category in categories)
+
+
+def audit_workspace_id(settings: dict) -> str:
+    return (f"/subscriptions/{settings['subscription']}/resourceGroups/{STORE_GROUP}"
+            f"/providers/Microsoft.OperationalInsights/workspaces/{AUDIT_NAME}")
+
+
+class Audit:
+    """What the subscription holds of pdt's audit logs, read by `audit_reads`, and the changes
+    that make it hold all of them. The data store's setting waits for its storage account:
+    `store_coming` says this deploy creates it."""
+
+    def __init__(self, settings: dict, group: dict | None, workspace: dict | None,
+                 vault: AuditSetting, store: AuditSetting, activity: AuditSetting,
+                 store_found: bool):
+        self.settings = settings
+        self.group = group
+        self.workspace = workspace
+        self.vault = vault
+        self.store = store
+        self.activity = activity
+        self.store_found = store_found
+        self.store_coming = False
+
+    @property
+    def workspace_id(self) -> str:
+        return audit_workspace_id(self.settings)
+
+    @property
+    def retention_changed(self) -> bool:
+        return (self.workspace is not None
+                and (self.workspace.get("properties") or {}).get("retentionInDays")
+                != AUDIT_RETENTION_DAYS)
+
+    def settings_to_write(self) -> list[AuditSetting]:
+        wanted = [self.vault, self.activity]
+        if self.store_found or self.store_coming:
+            wanted.insert(1, self.store)
+        return [item for item in wanted if item.changed(self.workspace_id)]
+
+    def actions(self) -> list[console.Markup]:
+        label = f"Log Analytics workspace {console.value(AUDIT_NAME)}"
+        lines = []
+        if self.workspace is None:
+            lines.append(console.Markup(
+                f"create {label} in resource group {console.value(STORE_GROUP)}, which keeps "
+                f"each audit log {console.value(f'{AUDIT_RETENTION_DAYS} days')} and stays "
+                "after destroy, as the data store does"))
+        elif self.retention_changed:
+            lines.append(console.Markup(
+                f"keep each audit log in {label} "
+                f"{console.value(f'{AUDIT_RETENTION_DAYS} days')}"))
+        lines += [console.Markup(f"send {item.label} to {label}")
+                  for item in self.settings_to_write()]
+        return lines
+
+    def apply(self) -> None:
+        settings = self.settings
+        register_providers(("Microsoft.OperationalInsights", "Microsoft.Insights"))
+        if self.group is None:
+            console.step(f"creating resource group {console.value(STORE_GROUP)}")
+            run_quiet("group", "create", "--name", STORE_GROUP, "--location",
+                      settings["region"], "--tags", *STORE_TAG_ARGS, hints=AUDIT_HINTS)
+        if self.workspace is None:
+            console.step(f"creating Log Analytics workspace {console.value(AUDIT_NAME)}")
+            run_quiet("monitor", "log-analytics", "workspace", "create",
+                      "--resource-group", STORE_GROUP, "--workspace-name", AUDIT_NAME,
+                      "--location", settings["region"],
+                      "--retention-time", str(AUDIT_RETENTION_DAYS), "--tags", *STORE_TAG_ARGS,
+                      hints=AUDIT_HINTS,
+                      slow=f"creating: Log Analytics workspace {console.value(AUDIT_NAME)}")
+        elif self.retention_changed:
+            console.step(f"setting the retention of Log Analytics workspace "
+                         f"{console.value(AUDIT_NAME)}")
+            run_quiet("monitor", "log-analytics", "workspace", "update",
+                      "--resource-group", STORE_GROUP, "--workspace-name", AUDIT_NAME,
+                      "--retention-time", str(AUDIT_RETENTION_DAYS), hints=AUDIT_HINTS)
+        for item in self.settings_to_write():
+            console.step(f"sending {item.label} to Log Analytics workspace "
+                         f"{console.value(AUDIT_NAME)}")
+            run_quiet("rest", "--method", "put", "--url", arm_url(item.path),
+                      "--body", json.dumps(item.body(self.workspace_id)),
+                      retry_access=True, hints=AUDIT_HINTS)
+
+
+def audit_reads(settings: dict) -> Audit:
+    """What the subscription holds of pdt's audit logs. Reads only, so it runs in a worker."""
+    token = settings["token"]
+    store = store_settings(settings)
+    vault_id = resource_id(settings, "Microsoft.KeyVault", "vaults", settings["vault"])
+    blobs = f"{store['account_id']}/blobServices/default"
+    subscription = f"/subscriptions/{settings['subscription']}"
+
+    def setting(scope: str) -> dict | None:
+        return arm_get(token, arm_url(f"{scope}/{DIAGNOSTICS}/{AUDIT_NAME}"),
+                       ("monitor", "diagnostic-settings", "show", "--name", AUDIT_NAME))
+
+    group = arm_get(token, arm_url(store["group_id"]), ("group", "show", "--name", STORE_GROUP))
+    workspace = arm_get(token, arm_url(audit_workspace_id(settings)),
+                        ("monitor", "log-analytics", "workspace", "show"))
+    account = arm_get(token, arm_url(store["account_id"]),
+                      ("storage", "account", "show", "--name", store["account"]))
+    return Audit(
+        settings, group, workspace,
+        AuditSetting(console.Markup(f"the audit log of Key Vault "
+                                    f"{console.value(settings['vault'])} (each read of a "
+                                    "secret)"),
+                     vault_id, ({"categoryGroup": "audit"},), setting(vault_id)),
+        AuditSetting(console.Markup(f"the read, write, and delete logs of the blobs in storage "
+                                    f"account {console.value(store['account'])}"),
+                     blobs, audit_logs("StorageRead", "StorageWrite", "StorageDelete"),
+                     setting(blobs) if account is not None else None),
+        AuditSetting(console.Markup(f"the Activity Log of subscription "
+                                    f"{console.value(settings['subscription'])} (each change)"),
+                     subscription, audit_logs("Administrative", "Security", "Policy"),
+                     setting(subscription)),
+        account is not None)
+
+
+def audit_check(audit: Audit | None) -> None:
+    """Stops the deploy on a workspace named AUDIT_NAME that pdt did not make."""
+    if audit is not None:
+        require_managed(audit.group, f"resource group {console.value(STORE_GROUP)}")
+        require_managed(audit.workspace,
+                        f"Log Analytics workspace {console.value(AUDIT_NAME)} (set "
+                        f"{console.value('audit-logs: false')} in pdt.yml to leave audit logs "
+                        "alone)")
+
+
+def audit_kept(settings: dict) -> console.Markup | None:
+    """The destroy line for the audit workspace, when it exists."""
+    workspace = arm_get(settings["token"], arm_url(audit_workspace_id(settings)),
+                        ("monitor", "log-analytics", "workspace", "show"))
+    if workspace is None:
+        return None
+    return audit_kept_line(f"Log Analytics workspace {console.value(AUDIT_NAME)} in resource "
+                           f"group {console.value(STORE_GROUP)}")
+
+
 def other_pdt_apps(resources: list, exclude_app: str) -> list[str]:
     names = set()
     for resource in resources:
@@ -1279,8 +1468,10 @@ def ensure_store(settings: dict[str, str], store: dict[str, str], exists: bool) 
     if not exists:
         register_providers(("Microsoft.Storage",))
         console.step(f"creating {store_description(store)}")
-        run_quiet("group", "create", "--name", store["group"],
-                  "--location", settings["region"], "--tags", *STORE_TAG_ARGS)
+        # The audit logs' workspace may have made the group already, in an earlier region.
+        if az_json("group", "show", "--name", store["group"]) is None:
+            run_quiet("group", "create", "--name", store["group"],
+                      "--location", settings["region"], "--tags", *STORE_TAG_ARGS)
         run_quiet("storage", "account", "create", "--name", store["account"],
                   "--resource-group", store["group"], "--location", settings["region"],
                   "--sku", "Standard_LRS", "--allow-blob-public-access", "false",

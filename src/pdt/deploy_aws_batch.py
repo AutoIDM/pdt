@@ -21,6 +21,11 @@ a zip, builds and pushes the image with one build, and deletes the upload.
 A deploy that builds with Docker on this computer creates none of them.
 Destroy removes them with the shared ECR repository.
 
+Unless pdt.yml sets `audit-logs: false`, the account also holds the audit logs
+(deploy_aws.Audit): the CloudTrail trail `pdt-audit` for every region, and the
+private bucket `pdt-audit-<suffix>` it writes to, which deletes each file after
+400 days. Destroy keeps both, as it keeps the store bucket.
+
 Destroy also clears what a Fargate deployment of the same app left behind
 (LEGACY_ACTIONS, legacy_fargate_cleanup); drop both once every project has
 moved to Batch.
@@ -48,7 +53,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from pdt import config, console, lifecycle, regions, runs_cli, sizes
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_aws import (
-    BUILD_BUCKET_PREFIX, COMMON_ACTIONS, MANAGED_TAGS, RETRIES, SCHEDULE_GROUP,
+    AUDIT_ACTIONS, BUILD_BUCKET_PREFIX, COMMON_ACTIONS, MANAGED_TAGS, RETRIES, SCHEDULE_GROUP,
     aws_schedule_expression,
     aws_settings, clients_for, cost_estimate, delete_log_group, delete_role,
     delete_secret, list_price, recent_stream_seconds, run_basis,
@@ -59,10 +64,11 @@ from pdt.deploy_aws import (
     delete_schedule_group, other_schedules, preflight, resource_exists, retry, secret_statements,
     store_cost, store_exists, store_read_statements, store_statements, store_url,
     with_conflict_retry,
-    with_role_propagation_retry,
+    with_role_propagation_retry, audit_bucket, audit_state,
 )
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, ensure_image, fail,
+    AUDIT_NAME, BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, audit_kept_line, build_in_cloud,
+    ensure_image, exclude_audit, fail,
     gather_secrets, image_action, only_secrets_changed, report_job_page, run_build, run_secrets,
     secret_contents, skip_unchanged, ssh_build_args, store_kept_line, store_name,
     store_plan_lines, store_suffix, target_labels, warn_if_locked,
@@ -152,7 +158,15 @@ LEGACY_ACTIONS = [
     "ecs:ListTaskDefinitions",
     "ecs:ListTasks",
 ]
-DEPLOYER_ACTIONS = sorted(COMMON_ACTIONS + BATCH_ACTIONS + CODEBUILD_ACTIONS + LEGACY_ACTIONS)
+# What a project that sets `audit-logs: false` needs; DEPLOYER_ACTIONS adds the audit logs.
+UNAUDITED_ACTIONS = sorted(set(COMMON_ACTIONS + BATCH_ACTIONS + CODEBUILD_ACTIONS + LEGACY_ACTIONS))
+DEPLOYER_ACTIONS = sorted(set(UNAUDITED_ACTIONS + AUDIT_ACTIONS))
+
+
+def deployer_actions(app: dict) -> list[str]:
+    """The actions the deployer must hold for `app`: no audit-log action when the project's
+    pdt.yml turns the audit logs off."""
+    return DEPLOYER_ACTIONS if app.get("audit_logs", True) else UNAUDITED_ACTIONS
 BUILD_PROJECT = "pdt"
 BUILD_ROLE = "pdt-codebuild"
 # Under /pdt/ so the deployer's log grants cover it, and two levels deep so no app's
@@ -844,7 +858,7 @@ def secrets(app: dict, action: str, assume_yes: bool, name: str | None = None) -
     expected_account, region = aws_settings(app, session)
     clients = batch_clients(session)
     _account, wait_for_permissions = preflight(
-        clients["sts"], clients["iam"], expected_account, region, DEPLOYER_ACTIONS)
+        clients["sts"], clients["iam"], expected_account, region, deployer_actions(app))
     wait_for_permissions()
     client = clients["secretsmanager"]
     name = resource_names(app["name"])["secret"]
@@ -913,7 +927,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                              assume_yes, plan_only)
     cloud = build_in_cloud(app, "CodeBuild", DOCKER_PLATFORM)
     account, wait_for_permissions = preflight(
-        clients["sts"], clients["iam"], expected_account, region, DEPLOYER_ACTIONS)
+        clients["sts"], clients["iam"], expected_account, region, deployer_actions(app))
     cron = config.cron_expression(app["schedule"])
     size = sizes.size(app, "aws")
     expression = aws_schedule_expression(cron)
@@ -948,6 +962,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         }
         if store or read_apps:
             reads["store"] = pool.submit(store_state)
+        if app.get("audit_logs", True):
+            reads["audit"] = pool.submit(audit_state, session, account, region, bucket)
         if cloud:
             reads["project"] = pool.submit(build_project, clients["codebuild"])
             reads["build_role"] = pool.submit(resource_exists, clients["iam"], "get_role",
@@ -962,6 +978,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     schedule_exists = found["schedule"]
     secret_exists = found["secret"]
     store_present, usage = found["store"] if store or read_apps else (False, None)
+    audit = found.get("audit")
+    if audit is not None:
+        audit.check_owned()
     if cloud:
         project = found["project"]
         build_role_exists = found["build_role"]
@@ -1018,8 +1037,12 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     actions += [console.Markup(f"grant {console.value(names['job_role'])} read access to "
                                f"{console.value(f'{other}/')} in bucket {console.value(bucket)}")
                 for other in read_apps]
+    if audit is not None:
+        actions += audit.actions()
     estimate = cost_estimate_for(clients["logs"], names, region, cron, schedule_exists, usage,
                                  regions.local_currency(), size)
+    if audit is not None:
+        exclude_audit(estimate)
     wait_for_permissions()
     if plan_only:
         return show_plan(actions, estimate)
@@ -1031,6 +1054,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if labels:
         clients["batch"].untag_resource(resourceArn=revisions[0]["jobDefinitionArn"],
                                         tagKeys=labels)
+    if audit is not None:
+        audit.apply()
     console.step(f"reconciling AWS resources in {console.value(account)} "
                  f"({console.value(region)})")
     repository_uri = ensure_repository(clients["ecr"])
@@ -1156,7 +1181,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
     expected_account, region = aws_settings(app, session)
     clients = batch_clients(session)
     account, wait_for_permissions = preflight(
-        clients["sts"], clients["iam"], expected_account, region, DEPLOYER_ACTIONS)
+        clients["sts"], clients["iam"], expected_account, region, deployer_actions(app))
     names = resource_names(app["name"])
     batch, scheduler, iam = clients["batch"], clients["scheduler"], clients["iam"]
     plan: list[tuple[str, Callable]] = []
@@ -1230,6 +1255,10 @@ def destroy(app: dict, assume_yes: bool) -> int:
         store_present = store_exists(clients["s3"], bucket) if store else False
         if store_present:
             warn_if_locked(store, app["name"])
+        # The audit logs stay after the last app, as the data store does.
+        audit_kept = (app.get("audit_logs", True)
+                      and not other_job_definitions(batch, names["job_definition"])
+                      and store_exists(clients["s3"], audit_bucket(account)))
     wait_for_permissions()
     if not confirm([line for line, _action in plan], assume_yes):
         console.warn("Aborted; nothing was changed.")
@@ -1242,6 +1271,10 @@ def destroy(app: dict, assume_yes: bool) -> int:
     if store_present:
         console.say(store_kept_line(f"bucket {console.value(bucket)}", store.usage()[0],
                                     app["name"]))
+    if audit_kept:
+        label = audit_kept_line(f"CloudTrail trail {console.value(AUDIT_NAME)} and S3 bucket "
+                                f"{console.value(audit_bucket(account))}")
+        console.say(label)
     return 0
 
 
