@@ -603,10 +603,13 @@ def execution_run(execution: dict) -> runs_cli.Run:
     return runs_cli.Run(str(execution.get("name") or ""), started, ended, status)
 
 
-def list_runs(settings: dict, job: str) -> list[runs_cli.Run]:
-    execs = az_json("containerapp", "job", "execution", "list", "--name", job,
-                    "--resource-group", settings["resource_group"]) or []
-    found = [execution_run(execution) for execution in execs]
+def list_runs(settings: dict, job: str, required: bool = False) -> list[runs_cli.Run]:
+    command = ("containerapp", "job", "execution", "list", "--name", job,
+               "--resource-group", settings["resource_group"])
+    execs = (json.loads(run_quiet(*command, "--output", "json") or "null") if required
+             else az_json(*command)) or []
+    found = [execution_run(execution) for execution in execs
+             if (execution.get("properties") or {}).get("startTime")]
     found.sort(key=lambda run: run.started, reverse=True)
     if not found:
         return found
@@ -625,9 +628,16 @@ def list_runs(settings: dict, job: str) -> list[runs_cli.Run]:
 
 
 def log_query(settings: dict, query: str) -> list[list]:
-    workspace_id = az_tsv("monitor", "log-analytics", "workspace", "show",
-                          "--resource-group", settings["environment"].resource_group,
-                          "--workspace-name", settings["workspace"], "--query", "customerId")
+    workspace = az("monitor", "log-analytics", "workspace", "show",
+                   "--resource-group", settings["environment"].resource_group,
+                   "--workspace-name", settings["workspace"], "--query", "customerId",
+                   "--output", "tsv")
+    if workspace.returncode != 0:
+        console.warn_once(f"pdt cannot read Log Analytics workspace "
+                          f"{console.value(settings['workspace'])}, so it shows no logs or exit "
+                          f"codes: {console.escape(workspace.stderr.strip())}")
+        return []
+    workspace_id = workspace.stdout.strip()
     # `az monitor log-analytics query` needs an extension that pip cannot install
     # into pdt's uv environment, so this calls the query API directly.
     proc = az("rest", "--method", "post", "--resource", LOG_ANALYTICS_API,
@@ -644,7 +654,7 @@ def log_query(settings: dict, query: str) -> list[list]:
                               f"{console.escape(proc.stderr.strip())}")
         return []
     result = json.loads(proc.stdout or "null") or {}
-    return result.get("tables", [{}])[0].get("rows", [])
+    return (result.get("tables") or [{}])[0].get("rows") or []
 
 
 def read_lines(settings: dict, job: str, execution: str,
@@ -770,10 +780,28 @@ def stream_lines(settings: dict, job: str, run: runs_cli.Run,
         raise runs_cli.StreamError(f"Azure sent a log stream pdt cannot read: {exc!r}") from exc
 
 
+def history(app: dict, settings: dict) -> runs_cli.RunHistory:
+    job, current = find_job(settings, app["name"])
+    return runs_cli.RunHistory(
+        lambda: list_runs(settings, job, required=current is not None),
+        lambda run, since: read_lines(settings, job, run.id, since),
+        deployed=current is not None, page=lambda: job_history_url(settings, job),
+        store="Azure Log Analytics", delay=runs_cli.LOG_DELAY,
+        # Measured in October 2026: Log Analytics showed a line up to 133 s
+        # after the write. Only a run with no live log reads it.
+        hold=datetime.timedelta(seconds=150),
+        read_many=lambda chosen: read_many(settings, job, [run.id for run in chosen]),
+        stream=lambda run, follow: stream_lines(settings, job, run, follow),
+        place=runs_cli.LogPlace(
+            "Log Analytics workspace",
+            f"{settings['workspace']}, by execution name", "Execution",
+            lambda runs: [run.id for run in runs],
+            lambda: logs_query_url(settings, job),
+            lambda execution: logs_query_url(settings, job, execution)))
+
+
 def runs(app: dict, settings: dict, rest: list[str]) -> int:
-    job, _current = find_job(settings, app["name"])
-    return runs_cli.runs(lambda: list_runs(settings, job), app["name"], rest,
-                         page=job_history_url(settings, job))
+    return runs_cli.runs(history(app, settings), app["name"], rest)
 
 
 def job_url(settings: dict, job: str, action: str = "") -> str:
@@ -849,23 +877,7 @@ def start(app: dict, settings: dict, follow: bool = False) -> int:
 
 def logs(app: dict, settings: dict, rest: list[str],
          new: Callable[[runs_cli.Run], bool] | None = None) -> int:
-    job, _current = find_job(settings, app["name"])
-    return runs_cli.logs(lambda: list_runs(settings, job),
-                         lambda run, since: read_lines(settings, job, run.id, since),
-                         app["name"], rest,
-                         store="Azure Log Analytics", delay=runs_cli.LOG_DELAY,
-                         # Measured in October 2026: Log Analytics showed a line up to 133 s
-                         # after the write. Only a run with no live log reads it.
-                         hold=datetime.timedelta(seconds=150),
-                         read_many=lambda chosen: read_many(settings, job,
-                                                            [run.id for run in chosen]),
-                         stream=lambda run, follow: stream_lines(settings, job, run, follow),
-                         new=new, place=runs_cli.LogPlace(
-                             "Log Analytics workspace",
-                             f"{settings['workspace']}, by execution name", "Execution",
-                             lambda runs: [run.id for run in runs],
-                             lambda: logs_query_url(settings, job),
-                             lambda execution: logs_query_url(settings, job, execution)))
+    return runs_cli.logs(history(app, settings), app["name"], rest, new=new)
 
 
 def unit_prices(region: str, currency: str, secrets: bool, storage: bool) -> dict[str, float]:

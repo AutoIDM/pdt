@@ -16,13 +16,13 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 | `pdt destroy APP [--yes]` | Remove all deployed resources for an app (`--all [--skip-failures]` for all deployed apps) |
 | `pdt login APP` | Sign in again to the app's cloud provider |
 | `pdt pause APP` / `pdt unpause APP` | Pause or resume a job's schedule, or stop/start a web app |
-| `pdt health [APP \| --all] [--json]` | Check whether each deployed app's last run succeeded (exits 1 on failure) |
-| `pdt runs APP [--since ...] [--span ...] [--count N] [--open \| --json]` | List a deployed app's recent runs and exit codes |
-| `pdt logs APP [N] [--failed] [--id ID] [--errors] [--follow \| --no-follow] [--json]` | Read or tail logs for a deployed app (or `--list` to list run logs) |
+| `pdt health [APP \| --all] [--json]` | Check whether each app is deployed and its last run succeeded (exits 1 on failure) |
+| `pdt runs APP [--include-local] [--since ...] [--span ...] [--count N] [--open \| --json]` | List a deployed app's recent runs and exit codes |
+| `pdt logs APP [N] [--include-local] [--failed] [--id ID] [--errors] [--follow \| --no-follow] [--json]` | Read or tail logs for a deployed app (or `--list` to list run logs) |
 | `pdt alerts setup` / `pdt alerts test` | Configure or test Slack and Microsoft Teams notifications |
 | `pdt gui [--port N] [--background] [--no-browser] [--stop]` | Open the local browser dashboard and DuckDB SQL workbench |
 | `pdt secrets APP [diff \| save \| get \| set NAME] [--yes]` | Compare, push, fetch, or set a deployed app's secrets |
-| `pdt storage APP ls\|get\|query\|unlock\|destroy` | Browse, download, query with SQL, unlock state, or delete an app's stored files |
+| `pdt storage APP ls\|get\|query\|unlock\|destroy [--local]` | Browse, download, query with SQL, unlock state, or delete an app's stored files |
 | `pdt aws ...` / `pdt az ...` / `pdt gcloud ...` | Run the managed AWS, Azure, or Google Cloud CLI (installs if missing) |
 | `pdt upgrade` | Upgrade `pdt-cli` and raise the `pdt-cli` pin in every app's `run.py` |
 | `pdt completion [SHELL] [--script]` | Install or print shell tab-completion scripts |
@@ -59,10 +59,10 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 
 ## Check a deployed app
 
-- **`pdt health [APP] [--all] [--json]`** — Show whether each deployed app's last run succeeded (or whether a web app is healthy); exits `1` when any checked app failed. A web app also shows its URL, read from the app that this project deployed. `--json` gives `url` for a web app and `null` for a job. Inside an app folder, checks only that app unless `--all` is passed.
-- **`pdt runs APP [--since WINDOW] [--span DURATION] [--count N] [--open] [--json]`** — List recent runs of a deployed app with exit codes. Defaults to the 10 newest runs. `--since` accepts `12h`, `3d`, `2w`, `2026-09-20`, or `2026-09-20T14:00`; `--span` limits runs to a duration after `--since` (`12h`, `3d`, `2w`); `--count N` keeps at most `N` newest runs. Run numbers stay stable across filters. `--open` opens the runs view in Task Scheduler or the cloud console.
-- **`pdt logs APP [N] [--id ID] [--failed] [--errors] [--since ...] [--span ...] [--count N] [--lines N] [--head] [--full] [--follow | --no-follow] [--list] [--open] [--json]`** — Read the log of run `N` as `pdt runs` numbers it (default `1`, the newest).
-  - Selection: `--failed` picks the newest failed run; `--id ID` picks by run ID (repeatable; `--json` returns an object keyed by ID); `--list` lists available run logs with the same window flags as `pdt runs`.
+- **`pdt health [APP] [--all] [--json]`** — Show whether each app is deployed and whether its last run succeeded (or whether a web app is healthy); exits `1` when any checked app failed or pdt could not read it (`unknown`). A web app also shows its URL, read from the app that this project deployed. `--json` gives `url` for a web app and `null` for a job. Inside an app folder, checks only that app unless `--all` is passed.
+- **`pdt runs APP [--include-local] [--since WINDOW] [--span DURATION] [--count N] [--open] [--json]`** — List recent runs of a deployed app with exit codes. Defaults to the 10 newest runs. `--since` accepts `12h`, `3d`, `2w`, `2026-09-20`, or `2026-09-20T14:00`; `--span` limits runs to a duration after `--since` (`12h`, `3d`, `2w`); `--count N` keeps at most `N` newest runs. Run numbers stay stable across filters. `--include-local` adds the runs of `pdt run` on this computer. `--open` opens the runs view in Task Scheduler or the cloud console.
+- **`pdt logs APP [N] [--include-local] [--id ID] [--failed] [--errors] [--since ...] [--span ...] [--count N] [--lines N] [--head] [--full] [--follow | --no-follow] [--list] [--open] [--json]`** — Read the log of run `N` as `pdt runs` numbers it (default `1`, the newest).
+  - Selection: `--include-local` also counts the runs of `pdt run` on this computer, as `pdt runs APP --include-local` numbers them; `--failed` picks the newest failed run; `--id ID` picks by run ID (repeatable; `--json` returns an object keyed by ID); `--list` lists available run logs with the same window flags as `pdt runs`.
   - Filtering & paging: `--errors` omits `DEBUG` and `INFO` lines; defaults to the last 20 lines (`--lines N`, `--head` for first lines, `--full` for all lines).
   - Live tailing: `--follow` streams lines in time order until the run finishes (using Azure container log stream, Cloud Logging tail, or CloudWatch Logs Live Tail while running). At a terminal, reading one run that is still running follows it without `--follow`, so you see it to the end; `--no-follow` prints only the lines written so far. `--json`, `--head`, and several `--id` never follow.
   - Opening: `--open` opens the logs folder on Windows or the cloud console (for the app, or for a specific run when given `N`, `--failed`, or `--id`).
@@ -83,6 +83,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
   - `unlock [--yes]` — Release a stale state lock left behind by a crashed run.
   - `destroy [--yes]` — Delete all stored files for `APP` (the only command that deletes storage data).
   - `--open` (with no subcommand) — Open the app's storage folder in File Explorer or the cloud console.
+  - `--local` (with any of these) — Use the files of `pdt run` in `.pdt/storage/APP/` instead of the deployed app's.
 
 ## Cloud CLIs
 

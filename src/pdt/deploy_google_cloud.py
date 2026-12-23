@@ -275,7 +275,7 @@ def read_json_or_none(*args: str):
     if detail:
         console.say(console.escape(detail))
     command = "pdt gcloud " + " ".join(args[:4])
-    fail(f"{console.value(command)} failed while checking resource ownership")
+    fail(f"{console.value(command)} failed")
 
 
 def list_json(*args: str) -> list:
@@ -2531,8 +2531,8 @@ def execution_run(execution: dict) -> runs_cli.Run:
 
 
 def list_runs(project: str, region: str, job: str) -> list[runs_cli.Run]:
-    executions = describe_json("run", "jobs", "executions", "list", "--job", job,
-                               "--region", region, "--project", project)
+    executions = read_json_or_none("run", "jobs", "executions", "list", "--job", job,
+                                   "--region", region, "--project", project)
     if not executions:
         return []
     found = [execution_run(execution) for execution in executions]
@@ -2656,31 +2656,34 @@ def stream_lines(project: str, run: runs_cli.Run, follow: bool) -> Iterator[runs
         stop.set()
 
 
-def runs(app: dict, rest: list[str], assume_yes: bool) -> int:
+def history(app: dict, assume_yes: bool) -> runs_cli.RunHistory:
     project, region = project_region(app)
     project = preflight(app, project, assume_yes)
     job = f"pdt-{app['name']}"
-    return runs_cli.runs(lambda: list_runs(project, region, job), app["name"], rest,
-                         page=f"https://console.cloud.google.com/run/jobs/details/{region}/{job}"
-                              f"/executions?project={project}")
+    return runs_cli.RunHistory(
+        lambda: list_runs(project, region, job),
+        lambda run, since: read_lines(project, run.id, since),
+        deployed=lambda: run_or_none("jobs", job, region, project) is not None,
+        page=lambda: f"https://console.cloud.google.com/run/jobs/details/{region}/{job}"
+                     f"/executions?project={project}",
+        store="Cloud Logging", delay=runs_cli.LOG_DELAY, hold=HOLD,
+        stream=lambda run, follow: stream_lines(project, run, follow),
+        place=runs_cli.LogPlace(
+            "Cloud Logging", f"project {project}, by execution name", "Execution",
+            lambda runs: [run.id for run in runs],
+            lambda: job_logs_url(project, region, job),
+            lambda execution: "https://console.cloud.google.com/logs/query;query="
+            f"{urllib.parse.quote(execution_filter(execution), safe='')}"
+            f"?project={project}"))
+
+
+def runs(app: dict, rest: list[str], assume_yes: bool) -> int:
+    return runs_cli.runs(history(app, assume_yes), app["name"], rest)
 
 
 def logs(app: dict, rest: list[str], assume_yes: bool,
          new: Callable[[runs_cli.Run], bool] | None = None) -> int:
-    project, region = project_region(app)
-    project = preflight(app, project, assume_yes)
-    job = f"pdt-{app['name']}"
-    return runs_cli.logs(lambda: list_runs(project, region, job),
-                         lambda run, since: read_lines(project, run.id, since), app["name"], rest,
-                         store="Cloud Logging", delay=runs_cli.LOG_DELAY, hold=HOLD,
-                         stream=lambda run, follow: stream_lines(project, run, follow), new=new,
-                         place=runs_cli.LogPlace(
-                             "Cloud Logging", f"project {project}, by execution name", "Execution",
-                             lambda runs: [run.id for run in runs],
-                             lambda: job_logs_url(project, region, job),
-                             lambda execution: "https://console.cloud.google.com/logs/query;query="
-                             f"{urllib.parse.quote(execution_filter(execution), safe='')}"
-                             f"?project={project}"))
+    return runs_cli.logs(history(app, assume_yes), app["name"], rest, new=new)
 
 
 def pause(app: dict, paused: bool, assume_yes: bool) -> int:

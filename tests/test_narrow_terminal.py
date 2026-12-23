@@ -75,9 +75,9 @@ def tables() -> None:
     console.secret_changes([("updated", "MICROSOFT_GRAPH_CLIENT_SECRET", "abc1****", "xyz9****"),
                             ("new", "SLACK_WEBHOOK_URL", "", "http****")])
     started = datetime(2026, 10, 14, 20, 0, tzinfo=UTC)
-    runs_cli.health({"quarterly-license-report": [
+    runs_cli.health({"quarterly-license-report": (True, [
         runs_cli.Run("pdt-quarterly-license-report-850a747-29867040", started, started,
-                     "succeeded", 0, 1)]}, False)
+                     "succeeded", 0, 1)])}, False)
 
 
 @pytest.mark.parametrize("columns", [60, 100])

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from rich.text import Text
 
-from pdt import console, deploy, deploy_common, deploy_google_cloud, google_oauth, watch
+from pdt import config, console, deploy, deploy_common, deploy_google_cloud, google_oauth, watch
 
 # verify/scripts holds the live verification framework. It ships with the
 # user's project, not with the wheel, so it is not importable as a package.
@@ -34,6 +34,13 @@ def google_knows_every_oauth_client(monkeypatch):
 @pytest.fixture(autouse=True)
 def no_provider_lookup(monkeypatch):
     monkeypatch.setattr(deploy, "deployed_at_provider", lambda app_name, stderr=None: False)
+
+
+@pytest.fixture(autouse=True)
+def local_logs(tmp_path, monkeypatch):
+    home = tmp_path.parent / f"{tmp_path.name}-state"
+    monkeypatch.setattr(config, "state_home", lambda: home)
+    return home / "pdt" / "logs"
 
 
 @pytest.fixture(autouse=True)
@@ -144,4 +151,4 @@ def built_image(app, image, image_platform, cloud_builder, deployed, current, bu
 
 def started(run):
     return lambda command, **kwargs: SimpleNamespace(
-        wait=lambda: run(command, **kwargs).returncode)
+        wait=lambda timeout=None: run(command, **kwargs).returncode)

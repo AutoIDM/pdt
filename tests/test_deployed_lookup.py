@@ -1,10 +1,13 @@
+import json
 import subprocess
+from datetime import UTC, datetime
 
 import pytest
 
 from conftest import add_app
-from pdt import (cli, config, deploy, deploy_aws_batch, deploy_azure_container_apps,
-                 deploy_google_cloud, deploy_google_cloud_web, deploy_windows)
+from pdt import (cli, config, deploy, deploy_aws_batch, deploy_azure,
+                 deploy_azure_container_apps, deploy_google_cloud, deploy_google_cloud_web, deploy_windows,
+                 runs_cli)
 from test_aws_pause import FakeScheduler, FakeSession, schedule
 
 LOOKUP = deploy.deployed_at_provider
@@ -102,6 +105,57 @@ def test_google_cloud_says_whether_the_job_exists(monkeypatch, capsys, found, pr
     assert deploy_google_cloud.deployed({"name": "warehouse"}, False) == 0
     assert reads[0][:4] == ("run", "jobs", "describe", "pdt-warehouse")
     assert capsys.readouterr().out.strip() == printed
+
+
+HEALTH = ["--json", "--health"]
+
+
+def health_answer(capsys):
+    return json.loads(capsys.readouterr().out.splitlines()[-1])
+
+
+def test_google_cloud_health_of_a_job_that_does_not_exist(monkeypatch, capsys):
+    monkeypatch.setattr(deploy_google_cloud, "project_region", lambda app: ("p", "us-east1"))
+    monkeypatch.setattr(deploy_google_cloud, "preflight", lambda app, project, yes: project)
+    monkeypatch.setattr(deploy_google_cloud, "run_or_none", lambda *a: None)
+    monkeypatch.setattr(deploy_google_cloud, "gcloud",
+                        lambda *a: subprocess.CompletedProcess(a, 0, "[]", ""))
+    assert deploy_google_cloud.runs({"name": "warehouse"}, HEALTH, False) == 0
+    assert health_answer(capsys) == {"deployed": False, "runs": []}
+
+
+def test_google_cloud_health_fails_when_the_runs_cannot_be_read(monkeypatch, capsys):
+    monkeypatch.setattr(deploy_google_cloud, "project_region", lambda app: ("p", "us-east1"))
+    monkeypatch.setattr(deploy_google_cloud, "preflight", lambda app, project, yes: project)
+    monkeypatch.setattr(deploy_google_cloud, "run_or_none", lambda *a: {"metadata": {}})
+    monkeypatch.setattr(deploy_google_cloud, "gcloud", lambda *a: subprocess.CompletedProcess(
+        a, 1, "", "ERROR: PERMISSION_DENIED"))
+    with pytest.raises(SystemExit):
+        deploy_google_cloud.runs({"name": "warehouse"}, HEALTH, False)
+    assert "PERMISSION_DENIED" in capsys.readouterr().out
+
+
+def test_aws_health_ignores_the_runs_of_a_destroyed_job(monkeypatch, capsys):
+    session = FakeSession(FakeScheduler(None))
+    session.region_name = "us-east-1"
+    monkeypatch.setattr(deploy_aws_batch, "console_url", lambda session, url: url)
+    monkeypatch.setattr(deploy_aws_batch, "console_note", lambda app, session: "")
+    monkeypatch.setattr(deploy_aws_batch, "list_runs", lambda *a: [runs_cli.Run(
+        "old", datetime(2026, 9, 23, tzinfo=UTC), None, "failed")])
+    assert deploy_aws_batch.runs({"name": "my-app"}, session, HEALTH) == 0
+    assert health_answer(capsys) == {"deployed": False, "runs": []}
+
+
+def test_azure_health_fails_when_the_runs_cannot_be_read(monkeypatch, capsys):
+    monkeypatch.setattr(deploy_azure_container_apps, "find_job",
+                        lambda settings, name: ("pdt-my-app", {"name": "pdt-my-app"}))
+    monkeypatch.setattr(deploy_azure_container_apps, "job_history_url", lambda settings, job: "")
+    monkeypatch.setattr(deploy_azure, "az", lambda *a: subprocess.CompletedProcess(
+        a, 1, "", "ERROR: AuthorizationFailed"))
+    with pytest.raises(SystemExit):
+        deploy_azure_container_apps.runs({"name": "my-app"}, {"resource_group": "pdt", "workspace": "pdt-logs"},
+                                         HEALTH)
+    assert "AuthorizationFailed" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("found, printed", [({"name": "pdt-dashboard"}, "true"), (None, "false")])

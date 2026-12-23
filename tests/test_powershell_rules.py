@@ -331,6 +331,7 @@ def test_install_command_installs_imports_and_probes():
 
 def test_the_gallery_lookup_runs_one_pwsh_and_caches_empty_answers(tmp_path, monkeypatch):
     monkeypatch.setattr(powershell, "GALLERY_CACHE", tmp_path / "psgallery.json")
+    powershell.GALLERY_CACHE.write_text("{\"Get-")
     monkeypatch.setattr(powershell.pwsh, "ensure_pwsh", lambda: "pwsh")
     calls = []
 

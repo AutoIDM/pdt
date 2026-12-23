@@ -1371,29 +1371,43 @@ def stream_lines(batch, logs, log_group: str, run: runs_cli.Run,
         events.close()
 
 
-def runs(app: dict, session, rest: list[str]) -> int:
+def history(app: dict, session) -> runs_cli.RunHistory:
     names = resource_names(app["name"])
-    batch = session.client("batch", config=RETRIES)
+    batch, logs_client = session.client("batch", config=RETRIES), session.client("logs", config=RETRIES)
     region = session.region_name
-    return runs_cli.runs(lambda: list_runs(batch, names["job_definition"]), app["name"], rest,
-                         page=console_url(session, f"https://{region}.console.aws.amazon.com"
-                                                   f"/batch/home?region={region}#jobs"),
-                         note=" ".join(filter(None, (
-                             console_note(app, session),
-                             f"Choose the job queue {console.value(JOB_QUEUE.name)} to see "
-                             f"the runs of {console.value(names['job_definition'])}."))))
+    return runs_cli.RunHistory(
+        lambda: list_runs(batch, names["job_definition"]),
+        lambda run, since: read_lines(batch, logs_client, names["log_group"], run, since),
+        deployed=lambda: has_schedule(app, session),
+        page=lambda: console_url(session, f"https://{region}.console.aws.amazon.com"
+                                          f"/batch/home?region={region}#jobs"),
+        note=" ".join(filter(None, (
+            console_note(app, session),
+            f"Choose the job queue {console.value(JOB_QUEUE.name)} to see "
+            f"the runs of {console.value(names['job_definition'])}."))),
+        store="CloudWatch Logs", delay=runs_cli.LOG_DELAY, hold=HOLD,
+        stream=lambda run, follow: stream_lines(batch, logs_client, names["log_group"], run, follow),
+        place=runs_cli.LogPlace(
+            "CloudWatch log group", names["log_group"], "Log Stream",
+            lambda runs: log_streams(batch, runs),
+            lambda: console_url(session, log_group_url(region, names["log_group"])),
+            lambda stream: console_url(session, log_group_url(region, names["log_group"], stream)),
+            note=console_note(app, session)))
+
+
+def runs(app: dict, session, rest: list[str]) -> int:
+    return runs_cli.runs(history(app, session), app["name"], rest)
+
+
+def has_schedule(app: dict, session) -> bool:
+    """Whether the app is deployed. Batch lists the runs of a destroyed job for at least 7 days,
+    so its runs do not say."""
+    return resource_exists(session.client("scheduler", config=RETRIES), "get_schedule",
+                           Name=resource_names(app["name"])["schedule"], GroupName=SCHEDULE_GROUP)
 
 
 def deployed(app: dict, session) -> int:
-    scheduler = session.client("scheduler", config=RETRIES)
-    try:
-        scheduler.get_schedule(Name=resource_names(app["name"])["schedule"], GroupName=SCHEDULE_GROUP)
-    except Exception as exc:
-        if not not_found(exc):
-            raise
-        console.data("false")
-        return 0
-    console.data("true")
+    console.data(json.dumps(has_schedule(app, session)))
     return 0
 
 
@@ -1446,17 +1460,4 @@ def start(app: dict, session, follow: bool = False) -> int:
 
 def logs(app: dict, session, rest: list[str],
          new: Callable[[runs_cli.Run], bool] | None = None) -> int:
-    names = resource_names(app["name"])
-    batch, logs_client = session.client("batch", config=RETRIES), session.client("logs", config=RETRIES)
-    return runs_cli.logs(
-        lambda: list_runs(batch, names["job_definition"]),
-        lambda run, since: read_lines(batch, logs_client, names["log_group"], run, since),
-        app["name"], rest, store="CloudWatch Logs", delay=runs_cli.LOG_DELAY, hold=HOLD,
-        stream=lambda run, follow: stream_lines(batch, logs_client, names["log_group"], run, follow),
-        new=new, place=runs_cli.LogPlace(
-            "CloudWatch log group", names["log_group"], "Log Stream",
-            lambda runs: log_streams(batch, runs),
-            lambda: console_url(session, log_group_url(session.region_name, names["log_group"])),
-            lambda stream: console_url(
-                session, log_group_url(session.region_name, names["log_group"], stream)),
-            note=console_note(app, session)))
+    return runs_cli.logs(history(app, session), app["name"], rest, new=new)

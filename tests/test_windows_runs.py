@@ -5,7 +5,7 @@ import pytest
 
 from conftest import add_app, plain
 from pdt.deploy import DECLINED
-from pdt import config, deploy_windows, runs_cli
+from pdt import config, deploy_windows, run_files, runs_cli
 
 
 @pytest.fixture
@@ -208,7 +208,7 @@ def test_follow_reads_each_line_the_runner_adds_until_the_exit_line(project, mon
     lines = deploy_windows.read_lines("my-report", run, follow=True)
 
     assert [line.message for line in lines] == ["first", "second", "pdt: exit 0"]
-    assert naps == [deploy_windows.FOLLOW_POLL_SECONDS] * 3
+    assert naps == [run_files.FOLLOW_POLL_SECONDS] * 3
 
 
 def test_follow_ends_when_the_log_stays_quiet(project, monkeypatch):
@@ -241,15 +241,15 @@ def test_list_runs_reads_only_the_end_of_each_log_and_asks_only_about_the_newest
     monkeypatch.setattr(deploy_windows, "_task_running",
                         lambda powershell, name: asked.append(name) or True)
     reads = []
-    real_read = deploy_windows.parse_line
-    monkeypatch.setattr(deploy_windows, "parse_line",
+    real_read = run_files.parse_line
+    monkeypatch.setattr(run_files, "parse_line",
                         lambda raw: reads.append(len(raw)) or real_read(raw))
 
     found = deploy_windows.list_runs("my-report")
 
     assert [run.status for run in found] == ["running", "succeeded", "failed"]
     assert asked == ["pdt-my-report"]
-    assert max(reads) < deploy_windows.EXIT_LINE_BYTES
+    assert max(reads) < run_files.EXIT_LINE_BYTES
 
 
 def test_list_runs_does_not_take_an_exit_marker_from_the_middle_of_a_line(project, monkeypatch):

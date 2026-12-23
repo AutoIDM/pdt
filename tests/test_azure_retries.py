@@ -174,13 +174,13 @@ def test_ctrl_c_while_following_the_live_log_stops_the_follow(fake_cli, monkeypa
     monkeypatch.setattr(deploy_azure_container_apps, "az_tsv", lambda *args: "workspace-id")
     monkeypatch.setattr(runs_cli.time, "sleep", lambda seconds: None)
 
-    code = runs_cli.follow(
+    code = runs_cli.follow(runs_cli.RunHistory(
         lambda: [ended],
         lambda run, since: deploy_azure_container_apps.read_lines(SETTINGS, "pdt-report", run.id,
                                                                   since),
-        None, running, False, runs_cli.LOG_DELAY, [], store="Azure Log Analytics",
+        delay=runs_cli.LOG_DELAY, store="Azure Log Analytics",
         stream=lambda run, follow: deploy_azure_container_apps.stream_lines(
-            SETTINGS, "pdt-report", run, follow))
+            SETTINGS, "pdt-report", run, follow)), running, False, [])
 
     assert code == 130
     out = capsys.readouterr().out

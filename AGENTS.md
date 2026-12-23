@@ -122,7 +122,7 @@ pdt supports only the newest shape of its settings. When a change moves, renames
 
 ## Anything written to disk outside the project
 
-The tool downloads the Google Cloud CLI, the PowerShell modules a local run needs, and the DuckDB-WASM files of the `pdt gui` SQL workbench (`src/pdt/duckdb_wasm.py`) to the user's data folder (`~/.local/share/pdt`, or `%LOCALAPPDATA%\pdt`). A deploy keeps the list prices and exchange rates of its cost estimate there too (`deploy_common.PRICE_CACHE`). Never write them beside the code. An installed package's folder is managed by `uv`, and an upgrade discards whatever is in it.
+The tool downloads the Google Cloud CLI, the PowerShell modules a local run needs, and the DuckDB-WASM files of the `pdt gui` SQL workbench (`src/pdt/duckdb_wasm.py`) to the user's data folder (`~/.local/share/pdt`, or `%LOCALAPPDATA%\pdt`). A deploy keeps the list prices and exchange rates of its cost estimate there too (`deploy_common.PRICE_CACHE`). The log of each local `pdt run` goes to the user's state folder (`~/.local/state/pdt/logs`, or `%LOCALAPPDATA%\pdt\logs`; `src/pdt/local_runs.py`), in the format of the Windows task's logs (`src/pdt/run_files.py`), and each command deletes the ones older than `runs_cli.LOG_RETENTION_DAYS`, the retention of a deployed log, in the background. Never write them beside the code. An installed package's folder is managed by `uv`, and an upgrade discards whatever is in it.
 
 ## verify/
 

@@ -117,7 +117,7 @@ def record_app(monkeypatch, command):
     picked = []
     if command == "run":
         monkeypatch.setattr(lifecycle.subprocess, "Popen", started(
-            lambda argv, cwd, env: picked.append(cwd.name) or subprocess.CompletedProcess(argv, 0)))
+            lambda argv, cwd, **_: picked.append(cwd.name) or subprocess.CompletedProcess(argv, 0)))
     else:
         target = "pause" if command == "unpause" else command
         monkeypatch.setattr(deploy, target, lambda app, *a, **k: picked.append(app) or 0)
@@ -235,7 +235,7 @@ def test_run_starts_a_powershell_app_through_the_wrapper(project, monkeypatch):
                        str(Path(cli.__file__).with_name("run_powershell.py")), str(folder)]
     assert kwargs["cwd"] == folder
     assert os.environ["PSModulePath"] == "MODULE-PATH"
-    assert kwargs["env"] == dict(os.environ, PDT_PROJECT=str(project),
+    assert kwargs["env"] == dict(os.environ, PDT_PROJECT=str(project), PYTHONUNBUFFERED="1",
                                  PDT_RUN_ID=lifecycle.storage.RUN_ID)
 
 
@@ -266,8 +266,10 @@ def test_run_starts_the_run_py_that_replaces_the_wrapper(project, monkeypatch):
     monkeypatch.setattr(lifecycle.subprocess, "Popen", started(lambda command, **kwargs: calls.append(
         (command, kwargs)) or subprocess.CompletedProcess(command, 0)))
     assert run_cli(monkeypatch, "run", "ps-report") == 0
-    assert calls == [(["uv", "run", "--script", "run.py"],
-                      {"cwd": folder, "env": dict(os.environ, PDT_RUN_ID=lifecycle.storage.RUN_ID)})]
+    (command, kwargs), = calls
+    assert command == ["uv", "run", "--script", "run.py"]
+    assert kwargs["cwd"] == folder
+    assert kwargs["env"]["PDT_RUN_ID"] == lifecycle.storage.RUN_ID
     assert os.environ["PSModulePath"] == "MODULE-PATH"
 
 
@@ -326,14 +328,12 @@ def test_health_checks_every_enabled_app(project, monkeypatch, capsys):
     def fake_output(provider, command, app_name, extra, stderr=None):
         calls.append((provider, command, app_name, extra))
         if app_name == "daily-report":
-            return 0, 'status line\n[{"id": "e1", "started": "2026-09-23T10:00:00+00:00", ' \
-                      '"ended": "2026-09-23T10:00:12+00:00", "status": "failed", "exit_code": 1, ' \
-                      '"number": 1}]\n'
-        return 0, "[]\n"
+            return 0, "status line\n" + one_run("failed")
+        return 0, NO_RUNS
 
     monkeypatch.setattr(deploy, "dispatch_output", fake_output)
     assert run_cli(monkeypatch, "health") == 1
-    assert sorted(calls) == [("azure", "runs", name, ["--", "--json"])
+    assert sorted(calls) == [("azure", "runs", name, ["--", "--json", "--health"])
                              for name in ("daily-report", "hello-world")]
     out = capsys.readouterr().out
     assert "not-ready" not in out
@@ -692,10 +692,13 @@ def test_destroy_skip_failures_without_all_is_refused(project, monkeypatch, caps
     assert "--skip-failures only works with --all" in capsys.readouterr().out
 
 
+NO_RUNS = '{"deployed": true, "runs": []}\n'
+
+
 def one_run(status):
-    return json.dumps([{"id": "e1", "started": "2026-09-23T10:00:00+00:00",
-                        "ended": "2026-09-23T10:00:12+00:00", "status": status,
-                        "exit_code": 0, "number": 1}]) + "\n"
+    return json.dumps({"deployed": True, "runs": [
+        {"id": "e1", "started": "2026-09-23T10:00:00+00:00", "ended": "2026-09-23T10:00:12+00:00",
+         "status": status, "exit_code": 0, "number": 1}]}) + "\n"
 
 
 def test_health_keeps_the_app_order_when_apps_finish_in_another_order(project, monkeypatch,
@@ -738,7 +741,7 @@ def test_health_runs_at_most_health_parallel_apps_at_once(project, monkeypatch, 
         time.sleep(0.05)
         with lock:
             running -= 1
-        return 0, "[]\n"
+        return 0, NO_RUNS
 
     monkeypatch.setattr(deploy, "dispatch_output", fake_output)
     assert run_cli(monkeypatch, "health", "--all") == 0
@@ -759,9 +762,30 @@ def test_health_shows_every_app_when_one_fails(project, monkeypatch, capsys):
     monkeypatch.setattr(deploy, "dispatch_output", fake_output)
     assert run_cli(monkeypatch, "health", "--all") == 1
     captured = capsys.readouterr()
-    rows = [line.split()[:2] for line in captured.out.splitlines() if "app-" in line]
-    assert rows == [["app-a", "ok"], ["app-b", "unknown"], ["app-c", "ok"]]
+    rows = [line.split()[:3] for line in captured.out.splitlines() if "app-" in line]
+    assert rows == [["app-a", "yes", "ok"], ["app-b", "unknown", "unknown"],
+                    ["app-c", "yes", "ok"]]
     assert captured.err == "checking: 3 apps\nerror: not signed in\n"
+
+
+def test_health_shows_an_app_with_no_provider_as_not_deployed(project, monkeypatch, capsys):
+    (project / "pdt.yml").write_text("platform: {}\n")
+    add_app(project, "report")
+    monkeypatch.setattr(deploy, "read_health", lambda *args: pytest.fail("asked a provider"))
+    assert run_cli(monkeypatch, "health", "--json") == 0
+    (row,) = json.loads(capsys.readouterr().out)
+    assert (row["deployed"], row["status"]) == (False, None)
+
+
+def test_health_does_not_say_no_for_a_deployed_app_whose_provider_was_removed(
+        project, monkeypatch, capsys):
+    (project / "pdt.yml").write_text("platform: {}\n")
+    add_app(project, "report")
+    config.mark_deployed("report", {"provider": "aws"})
+    assert run_cli(monkeypatch, "health", "--json") == 1
+    answer = capsys.readouterr()
+    assert json.loads(answer.out)[0]["deployed"] is None
+    assert "platform.provider must be one of" in answer.err
 
 
 def test_health_runs_a_failed_app_again_alone_when_it_can_ask_for_a_login(project, monkeypatch,
@@ -794,17 +818,17 @@ def test_health_json_lists_the_apps_in_order(project, monkeypatch, capsys):
     def fake_output(provider, command, app_name, extra, stderr=None):
         time.sleep(0.1 if app_name == "app-a" else 0)
         stderr.write(f"line from {app_name}\n")
-        return (0, one_run("failed")) if app_name == "app-a" else (0, "[]\n")
+        return (0, one_run("failed")) if app_name == "app-a" else (0, NO_RUNS)
 
     monkeypatch.setattr(deploy, "dispatch_output", fake_output)
     assert run_cli(monkeypatch, "health", "--all", "--json") == 1
     captured = capsys.readouterr()
     assert json.loads(captured.out) == [
-        {"app": "app-a", "status": "failed", "last_run": "2026-09-23T10:00:00+00:00",
+        {"app": "app-a", "deployed": True, "status": "failed", "last_run": "2026-09-23T10:00:00+00:00",
          "succeeded": 0, "runs": 1, "url": None},
-        {"app": "app-b", "status": "not yet run", "last_run": None, "succeeded": 0, "runs": 0,
+        {"app": "app-b", "deployed": True, "status": "not yet run", "last_run": None, "succeeded": 0, "runs": 0,
          "url": None},
-        {"app": "app-c", "status": "unknown", "last_run": None, "succeeded": 0, "runs": 0,
+        {"app": "app-c", "deployed": None, "status": "unknown", "last_run": None, "succeeded": 0, "runs": 0,
          "url": None}]
     lines = captured.err.splitlines()
     assert lines[:2] == ["line from app-a", "line from app-b"]
@@ -821,9 +845,9 @@ def test_health_and_list_json_give_a_web_app_its_url_and_a_job_none(project, mon
     def fake_output(provider, command, app_name, extra, stderr=None):
         if app_name == "report":
             return 0, one_run("succeeded")
-        return 0, json.dumps([{"id": "pdt-site-1234567", "started": "2026-09-23T10:00:00+00:00",
-                               "ended": None, "status": "running", "exit_code": None,
-                               "number": 1, "url": url}]) + "\n"
+        return 0, json.dumps({"deployed": True, "runs": [
+            {"id": "pdt-site-1234567", "started": "2026-09-23T10:00:00+00:00", "ended": None,
+             "status": "running", "exit_code": None, "number": 1, "url": url}]}) + "\n"
 
     monkeypatch.setattr(deploy, "dispatch_output", fake_output)
     assert run_cli(monkeypatch, "health", "--all") == 0

@@ -246,7 +246,7 @@ def capture_run(monkeypatch):
     from pdt import run_container, web_watch
     seen = {}
     monkeypatch.setattr(web_watch, "watch", lambda *a: seen.setdefault("watch", a))
-    monkeypatch.setattr(run_container, "start", lambda cmd, cwd, env: seen.setdefault("env", env))
+    monkeypatch.setattr(run_container, "start", lambda cmd, popen, cwd, env: seen.setdefault("env", env))
     monkeypatch.setattr(run_container, "serve", lambda name, process: 0)
     monkeypatch.setattr(run_container, "read_root", lambda: Path("/nowhere"))
     return seen

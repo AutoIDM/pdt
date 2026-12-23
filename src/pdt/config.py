@@ -162,6 +162,12 @@ def data_home() -> Path:
     return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
 
 
+def state_home() -> Path:
+    if os.name == "nt":
+        return data_home()
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+
+
 def machine_data_home() -> Path:
     """The machine-wide data folder on Windows, %ProgramData%\\pdt, where a scheduled
     task that runs as SYSTEM and the user who deployed it both reach an app's files."""
@@ -627,6 +633,11 @@ def read_state() -> dict:
         console.warn(f"{console.value(f'{STATE_DIR}/{path.name}')} is not valid; "
                      "treating every app as not deployed")
         return {}
+    for key, kind in (("deployed", list), ("platforms", dict), ("urls", dict)):
+        if not isinstance(state.get(key) or kind(), kind):
+            console.warn_once(f"{console.value(key)} in {console.value(f'{STATE_DIR}/{path.name}')} "
+                              "is not valid; pdt ignores it")
+            del state[key]
     return state
 
 
@@ -692,7 +703,8 @@ def place(platform: dict) -> dict[str, str]:
 
 def deployed_places() -> dict[str, dict[str, str]]:
     return {name: place(platform)
-            for name, platform in sorted((read_state().get("platforms") or {}).items())}
+            for name, platform in sorted((read_state().get("platforms") or {}).items())
+            if isinstance(platform, dict)}
 
 
 def is_deployed(name: str) -> bool:

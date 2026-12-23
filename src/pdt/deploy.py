@@ -32,8 +32,8 @@ from pathlib import Path
 from time import monotonic
 from typing import Iterator
 
-from pdt import (__version__, alerts_cli, config, console, lifecycle, powershell, pwsh, regions,
-                 runs_cli)
+from pdt import (__version__, alerts_cli, config, console, lifecycle, local_runs, powershell, pwsh,
+                 regions, runs_cli)
 from pdt.config import ConfigError
 from pdt.deploy_common import (
     CLOUD_NAME_ENV, FORCE_ENV, JOB_PAGE_ENV, REBUILD_ENV, URL_ENV, CostEstimate)
@@ -498,10 +498,11 @@ def start_run(app_name: str) -> int:
     return offer_run(app_name, provider, False, True) or 0
 
 
-def run_history(provider: str, app_name: str, stderr=None) -> list[runs_cli.Run] | None:
-    """The app's runs from `pdt runs --json`, or None when they could not be read."""
-    code, output = dispatch_output(provider, "runs", app_name, ["--", "--json"], stderr)
-    return runs_cli.parse_runs(output) if code == 0 else None
+def read_health(provider: str, app_name: str,
+                stderr=None) -> tuple[bool, list[runs_cli.Run]] | None:
+    """Whether the app is deployed, and its runs, or None when they could not be read."""
+    code, output = dispatch_output(provider, "runs", app_name, ["--", "--json", "--health"], stderr)
+    return runs_cli.parse_health(output) if code == 0 else None
 
 
 def deployed_at_provider(app_name: str, stderr=None) -> bool | None:
@@ -610,8 +611,29 @@ def storage(app_name: str, rest: list[str]) -> int:
     return dispatch(provider, "storage", app_name, False, ["--", *rest])
 
 
+def local_storage(app_name: str, rest: list[str]) -> int:
+    script = Path(__file__).with_name("local_storage.py")
+    return run_provider(["uv", "run", "--project", str(Path.cwd()), "--script", str(script),
+                         app_name, *rest], env=provider_env(rest)).returncode
+
+
+def _no_provider(app_name: str) -> bool:
+    return not config.merged_app(app_name)["platform"].get("provider")
+
+
+def _only_local(app_name: str, rest: list[str]) -> bool:
+    return "--include-local" in rest and _no_provider(app_name)
+
+
+def _not_deployed(app_name: str) -> runs_cli.RunHistory:
+    return runs_cli.RunHistory(lambda: [], lambda run, since: [],
+                               place=local_runs.history(app_name).place)
+
+
 def runs(app_name: str, rest: list[str]) -> int:
     try:
+        if _only_local(app_name, rest):
+            return runs_cli.runs(_not_deployed(app_name), app_name, rest)
         app, provider = _load(app_name)
     except ConfigError as e:
         console.error(console.escape(str(e)))
@@ -622,6 +644,8 @@ def runs(app_name: str, rest: list[str]) -> int:
 
 def logs(app_name: str, rest: list[str]) -> int:
     try:
+        if _only_local(app_name, rest):
+            return runs_cli.logs(_not_deployed(app_name), app_name, rest)
         app, provider = _load(app_name)
     except ConfigError as e:
         console.error(console.escape(str(e)))
@@ -706,8 +730,12 @@ def health(app_names: list[str], as_json: bool) -> int:
     order. It has no terminal, so it cannot ask for a login. When a person could answer, each app
     whose read failed runs again alone, as it did before, so its provider can ask."""
     providers, errors, services = {}, {}, set()
+    not_deployed = set()
     for app_name in app_names:
         try:
+            if _no_provider(app_name) and not config.is_deployed(app_name):
+                not_deployed.add(app_name)
+                continue
             app, providers[app_name] = _load(app_name)
             if app["app_profile"] == "web":
                 services.add(app_name)
@@ -719,31 +747,35 @@ def health(app_names: list[str], as_json: bool) -> int:
         # The provider script loads the app's .env itself, so one app's env
         # never leaks into the next app's run.
         with tempfile.TemporaryFile("w+") as stderr:
-            found[app_name] = run_history(providers[app_name], app_name, stderr)
+            found[app_name] = read_health(providers[app_name], app_name, stderr)
             stderr.seek(0)
             lines[app_name] = stderr.read()
 
     message = f"checking: {len(providers)} apps"
-    with nullcontext(console.Wait(message)) if as_json else console.waiting(message) as wait:
+    with (nullcontext(console.Wait(message)) if as_json or not providers
+          else console.waiting(message)) as wait:
         with ThreadPoolExecutor(HEALTH_PARALLEL) as pool:
             futures = [pool.submit(read, app_name) for app_name in providers]
             for done, future in enumerate(as_completed(futures), 1):
                 future.result()
                 wait.now(f"checking: {done} of {len(providers)} apps done")
     can_ask = child_can_ask()
-    app_runs = {}
+    answers = {}
     for app_name in app_names:
         if app_name in errors:
             console.error(console.escape(errors[app_name]))
-            app_runs[app_name] = None
+            answers[app_name] = None
+        elif app_name in not_deployed:
+            answers[app_name] = (False, [])
         elif found[app_name] is None and can_ask:
-            app_runs[app_name] = run_history(providers[app_name], app_name)
+            answers[app_name] = read_health(providers[app_name], app_name)
         else:
             sys.stderr.write(lines[app_name])
-            app_runs[app_name] = found[app_name]
-        if app_runs[app_name] and app_runs[app_name][0].url:
-            config.record_url(app_name, app_runs[app_name][0].url)
-    return runs_cli.health(app_runs, as_json, services)
+            answers[app_name] = found[app_name]
+        _deployed, runs = answers[app_name] or (None, [])
+        if runs and runs[0].url:
+            config.record_url(app_name, runs[0].url)
+    return runs_cli.health(answers, as_json, services)
 
 
 DEPLOY_PARALLEL = 4

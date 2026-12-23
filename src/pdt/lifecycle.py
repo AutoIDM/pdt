@@ -343,11 +343,11 @@ def signin_problem(app: str) -> str:
 
 def run_job(app: str, provider: str, command: list[str], cwd: Path,
             env: dict[str, str] | None = None, deployed: bool = False,
-            server: bool = False) -> int:
+            server: bool = False, popen: Callable | None = None) -> int:
     """Run `command` as one run of the job. `deployed` is True for the deployed job (a cloud
     image, the Windows task), whose trigger is `manual` when PDT_TRIGGER says so, else
     `schedule`; a local `pdt run` is always `manual`. `server` is True for a deployed web
-    app."""
+    app. `popen` starts the command in place of subprocess.Popen."""
     trigger = "manual" if not deployed or os.environ.get(TRIGGER_ENV) == "manual" else "schedule"
     params = {**app_params(app, provider), "run_id": storage.RUN_ID, "deployed": deployed,
               "trigger": trigger}
@@ -364,8 +364,8 @@ def run_job(app: str, provider: str, command: list[str], cwd: Path,
     # Before Popen, so the command does not inherit a SIGINT that a cloud image's sh ignores.
     previous = {signum: signal.signal(signum, stop) for signum in (signal.SIGINT, signal.SIGTERM)}
     try:
-        child = subprocess.Popen(command, cwd=cwd, env={**(env or os.environ),
-                                                        "PDT_RUN_ID": storage.RUN_ID})
+        child = (popen or subprocess.Popen)(command, cwd=cwd, env={**(env or os.environ),
+                                                                   "PDT_RUN_ID": storage.RUN_ID})
         while True:
             problem = signin_problem(app) if server else ""
             if problem:

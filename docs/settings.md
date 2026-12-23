@@ -568,6 +568,7 @@ Set these in the terminal or in the CI variables. pdt reads some of them before 
 | `CI` | Any text. | Not set. Build servers set it. | pdt treats the computer as a build server. pdt asks no sign-in questions, creates no `.env` file, and prints no `error-watch` line. See [Running pdt from CI](deploy.md#running-pdt-from-ci). |
 | `NO_COLOR` | Any text. | Not set. | Turns off color in the output. |
 | `XDG_DATA_HOME` | A folder path. | `~/.local/share` | Sets the data folder on macOS and Linux. pdt keeps its downloads in a `pdt` folder inside it. |
+| `XDG_STATE_HOME` | A folder path. | `~/.local/state` | Sets where pdt keeps the logs of local runs on macOS and Linux, in a `pdt/logs` folder inside it. |
 | `XDG_CONFIG_HOME` | A folder path. | `~/.config` | Sets where `pdt completion` writes the fish shell file. |
 | `ZDOTDIR` | A folder path. | Your home folder. | Sets where `pdt completion` finds the zsh `.zshrc` file. |
 | `TZ` | A time zone name. | The time zone setting of the computer. | Sets the time zone that pdt uses to suggest a region. |

@@ -34,7 +34,7 @@ def read_root() -> Path:
 
 
 def run(app: dict, local_url: str, started: Callable[[], object] = lambda: None,
-        published: int = 0) -> int:
+        published: int = 0, popen: Callable = subprocess.Popen) -> int:
     """Build and run the container; `started` runs once the container starts. The app's port
     is published on 127.0.0.1 at `published` (pdt's sign-in stands at web.port then), else at
     web.port."""
@@ -75,18 +75,17 @@ def run(app: dict, local_url: str, started: Callable[[], object] = lambda: None,
             command += ["-e", name]
     command.append(image)
     console.step(f"running {console.value(image)}")
-    process = start(command)
+    process = start(command, popen)
     started()
     return serve(app["name"], process, container)
 
 
-def start(command: list[str], **options) -> subprocess.Popen:
+def start(command: list[str], popen: Callable = subprocess.Popen, **options) -> subprocess.Popen:
     """Start a server in its own process group, so that pdt stops the whole group: the server
     and every process it starts."""
     if os.name == "nt":
-        return subprocess.Popen(command, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
-                                **options)
-    return subprocess.Popen(command, start_new_session=True, **options)
+        return popen(command, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP, **options)
+    return popen(command, start_new_session=True, **options)
 
 
 def interrupt(process: subprocess.Popen) -> None:
