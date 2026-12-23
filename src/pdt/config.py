@@ -1061,6 +1061,52 @@ def found_env_lines(app: dict) -> list[str]:
                         found)
 
 
+def sent_alerts(app: dict) -> list[tuple[str, str]]:
+    """(file:line, name) of each alert of the app's own that its code sends with a name the
+    scan can read. Raises ConfigError, like env_spec."""
+    from pdt import lifecycle
+    if powershell_scripts(app["dir"]):
+        from pdt import powershell, pwsh
+        try:
+            found = powershell.alert_sends(powershell.extract(app["dir"]))
+        except (pwsh.PwshError, powershell.PowerShellError) as e:
+            raise ConfigError(str(e))
+    else:
+        from pdt import python_env
+        found = python_env.alert_sends(app["dir"])
+    return [(where, name) for where, name in found if lifecycle.custom_event_problem(name) == ""]
+
+
+def found_alert_lines(sent: list[tuple[str, str]]) -> list[str]:
+    from pdt import console
+    if not sent:
+        return []
+    return console.rows("alerts the code sends:", [(name, _code_line(where)) for where, name in sent])
+
+
+def alert_warnings(apps: dict[str, dict], sent: dict[str, list[tuple[str, str]]]) -> list[str]:
+    """A warning for each alert an app sends that no entry of its `alerts:` list selects, and
+    one for each name in an entry's `events` that matches no event of pdt and no alert of an
+    app."""
+    from pdt import lifecycle
+    names = {name for found in sent.values() for _where, name in found}
+    warnings = []
+    for app_name, found in sent.items():
+        for name in dict.fromkeys(name for _where, name in found):
+            alerts = apps[app_name]["alerts"]
+            if alerts and not any(lifecycle.receives(entry, name) for entry in alerts):
+                warnings.append(f"{app_name}: the code sends the alert {name}, and no alerts "
+                                f"entry lists it in events; add {name} to the events of an entry")
+    listed = dict.fromkeys(pattern for app in apps.values() for entry in app["alerts"]
+                           for pattern in entry["events"]
+                           if pattern not in (lifecycle.ALL, lifecycle.UNHANDLED))
+    for pattern in listed:
+        if not any(lifecycle.matches(pattern, name) for name in [*lifecycle.EVENTS, *names]):
+            warnings.append(f"alerts events lists {pattern}, and no app sends an alert of that "
+                            "name and pdt sends no event of that name")
+    return warnings
+
+
 def _code_line(where: str) -> str:
     """`report.ps1:4` as `report.ps1 line 4`, the file name bold."""
     from pdt import console

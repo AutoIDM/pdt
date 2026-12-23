@@ -72,6 +72,8 @@ The text must hold at least one character other than a space. An empty text stop
 
 When a post to Slack or Teams fails, pdt prints a warning that names the problem, such as an HTTP status, and never the webhook URL. pdt then prints the alert on the console, marked `not delivered to teams` or `not delivered to slack`. A failed post does not raise and does not change the exit code of `pdt alert` or of the run.
 
+`pdt validate` lists the alerts that each app's code sends, when the code names the alert in a string or in a constant. It warns when an app sends an alert that no entry selects, and when an entry's `events` lists a name that no app sends and pdt does not send. `pdt alerts setup` shows each alert that it finds as a checkbox after pdt's own events, unchecked, and keeps each name in an entry that it does not know.
+
 No entry receives your alert until you select it. Add its name, or a pattern such as `"reports:*"`, to `events`. `all` also selects it. When no entry selects it, the alert goes to the entries that list `unhandled`, which is the console when you list none.
 
 ```yaml

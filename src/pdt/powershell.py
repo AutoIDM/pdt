@@ -345,6 +345,12 @@ def scan_dir() -> Path:
     return Path(folder)
 
 
+def alert_sends(facts: dict) -> list[tuple[str, str]]:
+    """(file:line, name) of each `pdt alert NAME` in the scripts, in file and line order."""
+    return [(f"{f['file']}:{send['line']}", send["name"])
+            for f in facts["files"] for send in f["alertSends"]]
+
+
 def unlisted_env_reads(facts: dict, env: dict) -> dict[str, str]:
     """{name: "file:line"} of the first read of each env var the scripts read that the
     scripts do not set, the env spec does not list, and the system or pdt does not set."""
