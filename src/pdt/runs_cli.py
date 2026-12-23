@@ -139,14 +139,26 @@ def run_json(run: Run) -> dict:
             "exit_code": run.exit_code, "number": run.number, **({"url": run.url} if run.url else {})}
 
 
-def parse_runs(output: str) -> list[Run] | None:
+def last_json(output: str):
     lines = output.strip().splitlines()
     try:
-        records = json.loads(lines[-1]) if lines else None
+        return json.loads(lines[-1]) if lines else None
     except ValueError:
         return None
-    if not isinstance(records, list):
-        return None
+
+
+def parse_runs(output: str) -> list[Run] | None:
+    records = last_json(output)
+    return runs_from(records) if isinstance(records, list) else None
+
+
+def parse_health(output: str) -> tuple[bool, list[Run]] | None:
+    """Whether the app is deployed, and its runs, from `runs --health` of a provider script."""
+    answer = last_json(output)
+    return (answer["deployed"], runs_from(answer["runs"])) if isinstance(answer, dict) else None
+
+
+def runs_from(records: list[dict]) -> list[Run]:
     return [Run(record["id"], datetime.fromisoformat(record["started"]),
                 datetime.fromisoformat(record["ended"]) if record["ended"] else None,
                 record["status"], record["exit_code"], record["number"], record.get("url") or "")
@@ -286,10 +298,13 @@ def numbered(list_runs: Callable[[], list[Run]]) -> list[Run]:
 
 def runs(list_runs: Callable[[], list[Run]], app_name: str, rest: list[str],
          resolve: Callable[[list[Run]], None] | None = None, page: str = "",
-         note: str = "") -> int:
+         note: str = "", deployed: Callable[[], bool] | None = None) -> int:
+    """`deployed` says whether the app's job exists. A web app leaves it out: its one row is
+    its deployed service, so no row means not deployed."""
     parser = argparse.ArgumentParser(prog=f"pdt runs {app_name}")
     add_window_arguments(parser)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--health", action="store_true")
     parser.add_argument("--open", action="store_true")
     args = parser.parse_args(rest)
     if args.open and args.json:
@@ -303,9 +318,14 @@ def runs(list_runs: Callable[[], list[Run]], app_name: str, rest: list[str],
         console.error(console.escape(str(exc)))
         return 1
     with console.waiting("reading: run list"):
-        found = window(numbered(list_runs), since, span, count)
+        exists = deployed() if args.health and deployed is not None else None
+        found = [] if exists is False else window(numbered(list_runs), since, span, count)
         if resolve is not None:
             resolve(found)
+    if args.health:
+        console.data(json.dumps({"deployed": bool(found) if exists is None else exists,
+                                 "runs": [run_json(run) for run in found]}))
+        return 0
     if args.json:
         console.data(json.dumps([run_json(run) for run in found]))
         return 0
@@ -799,46 +819,55 @@ def follow_store(list_runs: Callable[[], list[Run]],
         run = latest(list_runs, resolve, run)
 
 
-def health_row(app_name: str, found: list[Run] | None, service: bool = False) -> dict:
+def health_row(app_name: str, found: list[Run] | None, service: bool = False,
+               deployed: bool = True) -> dict:
     """A web app's one row is its deployed service: `ok` while it serves, `stopped` while it is
     paused, `failed` when it cannot serve; Recent says the same in place of a count of
-    finished runs, since a service never finishes."""
+    finished runs, since a service never finishes. An app that is not deployed has no status."""
     if found is None:
-        return {"app": app_name, "status": "unknown", "last_run": None,
+        return {"app": app_name, "deployed": None, "status": "unknown", "last_run": None,
                 "succeeded": 0, "runs": 0, "url": None}
-    if not found:
-        return {"app": app_name, "status": "not yet run", "last_run": None,
+    if not deployed or not found:
+        return {"app": app_name, "deployed": deployed,
+                "status": "not yet run" if deployed else None, "last_run": None,
                 "succeeded": 0, "runs": 0, "url": None}
     found = found[:DEFAULT_RUNS]
     if service:
         status = {"running": "ok"}.get(found[0].status, found[0].status)
-        return {"app": app_name, "status": status, "last_run": found[0].started.isoformat(),
-                "succeeded": 0, "runs": 0, "recent": found[0].status,
-                "url": found[0].url or None}
+        return {"app": app_name, "deployed": True, "status": status,
+                "last_run": found[0].started.isoformat(), "succeeded": 0, "runs": 0,
+                "recent": found[0].status, "url": found[0].url or None}
     status = {"succeeded": "ok"}.get(found[0].status, found[0].status)
     # A run that is still going has no result yet, so "Recent" counts finished runs only.
     finished = [run for run in found if run.status != "running"]
-    return {"app": app_name, "status": status, "last_run": found[0].started.isoformat(),
+    return {"app": app_name, "deployed": True, "status": status,
+            "last_run": found[0].started.isoformat(),
             "succeeded": sum(run.status == "succeeded" for run in finished),
             "runs": len(finished), "url": None}
 
 
-def health(app_runs: dict[str, list[Run] | None], as_json: bool,
+DEPLOYED_TEXT = {True: "yes", False: "no", None: "unknown"}
+
+
+def health(answers: dict[str, tuple[bool, list[Run]] | None], as_json: bool,
            services: set[str] = frozenset()) -> int:
-    rows = [health_row(app_name, found, app_name in services)
-            for app_name, found in app_runs.items()]
+    rows = []
+    for app_name, answer in answers.items():
+        deployed, found = answer or (True, None)
+        rows.append(health_row(app_name, found, app_name in services, deployed))
     if as_json:
         console.data(json.dumps(rows))
     else:
         with_url = any(row["url"] for row in rows)
         console.table(
-            ["App", "Status", "Last run", "Recent", *(["URL"] if with_url else [])],
-            [[row["app"], row["status"],
+            ["App", "Deployed", "Status", "Last run", "Recent", *(["URL"] if with_url else [])],
+            [[row["app"], DEPLOYED_TEXT[row["deployed"]], row["status"] or "-",
               local_text(datetime.fromisoformat(row["last_run"]))
               if row["last_run"] else "",
               row.get("recent")
               or (f"{row['succeeded']} of {row['runs']} succeeded" if row["runs"] else ""),
               *([row["url"] or ""] if with_url else [])]
              for row in rows],
-            row_styles=[["bold", console.RUN_STATUS_COLOURS[row["status"]]] for row in rows])
+            row_styles=[["bold", "", console.RUN_STATUS_COLOURS.get(row["status"], "dim")]
+                        for row in rows])
     return 1 if any(row["status"] in ("failed", "unknown") for row in rows) else 0

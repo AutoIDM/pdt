@@ -937,7 +937,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--open", action="store_true", help="open the logs page, or run N's log")
     p.add_argument("--json", action="store_true", help="print JSON for a script or an agent")
     p.set_defaults(func=cmd_logs)
-    p = add_parser("health", help="show whether each deployed app's last run succeeded")
+    p = add_parser("health", help="show whether each app is deployed and its last run succeeded")
     app = p.add_argument("app", nargs="?",
                          help="one app's folder name; leave it off inside an app folder to "
                               "check that app, or anywhere else to check every app")

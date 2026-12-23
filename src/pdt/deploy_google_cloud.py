@@ -275,7 +275,7 @@ def read_json_or_none(*args: str):
     if detail:
         console.say(console.escape(detail))
     command = "pdt gcloud " + " ".join(args[:4])
-    fail(f"{console.value(command)} failed while checking resource ownership")
+    fail(f"{console.value(command)} failed")
 
 
 def list_json(*args: str) -> list:
@@ -2530,9 +2530,10 @@ def execution_run(execution: dict) -> runs_cli.Run:
     return runs_cli.Run(execution_id, started, ended, status_text)
 
 
-def list_runs(project: str, region: str, job: str) -> list[runs_cli.Run]:
-    executions = describe_json("run", "jobs", "executions", "list", "--job", job,
-                               "--region", region, "--project", project)
+def list_runs(project: str, region: str, job: str, required: bool = False) -> list[runs_cli.Run]:
+    read = read_json_or_none if required else describe_json
+    executions = read("run", "jobs", "executions", "list", "--job", job,
+                      "--region", region, "--project", project)
     if not executions:
         return []
     found = [execution_run(execution) for execution in executions]
@@ -2660,9 +2661,10 @@ def runs(app: dict, rest: list[str], assume_yes: bool) -> int:
     project, region = project_region(app)
     project = preflight(app, project, assume_yes)
     job = f"pdt-{app['name']}"
-    return runs_cli.runs(lambda: list_runs(project, region, job), app["name"], rest,
+    return runs_cli.runs(lambda: list_runs(project, region, job, required=True), app["name"], rest,
                          page=f"https://console.cloud.google.com/run/jobs/details/{region}/{job}"
-                              f"/executions?project={project}")
+                              f"/executions?project={project}",
+                         deployed=lambda: run_or_none("jobs", job, region, project) is not None)
 
 
 def logs(app: dict, rest: list[str], assume_yes: bool,

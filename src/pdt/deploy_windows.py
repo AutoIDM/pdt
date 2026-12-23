@@ -51,6 +51,7 @@ import base64
 import ctypes
 import html
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
@@ -577,15 +578,31 @@ def _managed_task(app: dict) -> tuple[str, str]:
     return powershell, name
 
 
+def has_task(app: dict) -> bool:
+    powershell, _uv = _preflight(require_uv=False)
+    return _task_state(powershell, _task_name(app["name"])) == "managed"
+
+
 def deployed(app: dict) -> int:
     try:
-        powershell, _uv = _preflight(require_uv=False)
-        state = _task_state(powershell, _task_name(app["name"]))
+        found = has_task(app)
     except WindowsDeployError as exc:
         console.error(console.escape(str(exc)))
         return 1
-    console.data("true" if state == "managed" else "false")
+    console.data(json.dumps(found))
     return 0
+
+
+def runs(app: dict, rest: list[str]) -> int:
+    try:
+        return runs_cli.runs(lambda: list_runs(app["name"]), app["name"], rest,
+                             page="taskschd.msc",
+                             note=f"Find the task {console.value(_task_name(app['name']))} "
+                                  "in Task Scheduler Library.",
+                             deployed=lambda: has_task(app))
+    except WindowsDeployError as exc:
+        console.error(console.escape(str(exc)))
+        return 1
 
 
 def pause(app: dict, paused: bool) -> int:
@@ -764,10 +781,7 @@ def main() -> int:
     if args.command == "storage":
         return storage(app, args.rest, args.yes)
     if args.command == "runs":
-        return runs_cli.runs(lambda: list_runs(app["name"]), app["name"], args.rest,
-                             page="taskschd.msc",
-                             note=f"Find the task {console.value(_task_name(app['name']))} "
-                                  "in Task Scheduler Library.")
+        return runs(app, args.rest)
     if args.command == "logs":
         return logs(app, args.rest)
     if args.command in ("pause", "unpause"):

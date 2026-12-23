@@ -382,43 +382,67 @@ def test_logs_json_with_no_run_to_read_prints_an_empty_list(capsys, list_runs, r
     assert capsys.readouterr().out == "[]\n"
 
 
+@pytest.mark.parametrize("found, deployed, expected", [
+    ([NEWEST], None, (True, [NEWEST])),
+    ([], None, (False, [])),
+    ([], lambda: True, (True, [])),
+    ([NEWEST], lambda: False, (False, []))])
+def test_runs_tells_health_whether_the_app_is_deployed(capsys, found, deployed, expected):
+    """With no `deployed`, as for a web app, the one row says it; a destroyed job's old runs,
+    which AWS Batch still lists, do not count."""
+    assert runs_cli.runs(lambda: found, "my-report", ["--json", "--health"], deployed=deployed) == 0
+    deployed, runs = runs_cli.parse_health("a line\n" + capsys.readouterr().out)
+    assert (deployed, [run.id for run in runs]) == (expected[0], [run.id for run in expected[1]])
+
+
 def test_health_rows_and_exit_code(capsys):
     running = Run("stream-3", T1, None, "running")
-    app_runs = {"a": [NEWEST, OLDER], "b": [OLDER], "c": [running], "d": []}
-    assert runs_cli.health(app_runs, False) == 1
+    answers = {"a": (True, [NEWEST, OLDER]), "b": (True, [OLDER]), "c": (True, [running]),
+               "d": (True, []), "e": None}
+    assert runs_cli.health(answers, False) == 1
     lines = capsys.readouterr().out.splitlines()
-    assert lines[1].split() == ["a", "ok", "2026-09-23", "10:00:12", "1", "of", "2", "succeeded"]
-    assert lines[2].split() == ["b", "failed", "2026-09-22", "10:00:00", "0", "of", "1",
+    assert lines[1].split() == ["a", "yes", "ok", "2026-09-23", "10:00:12", "1", "of", "2",
                                 "succeeded"]
-    assert lines[3].split() == ["c", "running", "2026-09-23", "10:00:24"]
-    assert lines[4].split() == ["d", "not", "yet", "run"]
+    assert lines[2].split() == ["b", "yes", "failed", "2026-09-22", "10:00:00", "0", "of", "1",
+                                "succeeded"]
+    assert lines[3].split() == ["c", "yes", "running", "2026-09-23", "10:00:24"]
+    assert lines[4].split() == ["d", "yes", "not", "yet", "run"]
+    assert lines[5].split() == ["e", "unknown", "unknown"]
+
+
+def test_health_of_an_app_that_is_not_deployed_has_no_status_and_is_no_failure(capsys):
+    assert runs_cli.health({"a": (False, [])}, False) == 0
+    assert capsys.readouterr().out.splitlines()[1].split() == ["a", "no", "-"]
+    assert runs_cli.health({"a": (False, [])}, True) == 0
+    [row] = json.loads(capsys.readouterr().out)
+    assert (row["deployed"], row["status"]) == (False, None)
 
 
 def test_health_shows_a_serving_web_app_as_ok_and_running(capsys):
     service = Run("pdt-dashboard", T1, None, "running")
-    assert runs_cli.health({"dashboard": [service]}, False, {"dashboard"}) == 0
+    assert runs_cli.health({"dashboard": (True, [service])}, False, {"dashboard"}) == 0
     assert capsys.readouterr().out.splitlines()[1].split() == [
-        "dashboard", "ok", "2026-09-23", "10:00:24", "running"]
+        "dashboard", "yes", "ok", "2026-09-23", "10:00:24", "running"]
     failed = Run("pdt-dashboard", T1, None, "failed")
-    assert runs_cli.health({"dashboard": [failed]}, False, {"dashboard"}) == 1
-    assert capsys.readouterr().out.splitlines()[1].split()[1::3] == ["failed", "failed"]
+    assert runs_cli.health({"dashboard": (True, [failed])}, False, {"dashboard"}) == 1
+    assert capsys.readouterr().out.splitlines()[1].split()[2::3] == ["failed", "failed"]
     stopped = Run("pdt-dashboard", T1, None, "stopped")
-    assert runs_cli.health({"dashboard": [stopped]}, False, {"dashboard"}) == 0
-    assert capsys.readouterr().out.splitlines()[1].split()[1::3] == ["stopped", "stopped"]
+    assert runs_cli.health({"dashboard": (True, [stopped])}, False, {"dashboard"}) == 0
+    assert capsys.readouterr().out.splitlines()[1].split()[2::3] == ["stopped", "stopped"]
 
 
 def test_health_json_and_a_clean_exit(capsys):
-    assert runs_cli.health({"a": [NEWEST], "d": []}, True) == 0
+    assert runs_cli.health({"a": (True, [NEWEST]), "d": (True, [])}, True) == 0
     assert json.loads(capsys.readouterr().out) == [
-        {"app": "a", "status": "ok", "last_run": T0.isoformat(), "succeeded": 1, "runs": 1,
-         "url": None},
-        {"app": "d", "status": "not yet run", "last_run": None, "succeeded": 0, "runs": 0,
-         "url": None},
+        {"app": "a", "deployed": True, "status": "ok", "last_run": T0.isoformat(),
+         "succeeded": 1, "runs": 1, "url": None},
+        {"app": "d", "deployed": True, "status": "not yet run", "last_run": None,
+         "succeeded": 0, "runs": 0, "url": None},
     ]
 
 
 def test_health_counts_the_10_newest_runs(capsys):
-    assert runs_cli.health({"a": hourly_runs(12)}, True) == 0
+    assert runs_cli.health({"a": (True, hourly_runs(12))}, True) == 0
     [row] = json.loads(capsys.readouterr().out)
     assert (row["succeeded"], row["runs"]) == (10, 10)
 

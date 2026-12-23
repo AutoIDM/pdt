@@ -1381,19 +1381,19 @@ def runs(app: dict, session, rest: list[str]) -> int:
                          note=" ".join(filter(None, (
                              console_note(app, session),
                              f"Choose the job queue {console.value(JOB_QUEUE.name)} to see "
-                             f"the runs of {console.value(names['job_definition'])}."))))
+                             f"the runs of {console.value(names['job_definition'])}."))),
+                         deployed=lambda: has_schedule(app, session))
+
+
+def has_schedule(app: dict, session) -> bool:
+    """Whether the app is deployed. Batch lists the runs of a destroyed job for at least 7 days,
+    so its runs do not say."""
+    return resource_exists(session.client("scheduler", config=RETRIES), "get_schedule",
+                           Name=resource_names(app["name"])["schedule"], GroupName=SCHEDULE_GROUP)
 
 
 def deployed(app: dict, session) -> int:
-    scheduler = session.client("scheduler", config=RETRIES)
-    try:
-        scheduler.get_schedule(Name=resource_names(app["name"])["schedule"], GroupName=SCHEDULE_GROUP)
-    except Exception as exc:
-        if not not_found(exc):
-            raise
-        console.data("false")
-        return 0
-    console.data("true")
+    console.data(json.dumps(has_schedule(app, session)))
     return 0
 
 

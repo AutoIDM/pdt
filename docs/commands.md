@@ -16,7 +16,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 | `pdt destroy APP [--yes]` | Remove all deployed resources for an app (`--all [--skip-failures]` for all deployed apps) |
 | `pdt login APP` | Sign in again to the app's cloud provider |
 | `pdt pause APP` / `pdt unpause APP` | Pause or resume a job's schedule, or stop/start a web app |
-| `pdt health [APP \| --all] [--json]` | Check whether each deployed app's last run succeeded (exits 1 on failure) |
+| `pdt health [APP \| --all] [--json]` | Check whether each app is deployed and its last run succeeded (exits 1 on failure) |
 | `pdt runs APP [--since ...] [--span ...] [--count N] [--open \| --json]` | List a deployed app's recent runs and exit codes |
 | `pdt logs APP [N] [--failed] [--id ID] [--errors] [--follow \| --no-follow] [--json]` | Read or tail logs for a deployed app (or `--list` to list run logs) |
 | `pdt alerts setup` / `pdt alerts test` | Configure or test Slack and Microsoft Teams notifications |
@@ -59,7 +59,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 
 ## Check a deployed app
 
-- **`pdt health [APP] [--all] [--json]`** — Show whether each deployed app's last run succeeded (or whether a web app is healthy); exits `1` when any checked app failed. A web app also shows its URL, read from the app that this project deployed. `--json` gives `url` for a web app and `null` for a job. Inside an app folder, checks only that app unless `--all` is passed.
+- **`pdt health [APP] [--all] [--json]`** — Show whether each app is deployed, and whether its last run succeeded (or whether a web app is healthy). **Deployed** is `yes`, `no`, or `unknown` when pdt could not read the app, for example with no sign-in. A deployed job with no runs shows the status `not yet run`, and an app that is not deployed shows `-`. The command exits `1` when any checked app failed or is `unknown`. A web app also shows its URL, read from the app that this project deployed. `--json` gives `url` for a web app and `null` for a job. Inside an app folder, checks only that app unless `--all` is passed.
 - **`pdt runs APP [--since WINDOW] [--span DURATION] [--count N] [--open] [--json]`** — List recent runs of a deployed app with exit codes. Defaults to the 10 newest runs. `--since` accepts `12h`, `3d`, `2w`, `2026-09-20`, or `2026-09-20T14:00`; `--span` limits runs to a duration after `--since` (`12h`, `3d`, `2w`); `--count N` keeps at most `N` newest runs. Run numbers stay stable across filters. `--open` opens the runs view in Task Scheduler or the cloud console.
 - **`pdt logs APP [N] [--id ID] [--failed] [--errors] [--since ...] [--span ...] [--count N] [--lines N] [--head] [--full] [--follow | --no-follow] [--list] [--open] [--json]`** — Read the log of run `N` as `pdt runs` numbers it (default `1`, the newest).
   - Selection: `--failed` picks the newest failed run; `--id ID` picks by run ID (repeatable; `--json` returns an object keyed by ID); `--list` lists available run logs with the same window flags as `pdt runs`.

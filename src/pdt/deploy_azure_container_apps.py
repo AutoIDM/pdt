@@ -603,9 +603,11 @@ def execution_run(execution: dict) -> runs_cli.Run:
     return runs_cli.Run(str(execution.get("name") or ""), started, ended, status)
 
 
-def list_runs(settings: dict, job: str) -> list[runs_cli.Run]:
-    execs = az_json("containerapp", "job", "execution", "list", "--name", job,
-                    "--resource-group", settings["resource_group"]) or []
+def list_runs(settings: dict, job: str, required: bool = False) -> list[runs_cli.Run]:
+    command = ("containerapp", "job", "execution", "list", "--name", job,
+               "--resource-group", settings["resource_group"])
+    execs = (json.loads(run_quiet(*command, "--output", "json") or "null") if required
+             else az_json(*command)) or []
     found = [execution_run(execution) for execution in execs]
     found.sort(key=lambda run: run.started, reverse=True)
     if not found:
@@ -771,9 +773,10 @@ def stream_lines(settings: dict, job: str, run: runs_cli.Run,
 
 
 def runs(app: dict, settings: dict, rest: list[str]) -> int:
-    job, _current = find_job(settings, app["name"])
-    return runs_cli.runs(lambda: list_runs(settings, job), app["name"], rest,
-                         page=job_history_url(settings, job))
+    job, current = find_job(settings, app["name"])
+    return runs_cli.runs(lambda: list_runs(settings, job, required=current is not None),
+                         app["name"], rest, page=job_history_url(settings, job),
+                         deployed=lambda: current is not None)
 
 
 def job_url(settings: dict, job: str, action: str = "") -> str:
