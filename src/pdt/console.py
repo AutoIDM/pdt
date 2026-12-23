@@ -152,7 +152,6 @@ _errors = MainThreadConsole(stderr=True, highlight=False, soft_wrap=True, emoji=
 # The real stdout, for `data`, once `json_output` has moved stdout to stderr.
 _data = None
 
-# What `copied` gives each line to.
 _copy: Callable[[str], None] | None = None
 
 # Each message `warn_once` or `waiting` has printed in this process.

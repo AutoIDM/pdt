@@ -622,7 +622,6 @@ def _no_provider(app_name: str) -> bool:
 
 
 def _only_local(app_name: str, rest: list[str]) -> bool:
-    """With no provider set, the app is not deployed, so --include-local shows local runs only."""
     return "--include-local" in rest and _no_provider(app_name)
 
 

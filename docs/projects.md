@@ -75,15 +75,4 @@ my-jobs/
 | the log of each local `pdt run`, for 30 days | `~/.local/state/pdt/logs/<project>-<code>/<app>`, or `%LOCALAPPDATA%\pdt\logs\<project>-<code>\<app>` |
 | cloud sign-in state | `~/.aws`, `~/.azure`, and `~/.config/gcloud`, as usual |
 
-If someone deletes one of these files, pdt works with what is left:
-
-| What is missing | What happens |
-| --- | --- |
-| a local run log | `pdt runs APP --include-local` no longer lists that run |
-| part of a local run log | the run stays in the list; with no exit line at its end it shows as `failed` |
-| a cloud log | the run stays in the list, and `pdt logs` has no lines for it |
-| `.pdt/state` | pdt asks the cloud whether each app is deployed. It no longer knows about an app deployed to a place other than the one in `pdt.yml`, so it does not warn you about that one or remove it |
-| a download or a price file | pdt gets it again when it needs it. If only part of a download is gone, delete its whole folder |
-| `.pdt/storage/<app>` | the files and saved state of the local runs are gone; the deployed app keeps its own |
-
 Set `PDT_PROJECT` to name the project folder directly, instead of letting pdt search upward. Deployed jobs get it set for them.

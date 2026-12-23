@@ -1249,11 +1249,10 @@ def app_page(settings: dict, name: str, tab: str = "") -> str:
                                                            "containerApps", name) + tab)
 
 
-def history(app: dict, settings: dict, warn: bool = False) -> runs_cli.RunHistory:
-    """With `warn`, the run list also warns when the client secret of the sign-in ends soon."""
+def history(app: dict, settings: dict, warn_secret_expiry: bool = False) -> runs_cli.RunHistory:
     name = job_name(settings, app["name"])
     return runs_cli.RunHistory(
-        lambda: deployed_runs(settings, name, app["name"] if warn else ""),
+        lambda: deployed_runs(settings, name, app["name"] if warn_secret_expiry else ""),
         lambda run, since: read_lines(settings, name, since or run.started),
         page=lambda: app_page(settings, name),
         note="The deployed app; it started at its last deploy.",
@@ -1267,7 +1266,7 @@ def history(app: dict, settings: dict, warn: bool = False) -> runs_cli.RunHistor
 
 
 def runs(app: dict, settings: dict, rest: list[str]) -> int:
-    return runs_cli.runs(history(app, settings, warn=True), app["name"], rest)
+    return runs_cli.runs(history(app, settings, warn_secret_expiry=True), app["name"], rest)
 
 
 def logs(app: dict, settings: dict, rest: list[str]) -> int:

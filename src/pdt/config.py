@@ -163,7 +163,6 @@ def data_home() -> Path:
 
 
 def state_home() -> Path:
-    """The user's folder for logs and history."""
     if os.name == "nt":
         return data_home()
     return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")

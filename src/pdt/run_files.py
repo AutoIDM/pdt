@@ -76,7 +76,6 @@ def _tail(file: Path) -> tuple[list[runs_cli.Line], float] | None:
 
 
 def _started(file: Path) -> datetime | None:
-    """When the run of the log started, or None for a file that no run wrote."""
     try:
         return datetime.strptime(file.stem.partition("-")[0], START_FORM).replace(tzinfo=timezone.utc)
     except ValueError:
@@ -84,7 +83,6 @@ def _started(file: Path) -> datetime | None:
 
 
 def log_files(folder: Path) -> list[Path]:
-    """The runs' log files, newest first."""
     try:
         files = [file for file in folder.iterdir()
                  if file.suffix == ".log" and _started(file) is not None and not file.is_dir()]
@@ -97,7 +95,6 @@ def log_files(folder: Path) -> list[Path]:
 
 
 def list_runs(folder: Path, is_running: Callable[[Path], bool]) -> list[runs_cli.Run]:
-    """The runs of the folder, newest first. `is_running` answers for a file with no exit line."""
     found = []
     for file in log_files(folder):
         stamp, _, run_id = file.stem.partition("-")

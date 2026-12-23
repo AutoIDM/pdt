@@ -46,7 +46,6 @@ def log_file(app_name: str, run: runs_cli.Run) -> Path:
 
 
 def _lock(fd: int, wait: bool) -> None:
-    """Lock the open file, or raise OSError when `wait` is off and another process holds it."""
     if os.name == "nt":
         import msvcrt
         os.lseek(fd, LOCK_BYTE, os.SEEK_SET)
@@ -87,7 +86,6 @@ def history(app_name: str) -> runs_cli.RunHistory:
 
 
 def clean_up() -> None:
-    """Delete old logs of every project, on a thread that no command waits for."""
     threading.Thread(target=_delete_old, daemon=True).start()
 
 
@@ -100,7 +98,6 @@ def _delete_old() -> None:
 
 
 def recorded(app_name: str, run: Callable[[Callable], int]) -> int:
-    """`run(popen)`, with what the processes of `popen` and pdt itself print kept in a log."""
     try:
         log = Log(folder(app_name))
     except OSError as exc:
@@ -238,7 +235,6 @@ def _same_place(first, second) -> bool:
 
 
 def _channel(stream) -> tuple[int, int, bool]:
-    """The end pdt reads, the end the app writes, and whether that end is a terminal."""
     if os.name == "nt" or not console.isatty(stream):
         return *os.pipe(), False
     import pty

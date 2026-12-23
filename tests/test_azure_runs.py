@@ -23,7 +23,6 @@ def execution(name: str, status: str, start: str, end: str | None) -> dict:
 
 
 def with_workspace(query):
-    """`az` that answers the workspace read, and `query` for every other command."""
     def az(*args):
         if args[0] == "monitor":
             return subprocess.CompletedProcess(args, 0, "workspace-id\n", "")

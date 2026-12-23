@@ -1908,7 +1908,6 @@ def service_page(project: str, region: str, service: str, tab: str = "") -> str:
 
 
 def history(app: dict, assume_yes: bool, domain: str = "") -> runs_cli.RunHistory:
-    """The run's URL is at `domain` once that serves the app."""
     project, region = gc.project_region(app)
     project = gc.preflight(app, project, assume_yes)
     service = service_name(app["name"])

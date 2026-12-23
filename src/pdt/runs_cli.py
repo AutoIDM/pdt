@@ -84,7 +84,7 @@ class LogPlace:
 class RunHistory:
     """One place that holds runs of an app: a cloud, Task Scheduler, or this computer. Each
     place builds one, and it is all that `pdt runs`, `pdt logs`, and `pdt health` know of the
-    place. A new place needs no change here.
+    place.
 
     `deployed` says whether the app's job exists, or reads it. A web app leaves it out: its one
     row is its deployed service, so no row means not deployed. `stream` gives a running run's
