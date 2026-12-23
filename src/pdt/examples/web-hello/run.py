@@ -9,7 +9,7 @@ It serves at the port in PDT_PORT. The sign-in of the platform signs each visito
 and sends their email in a header; `pdt.utils.auth.current_user` reads it. The
 page header shows that email and a Sign out link to `pdt.utils.auth.sign_out_url`.
 A local `pdt run` has no sign-in, so the greeting says "visitor" and there is no
-Sign out link.
+Sign out link. `load_env` sets the env vars that this app's pdt.yml lists.
 """
 
 from __future__ import annotations
@@ -20,8 +20,10 @@ import signal
 import sys
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from string import Template
 
+from pdt.config import load_env
 from pdt.utils.auth import current_user, sign_out_url
 from pdt.utils.log import log
 
@@ -86,6 +88,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> int:
+    load_env(Path(__file__).resolve().parent)
     port = int(os.environ["PDT_PORT"])
     # PDT_HOST is 127.0.0.1 when `pdt run` signs visitors in in front of the app; deployed, it
     # is unset and the app listens on every interface.
