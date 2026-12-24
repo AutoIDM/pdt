@@ -178,7 +178,7 @@ A web app (`app_profile: web`) that greets the person who signed in.
 - [Deploying and operating](docs/deploy.md): plan, deploy, run, pause, secrets, destroy, CI, and troubleshooting
 - [Keeping files between runs](docs/storage.md): app storage, locked state sync, querying files with DuckDB, and reading another app's files
 - [Alerts](docs/alerts.md): send deploy and run notifications to Slack, Microsoft Teams, or email
-- [Sending email](docs/email.md): get alerts by email, and send a report from an app with `alert.emit`
+- [Sending email](docs/email.md): get alerts by email, and send a report from an app with `alerts.send`
 - [The dashboard](docs/dashboard.md): `pdt gui`, the local browser view of every app's runs, logs, files, and SQL workbench
 
 ### Reference and AI agents

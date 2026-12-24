@@ -8,9 +8,11 @@ sends them in the app's cloud secret. PDT_EMAIL_PRIVATE_KEY_PATH names a .pfx
 file with no password; deploy sends it as PDT_EMAIL_PRIVATE_KEY_B64, as it does
 for every `_PATH` variable.
 
-The event's `title` is the subject, its `text` the plain body, and its `html`
-the HTML body. An event with neither body gets both from its Message (`plain`
-and `page`), and one with only `html` gets its plain body from `plain`. A `to`
+The event's `title` is the subject. An event with `html` sends it as the HTML body
+and its `text` as the plain body (`plain` when it has no `text`). An event with no
+`html` gets both bodies from its Message (`plain` and `page`): the title, the text,
+the fields, and the link. A `SEND_EMAIL` event, from the deprecated
+pdt.utils.send_email, sends its `text` alone. A `to`
 parameter of the event (a list of addresses, or one string with commas) replaces
 the entry's `to` for that event. Microsoft Graph takes one body, so
 `microsoft-365` sends the HTML body when the event has one.
@@ -38,6 +40,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from dataclasses import replace
 from email.message import EmailMessage
 from email.utils import formatdate
 from html import escape
@@ -53,6 +56,7 @@ METHODS = {
                        "PDT_EMAIL_PRIVATE_KEY_PATH"), ("PDT_EMAIL_PRIVATE_KEY_B64",)),
     "smtp": (("PDT_SMTP_HOST", "PDT_SMTP_USER", "PDT_SMTP_PASSWORD"), ("PDT_SMTP_PORT",)),
 }
+SEND_EMAIL = "email:send"
 GRAPH_SCOPE = "https://graph.microsoft.com/.default"
 CERT_JWT_SECONDS = 60 * 10
 ACS_API_VERSION = "2023-03-31"
@@ -336,9 +340,11 @@ def deliver(event, entry: dict, unhandled: bool) -> None:
     message = alert_message.event_message(event, unhandled)
     params = event.params
     text, html = str(params.get("text") or ""), str(params.get("html") or "")
-    if text == "" and html == "":
-        html = page(message)
-    if text == "":
+    if html == "" and event.name != SEND_EMAIL:
+        # event_message shortens a long text for Slack.
+        message = replace(message, text=text)
+        text, html = plain(message), page(message)
+    elif text == "":
         text = plain(message)
     send(entry, addresses(params.get("to")) or entry["to"],
          str(params.get("title") or message.summary), text, html)
