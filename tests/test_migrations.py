@@ -1,3 +1,4 @@
+import hashlib
 import importlib
 import pkgutil
 
@@ -35,6 +36,15 @@ def test_each_migration_says_what_it_did_and_shows_the_old_and_new_shape():
         module = importlib.import_module(f"pdt.migrations.{migration.id}")
         assert migration.summary and migration.summary.endswith(".")
         assert "Old shape" in module.__doc__ and "New shape" in module.__doc__, migration.id
+
+
+def test_a_change_of_the_agents_text_comes_with_a_new_migration():
+    migration_id, text = 1798144807, "3165b3650dfa"
+    assert hashlib.sha256(scaffold.AGENTS_TEXT.encode()).hexdigest()[:12] == text, (
+        "AGENTS_TEXT changed, so projects need a new migration that writes it. Add one the way "
+        f"{migration_id} does it, then set its id and the new hash here. Never rename or change a "
+        "migration that is on main.")
+    assert migration_id in [migration.id for migration in migrations.MIGRATIONS]
 
 
 def test_a_project_without_pdt_migration_moves_to_the_newest_and_records_it_quietly(project,

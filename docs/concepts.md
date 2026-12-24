@@ -25,7 +25,7 @@ There is no pdt server, control plane, or vendor-hosted database. Your code stay
 2. **Validate:** `pdt validate` checks YAML keys, scans Python (`os.environ`) and PowerShell (`$env:`) code for required env vars, and verifies email and alert config without touching any cloud.
 3. **Run locally:** `pdt run APP` runs the app on your machine using the same config, `.env` values, and local storage folder (`.pdt/storage/<app>/`). For a job, it runs once and prints logs; for a web app, it serves on `http://127.0.0.1:<port>/` and opens your browser.
 4. **Plan and deploy:** `pdt deploy APP --plan` previews every cloud resource action and a monthly cost estimate without changing anything. `pdt deploy APP` builds the container image (locally with Docker if running, otherwise with the cloud's native builder), uploads secrets, and reconciles the cloud resources—or registers a Windows Scheduled Task when `platform.provider: windows`.
-5. **Operate:** Inspect status and history with `pdt health`, `pdt runs`, `pdt logs`, `pdt storage`, `pdt secrets`, and `pdt gui`, or receive Slack/Teams notifications via `pdt alerts setup`.
+5. **Operate:** Inspect status and history with `pdt health`, `pdt runs`, `pdt logs`, `pdt storage`, `pdt secrets`, and `pdt gui`, or receive Slack, Teams, or email notifications via `pdt alerts setup`.
 
 ## How storage, state, and secrets stay separated
 
