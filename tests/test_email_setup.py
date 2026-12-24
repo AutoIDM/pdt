@@ -585,12 +585,13 @@ class Arm:
     """A stand-in for Azure Resource Manager: each resource by its id. `writes` holds each
     change as `METHOD <the last type in the path, or the action of a POST>`. `registration`
     holds each state that the provider Microsoft.Communication answers, in turn; the last
-    one stays."""
+    one stays. `network` is the state of the provider Microsoft.Network."""
 
     def __init__(self):
         self.resources = {}
         self.writes = []
         self.registration = ["Registered"]
+        self.network = "Registered"
 
     def add(self, path, body):
         name = path.rstrip("/").rpartition("/")[2]
@@ -607,6 +608,11 @@ class Arm:
             if len(self.registration) > 1:
                 self.registration.pop(0)
             return {"namespace": "Microsoft.Communication", "registrationState": state}
+        if key.endswith("/providers/microsoft.network"):
+            return {"namespace": "Microsoft.Network", "registrationState": self.network}
+        if key.endswith("/microsoft.network/dnszones") and self.network != "Registered":
+            raise email_setup.ArmError(400, "Azure answered HTTP 400: BadRequest: The specified "
+                                            "subscription does not exist")
         if method == "POST" and key.endswith("/providers/microsoft.communication/register"):
             self.registration = ["Registering", "Registering", "Registered"]
             return {}
@@ -741,6 +747,8 @@ def test_a_new_custom_domain_with_no_dns_zone_prints_the_records_and_stops(
         "selector2-azurecomm-prod-net._domainkey.example.com CNAME "
         "selector2-azurecomm-prod-net._domainkey.azurecomm.net"]
     assert "pdt alerts setup" in " ".join(out)
+    assert "saved the records in pdt-dns-example.com.txt" in " ".join(out)
+    assert (project / "pdt-dns-example.com.txt").is_file()
     assert not (project / ".env").exists()
     assert "alerts" not in config.load_yaml(project / "pdt.yml")
     arm.writes.clear()
@@ -748,6 +756,34 @@ def test_a_new_custom_domain_with_no_dns_zone_prints_the_records_and_stops(
     assert alerts_cli.setup() == 1
     assert arm.writes == ["POST initiateVerification"] * 4
     assert "started the verification of example.com" in capsys.readouterr().out
+
+
+def test_a_subscription_that_never_used_azure_networking_gets_the_records_too(
+        project, arm, monkeypatch, capsys):
+    arm.network = "NotRegistered"
+    acs_setup(monkeypatch, "DoNotReply@example.com")
+    assert alerts_cli.setup() == 1
+    assert "Add these records to the DNS of example.com:" in " ".join(
+        capsys.readouterr().out.split())
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    (None, b"/pdt-dns-*.txt\n"), (b".env\n*.lock", b".env\n*.lock\n/pdt-dns-*.txt\n"),
+    (b".env\r\n", b".env\r\n/pdt-dns-*.txt\r\n")])
+def test_the_records_are_saved_as_a_zone_file_that_git_ignores(project, before, after):
+    if before is not None:
+        (project / ".gitignore").write_bytes(before)
+    for _run in range(2):
+        path = email_setup.save_zone_file(project, "example.com", RECORDS)
+        assert (project / ".gitignore").read_bytes() == after
+    assert path == project / "pdt-dns-example.com.txt"
+    assert [line for line in path.read_text().splitlines() if not line.startswith(";")] == [
+        'example.com.\t3600\tIN\tTXT\t"ms-domain-verification=1"',
+        'example.com.\t3600\tIN\tTXT\t"v=spf1 include:spf.protection.outlook.com -all"',
+        "selector1-azurecomm-prod-net._domainkey.example.com.\t3600\tIN\tCNAME\t"
+        "selector1-azurecomm-prod-net._domainkey.azurecomm.net. ; cf_tags=cf-proxied:false",
+        "selector2-azurecomm-prod-net._domainkey.example.com.\t3600\tIN\tCNAME\t"
+        "selector2-azurecomm-prod-net._domainkey.azurecomm.net. ; cf_tags=cf-proxied:false"]
 
 
 def test_a_new_custom_domain_in_an_azure_dns_zone_gets_the_records_and_the_verification(
@@ -769,6 +805,7 @@ def test_a_new_custom_domain_in_an_azure_dns_zone_gets_the_records_and_the_verif
     out = " ".join(capsys.readouterr().out.split())
     assert "started the verification of example.com" in out
     assert "Add these records" not in out
+    assert not list(project.glob("pdt-dns-*"))
     assert not (project / ".env").exists()
 
 
