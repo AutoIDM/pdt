@@ -352,5 +352,5 @@ def deliver(event, entry: dict, unhandled: bool) -> None:
         text, html = plain(message), page(message)
     elif text == "":
         text = plain(message)
-    send(entry, addresses(params.get("to")) or entry["to"],
+    send(entry, addresses(params.get("to_emails")) or entry["to"],
          str(params.get("title") or message.summary), text, html)

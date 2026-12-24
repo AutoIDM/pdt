@@ -14,9 +14,11 @@ gets the alert; with no such entry it goes to each entry that lists
 `unhandled`. The message names the app, shows the text, one labelled line for
 each keyword field, and an Open button for `link`. `title` replaces the words
 of the name in the message and is the subject of an email. `html` is the HTML
-body of an email; Slack, Teams, and the console do not show it. `send` returns when each
-entry has the alert, or after lifecycle.FLUSH_SECONDS. `pdt alert NAME TEXT
-[--link URL] [--field NAME=VALUE]` does the same for a program in any language.
+body of an email; Slack, Teams, and the console do not show it. `to_emails`,
+one address or a list, replaces the `to` of each email entry that gets the
+alert, and no message shows it. `send` returns when each entry has the alert,
+or after lifecycle.FLUSH_SECONDS. `pdt alert NAME TEXT [--link URL]
+[--field NAME=VALUE]` does the same for a program in any language.
 """
 
 from __future__ import annotations
@@ -25,7 +27,7 @@ from pdt import config, lifecycle
 
 
 def send(name: str, text: str, link: str | None = None, title: str = "", html: str = "",
-         **fields: object) -> None:
+         to_emails: str | list[str] = "", **fields: object) -> None:
     problem = lifecycle.custom_event_problem(name)
     if problem:
         raise ValueError(problem)
@@ -43,6 +45,7 @@ def send(name: str, text: str, link: str | None = None, title: str = "", html: s
     if provider:
         params["provider"] = provider
     params.update({key: value for key, value in
-                   {"url": link, "title": title, "html": html}.items() if value})
+                   {"url": link, "title": title, "html": html,
+                    "to_emails": to_emails}.items() if value})
     lifecycle.emit(name, **params)
     lifecycle.flush()

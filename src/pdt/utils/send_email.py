@@ -45,7 +45,7 @@ def send_email(from_addr: str, to_addrs, subject: str, body: str, html: str = ""
     try:
         # `send` refuses an alert with no text, and an old call may have an empty body.
         alerts.send(EVENT, body if body.strip() else subject, title=subject, html=html,
-                    to=email_alert.addresses(to_addrs))
+                    to_emails=email_alert.addresses(to_addrs))
         return _method()
     except Exception as e:
         log("warning", "email not sent", error=str(e))

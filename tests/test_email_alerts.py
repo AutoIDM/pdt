@@ -75,6 +75,28 @@ def test_an_app_alert_with_no_html_keeps_its_fields_its_link_and_a_long_text(
         assert long in body and "$1,250.00" in body and "https://example.com/reports" in body
 
 
+@pytest.mark.parametrize("to_emails", ["lead@example.com, cto@example.com",
+                                       ["lead@example.com", "cto@example.com"]])
+def test_to_emails_replaces_the_recipients_and_a_field_named_to_is_only_a_field(
+        project, smtp, monkeypatch, to_emails):
+    (project / "pdt.yml").write_text(ENTRY.replace("compliance:changed", "access:changed"))
+    monkeypatch.chdir(add_app(project, "report"))
+    alerts.send("access:changed", "Moved.", to="Finance")
+    alerts.send("access:changed", "Moved.", to="Finance", to_emails=to_emails)
+    assert [message["To"] for _at, _user, message in smtp] == [
+        "it-ops@example.com", "lead@example.com, cto@example.com"]
+    for _at, _user, message in smtp:
+        for body in parts(message):
+            assert "Finance" in body and "lead@example.com" not in body
+
+
+def test_slack_and_teams_show_a_field_named_to_and_never_to_emails():
+    event = lifecycle.Event("access:changed", AT, {
+        "app": "report", "text": "Moved.", "to": "Finance", "to_emails": ["lead@example.com"]})
+    for payload in (slack.message(event), teams.message(event)):
+        assert "Finance" in str(payload) and "lead@example.com" not in str(payload)
+
+
 def test_a_built_in_event_gets_a_plain_and_an_html_body_from_its_message(project, smtp):
     (project / "pdt.yml").write_text(ENTRY)
     lifecycle.emit("job:run-failed", project="contoso-jobs", app="sync-users", provider="aws",
