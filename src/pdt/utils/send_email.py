@@ -1,4 +1,4 @@
-"""Deprecated: send an email from an app. Use `pdt.utils.alert.emit`.
+"""Deprecated: send an email from an app. Use `pdt.utils.alerts.send`.
 
 `send_email` emits the event `email:send` with the subject as `title`, the body
 as `text`, and `html`. Each email entry of the app's `alerts:` list that
@@ -17,15 +17,15 @@ import warnings
 from pathlib import Path
 
 from pdt import config, email_alert, lifecycle
-from pdt.utils import alert
+from pdt.utils import alerts
 from pdt.utils.log import log
 
-EVENT = "email:send"
+EVENT = email_alert.SEND_EMAIL
 
 
 def _method() -> str:
-    alerts = lifecycle.alerts_for(config.running_app_dir().name)
-    for entry, _unhandled in lifecycle.receivers(alerts, EVENT):
+    entries = lifecycle.alerts_for(config.running_app_dir().name)
+    for entry, _unhandled in lifecycle.receivers(entries, EVENT):
         if entry["type"] == "email":
             return entry["method"]
     return "stdout"
@@ -33,18 +33,19 @@ def _method() -> str:
 
 def pick_transport(env_file: Path | None = None) -> str:
     warnings.warn("pdt.utils.send_email.pick_transport is deprecated; send an alert with "
-                  "pdt.utils.alert.emit", DeprecationWarning, stacklevel=2)
+                  "pdt.utils.alerts.send", DeprecationWarning, stacklevel=2)
     return _method()
 
 
 def send_email(from_addr: str, to_addrs, subject: str, body: str, html: str = "") -> str:
     warnings.warn("pdt.utils.send_email.send_email is deprecated; send an alert with "
-                  "pdt.utils.alert.emit. This call sends an email only when an email entry "
+                  "pdt.utils.alerts.send. This call sends an email only when an email entry "
                   "under alerts: in pdt.yml has email:send in its events",
                   DeprecationWarning, stacklevel=2)
     try:
-        alert.emit(EVENT, title=subject, text=body, html=html,
-                   to=email_alert.addresses(to_addrs))
+        # `send` refuses an alert with no text, and an old call may have an empty body.
+        alerts.send(EVENT, body if body.strip() else subject, title=subject, html=html,
+                    to=email_alert.addresses(to_addrs))
         return _method()
     except Exception as e:
         log("warning", "email not sent", error=str(e))

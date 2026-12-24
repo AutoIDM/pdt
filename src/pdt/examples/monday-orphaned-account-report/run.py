@@ -41,7 +41,7 @@ from html import escape
 from pathlib import Path
 
 from pdt.config import ConfigError, load_env, merged_app, missing_env
-from pdt.utils import alert
+from pdt.utils import alerts
 from pdt.utils.entra import graph_pages, graph_token
 from pdt.utils.log import die, log
 from pdt.utils.web import http_json
@@ -313,10 +313,10 @@ def main() -> int:
             email=user["email"],
             name=user["name"],
         )
-    alert.emit("orphaned-accounts:found", title=subject,
-               text=format_body(orphaned, len(monday_active), len(active_upns)),
-               html=format_html(orphaned, len(monday_active), len(active_upns)),
-               count=len(orphaned))
+    alerts.send("orphaned-accounts:found",
+                format_body(orphaned, len(monday_active), len(active_upns)), title=subject,
+                html=format_html(orphaned, len(monday_active), len(active_upns)),
+                count=len(orphaned))
     return EXIT_OK
 
 

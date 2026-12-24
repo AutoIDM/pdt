@@ -5,7 +5,7 @@ import pytest
 from conftest import add_app
 
 from pdt import alert_message, alerts_cli, config, email_alert, lifecycle, slack, teams
-from pdt.utils import alert, send_email
+from pdt.utils import alerts, send_email
 
 AT = datetime(2026, 10, 13, 14, 2, tzinfo=timezone.utc)
 ENTRY = ("alerts:\n  - type: email\n    method: smtp\n    from: pdt-alerts@example.com\n"
@@ -54,15 +54,25 @@ def test_a_custom_event_of_an_app_reaches_the_email_type_with_subject_text_and_h
         project, smtp, monkeypatch, capsys):
     (project / "pdt.yml").write_text("platform:\n  provider: azure\n" + ENTRY)
     monkeypatch.chdir(add_app(project, "compliance"))
-    alert.emit("compliance:changed", title="Compliance changed", text="3 devices changed.",
-               html="<p>3 devices changed.</p>", url="https://example.com/report", devices=3)
-    lifecycle.flush()
+    alerts.send("compliance:changed", "3 devices changed.", link="https://example.com/report",
+                title="Compliance changed", html="<p>3 devices changed.</p>", devices=3)
     (at, user, message), = smtp
     assert at == ("smtp.example.com", 587) and user == ("pdt", "secret")
     assert (message["From"], message["To"], message["Subject"]) == (
         "pdt-alerts@example.com", "it-ops@example.com", "Compliance changed")
     assert parts(message) == ("3 devices changed.\n", "<p>3 devices changed.</p>\n")
     assert "[alert]" not in capsys.readouterr().out
+
+
+def test_an_app_alert_with_no_html_keeps_its_fields_its_link_and_a_long_text(
+        project, smtp, monkeypatch):
+    (project / "pdt.yml").write_text(ENTRY.replace("compliance:changed", "reports:over-limit"))
+    monkeypatch.chdir(add_app(project, "report"))
+    long = "Two reports are over the limit. " + "x" * alert_message.MAX_TEXT
+    alerts.send("reports:over-limit", long, link="https://example.com/reports", total="$1,250.00")
+    for body in parts(smtp[0][2]):
+        body = body.replace("\n", "")
+        assert long in body and "$1,250.00" in body and "https://example.com/reports" in body
 
 
 def test_a_built_in_event_gets_a_plain_and_an_html_body_from_its_message(project, smtp):
@@ -100,7 +110,7 @@ def test_send_email_is_deprecated_and_sends_the_event_to_its_own_recipients(proj
                                                                            monkeypatch):
     (project / "pdt.yml").write_text(ENTRY)
     monkeypatch.chdir(add_app(project, "report"))
-    with pytest.warns(DeprecationWarning, match="pdt.utils.alert.emit"):
+    with pytest.warns(DeprecationWarning, match="pdt.utils.alerts.send"):
         used = send_email.send_email("ignored@example.com", "a@example.com, b@example.com",
                                      "Report", "body", "<p>body</p>")
     lifecycle.flush()
@@ -109,7 +119,7 @@ def test_send_email_is_deprecated_and_sends_the_event_to_its_own_recipients(proj
     assert (message["From"], message["To"], message["Subject"]) == (
         "pdt-alerts@example.com", "a@example.com, b@example.com", "Report")
     assert parts(message) == ("body\n", "<p>body</p>\n")
-    with pytest.warns(DeprecationWarning, match="pdt.utils.alert.emit"):
+    with pytest.warns(DeprecationWarning, match="pdt.utils.alerts.send"):
         assert send_email.pick_transport() == "smtp"
 
 

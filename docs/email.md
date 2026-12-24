@@ -111,24 +111,22 @@ For Amazon SES, use this method. In the Amazon SES console, choose SMTP settings
 ## Send an alert from an app
 
 ```python
-from pdt.utils import alert
+from pdt.utils import alerts
 
-alert.emit("compliance:changed", title="Compliance changed",
-           text="3 devices changed.", html="<p>3 devices changed.</p>",
-           url="https://example.com/report", devices=3)
+alerts.send("compliance:changed", "3 devices changed.",
+            link="https://example.com/report", title="Compliance changed",
+            html="<p>3 devices changed.</p>", devices=3)
 ```
 
-`alert.emit` sends one event with the name you choose. Every entry under `alerts:` whose `events` match that name gets it. Add the name to the `events` of the email entry to get it by email.
+`alerts.send` sends one alert with the name you choose, `<group>:<name>`. Every entry under `alerts:` whose `events` match that name gets it. Add the name to the `events` of the email entry to get it by email.
 
+- The text is the text of the email, and of the Slack or Teams message. It must not be empty.
 - `title` is the subject of the email. Slack, Teams, and the console show it after the name of the app, as `<app>: <title>`.
-- `text` is the plain body of the email, and the text of the Slack or Teams message.
-- `html` is the HTML body of the email. Slack and Teams do not show it.
-- `url` is the "Open" button in Slack and Teams.
+- `html` is the HTML body of the email, and the text is then its plain body. Without `html`, pdt builds the email from the title, the text, the fields, and the link. Slack and Teams do not show it.
+- `link` is the "Open" button in Slack and Teams.
 - Every other keyword, such as `devices=3`, is a labelled field in Slack and Teams.
 
-All four are optional. An event with no `text` and no `html` gets an email body that pdt builds from the title, the fields, and the url.
-
-The app does not wait for the email. pdt waits for the delivery when the app ends. A delivery that fails prints a warning and the alert line in the run's output, and does not change the result of the run.
+`title`, `html`, `link`, and the fields are optional. A delivery that fails prints a warning and the alert line in the run's output, and does not change the result of the run.
 
 When no entry lists the event name, the run's output shows one line, `[alert] my-app: Compliance changed` for the app `my-app`, and nothing is sent.
 
@@ -142,4 +140,4 @@ An email entry sends a `send_email` call only when its `events` list holds `emai
     events: [app:deploy-completed, app:deploy-failed, job:run-failed, email:send]
 ```
 
-The entry then sends the email to `to_addrs`, from the `from` of the entry; `from_addr` is not used. Without `email:send` in an entry, the run's output shows the warning and one `[alert]` line with the subject, and no email goes out. Use `alert.emit` in new code.
+The entry then sends the email to `to_addrs`, from the `from` of the entry; `from_addr` is not used. Without `email:send` in an entry, the run's output shows the warning and one `[alert]` line with the subject, and no email goes out. Use `alerts.send` in new code.

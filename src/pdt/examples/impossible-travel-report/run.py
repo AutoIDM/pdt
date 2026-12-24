@@ -40,7 +40,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from pdt.config import ConfigError, load_env, merged_app, missing_env
-from pdt.utils import alert
+from pdt.utils import alerts
 from pdt.utils.entra import graph_pages, graph_token
 from pdt.utils.log import die, log
 
@@ -219,7 +219,7 @@ def main() -> int:
         log("warning", "impossible travel", user=hit["upn"], km=hit["km"], hours=hit["hours"],
             from_place=hit["first"]["place"], to_place=hit["second"]["place"])
 
-    alert.emit("impossible-travel:found", title=subject, text=format_body(hits), count=len(hits))
+    alerts.send("impossible-travel:found", format_body(hits), title=subject, count=len(hits))
     return EXIT_OK
 
 

@@ -882,6 +882,11 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/eb/a3/87fe9b7203ec2e56ea6a57c75e6d632eaf9487c7f7978cdad1d801bee0af/google_auth-2.62.0-py3-none-any.whl", hash = "sha256:4ff4319aeb4ad128409759d397a9fcafad126d0031d241cc0dd6b9a00b43e3f3", size = 267911, upload-time = "2026-10-12T19:20:46.355Z" },
 ]
 
+[package.optional-dependencies]
+requests = [
+    { name = "requests" },
+]
+
 [[package]]
 name = "google-auth-oauthlib"
 version = "1.5.0"
@@ -1386,6 +1391,7 @@ dev = [
     { name = "croniter" },
     { name = "django" },
     { name = "fsspec" },
+    { name = "google-auth", extra = ["requests"] },
     { name = "pytest" },
     { name = "pytest-xdist" },
     { name = "ruff" },
@@ -1426,6 +1432,7 @@ dev = [
     { name = "croniter" },
     { name = "django", specifier = ">=5.2" },
     { name = "fsspec" },
+    { name = "google-auth", extras = ["requests"] },
     { name = "pytest" },
     { name = "pytest-xdist" },
     { name = "ruff" },

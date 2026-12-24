@@ -107,13 +107,13 @@ A deployed app starts the deployed job as itself, with the right that `pdt deplo
 
 A PowerShell app, or any program in the app's container, runs `pdt run JOB --deployed` instead. Inside an app that may start `JOB`, that command does what `jobs.start` does and prints the run ID.
 
-### Sending an alert (`pdt.utils.alert`)
+### Sending an alert (`pdt.utils.alerts`)
 
 ```python
-from pdt.utils import alert
+from pdt.utils import alerts
 
-alert.emit("compliance:changed", title="Compliance changed",
-           text="3 devices changed.", html="<p>3 devices changed.</p>")
+alerts.send("compliance:changed", "3 devices changed.", title="Compliance changed",
+            html="<p>3 devices changed.</p>")
 ```
 
 Sends one event with the name you choose to every entry under `alerts:` whose `events` match it, such as an email entry. `pdt.utils.send_email.send_email` still works, with a `DeprecationWarning`. See [Sending email](email.md).
