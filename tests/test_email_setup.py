@@ -106,8 +106,8 @@ def test_a_first_run_makes_the_registration_the_certificate_and_the_permission(
     assert organization.grants == [{"principalId": "principal-1", "resourceId": GRAPH_PRINCIPAL,
                                     "appRoleId": MAIL_SEND}]
     key = project / ".secrets" / "pdt-email.pfx"
-    assert email_setup.thumbprints(app["keyCredentials"]) == {
-        email_setup.hashlib.sha1(email_setup.saved_certificate(key)).hexdigest().upper()}
+    assert [base64.b64decode(item["key"]) for item in app["keyCredentials"]] == [
+        email_setup.saved_certificate(key)]
     assert (project / ".secrets" / ".gitignore").read_text() == "*\n"
     if os.name != "nt":
         assert key.stat().st_mode & 0o777 == 0o600

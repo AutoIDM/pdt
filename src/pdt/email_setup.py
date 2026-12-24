@@ -225,16 +225,6 @@ def mailbox(call: Callable, address: str) -> bool:
         for user in found)
 
 
-def thumbprints(key_credentials: list[dict]) -> set[str]:
-    found = set()
-    for credential in key_credentials:
-        if credential.get("key"):
-            found.add(hashlib.sha1(base64.b64decode(credential["key"])).hexdigest().upper())
-        elif credential.get("customKeyIdentifier"):
-            found.add(str(credential["customKeyIdentifier"]).upper())
-    return found
-
-
 def new_certificate() -> tuple[bytes, bytes]:
     """A new key and self-signed certificate: the .pfx with no password, and the
     certificate alone (DER)."""
@@ -378,8 +368,10 @@ def ensure(project: Path, tenant_id: str, user: str, call: Callable,
             write_private(path, pfx)
         else:
             certificate = saved_certificate(path)
-        thumbprint = hashlib.sha1(certificate).hexdigest().upper()
-        if thumbprint in thumbprints(registration.get("keyCredentials") or []):
+        # Graph gives `key`, the certificate itself, because the request above selects
+        # keyCredentials of one application.
+        if certificate in [base64.b64decode(item.get("key") or "")
+                           for item in registration.get("keyCredentials") or []]:
             console.done(f"the certificate {console.value(CERTIFICATE)} is already there")
         else:
             # A PATCH replaces the whole list, so the body repeats each certificate it has.
