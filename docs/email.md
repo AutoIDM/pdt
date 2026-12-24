@@ -123,10 +123,11 @@ alerts.send("compliance:changed", "3 devices changed.",
 - The text is the text of the email, and of the Slack or Teams message. It must not be empty.
 - `title` is the subject of the email. Slack, Teams, and the console show it after the name of the app, as `<app>: <title>`.
 - `html` is the HTML body of the email, and the text is then its plain body. Without `html`, pdt builds the email from the title, the text, the fields, and the link. Slack and Teams do not show it.
+- `to_emails` is who gets this email, one address or a list, such as `to_emails=["lead@example.com"]`. It replaces the `to` of the email entry for this alert. Without it, the email goes to the `to` of the entry. Slack and Teams do not show it.
 - `link` is the "Open" button in Slack and Teams.
 - Every other keyword, such as `devices=3`, is a labelled field in Slack and Teams.
 
-`title`, `html`, `link`, and the fields are optional. A delivery that fails prints a warning and the alert line in the run's output, and does not change the result of the run.
+`title`, `html`, `to_emails`, `link`, and the fields are optional. A delivery that fails prints a warning and the alert line in the run's output, and does not change the result of the run.
 
 When no entry lists the event name, the run's output shows one line, `[alert] my-app: Compliance changed` for the app `my-app`, and nothing is sent.
 
