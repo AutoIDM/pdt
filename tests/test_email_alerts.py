@@ -228,6 +228,36 @@ def test_a_send_from_an_address_with_no_mailbox_says_so_before_the_answer(monkey
     assert str(raised.value) == f"{said} {answer}"
 
 
+@pytest.mark.parametrize(("status", "refusals", "sign_ins", "sent"), [
+    (403, 4, 5, True), (403, 5, 5, False), (404, 1, 1, False)])
+def test_a_send_that_microsoft_refuses_signs_in_again_for_a_maximum_of_five_times(
+        monkeypatch, status, refusals, sign_ins, sent):
+    tokens, posted = [], []
+
+    def graph_token(_values):
+        tokens.append(f"token-{len(tokens) + 1}")
+        return tokens[-1]
+
+    def post(_url, _payload, service, headers):
+        if len(tokens) <= refusals:
+            raise RuntimeError(f"{service} answered HTTP {status}: refused")
+        posted.append(headers["Authorization"])
+
+    monkeypatch.setattr(email_alert, "graph_token", graph_token)
+    monkeypatch.setattr(alert_message, "post", post)
+    for name in ("PDT_EMAIL_TENANT_ID", "PDT_EMAIL_CLIENT_ID", "PDT_EMAIL_PRIVATE_KEY_B64"):
+        monkeypatch.setenv(name, "x")
+    entry = {"type": "email", "method": "microsoft-365", "from": "pdt-alerts@example.com",
+             "to": ["it-ops@example.com"]}
+    if sent:
+        email_alert.send(entry, entry["to"], "Subject", "text")
+    else:
+        with pytest.raises(RuntimeError, match=f"HTTP {status}"):
+            email_alert.send(entry, entry["to"], "Subject", "text")
+    assert len(tokens) == sign_ins
+    assert posted == (["Bearer token-5"] if sent else [])
+
+
 ACS_CONNECTION = ("endpoint=https://contoso.communication.azure.com/;"
                   "accesskey=cGR0LXRlc3Qta2V5LTAxMjM0NTY3ODk=")
 

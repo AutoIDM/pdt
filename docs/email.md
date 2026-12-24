@@ -63,7 +63,7 @@ In `pdt alerts setup`, choose "Microsoft 365: sign in once, and pdt does the set
 
 pdt writes `PDT_EMAIL_TENANT_ID`, `PDT_EMAIL_CLIENT_ID`, and `PDT_EMAIL_PRIVATE_KEY_PATH` to `.env`. A second run finds each item and changes nothing. pdt uses only a registration that it created, or the one that `PDT_EMAIL_CLIENT_ID` in `.env` names. When another registration named `pdt-email` exists, the setup stops, changes nothing, and says what you can do. When the sign-in is for another organization than the `PDT_EMAIL_TENANT_ID` in `.env`, the setup asks whether to replace the saved settings with those of the new organization. With yes, pdt finds or creates the registration in the new organization as in a first setup, puts the certificate `.secrets/pdt-email.pfx` on it, writes the new values to `.env`, and removes `PDT_EMAIL_PRIVATE_KEY_B64` from `.env` when it is there. With no, pdt changes nothing and the setup stops.
 
-Microsoft can take a short time to accept a new permission. The test message of the setup waits for a maximum of two minutes and tries again during that time.
+Microsoft can take a short time to accept a new permission. The test message of the setup waits for a maximum of two minutes and tries again during that time. During the first minutes, Microsoft can also refuse some alerts, so pdt signs in again and tries a refused email a maximum of five times.
 
 When your account cannot create the registration or grant the permission, pdt names the role that is missing and prints a link. An administrator opens the link and approves the permission. Then run `pdt alerts setup` again; it continues with what is already there.
 

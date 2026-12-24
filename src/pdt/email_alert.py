@@ -59,6 +59,8 @@ METHODS = {
 SEND_EMAIL = "email:send"
 GRAPH_SCOPE = "https://graph.microsoft.com/.default"
 CERT_JWT_SECONDS = 60 * 10
+# In the first minutes after the grant of Mail.Send, Microsoft gives some tokens without it.
+SIGN_IN_TRIES = 5
 ACS_API_VERSION = "2023-03-31"
 # The sending limits of a subscription, per minute and per hour: an Azure managed domain
 # (azurecomm.net), and a custom domain.
@@ -227,19 +229,23 @@ def send_microsoft_365(values: dict, sender: str, to: list[str], subject: str, t
                        html: str) -> None:
     body = {"contentType": "HTML", "content": html} if html != "" else {
         "contentType": "Text", "content": text}
-    try:
-        alert_message.post(
-            f"https://graph.microsoft.com/v1.0/users/{urllib.parse.quote(sender)}/sendMail",
-            {"message": {"subject": subject, "body": body, "toRecipients": [
-                {"emailAddress": {"address": address}} for address in to]}},
-            "Microsoft Graph", {"Authorization": f"Bearer {graph_token(values)}"})
-    except RuntimeError as e:
-        if '"MailboxNotEnabledForRESTAPI"' in str(e):
-            raise RuntimeError(f"{sender} has no Exchange Online mailbox. {e}") from None
-        if '"ErrorInvalidUser"' not in str(e):
-            raise
-        raise RuntimeError(f"{sender} is not a mailbox in the Microsoft 365 organization of the "
-                           f"app registration. {e}") from None
+    for tries_left in reversed(range(SIGN_IN_TRIES)):
+        try:
+            alert_message.post(
+                f"https://graph.microsoft.com/v1.0/users/{urllib.parse.quote(sender)}/sendMail",
+                {"message": {"subject": subject, "body": body, "toRecipients": [
+                    {"emailAddress": {"address": address}} for address in to]}},
+                "Microsoft Graph", {"Authorization": f"Bearer {graph_token(values)}"})
+            return
+        except RuntimeError as e:
+            if "Microsoft Graph answered HTTP 403" in str(e) and tries_left:
+                continue
+            if '"MailboxNotEnabledForRESTAPI"' in str(e):
+                raise RuntimeError(f"{sender} has no Exchange Online mailbox. {e}") from None
+            if '"ErrorInvalidUser"' not in str(e):
+                raise
+            raise RuntimeError(f"{sender} is not a mailbox in the Microsoft 365 organization of "
+                               f"the app registration. {e}") from None
 
 
 def acs_headers(url: str, body: bytes, access_key: str, date: str, method: str = "POST") -> dict:
