@@ -64,6 +64,7 @@ AZURE_DOMAIN = "AzureManagedDomain"
 SENDER_USERNAME = "DoNotReply"
 # The records that verify a custom domain: ownership, SPF, and the two DKIM keys.
 VERIFY = ("Domain", "SPF", "DKIM", "DKIM2")
+ZONE_FILES = "pdt-dns-*.txt"
 PROVISION_WAIT_SECONDS = 600
 # The Azure Communication Services data location of each Azure region whose name holds the
 # text; any other region (the United States, Mexico) is "United States".
@@ -620,14 +621,50 @@ def add_records(call: Callable, zone: dict, domain: str, records: dict) -> None:
             console.done(f"added {shown} with {console.value(record['value'])}")
 
 
+def zone_file(domain: str, records: dict) -> str:
+    """The verification records of a domain as a BIND zone file, which a DNS provider imports."""
+    lines = [f"; The DNS records that let Azure send email from {domain}.",
+             "; A name can have only one SPF record (v=spf1). When the domain has one already,",
+             "; remove the SPF line below and add include:spf.protection.outlook.com to that record."]
+    for kind in VERIFY:
+        if kind not in records:
+            continue
+        record = records[kind]
+        if record["type"] == "CNAME":
+            # Cloudflare reads this tag. Azure cannot verify a record that Cloudflare proxies.
+            value = f"{record['value'].rstrip('.')}. ; cf_tags=cf-proxied:false"
+        else:
+            escaped = record["value"].replace("\\", "\\\\").replace('"', '\\"')
+            value = f'"{escaped}"'
+        lines.append(f"{full_name(record['name'], domain)}.\t{record.get('ttl') or 3600}\tIN\t"
+                     f"{record['type']}\t{value}")
+    return "\n".join(lines) + "\n"
+
+
+def save_zone_file(project: Path, domain: str, records: dict) -> Path:
+    """Write the zone file next to pdt.yml, and add its name to the project's .gitignore."""
+    ignore = project / ".gitignore"
+    raw = ignore.read_bytes() if ignore.is_file() else b""
+    if f"/{ZONE_FILES}".encode() not in raw.splitlines():
+        newline = b"\r\n" if b"\r\n" in raw else b"\n"
+        end = b"" if raw == b"" or raw.endswith(b"\n") else newline
+        ignore.write_bytes(raw + end + f"/{ZONE_FILES}".encode() + newline)
+    path = project / ZONE_FILES.replace("*", domain)
+    config.write_text_atomically(path, zone_file(domain, records))
+    return path
+
+
 def verify(call: Callable, subscription: str, domain: dict, created: bool) -> None:
     """Add the records of a domain that is not verified to its Azure DNS zone, or print them,
     and start the verification of each record that is not verified or in progress."""
     name = domain["name"]
     records = domain["properties"].get("verificationRecords") or {}
     states = domain["properties"].get("verificationStates") or {}
-    zones = call("GET", f"/subscriptions/{subscription}/providers/Microsoft.Network/dnszones"
-                        f"?api-version={DNS_API}")["value"]
+    network = f"/subscriptions/{subscription}/providers/Microsoft.Network"
+    zones = []
+    # Azure DNS answers HTTP 400 for a subscription that never used Microsoft.Network.
+    if call("GET", f"{network}?api-version={PROVIDER_API}").get("registrationState") == "Registered":
+        zones = call("GET", f"{network}/dnszones?api-version={DNS_API}")["value"]
     zones = [zone for zone in zones if name == zone["name"] or name.endswith("." + zone["name"])]
     zone = max(zones, key=lambda item: len(item["name"])) if zones else None
     if not created and not tagged(domain):
@@ -653,6 +690,10 @@ def verify(call: Callable, subscription: str, domain: dict, created: bool) -> No
                 console.say(f"  {console.value(full_name(records[kind]['name'], name))}  "
                             f"{console.value(records[kind]['type'])}  "
                             f"{console.value(records[kind]['value'])}")
+        path = save_zone_file(config.find_project(), name, records)
+        console.done(f"saved the records in {console.value(config.shown_path(path))}")
+        console.say("To add them all at once, import that file at your DNS provider. When the "
+                    "domain already has an SPF record (v=spf1), read the note in the file first.")
     console.next_steps([("pdt alerts setup", "run the setup again after Azure verified the "
                                              "domain, which takes 15 to 30 minutes")])
 
