@@ -625,14 +625,15 @@ def zone_file(domain: str, records: dict) -> str:
     """The verification records of a domain as a BIND zone file, which a DNS provider imports."""
     lines = [f"; The DNS records that let Azure send email from {domain}.",
              "; A name can have only one SPF record (v=spf1). When the domain has one already,",
-             "; remove the SPF line below and add include:spf.protection.outlook.com to that record."]
+             "; remove the SPF line below and add include:spf.protection.outlook.com to that record.",
+             "; At Cloudflare, clear \"Proxy imported DNS records\" when you import this file. Azure",
+             "; cannot verify a CNAME record that Cloudflare proxies."]
     for kind in VERIFY:
         if kind not in records:
             continue
         record = records[kind]
         if record["type"] == "CNAME":
-            # Cloudflare reads this tag. Azure cannot verify a record that Cloudflare proxies.
-            value = f"{record['value'].rstrip('.')}. ; cf_tags=cf-proxied:false"
+            value = f"{record['value'].rstrip('.')}."
         else:
             escaped = record["value"].replace("\\", "\\\\").replace('"', '\\"')
             value = f'"{escaped}"'
@@ -694,6 +695,8 @@ def verify(call: Callable, subscription: str, domain: dict, created: bool) -> No
         console.done(f"saved the records in {console.value(config.shown_path(path))}")
         console.say("To add them all at once, import that file at your DNS provider. When the "
                     "domain already has an SPF record (v=spf1), read the note in the file first.")
+        console.say("At Cloudflare, clear \"Proxy imported DNS records\" when you import the file. "
+                    "Azure cannot verify a CNAME record that Cloudflare proxies.")
     console.next_steps([("pdt alerts setup", "run the setup again after Azure verified the "
                                              "domain, which takes 15 to 30 minutes")])
 

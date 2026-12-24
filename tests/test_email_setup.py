@@ -749,6 +749,7 @@ def test_a_new_custom_domain_with_no_dns_zone_prints_the_records_and_stops(
     assert "pdt alerts setup" in " ".join(out)
     assert "saved the records in pdt-dns-example.com.txt" in " ".join(out)
     assert (project / "pdt-dns-example.com.txt").is_file()
+    assert 'At Cloudflare, clear "Proxy imported DNS records"' in " ".join(out)
     assert not (project / ".env").exists()
     assert "alerts" not in config.load_yaml(project / "pdt.yml")
     arm.writes.clear()
@@ -781,9 +782,9 @@ def test_the_records_are_saved_as_a_zone_file_that_git_ignores(project, before, 
         'example.com.\t3600\tIN\tTXT\t"ms-domain-verification=1"',
         'example.com.\t3600\tIN\tTXT\t"v=spf1 include:spf.protection.outlook.com -all"',
         "selector1-azurecomm-prod-net._domainkey.example.com.\t3600\tIN\tCNAME\t"
-        "selector1-azurecomm-prod-net._domainkey.azurecomm.net. ; cf_tags=cf-proxied:false",
+        "selector1-azurecomm-prod-net._domainkey.azurecomm.net.",
         "selector2-azurecomm-prod-net._domainkey.example.com.\t3600\tIN\tCNAME\t"
-        "selector2-azurecomm-prod-net._domainkey.azurecomm.net. ; cf_tags=cf-proxied:false"]
+        "selector2-azurecomm-prod-net._domainkey.azurecomm.net."]
 
 
 def test_a_new_custom_domain_in_an_azure_dns_zone_gets_the_records_and_the_verification(
