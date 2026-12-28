@@ -1,13 +1,14 @@
-"""What every chat alerts type says: the content of a lifecycle event, before a transport lays it out.
+"""What every alerts type says: the content of a lifecycle event, before a transport lays it out.
 
-`event_message` and `ready_message` build a Message: a title, a tone, an optional
-note, body text, labelled fields, an "Open" link, and a footer. pdt.slack turns a
-Message into Block Kit and pdt.teams turns it into an Adaptive Card. The note,
-text, footer, and field values use one markup, `*bold*` and `code`, which Slack
-shows as written and Teams converts. `event_sentence` is the one line the
-console type prints for an event. A Tone (`OUTCOMES`, `OTHER`, `UNHANDLED`,
-`READY`) holds the colour and icon of an outcome for both types. The title also
-says the outcome in words, so the tone is never the only sign of it.
+`event_message` and `ready_message` build a Message: a title, a tone, an optional note,
+body text, labelled fields, an "Open" link, and a footer. pdt.slack turns a Message into
+Block Kit, pdt.teams turns it into an Adaptive Card, and pdt.email_alert turns it into an
+email. The note, text, footer, and field values use one markup, `*bold*` and `code`, which
+Slack shows as written and Teams converts. The `text` and `url` of an event are the body
+text and the "Open" link; every other parameter becomes a field. `event_sentence` is the
+one line the console type prints for an event. A Tone (`OUTCOMES`, `OTHER`, `UNHANDLED`,
+`READY`) holds the colour and icon of an outcome for both types. The title also says the
+outcome in words, so the tone is never the only sign of it.
 """
 
 from __future__ import annotations
@@ -38,6 +39,11 @@ class Tone:
     style: str
 
 
+class Markup(str):
+    """Text that pdt wrote with *bold* and `code`. Other text can hold the same characters
+    as data, such as `2*3*4`."""
+
+
 @dataclass(frozen=True)
 class Message:
     title: str
@@ -60,6 +66,8 @@ READY = Tone("#2EB67D", ":white_check_mark:", "✅", "good")
 FIELDS = {"project": "Project", "app": "App", "provider": "Provider", "deployed": "Where",
           "trigger": "Trigger", "exit_code": "Exit code", "run_id": "Run id", "state": "Logs"}
 HIDDEN = {"url", "text"}
+# Slack refuses a section text above 3000 characters.
+MAX_TEXT = 2900
 CLOUDS = {"aws": "AWS", "azure": "Azure", "google-cloud": "Google Cloud"}
 MAX_FIELDS = 10
 SENTENCES = {
@@ -102,6 +110,9 @@ def event_message(event, unhandled: bool = False) -> Message:
     tone = UNHANDLED if unhandled else OUTCOMES.get(event.name.rsplit("-", 1)[-1], OTHER)
     words = event_words(event.name)
     title = f"{words}: {params['app']}" if "app" in params else words
+    text = str(params.get("text") or "")
+    if len(text) > MAX_TEXT:
+        text = text[:MAX_TEXT] + "..."
     keys = [key for key in FIELDS if key in params and (key != "state" or params.get("deployed"))]
     keys += [key for key in params if key not in FIELDS and key not in HIDDEN]
     fields = []
@@ -112,7 +123,7 @@ def event_message(event, unhandled: bool = False) -> Message:
             shown = (f"Cloud run on {cloud}" if cloud else
                      f"{'Deployed' if params[key] else 'Local'} run on {socket.gethostname()}")
         elif key == "state":
-            shown = f"`pdt logs {params.get('app')} --id {params.get('run_id')}`"
+            shown = Markup(f"`pdt logs {params.get('app')} --id {params.get('run_id')}`")
         elif key == "trigger":
             shown = shown.capitalize()
         fields.append((FIELDS.get(key, event_words(key)), shown))
@@ -120,12 +131,12 @@ def event_message(event, unhandled: bool = False) -> Message:
         title=title,
         summary=f"{title} ({params['project']})" if "project" in params else title,
         tone=tone,
-        note=(f"*Unhandled event.* No alerts entry lists `{event.name}`, so it came here "
-              "through `unhandled`." if unhandled else ""),
-        text=str(params.get("text", "")),
+        note=(Markup(f"*Unhandled event.* No alerts entry lists `{event.name}`, so it came here "
+                     "through `unhandled`.") if unhandled else ""),
+        text=text,
         fields=tuple(fields),
         url=str(params["url"]) if "url" in params else "",
-        footer=f"`{event.name}` at {event.at:%Y-%m-%d %H:%M} UTC, sent by pdt")
+        footer=Markup(f"`{event.name}` at {event.at:%Y-%m-%d %H:%M} UTC, sent by pdt"))
 
 
 def event_sentence(event) -> str:
@@ -151,8 +162,8 @@ def ready_message(project: str, target: str, events: list[str]) -> Message:
     names = ", ".join(map(event_label, events)) or "no events yet"
     return Message(
         title="Success, you're ready!", summary="Success, you're ready!", tone=READY,
-        text=f"pdt will post here for these events of the project *{project}*: {names}.",
-        footer=f"Test message to {target}, sent by `pdt alerts test`")
+        text=Markup(f"pdt will post here for these events of the project *{project}*: {names}."),
+        footer=Markup(f"Test message to {target}, sent by `pdt alerts test`"))
 
 
 def secret_value(name: str) -> str:
@@ -178,11 +189,13 @@ def secret_value(name: str) -> str:
     return ""
 
 
-def post(url: str, payload: dict, service: str) -> str:
+def post(url: str, payload: dict, service: str, headers: dict | None = None,
+         timeout: float = TIMEOUT_SECONDS) -> str:
     try:
         request = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
-                                         headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+                                         headers={"Content-Type": "application/json",
+                                                  **(headers or {})})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.read().decode(errors="replace").strip()
     except urllib.error.HTTPError as e:
         body = e.read().decode(errors="replace").strip()

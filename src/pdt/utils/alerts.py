@@ -13,17 +13,32 @@ selects the name, by the exact name, a pattern such as `reports:*`, or `all`,
 gets the alert; with no such entry it goes to each entry that lists
 `unhandled`. The message names the app, shows the text, one labelled line for
 each keyword field, and an Open button for `link`. `send` returns when each
-entry has the alert, or after lifecycle.FLUSH_SECONDS. `pdt alert NAME TEXT
-[--link URL] [--field NAME=VALUE]` does the same for a program in any language.
+entry has the alert, or after the wait of lifecycle.flush.
+
+`options` holds settings for one alerts type, which no other type reads or shows:
+
+    options={"email": {"subject": "Reports over the limit", "html": "<p>...</p>",
+                       "to": ["lead@example.com"]}}
+
+`to`, one address or a list, replaces the `to` of each email entry that gets the
+alert. A setting that is left out keeps its default. An unknown section or
+setting raises ValueError.
+
+`pdt alert NAME TEXT [--link URL] [--field NAME=VALUE] [--option TYPE.NAME=VALUE]`
+does the same for a program in any language.
 """
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from pdt import config, lifecycle
 
 
-def send(name: str, text: str, link: str | None = None, **fields: object) -> None:
-    problem = lifecycle.custom_event_problem(name)
+def send(name: str, text: str, link: str | None = None,
+         options: dict[str, dict] | None = None, **fields: object) -> None:
+    options = {} if options is None else options
+    problem = lifecycle.custom_event_problem(name) or lifecycle.options_problem(options)
     if problem:
         raise ValueError(problem)
     if not text or not text.strip():
@@ -41,5 +56,5 @@ def send(name: str, text: str, link: str | None = None, **fields: object) -> Non
         params["provider"] = provider
     if link:
         params["url"] = link
-    lifecycle.emit(name, **params)
+    lifecycle.dispatch(lifecycle.Event(name, datetime.now(timezone.utc), params, options))
     lifecycle.flush()

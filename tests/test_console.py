@@ -12,8 +12,7 @@ from pathlib import Path
 import pytest
 from rich.console import Console
 
-from pdt import console, deploy, lifecycle
-from pdt.utils import email_auth
+from pdt import config, console, deploy, lifecycle
 
 
 def test_labelled_lines_keep_escaped_brackets_literal(capsys):
@@ -294,18 +293,6 @@ def test_a_piped_answer_ends_the_question_line():
     assert result.stdout == "Proceed? [y/N] \nbackground warning\n"
 
 
-def test_a_sign_in_prompt_asks_again_then_takes_its_yes_default(monkeypatch, capsys):
-    answering(monkeypatch, "ok", "")
-    email_auth._confirm("google", "a@example.com")
-    assert capsys.readouterr().out.count("Open Google Gmail sign-in now? [Y/n]") == 2
-
-
-def test_a_sign_in_prompt_treats_end_of_input_as_no(monkeypatch):
-    answering(monkeypatch)
-    with pytest.raises(email_auth.OAuthError):
-        email_auth._confirm("google", "a@example.com")
-
-
 def poll(wait):
     for state in ["disabling"] * 3 + ["deleting"] * 5:
         wait.now(state)
@@ -389,7 +376,7 @@ def test_the_windows_null_device_is_no_terminal(monkeypatch, nul):
     assert console.isatty(sys.stdout) is not nul
     assert out.is_terminal is not nul
     assert out.is_interactive is not nul
-    assert email_auth.can_prompt(None) is not nul
+    assert config.can_prompt(None) is not nul
 
 
 def test_a_spinner_on_a_stream_without_its_characters_prints_them_as_question_marks(

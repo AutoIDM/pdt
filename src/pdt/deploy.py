@@ -32,13 +32,11 @@ from pathlib import Path
 from time import monotonic
 from typing import Iterator
 
-from pdt import (__version__, alerts_cli, config, console, lifecycle, local_runs, powershell, pwsh,
-                 regions, runs_cli)
-from pdt.config import ConfigError
+from pdt import (__version__, alerts_cli, config, console, email_legacy, lifecycle, local_runs,
+                 powershell, pwsh, regions, runs_cli)
+from pdt.config import ConfigError, can_prompt
 from pdt.deploy_common import (
     CLOUD_NAME_ENV, FORCE_ENV, JOB_PAGE_ENV, REBUILD_ENV, URL_ENV, CostEstimate)
-from pdt.utils.email_auth import can_prompt
-from pdt.utils.send_email import auth_env_file, email_problems, prepare_email_auth
 
 PROVIDERS = {
     "google-cloud": "deploy_google_cloud.py",
@@ -186,8 +184,7 @@ def _deploy(app_name: str, assume_yes: bool, run: bool | None, rebuild: bool,
     missing = config.missing_env(app)
     if missing != "":
         problems.append(missing)
-    if config.uses_email(app):
-        problems.extend(email_problems(app["config"], check_oauth=False))
+    problems.extend(email_legacy.app_problems(app))
     lines = [f"runs {console.value('run.py')}"]
     if not (app["dir"] / "run.py").is_file() and (app["dir"] / "Dockerfile").is_file():
         lines = [f"builds and runs {console.value('Dockerfile')}"]
@@ -222,8 +219,11 @@ def _deploy(app_name: str, assume_yes: bool, run: bool | None, rebuild: bool,
             console.done("Plan only; nothing was deployed. To deploy this plan, run:")
             console.command(f"pdt deploy {app_name} --yes")
         return code
-    if config.uses_email(app):
-        prepare_email_auth(auth_env_file(app["dir"]))
+    try:
+        email_legacy.sign_in(app)
+    except email_legacy.SettingsError as e:
+        console.error(f"{console.value(app_name)}: {console.escape(str(e))}")
+        return 1
     alerts_cli.offer(app_name, assume_yes)
     with tempfile.TemporaryDirectory() as folder:
         name_file = Path(folder) / "cloud-name"

@@ -1,6 +1,6 @@
 # Alerts
 
-pdt can send lifecycle notifications for deploys, destroys, secret updates, pauses, and job runs to Slack or Microsoft Teams—either for the whole project or overridden per app.
+pdt can send lifecycle notifications for deploys, destroys, secret updates, pauses, and job runs to Slack, Microsoft Teams, or email—either for the whole project or overridden per app.
 
 ## Set up alerts interactively
 
@@ -10,7 +10,7 @@ Run the setup wizard from your project folder:
 pdt alerts setup
 ```
 
-`pdt alerts setup` asks which alert destinations you want (Slack or Microsoft Teams) and which events each destination should receive, writes the `alerts:` list into `pdt.yml`, stores the secret webhook URLs in `.env` (never in YAML), and offers to send a test message.
+`pdt alerts setup` asks which alert destinations you want (Slack, Microsoft Teams, or email) and which events each destination should receive, writes the `alerts:` list into `pdt.yml`, stores the secret webhook URLs and email credentials in `.env` (never in YAML), and offers to send a test message.
 
 To verify your configured alerts at any time:
 
@@ -68,6 +68,8 @@ pdt alert reports:over-limit "Two reports are over the limit" --link https://exa
 
 The message names the app, shows the text, shows one labelled line for each field, and shows the link as an **Open** button in Slack and Teams. pdt sends it through the same `alerts:` list and webhooks as its own events, in a deployed job and in a local `pdt run`.
 
+`options` in Python, and `--option` in `pdt alert`, set the subject, the HTML body, and the recipients of an email. See [Send an alert from an app](email.md#send-an-alert-from-an-app).
+
 The text must hold at least one character other than a space. An empty text stops the alert: `alerts.send` raises `ValueError`, `pdt alert` exits with code 1, and pdt sends nothing. So a run that reads only empty data cannot post a blank message.
 
 When a post to Slack or Teams fails, pdt prints a warning that names the problem, such as an HTTP status, and never the webhook URL. pdt then prints the alert on the console, marked `not delivered to teams` or `not delivered to slack`. A failed post does not raise and does not change the exit code of `pdt alert` or of the run.
@@ -104,4 +106,4 @@ with storage.sync() as run:
         last_alert.write_text(today)
 ```
 
-For the full list of alert keys, wildcard rules (`all`, `job:*`, `app:*`, `unhandled`), and every event name, see [Settings: `alerts:` entries](settings.md#alerts-entries).
+For the email entry and its methods, see [Sending email](email.md). For the full list of alert keys, wildcard rules (`all`, `job:*`, `app:*`, `unhandled`), and every event name, see [Settings: `alerts:` entries](settings.md#alerts-entries).

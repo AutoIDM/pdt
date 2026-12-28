@@ -27,12 +27,11 @@ from pdt import completion, config, watch
 from pdt.config import ConfigError
 
 if not completion.COMPLETING:
-    from pdt import (alerts_cli, console, deploy, gui_cli, help_cli, jobs_cli, lifecycle,
-                     local_runs, migrations, powershell, pwsh, runs_cli, scaffold, storage_cli,
-                     upgrade)
+    from pdt import (alerts_cli, console, deploy, email_legacy, gui_cli, help_cli, jobs_cli,
+                     lifecycle, local_runs, migrations, powershell, pwsh, runs_cli, scaffold,
+                     storage_cli, upgrade)
+    from pdt.config import can_prompt
     from pdt.utils import alerts, jobs
-    from pdt.utils.email_auth import can_prompt
-    from pdt.utils.send_email import auth_env_file, email_problems, prepare_email_auth
 
 # The commands that need no project. `pdt upgrade` runs the migrations itself, after it raises
 # the app pins, and `pdt migrate` is the migrations.
@@ -214,9 +213,8 @@ def cmd_validate(args) -> int:
             missing = config.missing_env(app)
             if missing != "":
                 problems.append((name, f"{name}: {missing}"))
-            if config.uses_email(app):
-                for problem in email_problems(app["config"]):
-                    problems.append((name, f"{name}: {problem}"))
+            for problem in email_legacy.app_problems(app, signed_in=True):
+                problems.append((name, f"{name}: {problem}"))
             if app["app_profile"] == "web":
                 from pdt import web_app
                 for problem in web_app.oauth_problems(app):
@@ -351,13 +349,16 @@ def cmd_run(args) -> int:
     if missing != "":
         console.error(f"{console.value(name)}: {console.escape(missing)}")
         return 1
-    if config.uses_email(app):
-        problems = email_problems(app["config"], check_oauth=False)
-        if problems:
-            for problem in problems:
-                console.error(f"{console.value(name)}: {console.escape(problem)}")
-            return 1
-        prepare_email_auth(auth_env_file(app["dir"]))
+    problems = email_legacy.app_problems(app)
+    for problem in problems:
+        console.error(f"{console.value(name)}: {console.escape(problem)}")
+    if problems:
+        return 1
+    try:
+        email_legacy.sign_in(app)
+    except email_legacy.SettingsError as e:
+        console.error(f"{console.value(name)}: {console.escape(str(e))}")
+        return 1
     console.name(name)
     for line in [*run_lines(app), *sources]:
         console.detail(line)
@@ -694,8 +695,22 @@ def cmd_alert(args) -> int:
                           "--field total=1250")
             return 1
         fields[key] = value
+    options: dict[str, dict] = {}
+    for option in args.option or []:
+        key, equals, value = option.partition("=")
+        kind, _, name = key.partition(".")
+        if not (equals and kind and name):
+            console.error(f"--option {console.escape(option)}: use TYPE.NAME=VALUE, for example "
+                          "--option email.subject=Urgent")
+            return 1
+        section = options.setdefault(kind, {})
+        if name in section:
+            earlier = section[name]
+            section[name] = [*(earlier if isinstance(earlier, list) else [earlier]), value]
+        else:
+            section[name] = value
     try:
-        alerts.send(args.name, args.text, link=args.link, **fields)
+        alerts.send(args.name, args.text, link=args.link, options=options, **fields)
     except ValueError as e:
         console.error(console.escape(str(e)))
         return 1
@@ -964,7 +979,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="check every enabled app, even inside an app folder")
     p.add_argument("--json", action="store_true", help="print JSON for a script or an agent")
     p.set_defaults(func=cmd_health)
-    p = add_parser("alerts", help="choose where pdt posts deploys and runs, such as Slack or Microsoft Teams")
+    p = add_parser("alerts", help="choose where pdt posts deploys and runs, such as Slack, Microsoft Teams, or email")
     actions = p.add_subparsers(dest="action", metavar="<action>", required=True, prog="pdt alerts")
     actions.add_parser(
         "setup", help="choose the alert types and events, connect each one, and offer a test "
@@ -979,6 +994,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--link", help="a URL that the message shows as an Open button")
     p.add_argument("--field", action="append", metavar="NAME=VALUE",
                    help="a labelled line in the message; repeat it for more lines")
+    p.add_argument("--option", action="append", metavar="TYPE.NAME=VALUE",
+                   help="a setting for one alerts type, for example email.subject=Urgent; "
+                        "repeat it for more settings, or for more values of one setting")
     p.set_defaults(func=cmd_alert)
     p = add_parser("gui", help="open the project's dashboard in your web browser")
     p.add_argument("--port", type=int, default=config.GUI_PORT,

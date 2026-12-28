@@ -5,6 +5,8 @@
 #     "pyyaml",
 #     "python-dotenv",
 #     "rich",
+#     "cryptography",
+#     "pyjwt",
 # ]
 # ///
 """Lifecycle events: a name, the UTC time, and a few parameters.
@@ -25,17 +27,23 @@ implicit entry, so no entry receives any event.
 
 A Transport is a name, the extra entry keys it allows, and
 `deliver(event, entry, unhandled)`, where `unhandled` says the entry got the
-event through `unhandled`. The console type prints one `[alert]` line with
+event through `unhandled`. `secrets(entry)` and `optional(entry)` name the env
+vars the entry reads, and `problem(entry)` is what is wrong with its own keys,
+or "". `options` names the settings that an app's own alert may give this type in
+`Event.options[<type>]`, which no other type reads, and `options_problem` checks
+their values. The console type prints one `[alert]` line with
 the sentence of pdt.alert_message.event_sentence, the same line for a handled
 and an unhandled event. The slack type (pdt.slack) posts to a Slack channel,
-and the teams type (pdt.teams) posts to a Teams channel.
+the teams type (pdt.teams) posts to a Teams channel, and the email type
+(pdt.email_alert) sends an email.
 `deliver` must not change the event. The console prints at once; every
 other transport delivers on a thread of its own entry, one event at a time
 in emit order, so `emit` returns at once. `flush`, which `run_job` and the
 end of every pdt command call, waits for every open delivery for at most
-FLUSH_SECONDS in total. An event that a transport did not deliver in that
-time, or whose `deliver` raised (with a warning on stderr that names the
-error), prints on the console marked `not delivered to <type>`. A
+FLUSH_SECONDS in total, or the longer `flush_seconds` of the type. An event
+that a transport did not deliver in that time, or whose `deliver` raised (with
+a warning on stderr that names the error), prints on the console marked `not
+delivered to <type>`. A
 transport never changes the exit code of a run, a deploy, or a destroy, and pdt emits
 no event about a failed delivery.
 
@@ -43,7 +51,8 @@ no event about a failed delivery.
 of the app itself. The names pdt emits are the constants below. An app sends
 its own event with pdt.utils.alerts.send or `pdt alert`, under a name
 `<group>:<name>` that `custom_event_problem` accepts, in a group other than
-RESERVED_GROUPS. `emit` takes any name, so an app that calls it directly still works. The standard parameters are
+RESERVED_GROUPS. `emit` takes any name, so an app that calls it directly still
+works. The standard parameters are
 project, app, and provider (the configured one), and for a `job:run-*` event
 run_id, deployed (false for a local `pdt run`), and trigger (`schedule` or
 `manual`). `app:secrets-updated` adds action and count, and no env var name or value.
@@ -82,7 +91,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -94,7 +103,7 @@ if "pdt" not in sys.modules:
                                                    submodule_search_locations=[str(_package)])
     sys.modules["pdt"] = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(sys.modules["pdt"])
-from pdt import alert_message, config, console, slack, teams
+from pdt import alert_message, config, console, email_alert, slack, teams
 from pdt.utils import storage
 
 JOB_RUN_STARTED = "job:run-started"
@@ -127,6 +136,7 @@ class Event:
     name: str
     at: datetime
     params: dict[str, object]
+    options: dict[str, dict] = field(default_factory=dict)
 
 
 def print_event(event: Event, entry: dict, unhandled: bool) -> None:
@@ -140,6 +150,11 @@ class Transport:
     deliver: Callable[[Event, dict, bool], None]
     one_of: tuple[str, ...] = ()
     secrets: Callable[[dict], list[str]] = lambda entry: []
+    optional: Callable[[dict], list[str]] = lambda entry: []
+    problem: Callable[[dict], str] = lambda entry: ""
+    options: tuple[str, ...] = ()
+    options_problem: Callable[[dict], str] = lambda options: ""
+    flush_seconds: float = 0
 
 
 ENTRY_KEYS = ("type", "events", "exclude-events")
@@ -149,6 +164,9 @@ TRANSPORTS: dict[str, Transport] = {
     "console": Transport("console", frozenset(), print_event),
     "slack": Transport("slack", slack.KEYS, slack.deliver, slack.ONE_OF, slack.secrets),
     "teams": Transport("teams", teams.KEYS, teams.deliver, teams.ONE_OF, teams.secrets),
+    "email": Transport("email", email_alert.KEYS, email_alert.deliver, (), email_alert.secrets,
+                       email_alert.optional, email_alert.problem, email_alert.OPTIONS,
+                       email_alert.options_problem, email_alert.TIMEOUT_SECONDS + 5),
 }
 
 
@@ -187,6 +205,9 @@ def parse_entry(alert: object, where: str) -> dict:
         raise config.ConfigError(
             f"{where}: the {alert['type']} alerts entry sets both {' and '.join(present)}; "
             "keep only one")
+    problem = TRANSPORTS[alert["type"]].problem(alert)
+    if problem != "":
+        raise config.ConfigError(f"{where}: the {alert['type']} alerts entry {problem}")
     if "events" not in alert and "exclude-events" not in alert:
         raise config.ConfigError(
             f"{where}: the {alert['type']} alerts entry needs events, for example "
@@ -267,14 +288,14 @@ def _fall_back(item: list) -> None:
 
 
 def flush() -> None:
-    """Wait at most FLUSH_SECONDS for every open delivery, then print each one still open
-    on the console, after each line that a delivery thread printed. A Ctrl+C ends the wait
-    early."""
-    deadline = time.monotonic() + FLUSH_SECONDS
+    """Wait at most FLUSH_SECONDS, or the longer `flush_seconds` of a type with an open
+    delivery, for every open delivery. Then print each one still open on the console, after
+    each line that a delivery thread printed. A Ctrl+C ends the wait early."""
     with _lock:
+        seconds = max([FLUSH_SECONDS, *(TRANSPORTS[item[1]["type"]].flush_seconds
+                                        for item in _open if item[3] == "open")])
         try:
-            _lock.wait_for(lambda: all(item[3] != "open" for item in _open),
-                           max(0.0, deadline - time.monotonic()))
+            _lock.wait_for(lambda: all(item[3] != "open" for item in _open), seconds)
         except KeyboardInterrupt:
             pass
         for item in _open:
@@ -284,20 +305,29 @@ def flush() -> None:
     console.drain()
 
 
+def receivers(alerts: list[dict], name: str) -> list[tuple[dict, bool]]:
+    """Each entry of `alerts` that gets the event `name`, in order, with True when it gets
+    it through `unhandled`."""
+    unhandled = not any(receives(alert, name) for alert in alerts)
+    found = []
+    for alert in alerts:
+        if receives(alert, name):
+            found.append((alert, False))
+        elif (unhandled and UNHANDLED in alert["events"]
+              and UNHANDLED not in alert["exclude-events"] and not excludes(alert, name)):
+            found.append((alert, True))
+    return found
+
+
 def emit(name: str, **params: object) -> Event:
     if name in (ALL, UNHANDLED):
         raise ValueError(f"{name!r} is a reserved word in alerts, not an event name")
-    event = Event(name, datetime.now(timezone.utc), params)
-    alerts = alerts_for(params.get("app"))
-    unhandled = not any(receives(alert, name) for alert in alerts)
-    for alert in alerts:
-        if receives(alert, name):
-            through_unhandled = False
-        elif (unhandled and UNHANDLED in alert["events"]
-              and UNHANDLED not in alert["exclude-events"] and not excludes(alert, name)):
-            through_unhandled = True
-        else:
-            continue
+    return dispatch(Event(name, datetime.now(timezone.utc), params))
+
+
+def dispatch(event: Event) -> Event:
+    name, params = event.name, event.params
+    for alert, through_unhandled in receivers(alerts_for(params.get("app")), name):
         if alert["type"] == "console":
             TRANSPORTS["console"].deliver(event, alert, through_unhandled)
             continue
@@ -321,6 +351,27 @@ def custom_event_problem(name: str) -> str:
         return (f"{name!r} is in a group that pdt keeps for its own events "
                 f"({', '.join(group + ':' for group in RESERVED_GROUPS)}); use another group, "
                 "for example reports:over-limit")
+    return ""
+
+
+def options_problem(options: object) -> str:
+    """What is wrong with the options of an app's own alert, or ""."""
+    if not isinstance(options, dict):
+        return 'options must hold one section for each alerts type, such as {"email": {...}}'
+    for kind, section in options.items():
+        names = TRANSPORTS[kind].options if kind in TRANSPORTS else ()
+        if not names:
+            known = ", ".join(name for name, transport in TRANSPORTS.items() if transport.options)
+            return f"no alerts type named {kind!r} takes options; use one of: {known}"
+        if not isinstance(section, dict):
+            return f"the {kind} options must be names and values: {', '.join(names)}"
+        for name in section:
+            if name not in names:
+                return f"{kind}.{name} is not an option; use one of: " + ", ".join(
+                    f"{kind}.{known}" for known in names)
+        problem = TRANSPORTS[kind].options_problem(section)
+        if problem:
+            return problem
     return ""
 
 
