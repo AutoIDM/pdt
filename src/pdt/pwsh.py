@@ -28,14 +28,14 @@ from pdt import console
 from pdt.config import data_home, locked, machine_data_home, unsaved
 from pdt.download import fetch_verified
 
-VERSION = "7.6.10"
+VERSION = "7.6.11"
 CHECKSUMS = {
-    "linux-x64": "e261cabc91c78a9afe8d1e5f24731ab0d38204735ab2ec94b0af55102652e10d",
-    "linux-arm64": "439432cdecf4418413b9a8f547e3ab4d9b40e8e4258913ec3d15fc92c67a9235",
-    "osx-x64": "aa55bef6375e7b1a61e860866a38af5f2366ceb4189293e6b73b7777cb1d7793",
-    "osx-arm64": "fb6f1978c7d3266d4ced9391de6519d971ef92bd036e5b8be62f1ccdfbda9477",
-    "win-x64": "7d871531806eb1646264e4bbabd9f0c30c23355591bc756bb9909448c29ae166",
-    "win-arm64": "1d36ecac1d8f5ac9577cfdfc426af41f3e90cbca6c52445e7db167f532b3a7ab",
+    "linux-x64": "8c0150127a24e1d2058b725d205fde9c64217934f9ff7bb1b5e14ccc68a2d798",
+    "linux-arm64": "92e565d57588b625d3f086b94101bc5b1250cc22d07f50b02b1f7313fee7ebb0",
+    "osx-x64": "8d6eece785c833d39c28460c782dbf144b32036d408da5d9c763dca3b85d2a6c",
+    "osx-arm64": "6af1cfb0751ba648e58a200c25dd90aed7407b4ea07c6b22cb7791fe6ddb5b69",
+    "win-x64": "6be9b24d7675e053209e4c7a388f01524d95c8eb083523b45ee40523d91a463a",
+    "win-arm64": "ae726960c8259f5423cae95a2043c45550320077f4f24df5d75affc5f4d1e268",
 }
 INSTALL_DOCS = "https://learn.microsoft.com/powershell/scripting/install/installing-powershell"
 
