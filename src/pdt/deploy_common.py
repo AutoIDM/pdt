@@ -99,7 +99,13 @@ from pdt.utils.env_secret import private_file
 # The multi-platform index digest, so a local and a cloud build start from the same layers.
 # To bump it, read the digest of the tag's index from ghcr.io.
 BASE_IMAGE = ("ghcr.io/astral-sh/uv:python3.13-trixie-slim"
-              "@sha256:803d2b80b6913e562837d69f037f39bfea80f51ef3f0dd0d8fdffbd95688fd6d")
+              "@sha256:c6596cb2d83b5631eadfed47fc0e764ff04410627982464a773739d93a8a23a6")
+# The published image can lack Debian security fixes for weeks, so each build installs them.
+BASE_DOCKERFILE = f"""\
+FROM {BASE_IMAGE}
+RUN pip uninstall -y --root-user-action=ignore pip
+RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/*
+"""
 # sh as PID 1 ignores SIGTERM, so the entrypoint passes a platform's stop on to
 # lifecycle.py, which ends the run with job:run-failed, and the log still ends
 # with `pdt: exit N`.
@@ -117,9 +123,7 @@ RUN useradd --uid {APP_UID} --user-group --create-home {APP_USER} \\
     && mkdir -p /workspace/{{app}} && chown -R {APP_USER}:{APP_USER} /workspace
 USER {APP_USER}
 """
-DOCKERFILE = f"FROM {BASE_IMAGE}\n" + """\
-RUN pip uninstall -y --root-user-action=ignore pip
-""" + AS_APP_USER + f"""\
+DOCKERFILE = BASE_DOCKERFILE + AS_APP_USER + f"""\
 COPY --chown={APP_USER}:{APP_USER} .pdt-lifecycle /opt/pdt-lifecycle
 RUN uv sync --script /opt/pdt-lifecycle/pdt/lifecycle.py
 WORKDIR /workspace/{{app}}
@@ -128,8 +132,7 @@ COPY --chown={APP_USER}:{APP_USER} .pdt-script .
 RUN uv sync --script run.py && rm -rf "$(uv python dir)"/*/lib/python*/site-packages/pip*
 COPY --chown={APP_USER}:{APP_USER} . /workspace
 """ + ENTRYPOINT.replace("{start}", "uv run --script run.py")
-POWERSHELL_DOCKERFILE = f"FROM {BASE_IMAGE}\n" + """\
-RUN pip uninstall -y --root-user-action=ignore pip
+POWERSHELL_DOCKERFILE = BASE_DOCKERFILE + """\
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libicu76 libssl3t64 libgssapi-krb5-2 && rm -rf /var/lib/apt/lists/*
 ENV POWERSHELL_TELEMETRY_OPTOUT=1 PDT_PROJECT=/workspace NO_COLOR=1 PYTHONUNBUFFERED=1
 RUN uv venv /opt/pdt && uv pip install --python /opt/pdt "pdt-cli[apps]=={version}" && ln -s /opt/pdt/bin/pdt /usr/local/bin/pdt
