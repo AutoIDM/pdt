@@ -314,9 +314,10 @@ def main() -> int:
             name=user["name"],
         )
     alerts.send("orphaned-accounts:found",
-                format_body(orphaned, len(monday_active), len(active_upns)), title=subject,
-                html=format_html(orphaned, len(monday_active), len(active_upns)),
-                count=len(orphaned))
+                format_body(orphaned, len(monday_active), len(active_upns)),
+                count=len(orphaned), options={"email": {
+                    "subject": subject,
+                    "html": format_html(orphaned, len(monday_active), len(active_upns))}})
     return EXIT_OK
 
 

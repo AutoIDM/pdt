@@ -219,7 +219,8 @@ def main() -> int:
         log("warning", "impossible travel", user=hit["upn"], km=hit["km"], hours=hit["hours"],
             from_place=hit["first"]["place"], to_place=hit["second"]["place"])
 
-    alerts.send("impossible-travel:found", format_body(hits), title=subject, count=len(hits))
+    alerts.send("impossible-travel:found", format_body(hits), count=len(hits),
+                options={"email": {"subject": subject}})
     return EXIT_OK
 
 

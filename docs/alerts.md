@@ -68,6 +68,8 @@ pdt alert reports:over-limit "Two reports are over the limit" --link https://exa
 
 The message names the app, shows the text, shows one labelled line for each field, and shows the link as an **Open** button in Slack and Teams. pdt sends it through the same `alerts:` list and webhooks as its own events, in a deployed job and in a local `pdt run`.
 
+`options` in Python, and `--option` in `pdt alert`, set the subject, the HTML body, and the recipients of an email. See [Send an alert from an app](email.md#send-an-alert-from-an-app).
+
 The text must hold at least one character other than a space. An empty text stops the alert: `alerts.send` raises `ValueError`, `pdt alert` exits with code 1, and pdt sends nothing. So a run that reads only empty data cannot post a blank message.
 
 When a post to Slack or Teams fails, pdt prints a warning that names the problem, such as an HTTP status, and never the webhook URL. pdt then prints the alert on the console, marked `not delivered to teams` or `not delivered to slack`. A failed post does not raise and does not change the exit code of `pdt alert` or of the run.

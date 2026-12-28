@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 import pytest
 from conftest import add_app
 
-from pdt import alert_message, alerts_cli, config, email_alert, lifecycle, slack, teams
+from pdt import alert_message, alerts_cli, cli, config, email_alert, lifecycle, slack, teams
 from pdt.utils import alerts, send_email
 
 AT = datetime(2026, 10, 13, 14, 2, tzinfo=timezone.utc)
@@ -54,7 +54,8 @@ def test_a_custom_event_of_an_app_reaches_the_email_type_with_subject_text_and_h
     (project / "pdt.yml").write_text("platform:\n  provider: azure\n" + ENTRY)
     monkeypatch.chdir(add_app(project, "compliance"))
     alerts.send("compliance:changed", "3 devices changed.", link="https://example.com/report",
-                title="Compliance changed", html="<p>3 devices changed.</p>", devices=3)
+                devices=3, options={"email": {"subject": "Compliance changed",
+                                              "html": "<p>3 devices changed.</p>"}})
     (at, user, message), = smtp
     assert at == ("smtp.example.com", 587) and user == ("pdt", "secret")
     assert (message["From"], message["To"], message["Subject"]) == (
@@ -74,14 +75,14 @@ def test_an_app_alert_with_no_html_keeps_its_fields_its_link_and_a_long_text(
         assert long in body and "$1,250.00" in body and "https://example.com/reports" in body
 
 
-@pytest.mark.parametrize("to_emails", ["lead@example.com, cto@example.com",
-                                       ["lead@example.com", "cto@example.com"]])
-def test_to_emails_replaces_the_recipients_and_a_field_named_to_is_only_a_field(
-        project, smtp, monkeypatch, to_emails):
+@pytest.mark.parametrize("to", ["lead@example.com, cto@example.com",
+                                ["lead@example.com", "cto@example.com"]])
+def test_the_email_option_to_replaces_the_recipients_and_no_body_shows_it(
+        project, smtp, monkeypatch, to):
     (project / "pdt.yml").write_text(ENTRY.replace("compliance:changed", "access:changed"))
     monkeypatch.chdir(add_app(project, "report"))
     alerts.send("access:changed", "Moved.", to="Finance")
-    alerts.send("access:changed", "Moved.", to="Finance", to_emails=to_emails)
+    alerts.send("access:changed", "Moved.", to="Finance", options={"email": {"to": to}})
     assert [message["To"] for _at, _user, message in smtp] == [
         "it-ops@example.com", "lead@example.com, cto@example.com"]
     for _at, _user, message in smtp:
@@ -89,11 +90,68 @@ def test_to_emails_replaces_the_recipients_and_a_field_named_to_is_only_a_field(
             assert "Finance" in body and "lead@example.com" not in body
 
 
-def test_slack_and_teams_show_a_field_named_to_and_never_to_emails():
-    event = lifecycle.Event("access:changed", AT, {
-        "app": "report", "text": "Moved.", "to": "Finance", "to_emails": ["lead@example.com"]})
+def test_fields_named_like_an_email_setting_are_plain_fields_everywhere(project, smtp,
+                                                                       monkeypatch):
+    (project / "pdt.yml").write_text(ENTRY.replace("compliance:changed", "access:changed"))
+    monkeypatch.chdir(add_app(project, "report"))
+    fields = {"title": "Finance", "html": "page.html", "to_emails": "sam@example.com"}
+    alerts.send("access:changed", "Moved.", **fields)
+    message = smtp[0][2]
+    assert (message["To"], message["Subject"]) == (
+        "it-ops@example.com", f"Changed: report ({project.name})")
+    assert "Title: Finance\nHtml: page.html\nTo emails: sam@example.com\n" in parts(message)[0]
+    event = lifecycle.Event("access:changed", AT, {"app": "report", "text": "Moved.", **fields})
+    assert alert_message.event_message(event).fields == (
+        ("App", "report"), ("Title", "Finance"), ("Html", "page.html"),
+        ("To emails", "sam@example.com"))
+    assert alert_message.event_sentence(event) == "Changed: report: Moved."
+
+
+def test_slack_and_teams_do_not_show_the_email_options():
+    event = lifecycle.Event("access:changed", AT, {"app": "report", "text": "Moved."},
+                            {"email": {"subject": "Secret", "html": "Secret", "to": "Secret"}})
     for payload in (slack.message(event), teams.message(event)):
-        assert "Finance" in str(payload) and "lead@example.com" not in str(payload)
+        assert "Moved." in str(payload) and "Secret" not in str(payload)
+
+
+@pytest.mark.parametrize(("options", "error"), [
+    ({"email": {"subjct": "Report"}},
+     "email.subjct is not an option; use one of: email.subject, email.html, email.to"),
+    ({"emial": {"subject": "Report"}},
+     "no alerts type named 'emial' takes options; use one of: email"),
+    ({"slack": {"subject": "Report"}},
+     "no alerts type named 'slack' takes options; use one of: email"),
+    ({"email": "Report"}, "the email options must be names and values: subject, html, to"),
+    ({"email": {"subject": ["A", "B"]}}, "email.subject must be one text"),
+    ({"email": {"to": [1]}}, "email.to must be one address or a list of addresses"),
+    ("Report", "options must hold one section for each alerts type")])
+def test_a_wrong_option_stops_the_alert_and_names_the_right_ones(project, smtp, monkeypatch,
+                                                                 options, error):
+    (project / "pdt.yml").write_text(ENTRY)
+    monkeypatch.chdir(add_app(project, "report"))
+    with pytest.raises(ValueError) as raised:
+        alerts.send("compliance:changed", "Moved.", options=options)
+    assert str(raised.value).startswith(error)
+    assert smtp == []
+
+
+def test_pdt_alert_takes_the_options_of_each_type(project, smtp, monkeypatch, capsys):
+    (project / "pdt.yml").write_text(ENTRY)
+    monkeypatch.chdir(add_app(project, "report"))
+    command = ["pdt", "alert", "compliance:changed", "Moved.", "--field", "title=Finance"]
+    monkeypatch.setattr("sys.argv", [
+        *command, "--option", "email.subject=a=b", "--option", "email.to=lead@example.com",
+        "--option", "email.to=cto@example.com"])
+    assert cli.main() == 0
+    message = smtp[0][2]
+    assert (message["Subject"], message["To"]) == ("a=b", "lead@example.com, cto@example.com")
+    assert "Title: Finance" in parts(message)[0]
+    for option, error in (("subject=Report", "--option subject=Report: use TYPE.NAME=VALUE"),
+                          ("email.subjct=Report", "email.subjct is not an option")):
+        monkeypatch.setattr("sys.argv", [*command, "--option", option])
+        assert cli.main() == 1
+        assert f"error: {error}" in capsys.readouterr().out
+    assert len(smtp) == 1
 
 
 def test_a_built_in_event_gets_a_plain_and_an_html_body_from_its_message(project, smtp):
@@ -107,24 +165,6 @@ def test_a_built_in_event_gets_a_plain_and_an_html_body_from_its_message(project
     assert text.startswith("Run failed: sync-users\n\nProject: contoso-jobs\nApp: sync-users\n")
     assert "Exit code: 1" in text and "job:run-failed at " in text
     assert "<b>Exit code</b></td><td>1</td>" in html and "<code>job:run-failed</code>" in html
-
-
-def test_slack_and_teams_show_title_text_and_url_and_never_html_or_a_content_field():
-    event = lifecycle.Event("compliance:changed", AT, {
-        "app": "compliance", "title": "Compliance changed", "text": "3 devices changed.",
-        "html": "<p>secret page</p>", "url": "https://example.com/report", "devices": 3})
-    message = alert_message.event_message(event)
-    assert (message.title, message.text, message.url) == (
-        "compliance: Compliance changed", "3 devices changed.", "https://example.com/report")
-    assert message.fields == (("App", "compliance"), ("Devices", "3"))
-    assert "secret page" not in str(slack.message(event)) + str(teams.message(event))
-    assert alert_message.event_sentence(event) == "compliance: Compliance changed"
-    assert slack.message(event)["attachments"][0]["blocks"][0]["text"]["text"] == (
-        ":large_blue_circle: compliance: Compliance changed")
-    assert teams.message(event)["attachments"][0]["content"]["body"][0]["items"][0]["text"] == (
-        "\U0001F535 compliance: Compliance changed")
-    no_app = lifecycle.Event("compliance:changed", AT, {"title": "Compliance changed"})
-    assert alert_message.event_sentence(no_app) == "Compliance changed"
 
 
 def test_send_email_is_deprecated_and_sends_the_event_to_its_own_recipients(project, smtp,

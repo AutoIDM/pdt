@@ -4,14 +4,11 @@
 body text, labelled fields, an "Open" link, and a footer. pdt.slack turns a Message into
 Block Kit, pdt.teams turns it into an Adaptive Card, and pdt.email_alert turns it into an
 email. The note, text, footer, and field values use one markup, `*bold*` and `code`, which
-Slack shows as written and Teams converts. An event can carry four content parameters
-(`CONTENT`): `title` replaces the words of the event in the title, after the app name
-(`<app>: <title>`), `text` is the body text, `url` is the "Open" link, and `html` is a
-body that only the email type sends. None of them, and not `to_emails`, the recipients of
-the email type, becomes a field. `event_sentence` is the one line the console type prints
-for an event. A Tone (`OUTCOMES`, `OTHER`, `UNHANDLED`, `READY`) holds the colour and icon
-of an outcome for both types. The title also says the outcome in words, so the tone is
-never the only sign of it.
+Slack shows as written and Teams converts. The `text` and `url` of an event are the body
+text and the "Open" link; every other parameter becomes a field. `event_sentence` is the
+one line the console type prints for an event. A Tone (`OUTCOMES`, `OTHER`, `UNHANDLED`,
+`READY`) holds the colour and icon of an outcome for both types. The title also says the
+outcome in words, so the tone is never the only sign of it.
 """
 
 from __future__ import annotations
@@ -63,8 +60,7 @@ UNHANDLED = Tone("#868686", ":white_circle:", "⚪", "emphasis")
 READY = Tone("#2EB67D", ":white_check_mark:", "✅", "good")
 FIELDS = {"project": "Project", "app": "App", "provider": "Provider", "deployed": "Where",
           "trigger": "Trigger", "exit_code": "Exit code", "run_id": "Run id", "state": "Logs"}
-CONTENT = ("title", "text", "html", "url")
-HIDDEN = {*CONTENT, "to_emails"}
+HIDDEN = {"url", "text"}
 # Slack refuses a section text above 3000 characters.
 MAX_TEXT = 2900
 CLOUDS = {"aws": "AWS", "azure": "Azure", "google-cloud": "Google Cloud"}
@@ -109,8 +105,6 @@ def event_message(event, unhandled: bool = False) -> Message:
     tone = UNHANDLED if unhandled else OUTCOMES.get(event.name.rsplit("-", 1)[-1], OTHER)
     words = event_words(event.name)
     title = f"{words}: {params['app']}" if "app" in params else words
-    if params.get("title"):
-        title = f"{params['app']}: {params['title']}" if "app" in params else str(params["title"])
     text = str(params.get("text") or "")
     if len(text) > MAX_TEXT:
         text = text[:MAX_TEXT] + "..."
@@ -142,12 +136,12 @@ def event_message(event, unhandled: bool = False) -> Message:
 
 def event_sentence(event) -> str:
     """One event as the console says it, such as `Run of hello-world failed (interrupted, exit code 130)`.
-    An event that SENTENCES does not name, or one without an `app`, says the title of
-    event_message on one line, then its `text` when the event has no `title` of its own."""
+    An event that SENTENCES does not name, or one without an `app`, says the title of event_message
+    and its `text`."""
     params = event.params
     if event.name not in SENTENCES or "app" not in params:
-        title = " ".join(event_message(event).title.split())
-        return f"{title}: {params['text']}" if params.get("text") and not params.get("title") else title
+        title = event_message(event).title
+        return f"{title}: {params['text']}" if params.get("text") else title
     provider = str(params.get("provider"))
     place = CLOUDS.get(provider) or ("this computer" if provider == "windows" else "")
     sentence = SENTENCES[event.name].format(

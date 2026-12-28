@@ -8,14 +8,13 @@ sends them in the app's cloud secret. PDT_EMAIL_PRIVATE_KEY_PATH names a .pfx
 file with no password; deploy sends it as PDT_EMAIL_PRIVATE_KEY_B64, as it does
 for every `_PATH` variable.
 
-The event's `title` is the subject. An event with `html` sends it as the HTML body
-and its `text` as the plain body (`plain` when it has no `text`). An event with no
-`html` gets both bodies from its Message (`plain` and `page`): the title, the text,
-the fields, and the link. A `SEND_EMAIL` event, from the deprecated
-pdt.utils.send_email, sends its `text` alone. A `to`
-parameter of the event (a list of addresses, or one string with commas) replaces
-the entry's `to` for that event. Microsoft Graph takes one body, so
-`microsoft-365` sends the HTML body when the event has one.
+An app's own alert can give the email type `OPTIONS`: `subject`, `html`, the HTML body,
+and `to`, the addresses that replace the entry's `to`. An option that is empty or left
+out has no effect. With `html`, the event's `text` is the plain body. Without it, both
+bodies come from the event's Message (`plain` and `page`): the title, the text, the
+fields, and the link. A `SEND_EMAIL` event, from the deprecated pdt.utils.send_email,
+sends its `text` alone. Microsoft Graph takes one body, so `microsoft-365` sends the
+HTML body when the event has one.
 `azure-communication-services` signs its request with the access key of
 PDT_ACS_CONNECTION_STRING (`endpoint=...;accesskey=...`) with the standard
 library alone.
@@ -50,6 +49,7 @@ from pdt import alert_message, config
 from pdt.alert_message import Message
 
 KEYS = frozenset({"method", "from", "to"})
+OPTIONS = ("subject", "html", "to")
 METHODS = {
     "azure-communication-services": (("PDT_ACS_CONNECTION_STRING",), ()),
     "microsoft-365": (("PDT_EMAIL_TENANT_ID", "PDT_EMAIL_CLIENT_ID",
@@ -357,15 +357,23 @@ def send_ready(entry: dict, project: str) -> str | None:
     return send(entry, entry["to"], message.title, plain(message), page(message))
 
 
+def options_problem(options: dict) -> str:
+    for name in ("subject", "html"):
+        if not isinstance(options.get(name) or "", str):
+            return f"email.{name} must be one text"
+    to = options.get("to") or []
+    if not isinstance(to, (str, list)) or not all(isinstance(address, str) for address in to):
+        return "email.to must be one address or a list of addresses"
+    return ""
+
+
 def deliver(event, entry: dict, unhandled: bool) -> None:
     message = alert_message.event_message(event, unhandled)
-    params = event.params
-    text, html = str(params.get("text") or ""), str(params.get("html") or "")
+    options = event.options.get("email", {})
+    text, html = str(event.params.get("text") or ""), options.get("html") or ""
     if html == "" and event.name != SEND_EMAIL:
         # event_message shortens a long text for Slack.
         message = replace(message, text=text)
         text, html = plain(message), page(message)
-    elif text == "":
-        text = plain(message)
-    send(entry, addresses(params.get("to_emails")) or entry["to"],
-         str(params.get("title") or message.summary), text, html)
+    send(entry, addresses(options.get("to")) or entry["to"],
+         options.get("subject") or message.summary, text, html)

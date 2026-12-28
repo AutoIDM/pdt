@@ -112,8 +112,8 @@ A PowerShell app, or any program in the app's container, runs `pdt run JOB --dep
 ```python
 from pdt.utils import alerts
 
-alerts.send("compliance:changed", "3 devices changed.", title="Compliance changed",
-            html="<p>3 devices changed.</p>")
+alerts.send("compliance:changed", "3 devices changed.", devices=3,
+            options={"email": {"subject": "Compliance changed"}})
 ```
 
 Sends one event with the name you choose to every entry under `alerts:` whose `events` match it, such as an email entry. `pdt.utils.send_email.send_email` still works, with a `DeprecationWarning`. See [Sending email](email.md).

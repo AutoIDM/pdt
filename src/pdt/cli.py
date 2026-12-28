@@ -695,8 +695,22 @@ def cmd_alert(args) -> int:
                           "--field total=1250")
             return 1
         fields[key] = value
+    options: dict[str, dict] = {}
+    for option in args.option or []:
+        key, equals, value = option.partition("=")
+        kind, _, name = key.partition(".")
+        if not (equals and kind and name):
+            console.error(f"--option {console.escape(option)}: use TYPE.NAME=VALUE, for example "
+                          "--option email.subject=Report")
+            return 1
+        section = options.setdefault(kind, {})
+        if name in section:
+            earlier = section[name]
+            section[name] = [*(earlier if isinstance(earlier, list) else [earlier]), value]
+        else:
+            section[name] = value
     try:
-        alerts.send(args.name, args.text, link=args.link, **fields)
+        alerts.send(args.name, args.text, link=args.link, options=options, **fields)
     except ValueError as e:
         console.error(console.escape(str(e)))
         return 1
@@ -980,6 +994,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--link", help="a URL that the message shows as an Open button")
     p.add_argument("--field", action="append", metavar="NAME=VALUE",
                    help="a labelled line in the message; repeat it for more lines")
+    p.add_argument("--option", action="append", metavar="TYPE.NAME=VALUE",
+                   help="a setting for one alerts type, for example email.subject=Report; "
+                        "repeat it for more settings, or for more values of one setting")
     p.set_defaults(func=cmd_alert)
     p = add_parser("gui", help="open the project's dashboard in your web browser")
     p.add_argument("--port", type=int, default=config.GUI_PORT,

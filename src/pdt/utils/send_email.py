@@ -1,8 +1,8 @@
 """Deprecated: send an email from an app. Use `pdt.utils.alerts.send`.
 
 When an email entry of the app's `alerts:` list receives `email:send`, `send_email`
-emits that event with the subject as `title`, the body as `text`, and `html`. The entry
-sends it to `to_addrs`, from the entry's own `from`, so `from_addr` is not used. A
+sends that alert with the subject, the HTML, and `to_addrs` as its email options. The
+entry sends it from its own `from`, so `from_addr` is not used. A
 failure is then a warning in the log and does not end the app.
 
 With no such entry, `send_email` works as in pdt 0.1.20: it sends from `from_addr` with
@@ -63,8 +63,8 @@ def send_email(from_addr: str, to_addrs, subject: str, body: str, html: str = ""
     if email_legacy.entry_for(entries) is not None:
         try:
             # `send` refuses an alert with no text, and an old call may have an empty body.
-            alerts.send(EVENT, body if body.strip() else subject, title=subject, html=html,
-                        to_emails=to)
+            alerts.send(EVENT, body if body.strip() else subject, subject=subject,
+                        options={"email": {"subject": subject, "html": html, "to": to}})
             return method
         except Exception as e:
             log("warning", "email not sent", error=str(e))

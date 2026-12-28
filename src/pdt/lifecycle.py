@@ -29,7 +29,9 @@ A Transport is a name, the extra entry keys it allows, and
 `deliver(event, entry, unhandled)`, where `unhandled` says the entry got the
 event through `unhandled`. `secrets(entry)` and `optional(entry)` name the env
 vars the entry reads, and `problem(entry)` is what is wrong with its own keys,
-or "". The console type prints one `[alert]` line with
+or "". `options` names the settings that an app's own alert may give this type in
+`Event.options[<type>]`, which no other type reads, and `options_problem` checks
+their values. The console type prints one `[alert]` line with
 the sentence of pdt.alert_message.event_sentence, the same line for a handled
 and an unhandled event. The slack type (pdt.slack) posts to a Slack channel,
 the teams type (pdt.teams) posts to a Teams channel, and the email type
@@ -49,8 +51,7 @@ of the app itself. The names pdt emits are the constants below. An app sends
 its own event with pdt.utils.alerts.send or `pdt alert`, under a name
 `<group>:<name>` that `custom_event_problem` accepts, in a group other than
 RESERVED_GROUPS. `emit` takes any name, so an app that calls it directly still
-works. Any event can carry the content parameters `title`, `text`, `html`, and
-`url` (pdt.alert_message). The standard parameters are
+works. The standard parameters are
 project, app, and provider (the configured one), and for a `job:run-*` event
 run_id, deployed (false for a local `pdt run`), and trigger (`schedule` or
 `manual`). `app:secrets-updated` adds action and count, and no env var name or value.
@@ -89,7 +90,7 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -134,6 +135,7 @@ class Event:
     name: str
     at: datetime
     params: dict[str, object]
+    options: dict[str, dict] = field(default_factory=dict)
 
 
 def print_event(event: Event, entry: dict, unhandled: bool) -> None:
@@ -149,6 +151,8 @@ class Transport:
     secrets: Callable[[dict], list[str]] = lambda entry: []
     optional: Callable[[dict], list[str]] = lambda entry: []
     problem: Callable[[dict], str] = lambda entry: ""
+    options: tuple[str, ...] = ()
+    options_problem: Callable[[dict], str] = lambda options: ""
 
 
 ENTRY_KEYS = ("type", "events", "exclude-events")
@@ -159,7 +163,8 @@ TRANSPORTS: dict[str, Transport] = {
     "slack": Transport("slack", slack.KEYS, slack.deliver, slack.ONE_OF, slack.secrets),
     "teams": Transport("teams", teams.KEYS, teams.deliver, teams.ONE_OF, teams.secrets),
     "email": Transport("email", email_alert.KEYS, email_alert.deliver, (), email_alert.secrets,
-                       email_alert.optional, email_alert.problem),
+                       email_alert.optional, email_alert.problem, email_alert.OPTIONS,
+                       email_alert.options_problem),
 }
 
 
@@ -315,7 +320,11 @@ def receivers(alerts: list[dict], name: str) -> list[tuple[dict, bool]]:
 def emit(name: str, **params: object) -> Event:
     if name in (ALL, UNHANDLED):
         raise ValueError(f"{name!r} is a reserved word in alerts, not an event name")
-    event = Event(name, datetime.now(timezone.utc), params)
+    return dispatch(Event(name, datetime.now(timezone.utc), params))
+
+
+def dispatch(event: Event) -> Event:
+    name, params = event.name, event.params
     for alert, through_unhandled in receivers(alerts_for(params.get("app")), name):
         if alert["type"] == "console":
             TRANSPORTS["console"].deliver(event, alert, through_unhandled)
@@ -340,6 +349,27 @@ def custom_event_problem(name: str) -> str:
         return (f"{name!r} is in a group that pdt keeps for its own events "
                 f"({', '.join(group + ':' for group in RESERVED_GROUPS)}); use another group, "
                 "for example reports:over-limit")
+    return ""
+
+
+def options_problem(options: object) -> str:
+    """What is wrong with the options of an app's own alert, or ""."""
+    if not isinstance(options, dict):
+        return 'options must hold one section for each alerts type, such as {"email": {...}}'
+    for kind, section in options.items():
+        names = TRANSPORTS[kind].options if kind in TRANSPORTS else ()
+        if not names:
+            known = ", ".join(name for name, transport in TRANSPORTS.items() if transport.options)
+            return f"no alerts type named {kind!r} takes options; use one of: {known}"
+        if not isinstance(section, dict):
+            return f"the {kind} options must be names and values: {', '.join(names)}"
+        for name in section:
+            if name not in names:
+                return f"{kind}.{name} is not an option; use one of: " + ", ".join(
+                    f"{kind}.{known}" for known in names)
+        problem = TRANSPORTS[kind].options_problem(section)
+        if problem:
+            return problem
     return ""
 
 
