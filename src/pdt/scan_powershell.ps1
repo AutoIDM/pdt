@@ -59,7 +59,7 @@ function Read-ScriptFile([string]$Path, [string]$Folder) {
     parseErrors = @($errors | ForEach-Object { [ordered]@{ line = $_.Extent.StartLineNumber; message = $_.Message } })
     requires = $null; usingModules = @(); importModules = @(); commands = @(); definedFunctions = @()
     params = @(); localInvocations = @(); strings = @(); types = @(); newObjects = @(); assemblies = @()
-    dynamic = @(); remoting = @(); envReads = @()
+    dynamic = @(); remoting = @(); envReads = @(); alertSends = @()
   }
   $req = $ast.ScriptRequirements
   if ($req) {
@@ -108,6 +108,10 @@ function Read-ScriptFile([string]$Path, [string]$Folder) {
         }
         if ($m -match '[\\/]|\.psm1$|\.psd1$') { $f.localInvocations += [ordered]@{ how = 'Import-Module'; target = $m; line = $line } }
       }
+    }
+    if ($name -in 'pdt', 'pdt.exe', 'pdt.bat' -and (Get-Arg $c '' 0) -eq 'alert') {
+      $alert = Get-Arg $c '' 1
+      if ($alert) { $f.alertSends += [ordered]@{ name = $alert; line = $line } }
     }
     if ($name -in 'Invoke-Expression', 'iex') { $f.dynamic += [ordered]@{ kind = 'Invoke-Expression'; text = (Get-Snippet $c); line = $line } }
     if ($name -in 'Invoke-Command', 'icm' -and ($named -contains 'ComputerName' -or $named -contains 'Session')) {

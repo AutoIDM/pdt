@@ -109,3 +109,27 @@ def test_deploy_sends_the_required_read_and_the_optional_read_when_set(py_app):
     assert deploy_common.gather_secrets(app) == {"TENANT_ID": "t"}
     os.environ["NOTE"] = "n"
     assert deploy_common.gather_secrets(app) == {"TENANT_ID": "t", "NOTE": "n"}
+
+
+SENDS_PY = '''from pdt import lifecycle
+from pdt.utils import alerts
+from pdt.utils.alerts import send as send_alert
+from other import notifier
+
+ALERT_EVENT = "license:waste-over-limit"
+
+def main():
+    alerts.send("license:seats-unused", "text")
+    lifecycle.emit(ALERT_EVENT, app="x")
+    send_alert("billing:over-budget", "text")
+    notifier.send("chat:not-an-alert", "text")
+    alerts.send(f"license:{main}", "text")
+    return 0
+'''
+
+
+def test_the_scan_finds_each_alert_the_code_sends_with_a_name_it_can_read(project):
+    folder = add_app(project, "license-findings", run_body=SENDS_PY)
+    assert python_env.alert_sends(folder) == [
+        ("run.py:9", "license:seats-unused"), ("run.py:10", "license:waste-over-limit"),
+        ("run.py:11", "billing:over-budget")]

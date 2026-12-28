@@ -12,7 +12,7 @@ SCRIPT = {
     "file": "report.ps1", "parseErrors": [], "requires": None, "usingModules": [],
     "importModules": [], "commands": [], "definedFunctions": [], "params": [],
     "localInvocations": [], "strings": [], "types": [], "newObjects": [], "assemblies": [],
-    "dynamic": [], "remoting": [],
+    "dynamic": [], "remoting": [], "alertSends": [],
     "envReads": [{"name": "TENANT_ID", "line": 4, "set": False},
                  {"name": "NOTE", "line": 5, "set": False}],
 }
