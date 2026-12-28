@@ -1,6 +1,6 @@
 # Sending email
 
-Email is one of the places pdt sends alerts, next to Slack and Microsoft Teams. An app sends a report by email when it emits an alert of its own.
+Email is one of the places pdt sends alerts, next to Slack and Microsoft Teams. This includes the alerts for deploys and runs, and the alerts that your apps send.
 
 ## Set it up
 
@@ -114,7 +114,7 @@ For Amazon SES, use this method. In the Amazon SES console, choose SMTP settings
 from pdt.utils import alerts
 
 alerts.send("compliance:changed", "3 devices changed.",
-            link="https://example.com/report", devices=3,
+            link="https://example.com/devices", devices=3,
             options={"email": {"subject": "Compliance changed",
                                "html": "<p>3 devices changed.</p>",
                                "to": ["lead@example.com"]}})
@@ -123,7 +123,7 @@ alerts.send("compliance:changed", "3 devices changed.",
 From PowerShell or any other program:
 
 ```
-pdt alert compliance:changed "3 devices changed." --link https://example.com/report --field devices=3 --option email.subject="Compliance changed" --option email.to=lead@example.com
+pdt alert compliance:changed "3 devices changed." --link https://example.com/devices --field devices=3 --option email.subject="Compliance changed" --option email.to=lead@example.com
 ```
 
 `alerts.send` sends one alert with the name you choose, `<group>:<name>`. Every entry under `alerts:` whose `events` match that name gets it. Add the name to the `events` of the email entry to get it by email. [Send your own alert](alerts.md#send-your-own-alert) describes the text, the link, and the fields.

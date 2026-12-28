@@ -701,7 +701,7 @@ def cmd_alert(args) -> int:
         kind, _, name = key.partition(".")
         if not (equals and kind and name):
             console.error(f"--option {console.escape(option)}: use TYPE.NAME=VALUE, for example "
-                          "--option email.subject=Report")
+                          "--option email.subject=Urgent")
             return 1
         section = options.setdefault(kind, {})
         if name in section:
@@ -995,7 +995,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--field", action="append", metavar="NAME=VALUE",
                    help="a labelled line in the message; repeat it for more lines")
     p.add_argument("--option", action="append", metavar="TYPE.NAME=VALUE",
-                   help="a setting for one alerts type, for example email.subject=Report; "
+                   help="a setting for one alerts type, for example email.subject=Urgent; "
                         "repeat it for more settings, or for more values of one setting")
     p.set_defaults(func=cmd_alert)
     p = add_parser("gui", help="open the project's dashboard in your web browser")
