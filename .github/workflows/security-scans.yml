@@ -58,12 +58,10 @@ jobs:
           curl -sSfL -o "$RUNNER_TEMP/trivy.tar.gz" "https://github.com/aquasecurity/trivy/releases/download/v$TRIVY_VERSION/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
           echo "$TRIVY_SHA256  $RUNNER_TEMP/trivy.tar.gz" | sha256sum -c
           tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$RUNNER_TEMP" trivy
-      # Both job Dockerfiles uninstall pip first, so its vendored packages
-      # never reach a job image.
       - run: |
-          image=$(uv run python -c 'from pdt.deploy_common import BASE_IMAGE; print(BASE_IMAGE)')
-          echo "$image"
-          "$RUNNER_TEMP/trivy" image --quiet --skip-dirs '**/site-packages/pip*' --format json --output "$RUNNER_TEMP/trivy.json" "$image"
+          uv run python -c 'from pdt.deploy_common import BASE_DOCKERFILE; print(BASE_DOCKERFILE)' | tee "$RUNNER_TEMP/Dockerfile"
+          docker build --tag pdt-base - < "$RUNNER_TEMP/Dockerfile"
+          "$RUNNER_TEMP/trivy" image --quiet --format json --output "$RUNNER_TEMP/trivy.json" pdt-base
           jq -r '[.Results[].Vulnerabilities[]?] | group_by(.Severity)[] | "\(.[0].Severity): \(length), \(map(select((.FixedVersion // "") != "")) | length) with a fix"' "$RUNNER_TEMP/trivy.json"
           jq -r '.Results[] | .Target as $t | .Vulnerabilities[]? | select(.Severity == "HIGH" or .Severity == "CRITICAL") | select((.FixedVersion // "") != "")
             | "::error file=src/pdt/deploy_common.py::\(.PkgName) \(.InstalledVersion) (\($t | split("@")[0]), layer \(.Layer.DiffID[7:19])): \(.VulnerabilityID), fixed in \(.FixedVersion)"' "$RUNNER_TEMP/trivy.json" | tee "$RUNNER_TEMP/errors.txt"
