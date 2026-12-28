@@ -137,6 +137,10 @@ def page(message: Message) -> str:
     return "<html><body>" + "".join(parts) + "</body></html>"
 
 
+class SomeRefused(RuntimeError):
+    """The SMTP server took the email, but not for every address."""
+
+
 def send_smtp(values: dict, sender: str, to: list[str], subject: str, text: str,
               html: str, access_token: str = "",
               timeout: float = alert_message.TIMEOUT_SECONDS) -> None:
@@ -169,9 +173,14 @@ def send_smtp(values: dict, sender: str, to: list[str], subject: str, text: str,
                 smtp.ehlo()
                 smtp.auth("XOAUTH2", lambda challenge=None: (
                     f"user={values['PDT_SMTP_USER']}\x01auth=Bearer {access_token}\x01\x01"))
-            smtp.send_message(message)
+            refused = smtp.send_message(message)
     except (smtplib.SMTPException, OSError) as e:
         raise RuntimeError(f"the SMTP server {host} did not take the email: {e}") from None
+    if refused:
+        reasons = "; ".join(f"{address} ({code} {reason.decode(errors='replace')})"
+                            for address, (code, reason) in refused.items())
+        raise SomeRefused(f"the SMTP server {host} did not take the email for {reasons}; "
+                          "it took the email for the other addresses")
 
 
 def private_key(values: dict) -> bytes:

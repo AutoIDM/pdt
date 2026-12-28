@@ -80,6 +80,8 @@ def send_email(from_addr: str, to_addrs, subject: str, body: str, html: str = ""
         email_legacy.send(method, from_addr, to, subject, body, html)
     except email_legacy.SettingsError as e:
         die(EXIT_CONFIG, "email not sent", method=method, error=str(e))
+    except email_alert.SomeRefused as e:
+        log("warning", "email not sent to every address", error=str(e))
     except RuntimeError as e:
         die(EXIT_EMAIL, "email not sent", method=method, error=str(e))
     return method

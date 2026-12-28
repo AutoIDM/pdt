@@ -37,6 +37,8 @@ def smtp(monkeypatch):
 
         def send_message(self, message):
             sent.append((self.at, self.user, message))
+            return {address: (550, b"no such mailbox") for address in message["To"].split(", ")
+                    if address == "gone@example.com"}
 
     monkeypatch.setattr(email_alert.smtplib, "SMTP", Server)
     for name, value in SMTP_ENV.items():
@@ -105,6 +107,26 @@ def test_fields_named_like_an_email_setting_are_plain_fields_everywhere(project,
         ("App", "report"), ("Title", "Finance"), ("Html", "page.html"),
         ("To emails", "sam@example.com"))
     assert alert_message.event_sentence(event) == "Changed: report: Moved."
+
+
+def test_an_address_that_the_smtp_server_refuses_is_named(project, smtp, monkeypatch, capsys):
+    (project / "pdt.yml").write_text(ENTRY)
+    monkeypatch.chdir(add_app(project, "report"))
+    alerts.send("compliance:changed", "Moved.",
+                options={"email": {"to": ["lead@example.com", "gone@example.com"]}})
+    shown = capsys.readouterr()
+    assert "for gone@example.com (550 no such mailbox)" in shown.out + shown.err
+    assert len(smtp) == 1
+
+
+def test_send_email_continues_when_the_smtp_server_refuses_one_address(project, smtp,
+                                                                       monkeypatch, capsys):
+    monkeypatch.chdir(add_app(project, "report"))
+    with pytest.warns(DeprecationWarning):
+        assert send_email.send_email("pdt@example.com", "lead@example.com, gone@example.com",
+                                     "Report", "Moved.") == "smtp"
+    shown = capsys.readouterr()
+    assert "for gone@example.com (550 no such mailbox)" in shown.out + shown.err
 
 
 def test_slack_and_teams_do_not_show_the_email_options():
