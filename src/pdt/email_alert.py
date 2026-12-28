@@ -138,7 +138,8 @@ def page(message: Message) -> str:
 
 
 def send_smtp(values: dict, sender: str, to: list[str], subject: str, text: str,
-              html: str) -> None:
+              html: str, access_token: str = "",
+              timeout: float = alert_message.TIMEOUT_SECONDS) -> None:
     host = values["PDT_SMTP_HOST"]
     try:
         port = int(values["PDT_SMTP_PORT"] or 587)
@@ -154,13 +155,20 @@ def send_smtp(values: dict, sender: str, to: list[str], subject: str, text: str,
     try:
         if port == 465:
             smtp = smtplib.SMTP_SSL(host, port, context=ssl.create_default_context(),
-                                    timeout=alert_message.TIMEOUT_SECONDS)
+                                    timeout=timeout)
         else:
-            smtp = smtplib.SMTP(host, port, timeout=alert_message.TIMEOUT_SECONDS)
+            smtp = smtplib.SMTP(host, port, timeout=timeout)
         with smtp:
             if port != 465:
                 smtp.starttls(context=ssl.create_default_context())
-            smtp.login(values["PDT_SMTP_USER"], values["PDT_SMTP_PASSWORD"])
+            if access_token == "":
+                smtp.login(values["PDT_SMTP_USER"], values["PDT_SMTP_PASSWORD"])
+            else:
+                # smtp.auth() sends no EHLO of its own, and smtplib reads the server's
+                # "503 send hello first" as success.
+                smtp.ehlo()
+                smtp.auth("XOAUTH2", lambda challenge=None: (
+                    f"user={values['PDT_SMTP_USER']}\x01auth=Bearer {access_token}\x01\x01"))
             smtp.send_message(message)
     except (smtplib.SMTPException, OSError) as e:
         raise RuntimeError(f"the SMTP server {host} did not take the email: {e}") from None
@@ -225,17 +233,24 @@ def graph_token(values: dict) -> str:
         raise RuntimeError("Microsoft sign-in gave no access token") from None
 
 
-def send_microsoft_365(values: dict, sender: str, to: list[str], subject: str, text: str,
-                       html: str) -> None:
+def post_graph_mail(mailbox: str, token: str, to: list[str], subject: str, text: str, html: str,
+                    timeout: float = alert_message.TIMEOUT_SECONDS) -> None:
+    """Send as `mailbox`: `users/<address>`, or `me` for the signed-in user."""
     body = {"contentType": "HTML", "content": html} if html != "" else {
         "contentType": "Text", "content": text}
+    alert_message.post(
+        f"https://graph.microsoft.com/v1.0/{mailbox}/sendMail",
+        {"message": {"subject": subject, "body": body, "toRecipients": [
+            {"emailAddress": {"address": address}} for address in to]}},
+        "Microsoft Graph", {"Authorization": f"Bearer {token}"}, timeout)
+
+
+def send_microsoft_365(values: dict, sender: str, to: list[str], subject: str, text: str,
+                       html: str) -> None:
     for tries_left in reversed(range(SIGN_IN_TRIES)):
         try:
-            alert_message.post(
-                f"https://graph.microsoft.com/v1.0/users/{urllib.parse.quote(sender)}/sendMail",
-                {"message": {"subject": subject, "body": body, "toRecipients": [
-                    {"emailAddress": {"address": address}} for address in to]}},
-                "Microsoft Graph", {"Authorization": f"Bearer {graph_token(values)}"})
+            post_graph_mail(f"users/{urllib.parse.quote(sender)}", graph_token(values), to,
+                            subject, text, html)
             return
         except RuntimeError as e:
             if "Microsoft Graph answered HTTP 403" in str(e) and tries_left:

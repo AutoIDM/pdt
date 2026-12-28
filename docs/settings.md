@@ -454,9 +454,10 @@ Because client secrets rotate only during a deploy, redeploy each Azure web app 
 
 The `config:` block is free-form. You choose the keys and the values. A Python app reads the block as `app["config"]`. A PowerShell app reads it from `$env:PDT_CONFIG_JSON`. See [Writing your own app](writing-apps.md).
 
-pdt checks only one thing in this block:
+pdt checks only two things in this block:
 
 - The block cannot hold a name of an app key, such as `schedule`, except `name`.
+- An app that calls `pdt.utils.send_email` with the [email env vars of pdt 0.1.20](email.md#the-email-env-vars-of-pdt-0120) needs `email_from` here.
 
 ### `env:` keys
 
@@ -663,6 +664,8 @@ Set the last five of these only to use a resource with another name. Each defaul
 ### Email env vars
 
 The email alert type reads the values of the `method` of its entry in `pdt.yml`. `pdt alerts setup` writes them to `.env`, and `pdt deploy` sends them with each app's other secrets, so no app lists them under [`env:`](#env-keys). For the entry, see [The entry in pdt.yml](email.md#the-entry-in-pdtyml). For the env vars of each method (`azure-communication-services`, `microsoft-365`, and `smtp`), see [The methods](email.md#the-methods).
+
+An app that calls `pdt.utils.send_email` can still use the [email env vars of pdt 0.1.20](email.md#the-email-env-vars-of-pdt-0120).
 
 ### Microsoft Graph sign-in env vars
 

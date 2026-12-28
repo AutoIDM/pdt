@@ -133,12 +133,30 @@ When no entry lists the event name, the run's output shows one line, `[alert] my
 
 ## send_email
 
-`pdt.utils.send_email.send_email(from_addr, to_addrs, subject, body, html="")` still works, with a `DeprecationWarning`. It emits the event `email:send`, and it sends nothing by itself.
+`pdt.utils.send_email.send_email(from_addr, to_addrs, subject, body, html="")` and `python -m pdt.utils.send_email` still work, with a `DeprecationWarning`. Use `alerts.send` in new code.
 
-An email entry sends a `send_email` call only when its `events` list holds `email:send`. An entry with `events: [all]` also receives it. `pdt alerts setup` does not add that name. Add it to the entry in `pdt.yml` by hand:
+| The project has | What `send_email` does |
+| --- | --- |
+| An email entry whose `events` list holds `email:send` or `all` | The entry sends the email to `to_addrs`, from the `from` of the entry. `from_addr` is not used. A failure is a warning, and the run continues. |
+| No such entry, and the email env vars of pdt 0.1.20 | pdt sends the email with those env vars, from `from_addr`. A failure ends the run with an error. |
+| Neither | pdt prints the body in the run's output. |
+
+To move an app to an email entry, run `pdt alerts setup`, then add `email:send` to the entry in `pdt.yml` by hand:
 
 ```yaml
     events: [app:deploy-completed, app:deploy-failed, job:run-failed, email:send]
 ```
 
-The entry then sends the email to `to_addrs`, from the `from` of the entry; `from_addr` is not used. Without `email:send` in an entry, the run's output shows the warning and one `[alert]` line with the subject, and no email goes out. Use `alerts.send` in new code.
+### The email env vars of pdt 0.1.20
+
+An app that already uses these env vars needs no change. `pdt alerts setup` does not offer them, and a later release will remove them. Set one group only, and list each name under [`env:`](settings.md#env-keys) of the app. The app's `config:` needs `email_from`.
+
+| Method | Env vars |
+| --- | --- |
+| SMTP with a password | `PDT_SMTP_HOST`, `PDT_SMTP_USER`, `PDT_SMTP_PASSWORD`, optional `PDT_SMTP_PORT` |
+| SMTP with a Google or Microsoft sign-in | `PDT_SMTP_HOST`, `PDT_SMTP_USER`, `PDT_SMTP_OAUTH_CLIENT_ID`, `PDT_SMTP_OAUTH_CLIENT_SECRET` (Google only), optional `PDT_SMTP_AUTH` and `PDT_SMTP_OAUTH_TENANT_ID` |
+| Microsoft Graph with a Microsoft sign-in | `PDT_GRAPH_MAIL_USER` (the same address as `email_from`), `PDT_GRAPH_MAIL_CLIENT_ID`, optional `PDT_GRAPH_MAIL_TENANT_ID` |
+| Amazon SES | `PDT_SES_REGION`, optional `PDT_SES_ACCESS_KEY_ID` and `PDT_SES_SECRET_ACCESS_KEY` |
+| Resend | `PDT_RESEND_API_KEY` |
+
+`pdt run` and `pdt deploy` open the browser for a Google or Microsoft sign-in, and save it in `PDT_SMTP_OAUTH_CACHE_B64` or `PDT_GRAPH_MAIL_CACHE_B64`. A deployed job renews it. When it expires or is revoked, run `pdt deploy` from a terminal to sign in again.

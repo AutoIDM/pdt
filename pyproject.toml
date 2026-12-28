@@ -12,6 +12,9 @@ dependencies = [
     "cryptography",
     "pyjwt",
     "certifi",
+    "msal",
+    "google-auth",
+    "google-auth-oauthlib",
     "backoff",
     "rich-argparse>=1.8.0",
     "argcomplete",
@@ -54,8 +57,7 @@ packages = ["src/pdt"]
 include = ["src/pdt", "README.md", "tests"]
 
 [dependency-groups]
-dev = ["pytest", "ruff", "fsspec", "boto3", "django>=5.2", "croniter", "tzlocal", "pytest-xdist",
-       "google-auth[requests]"]
+dev = ["pytest", "ruff", "fsspec", "boto3", "django>=5.2", "croniter", "tzlocal", "pytest-xdist"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "ci/tests"]
@@ -71,3 +73,4 @@ select = ["T20", "F821"]
 
 [tool.ruff.lint.per-file-ignores]
 "src/pdt/utils/log.py" = ["T20"]
+"src/pdt/utils/send_email.py" = ["T20"]

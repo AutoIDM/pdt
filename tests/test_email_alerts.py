@@ -1,4 +1,3 @@
-import warnings
 from datetime import datetime, timezone
 
 import pytest
@@ -145,17 +144,6 @@ def test_send_email_is_deprecated_and_sends_the_event_to_its_own_recipients(proj
         assert send_email.pick_transport() == "smtp"
 
 
-def test_send_email_with_no_email_entry_prints_the_alert_line_and_sends_nothing(
-        project, smtp, monkeypatch, capsys):
-    monkeypatch.chdir(add_app(project, "report"))
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
-        assert send_email.send_email("a@example.com", ["b@example.com"], "Report", "body") == "stdout"
-    lifecycle.flush()
-    assert smtp == []
-    assert capsys.readouterr().out == "[alert] report: Report\n"
-
-
 def test_a_send_failure_is_a_warning_and_the_console_line_and_not_an_exit(project, smtp,
                                                                          monkeypatch, capsys):
     (project / "pdt.yml").write_text(ENTRY)
@@ -211,7 +199,7 @@ def test_a_b64_key_satisfies_the_key_path_of_microsoft_365(project):
 def test_microsoft_365_posts_to_send_mail_of_the_sender_with_the_html_body(monkeypatch):
     posted = []
     monkeypatch.setattr(email_alert, "graph_token", lambda values: "token")
-    monkeypatch.setattr(alert_message, "post", lambda *args: posted.append(args))
+    monkeypatch.setattr(alert_message, "post", lambda *args: posted.append(args[:4]))
     for name in ("PDT_EMAIL_TENANT_ID", "PDT_EMAIL_CLIENT_ID", "PDT_EMAIL_PRIVATE_KEY_B64"):
         monkeypatch.setenv(name, "x")
     entry = {"type": "email", "method": "microsoft-365", "from": "pdt-alerts@example.com",
@@ -260,7 +248,7 @@ def test_a_send_that_microsoft_refuses_signs_in_again_for_a_maximum_of_five_time
         tokens.append(f"token-{len(tokens) + 1}")
         return tokens[-1]
 
-    def post(_url, _payload, service, headers):
+    def post(_url, _payload, service, headers, _timeout):
         if len(tokens) <= refusals:
             raise RuntimeError(f"{service} answered HTTP {status}: refused")
         posted.append(headers["Authorization"])

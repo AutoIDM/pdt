@@ -27,9 +27,9 @@ from pdt import completion, config, watch
 from pdt.config import ConfigError
 
 if not completion.COMPLETING:
-    from pdt import (alerts_cli, console, deploy, gui_cli, help_cli, jobs_cli, lifecycle,
-                     local_runs, migrations, powershell, pwsh, runs_cli, scaffold, storage_cli,
-                     upgrade)
+    from pdt import (alerts_cli, console, deploy, email_legacy, gui_cli, help_cli, jobs_cli,
+                     lifecycle, local_runs, migrations, powershell, pwsh, runs_cli, scaffold,
+                     storage_cli, upgrade)
     from pdt.config import can_prompt
     from pdt.utils import alerts, jobs
 
@@ -213,6 +213,8 @@ def cmd_validate(args) -> int:
             missing = config.missing_env(app)
             if missing != "":
                 problems.append((name, f"{name}: {missing}"))
+            for problem in email_legacy.app_problems(app, signed_in=True):
+                problems.append((name, f"{name}: {problem}"))
             if app["app_profile"] == "web":
                 from pdt import web_app
                 for problem in web_app.oauth_problems(app):
@@ -346,6 +348,16 @@ def cmd_run(args) -> int:
     missing = config.missing_env(app)
     if missing != "":
         console.error(f"{console.value(name)}: {console.escape(missing)}")
+        return 1
+    problems = email_legacy.app_problems(app)
+    for problem in problems:
+        console.error(f"{console.value(name)}: {console.escape(problem)}")
+    if problems:
+        return 1
+    try:
+        email_legacy.sign_in(app)
+    except email_legacy.SettingsError as e:
+        console.error(f"{console.value(name)}: {console.escape(str(e))}")
         return 1
     console.name(name)
     for line in [*run_lines(app), *sources]:

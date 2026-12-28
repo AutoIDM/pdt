@@ -190,12 +190,13 @@ def secret_value(name: str) -> str:
     return ""
 
 
-def post(url: str, payload: dict, service: str, headers: dict | None = None) -> str:
+def post(url: str, payload: dict, service: str, headers: dict | None = None,
+         timeout: float = TIMEOUT_SECONDS) -> str:
     try:
         request = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
                                          headers={"Content-Type": "application/json",
                                                   **(headers or {})})
-        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return response.read().decode(errors="replace").strip()
     except urllib.error.HTTPError as e:
         body = e.read().decode(errors="replace").strip()
