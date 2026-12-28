@@ -119,7 +119,6 @@ def smtp_is_of_the_app(app: dict) -> bool:
 
 
 def configured(app: dict) -> list[str]:
-    """The methods with an env var set."""
     return [method for method, (needed, read) in METHODS.items()
             if any(env(name) for name in (*needed, *read))
             and (method != "smtp" or smtp_is_of_the_app(app))]

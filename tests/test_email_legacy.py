@@ -1,6 +1,7 @@
 import base64
 import io
 import json
+import os
 import types
 import urllib.error
 import urllib.parse
@@ -314,6 +315,15 @@ def test_the_module_saves_the_renewed_microsoft_sign_in_in_the_env_file(app, sen
     assert len(sent) == 1
     assert saved_refresh_token(
         dotenv_values(app / ".env")["PDT_GRAPH_MAIL_CACHE_B64"]) == "refresh-2"
+    if os.name != "nt":
+        assert (app / ".env").stat().st_mode & 0o777 == 0o600
+
+
+def test_a_renewed_sign_in_creates_no_env_file_without_a_terminal(app, tokens, monkeypatch):
+    use(monkeypatch, {**GRAPH, "PDT_GRAPH_MAIL_CACHE_B64": microsoft_sign_in("graph")})
+    email_legacy.sign_in(config.merged_app("report"))
+    assert not (app / ".env").exists()
+    assert saved_refresh_token(os.environ["PDT_GRAPH_MAIL_CACHE_B64"]) == "refresh-2"
 
 
 @pytest.mark.parametrize(("app_env", "extra", "used"), [
@@ -329,8 +339,8 @@ def test_an_smtp_entry_for_other_events_does_not_turn_on_the_email_of_an_app(
     assert send() == used
     assert len(sent) == (used == "smtp")
     assert ("body\n" in capsys.readouterr().out) == (used == "stdout")
-    # With no email_from, only an app that sends with the old settings has a problem.
-    assert bool(email_legacy.app_problems(config.merged_app("report"))) == (used == "smtp")
+    no_sender = "email_from is required" in str(email_legacy.app_problems(config.merged_app("report")))
+    assert no_sender == (used == "smtp")
 
 
 @pytest.mark.parametrize(("reason", "said"), [

@@ -190,8 +190,6 @@ def test_a_run_py_started_from_the_project_root_uses_its_own_app_folder(project,
     }
 
 
-
-
 def refuse_input(prompt=""):
     raise AssertionError("confirm asked a question with no one to answer")
 

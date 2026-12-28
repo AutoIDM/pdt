@@ -200,7 +200,6 @@ def find_project(start: Path | None = None) -> Path:
         if is_project(folder):
             return folder
         if folder.parent == folder:
-            # An app can change its working folder to one outside the project.
             if start is None and running_app_dir() != Path.cwd():
                 return find_project(running_app_dir())
             raise ConfigError(

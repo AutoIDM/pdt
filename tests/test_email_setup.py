@@ -268,26 +268,18 @@ def git(folder, *args):
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 
 
-@needs_git
-def test_a_secrets_folder_with_its_own_gitignore_gets_the_certificate_name(project, organization):
-    git(project, "init", "-q")
+@pytest.mark.parametrize("repository", [pytest.param(True, marks=needs_git), False])
+def test_a_secrets_folder_with_its_own_gitignore_gets_the_certificate_name(
+        project, organization, repository):
+    if repository:
+        git(project, "init", "-q")
     (project / ".secrets").mkdir()
     (project / ".secrets" / ".gitignore").write_text("*.key")
-    email_setup.ensure(project, TENANT, "admin@example.com", organization.call)
-    assert (project / ".secrets" / ".gitignore").read_text() == "*.key\n/pdt-email.pfx\n"
-    assert git(project, "check-ignore", "-q", ".secrets/pdt-email.pfx").returncode == 0
-    email_setup.ensure(project, TENANT, "admin@example.com", organization.call)
-    assert (project / ".secrets" / ".gitignore").read_text() == "*.key\n/pdt-email.pfx\n"
-
-
-def test_a_secrets_folder_with_its_own_gitignore_and_no_repository_gets_the_certificate_name(
-        project, organization):
-    (project / ".secrets").mkdir()
-    (project / ".secrets" / ".gitignore").write_text("*.key")
-    email_setup.ensure(project, TENANT, "admin@example.com", organization.call)
-    assert (project / ".secrets" / ".gitignore").read_text() == "*.key\n/pdt-email.pfx\n"
-    email_setup.ensure(project, TENANT, "admin@example.com", organization.call)
-    assert (project / ".secrets" / ".gitignore").read_text() == "*.key\n/pdt-email.pfx\n"
+    for _run in range(2):
+        email_setup.ensure(project, TENANT, "admin@example.com", organization.call)
+        assert (project / ".secrets" / ".gitignore").read_text() == "*.key\n/pdt-email.pfx\n"
+    if repository:
+        assert git(project, "check-ignore", "-q", ".secrets/pdt-email.pfx").returncode == 0
 
 
 @needs_git
@@ -863,12 +855,14 @@ def test_the_acs_test_message_waits_for_the_send_result_and_reports_a_failure(mo
 
 
 def test_the_acs_test_message_stops_waiting_after_60_seconds(monkeypatch):
-    clock = iter(range(0, 1000, 25))
+    clock = [0]
     monkeypatch.setattr(email_alert, "send_ready", lambda _entry, _project: '{"id": "op-1"}')
     monkeypatch.setattr(email_alert, "acs_status", lambda _operation: ({"status": "Running"}, 20))
-    monkeypatch.setattr(email_setup.time, "sleep", lambda _seconds: None)
-    monkeypatch.setattr(email_setup.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(email_setup.time, "sleep",
+                        lambda seconds: clock.append(clock[-1] + seconds))
+    monkeypatch.setattr(email_setup.time, "monotonic", lambda: clock[-1])
     email_setup.send_test(ACS_ENTRY, "contoso-jobs")
+    assert clock[-1] == 60
 
 
 def test_the_acs_status_is_a_signed_get_that_reads_retry_after(monkeypatch):
