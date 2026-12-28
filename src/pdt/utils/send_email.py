@@ -68,6 +68,14 @@ def send_email(from_addr: str, to_addrs, subject: str, body: str, html: str = ""
     app = _app()
     method = _method(app)
     to = email_alert.addresses(to_addrs)
+    if method == "stdout":
+        if email_legacy.env("PDT_SMTP_HOST"):
+            log("warning", "email printed, not sent: the PDT_SMTP_ values are for the alerts "
+                           "entry; add email:send to the events of that entry to send it")
+        print(body, flush=True)
+        return method
+    if not to:
+        die(EXIT_CONFIG, "email to-address is empty")
     if email_legacy.entry_for(app["alerts"]) is not None:
         params = {"project": config.find_project().name, "text": body if body.strip() else subject,
                   "subject": subject}
@@ -80,16 +88,8 @@ def send_email(from_addr: str, to_addrs, subject: str, body: str, html: str = ""
             {"email": {"subject": subject, "html": html, "to": to}}))
         lifecycle.flush()
         return method
-    if method == "stdout":
-        if email_legacy.env("PDT_SMTP_HOST"):
-            log("warning", "email printed, not sent: the PDT_SMTP_ values are for the alerts "
-                           "entry; add email:send to the events of that entry to send it")
-        print(body, flush=True)
-        return method
     if from_addr.strip() == "":
         die(EXIT_CONFIG, "email from-address is empty")
-    if not to:
-        die(EXIT_CONFIG, "email to-address is empty")
     try:
         email_legacy.send(method, from_addr, to, subject, body, html)
     except email_legacy.SettingsError as e:

@@ -536,6 +536,16 @@ def test_send_email_uses_the_entry_when_run_py_works_in_another_folder(project, 
     assert [message["To"] for _at, _user, message in smtp] == ["lead@example.com"]
 
 
+def test_send_email_with_no_recipient_ends_the_app_and_sends_nothing(project, smtp, monkeypatch,
+                                                                     capsys):
+    (project / "pdt.yml").write_text(ENTRY)
+    monkeypatch.chdir(add_app(project, "report"))
+    with pytest.warns(DeprecationWarning), pytest.raises(SystemExit) as ended:
+        send_email.send_email("pdt@example.com", [], "Report", "body")
+    assert (ended.value.code, smtp) == (1, [])
+    assert "email to-address is empty" in capsys.readouterr().out
+
+
 def test_an_email_shows_the_asterisks_and_backticks_of_the_app_and_formats_those_of_pdt(
         project, smtp, monkeypatch):
     (project / "pdt.yml").write_text(ENTRY.replace("compliance:changed", "unhandled"))
