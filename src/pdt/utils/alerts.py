@@ -13,7 +13,7 @@ selects the name, by the exact name, a pattern such as `reports:*`, or `all`,
 gets the alert; with no such entry it goes to each entry that lists
 `unhandled`. The message names the app, shows the text, one labelled line for
 each keyword field, and an Open button for `link`. `send` returns when each
-entry has the alert, or after lifecycle.FLUSH_SECONDS.
+entry has the alert, or after the wait of lifecycle.flush.
 
 `options` holds settings for one alerts type, which no other type reads or shows:
 

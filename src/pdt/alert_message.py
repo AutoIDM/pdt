@@ -39,6 +39,11 @@ class Tone:
     style: str
 
 
+class Markup(str):
+    """Text that pdt wrote with *bold* and `code`. Other text can hold the same characters
+    as data, such as `2*3*4`."""
+
+
 @dataclass(frozen=True)
 class Message:
     title: str
@@ -118,7 +123,7 @@ def event_message(event, unhandled: bool = False) -> Message:
             shown = (f"Cloud run on {cloud}" if cloud else
                      f"{'Deployed' if params[key] else 'Local'} run on {socket.gethostname()}")
         elif key == "state":
-            shown = f"`pdt logs {params.get('app')} --id {params.get('run_id')}`"
+            shown = Markup(f"`pdt logs {params.get('app')} --id {params.get('run_id')}`")
         elif key == "trigger":
             shown = shown.capitalize()
         fields.append((FIELDS.get(key, event_words(key)), shown))
@@ -126,12 +131,12 @@ def event_message(event, unhandled: bool = False) -> Message:
         title=title,
         summary=f"{title} ({params['project']})" if "project" in params else title,
         tone=tone,
-        note=(f"*Unhandled event.* No alerts entry lists `{event.name}`, so it came here "
-              "through `unhandled`." if unhandled else ""),
+        note=(Markup(f"*Unhandled event.* No alerts entry lists `{event.name}`, so it came here "
+                     "through `unhandled`.") if unhandled else ""),
         text=text,
         fields=tuple(fields),
         url=str(params["url"]) if "url" in params else "",
-        footer=f"`{event.name}` at {event.at:%Y-%m-%d %H:%M} UTC, sent by pdt")
+        footer=Markup(f"`{event.name}` at {event.at:%Y-%m-%d %H:%M} UTC, sent by pdt"))
 
 
 def event_sentence(event) -> str:
@@ -157,8 +162,8 @@ def ready_message(project: str, target: str, events: list[str]) -> Message:
     names = ", ".join(map(event_label, events)) or "no events yet"
     return Message(
         title="Success, you're ready!", summary="Success, you're ready!", tone=READY,
-        text=f"pdt will post here for these events of the project *{project}*: {names}.",
-        footer=f"Test message to {target}, sent by `pdt alerts test`")
+        text=Markup(f"pdt will post here for these events of the project *{project}*: {names}."),
+        footer=Markup(f"Test message to {target}, sent by `pdt alerts test`"))
 
 
 def secret_value(name: str) -> str:

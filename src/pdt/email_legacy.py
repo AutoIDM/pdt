@@ -39,7 +39,40 @@ SCOPES = {"google": "https://mail.google.com/",
           "microsoft": "https://outlook.office.com/SMTP.Send",
           "graph": "https://graph.microsoft.com/Mail.Send"}
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
-TIMEOUT_SECONDS = 60
+# Microsoft 365 answers 5.7.139 when it refuses a password, with one of these reasons.
+PASSWORD_HELP = (
+    ("disabled for the mailbox", (
+        "SMTP AUTH is disabled for this mailbox.",
+        "Fix: Microsoft 365 admin center > Users > Active users > <user> > Mail > Manage email "
+        "apps > check Authenticated SMTP.",
+        "Or PowerShell: Set-CASMailbox -Identity <user> -SmtpClientAuthenticationDisabled $false")),
+    ("disabled for the tenant", (
+        "SMTP AUTH is disabled for the whole tenant.",
+        "Fix: Exchange admin center > Settings > Mail flow > uncheck 'Turn off SMTP AUTH protocol "
+        "for your organization'.",
+        "Or PowerShell: Set-TransportConfig -SmtpClientAuthenticationDisabled $false")),
+    ("basic authentication is disabled", (
+        "Basic authentication is turned off for this tenant, so SMTP AUTH with a password cannot "
+        "work.",
+        "Fix: set PDT_SMTP_AUTH=oauth2 and authorize the Microsoft account.")),
+    ("security defaults", (
+        "Security defaults or a Conditional Access policy blocks legacy (password) "
+        "authentication.",
+        "Fix: set PDT_SMTP_AUTH=oauth2 and authorize the Microsoft account.")),
+    ("credentials were incorrect", (
+        "Microsoft rejected the username or password.",
+        "Fix: check the SMTP credentials, or set PDT_SMTP_AUTH=oauth2.")),
+    ("", (
+        "Microsoft 365 rejected SMTP AUTH for this account.",
+        "Check that Authenticated SMTP is enabled for the mailbox.",
+        "Use PDT_SMTP_AUTH=oauth2 if Microsoft rejects password authentication.")),
+)
+GRAPH_HELP = (
+    "Microsoft Graph denied the send. Required permission: Microsoft Graph delegated Mail.Send.",
+    "Fix: Entra admin center > App registrations > API permissions > Microsoft Graph > Delegated "
+    "permissions > Mail.Send.",
+    "Grant admin consent if the tenant requires it.",
+)
 _access_tokens: dict[tuple[str, str, str], str] = {}
 
 
@@ -73,14 +106,32 @@ def entry_for(entries: list[dict]) -> dict | None:
     return None
 
 
-def configured(entries: list[dict]) -> list[str]:
-    """The methods with an env var set. The PDT_SMTP_ values can belong to an `smtp` entry
-    for other events, so next to another method they do not count then."""
-    found = [method for method, (needed, read) in METHODS.items()
-             if any(env(name) for name in (*needed, *read))]
-    if len(found) > 1 and any(entry.get("method") == "smtp" for entry in entries):
-        found.remove("smtp")
-    return found
+def smtp_is_of_the_app(app: dict) -> bool:
+    """Whether the PDT_SMTP_ values are old settings of the app, and not only the values of
+    an `smtp` entry in its alerts list."""
+    if not any(entry.get("method") == "smtp" for entry in app["alerts"]):
+        return True
+    needed, read = METHODS["smtp"]
+    of_entries = {name for names in email_alert.METHODS["smtp"] for name in names}
+    listed = [*(app["env"].get("required") or []), *(app["env"].get("optional") or [])]
+    return (any(env(name) for name in read if name not in of_entries)
+            or any(name in listed for name in (*needed, *read)))
+
+
+def configured(app: dict) -> list[str]:
+    """The methods with an env var set."""
+    return [method for method, (needed, read) in METHODS.items()
+            if any(env(name) for name in (*needed, *read))
+            and (method != "smtp" or smtp_is_of_the_app(app))]
+
+
+def refusal_help(method: str, error: str) -> tuple[str, ...]:
+    """What to do about a password or a permission that Microsoft refused."""
+    if method == "smtp" and "5.7.139" in error:
+        return next(lines for reason, lines in PASSWORD_HELP if reason in error.lower())
+    if method == "graph" and ("HTTP 403" in error or "ErrorAccessDenied" in error):
+        return GRAPH_HELP
+    return ()
 
 
 def smtp_provider() -> str:
@@ -111,8 +162,8 @@ def sign_in_of(method: str) -> SignIn | None:
                   "PDT_SMTP_OAUTH_CACHE_B64")
 
 
-def problems(entries: list[dict]) -> list[str]:
-    methods = configured(entries)
+def problems(app: dict) -> list[str]:
+    methods = configured(app)
     if len(methods) > 1:
         return [f"set only one email option; found {', '.join(methods)}"]
     if not methods:
@@ -149,10 +200,10 @@ def uses(app: dict) -> bool:
 
 def app_problems(app: dict, signed_in: bool = False) -> list[str]:
     """What stops `send_email` in this app. `signed_in` also asks for a saved sign-in."""
-    methods = configured(app["alerts"]) if uses(app) else []
+    methods = configured(app) if uses(app) else []
     if not methods:
         return []
-    found = problems(app["alerts"])
+    found = problems(app)
     sender = str(app["config"].get("email_from") or "").strip()
     if sender == "":
         found.append("email_from is required when sending email; set it in the app's pdt.yml")
@@ -167,14 +218,20 @@ def app_problems(app: dict, signed_in: bool = False) -> list[str]:
 
 
 def sign_in(app: dict) -> None:
-    """Renew the saved sign-in of the app, or ask for a new one in the browser."""
-    methods = configured(app["alerts"]) if uses(app) else []
+    if uses(app):
+        renew(app, app["dir"])
+
+
+def renew(app: dict, folder: Path) -> None:
+    """Renew the saved sign-in and save it in the .env file that `folder` reads, or ask for
+    a new sign-in in the browser."""
+    methods = configured(app)
     signin = sign_in_of(methods[0]) if methods else None
     if signin is None:
         return
-    files = config.find_env_files(app["dir"])
+    files = config.find_env_files(folder)
     # With no .env and no terminal, as in CI, pdt must not create one.
-    new = app["dir"] / ".env" if config.can_prompt(None) else None
+    new = folder / ".env" if config.can_prompt(None) else None
     access_token(signin, files[0] if files else new)
 
 
@@ -337,7 +394,7 @@ def send_resend(values: dict, sender: str, to: list[str], subject: str, text: st
         fields["html"] = html
     alert_message.post("https://api.resend.com/emails", fields, "Resend", {
         "Authorization": f"Bearer {values['PDT_RESEND_API_KEY']}", "User-Agent": "pdt/1.0"},
-        TIMEOUT_SECONDS)
+        email_alert.TIMEOUT_SECONDS)
 
 
 def send(method: str, sender: str, to: list[str], subject: str, text: str, html: str) -> None:
@@ -350,9 +407,9 @@ def send(method: str, sender: str, to: list[str], subject: str, text: str, html:
     token = access_token(signin) if signin else ""
     subject = " ".join(subject.split())
     if method == "smtp":
-        email_alert.send_smtp(values, sender, to, subject, text, html, token, TIMEOUT_SECONDS)
+        email_alert.send_smtp(values, sender, to, subject, text, html, token)
     elif method == "graph":
-        email_alert.post_graph_mail("me", token, to, subject, text, html, TIMEOUT_SECONDS)
+        email_alert.post_graph_mail("me", token, to, subject, text, html)
     elif method == "ses":
         send_ses(values, sender, to, subject, text, html)
     else:

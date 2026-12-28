@@ -21,10 +21,10 @@ from __future__ import annotations
 import argparse
 import sys
 import warnings
+from datetime import datetime, timezone
 from pathlib import Path
 
 from pdt import config, email_alert, email_legacy, lifecycle
-from pdt.utils import alerts
 from pdt.utils.log import die, log
 
 EVENT = email_alert.SEND_EMAIL
@@ -32,44 +32,58 @@ EXIT_CONFIG = 1
 EXIT_EMAIL = 3
 
 
-def _entries() -> list[dict]:
-    return lifecycle.alerts_for(config.running_app_dir().name)
+def _app() -> dict:
+    """The running app, or the project's alerts alone when no app runs or its config does
+    not load."""
+    try:
+        name = config.current_app()
+        if name is not None:
+            return config.merged_app(name)
+    except config.ConfigError:
+        pass
+    return {"name": None, "alerts": lifecycle.alerts_for(None), "env": {}, "platform": {}}
 
 
-def _method(entries: list[dict]) -> str:
-    entry = email_legacy.entry_for(entries)
+def _method(app: dict) -> str:
+    entry = email_legacy.entry_for(app["alerts"])
     if entry is not None:
         return entry["method"]
-    problems = email_legacy.problems(entries)
+    problems = email_legacy.problems(app)
     if problems:
         die(EXIT_CONFIG, "invalid email configuration", problems="; ".join(problems))
-    methods = email_legacy.configured(entries)
+    methods = email_legacy.configured(app)
     return methods[0] if methods else "stdout"
 
 
 def pick_transport(env_file: Path | None = None) -> str:
     warnings.warn("pdt.utils.send_email.pick_transport is deprecated; send an alert with "
                   "pdt.utils.alerts.send", DeprecationWarning, stacklevel=2)
-    return _method(_entries())
+    return _method(_app())
 
 
 def send_email(from_addr: str, to_addrs, subject: str, body: str, html: str = "") -> str:
     warnings.warn("pdt.utils.send_email.send_email is deprecated; add an email entry with pdt "
                   "alerts setup, and send an alert with pdt.utils.alerts.send",
                   DeprecationWarning, stacklevel=2)
-    entries = _entries()
-    method = _method(entries)
+    app = _app()
+    method = _method(app)
     to = email_alert.addresses(to_addrs)
-    if email_legacy.entry_for(entries) is not None:
-        try:
-            # `send` refuses an alert with no text, and an old call may have an empty body.
-            alerts.send(EVENT, body if body.strip() else subject, subject=subject,
-                        options={"email": {"subject": subject, "html": html, "to": to}})
-            return method
-        except Exception as e:
-            log("warning", "email not sent", error=str(e))
-            return "stdout"
+    if email_legacy.entry_for(app["alerts"]) is not None:
+        params = {"project": config.find_project().name, "text": body if body.strip() else subject,
+                  "subject": subject}
+        if app["name"] is not None:
+            params["app"] = app["name"]
+        if app["platform"].get("provider"):
+            params["provider"] = app["platform"]["provider"]
+        lifecycle.dispatch(lifecycle.Event(
+            EVENT, datetime.now(timezone.utc), params,
+            {"email": {"subject": subject, "html": html, "to": to}}))
+        lifecycle.flush()
+        return method
     if method == "stdout":
+        if email_legacy.env("PDT_SMTP_HOST"):
+            log("warning", "email printed, not sent: the PDT_SMTP_ values are for the alerts "
+                           "entry; add email:send to the events of that entry to send it")
         print(body, flush=True)
         return method
     if from_addr.strip() == "":
@@ -83,17 +97,26 @@ def send_email(from_addr: str, to_addrs, subject: str, body: str, html: str = ""
     except email_alert.SomeRefused as e:
         log("warning", "email not sent to every address", error=str(e))
     except RuntimeError as e:
+        for line in email_legacy.refusal_help(method, str(e)):
+            log("error", line)
         die(EXIT_EMAIL, "email not sent", method=method, error=str(e))
     return method
 
 
 def main() -> int:
-    config.load_env(config.running_app_dir())
+    folder = config.running_app_dir()
+    config.load_env(folder)
     parser = argparse.ArgumentParser(description="Send a plain-text email.")
     parser.add_argument("--from", dest="from_addr", default=email_legacy.env("PDT_EMAIL_FROM"))
     parser.add_argument("--to", dest="to_addrs", default=email_legacy.env("PDT_EMAIL_TO"))
     parser.add_argument("--subject", default="Notification")
     args = parser.parse_args()
+    app = _app()
+    if email_legacy.entry_for(app["alerts"]) is None and _method(app) != "stdout":
+        try:
+            email_legacy.renew(app, folder)
+        except email_legacy.SettingsError as e:
+            die(EXIT_CONFIG, "email not sent", error=str(e))
     used = send_email(args.from_addr, args.to_addrs, args.subject, sys.stdin.read())
     if used == "stdout":
         log("info", "email not configured; printed to stdout")

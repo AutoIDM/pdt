@@ -200,6 +200,9 @@ def find_project(start: Path | None = None) -> Path:
         if is_project(folder):
             return folder
         if folder.parent == folder:
+            # An app can change its working folder to one outside the project.
+            if start is None and running_app_dir() != Path.cwd():
+                return find_project(running_app_dir())
             raise ConfigError(
                 f"this is not a pdt project: no {PROJECT_FILE} here or in any "
                 "parent folder. Run `pdt init` to set one up.")
@@ -283,9 +286,10 @@ def destroyable_apps() -> list[str]:
 
 
 def current_app() -> str | None:
-    """The enabled app whose folder holds the working folder, or None."""
+    """The enabled app whose folder holds the running run.py, else the working folder, or
+    None."""
     try:
-        parts = Path.cwd().resolve().relative_to(find_project()).parts
+        parts = running_app_dir().resolve().relative_to(find_project()).parts
     except ValueError:
         return None
     return parts[0] if parts and parts[0] in find_apps() else None

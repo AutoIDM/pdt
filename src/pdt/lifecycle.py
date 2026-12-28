@@ -40,9 +40,10 @@ the teams type (pdt.teams) posts to a Teams channel, and the email type
 other transport delivers on a thread of its own entry, one event at a time
 in emit order, so `emit` returns at once. `flush`, which `run_job` and the
 end of every pdt command call, waits for every open delivery for at most
-FLUSH_SECONDS in total. An event that a transport did not deliver in that
-time, or whose `deliver` raised (with a warning on stderr that names the
-error), prints on the console marked `not delivered to <type>`. A
+FLUSH_SECONDS in total, or the longer `flush_seconds` of the type. An event
+that a transport did not deliver in that time, or whose `deliver` raised (with
+a warning on stderr that names the error), prints on the console marked `not
+delivered to <type>`. A
 transport never changes the exit code of a run, a deploy, or a destroy, and pdt emits
 no event about a failed delivery.
 
@@ -153,6 +154,7 @@ class Transport:
     problem: Callable[[dict], str] = lambda entry: ""
     options: tuple[str, ...] = ()
     options_problem: Callable[[dict], str] = lambda options: ""
+    flush_seconds: float = 0
 
 
 ENTRY_KEYS = ("type", "events", "exclude-events")
@@ -164,7 +166,7 @@ TRANSPORTS: dict[str, Transport] = {
     "teams": Transport("teams", teams.KEYS, teams.deliver, teams.ONE_OF, teams.secrets),
     "email": Transport("email", email_alert.KEYS, email_alert.deliver, (), email_alert.secrets,
                        email_alert.optional, email_alert.problem, email_alert.OPTIONS,
-                       email_alert.options_problem),
+                       email_alert.options_problem, email_alert.TIMEOUT_SECONDS + 5),
 }
 
 
@@ -286,14 +288,14 @@ def _fall_back(item: list) -> None:
 
 
 def flush() -> None:
-    """Wait at most FLUSH_SECONDS for every open delivery, then print each one still open
-    on the console, after each line that a delivery thread printed. A Ctrl+C ends the wait
-    early."""
-    deadline = time.monotonic() + FLUSH_SECONDS
+    """Wait at most FLUSH_SECONDS, or the longer `flush_seconds` of a type with an open
+    delivery, for every open delivery. Then print each one still open on the console, after
+    each line that a delivery thread printed. A Ctrl+C ends the wait early."""
     with _lock:
+        seconds = max([FLUSH_SECONDS, *(TRANSPORTS[item[1]["type"]].flush_seconds
+                                        for item in _open if item[3] == "open")])
         try:
-            _lock.wait_for(lambda: all(item[3] != "open" for item in _open),
-                           max(0.0, deadline - time.monotonic()))
+            _lock.wait_for(lambda: all(item[3] != "open" for item in _open), seconds)
         except KeyboardInterrupt:
             pass
         for item in _open:

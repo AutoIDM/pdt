@@ -50,6 +50,7 @@ from pdt.alert_message import Message
 
 KEYS = frozenset({"method", "from", "to"})
 OPTIONS = ("subject", "html", "to")
+TIMEOUT_SECONDS = 60
 METHODS = {
     "azure-communication-services": (("PDT_ACS_CONNECTION_STRING",), ()),
     "microsoft-365": (("PDT_EMAIL_TENANT_ID", "PDT_EMAIL_CLIENT_ID",
@@ -97,12 +98,17 @@ def addresses(raw: object) -> list[str]:
 
 
 def unmarked(text: str) -> str:
+    if not isinstance(text, alert_message.Markup):
+        return text
     return re.sub(r"\*([^*]+)\*", r"\1", text).replace("`", "")
 
 
 def marked(text: str) -> str:
-    text = re.sub(r"\*([^*]+)\*", r"<b>\1</b>", escape(text))
-    return re.sub(r"`([^`]+)`", r"<code>\1</code>", text).replace("\n", "<br>")
+    shown = escape(text)
+    if isinstance(text, alert_message.Markup):
+        shown = re.sub(r"\*([^*]+)\*", r"<b>\1</b>", shown)
+        shown = re.sub(r"`([^`]+)`", r"<code>\1</code>", shown)
+    return shown.replace("\n", "<br>")
 
 
 def plain(message: Message) -> str:
@@ -142,8 +148,7 @@ class SomeRefused(RuntimeError):
 
 
 def send_smtp(values: dict, sender: str, to: list[str], subject: str, text: str,
-              html: str, access_token: str = "",
-              timeout: float = alert_message.TIMEOUT_SECONDS) -> None:
+              html: str, access_token: str = "") -> None:
     host = values["PDT_SMTP_HOST"]
     try:
         port = int(values["PDT_SMTP_PORT"] or 587)
@@ -159,9 +164,9 @@ def send_smtp(values: dict, sender: str, to: list[str], subject: str, text: str,
     try:
         if port == 465:
             smtp = smtplib.SMTP_SSL(host, port, context=ssl.create_default_context(),
-                                    timeout=timeout)
+                                    timeout=TIMEOUT_SECONDS)
         else:
-            smtp = smtplib.SMTP(host, port, timeout=timeout)
+            smtp = smtplib.SMTP(host, port, timeout=TIMEOUT_SECONDS)
         with smtp:
             if port != 465:
                 smtp.starttls(context=ssl.create_default_context())
@@ -242,8 +247,8 @@ def graph_token(values: dict) -> str:
         raise RuntimeError("Microsoft sign-in gave no access token") from None
 
 
-def post_graph_mail(mailbox: str, token: str, to: list[str], subject: str, text: str, html: str,
-                    timeout: float = alert_message.TIMEOUT_SECONDS) -> None:
+def post_graph_mail(mailbox: str, token: str, to: list[str], subject: str, text: str,
+                    html: str) -> None:
     """Send as `mailbox`: `users/<address>`, or `me` for the signed-in user."""
     body = {"contentType": "HTML", "content": html} if html != "" else {
         "contentType": "Text", "content": text}
@@ -251,7 +256,7 @@ def post_graph_mail(mailbox: str, token: str, to: list[str], subject: str, text:
         f"https://graph.microsoft.com/v1.0/{mailbox}/sendMail",
         {"message": {"subject": subject, "body": body, "toRecipients": [
             {"emailAddress": {"address": address}} for address in to]}},
-        "Microsoft Graph", {"Authorization": f"Bearer {token}"}, timeout)
+        "Microsoft Graph", {"Authorization": f"Bearer {token}"}, TIMEOUT_SECONDS)
 
 
 def send_microsoft_365(values: dict, sender: str, to: list[str], subject: str, text: str,
@@ -335,7 +340,8 @@ def send_azure_communication_services(values: dict, sender: str, to: list[str], 
     headers = acs_headers(url, json.dumps(payload).encode(), parts["accesskey"],
                           formatdate(usegmt=True))
     try:
-        return alert_message.post(url, payload, "Azure Communication Services", headers)
+        return alert_message.post(url, payload, "Azure Communication Services", headers,
+                                  TIMEOUT_SECONDS)
     except RuntimeError as e:
         if "answered HTTP 429" not in str(e):
             raise

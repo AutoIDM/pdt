@@ -302,3 +302,61 @@ def test_the_module_sends_its_standard_input(app, sent, monkeypatch, capsys):
     assert send_email.main() == 0
     assert sent[0][2] == {"from": USER, "to": ["a@example.com"], "subject": "Hi",
                           "text": "from a script"}
+
+
+def test_the_module_saves_the_renewed_microsoft_sign_in_in_the_env_file(app, sent, tokens,
+                                                                        monkeypatch):
+    values = {**GRAPH, "PDT_GRAPH_MAIL_CACHE_B64": microsoft_sign_in("graph")}
+    (app / ".env").write_text("".join(f"{name}={value}\n" for name, value in values.items()))
+    monkeypatch.setattr("sys.argv", ["send_email", "--from", USER, "--to", "a@example.com"])
+    monkeypatch.setattr("sys.stdin", io.StringIO("from a script"))
+    assert send_email.main() == 0
+    assert len(sent) == 1
+    assert saved_refresh_token(
+        dotenv_values(app / ".env")["PDT_GRAPH_MAIL_CACHE_B64"]) == "refresh-2"
+
+
+@pytest.mark.parametrize(("app_env", "extra", "used"), [
+    ("", {}, "stdout"),
+    ("env:\n  required: [PDT_SMTP_HOST, PDT_SMTP_USER, PDT_SMTP_PASSWORD]\n", {}, "smtp"),
+    ("", {"PDT_SMTP_AUTH": "password"}, "smtp")],
+    ids=["values of the entry", "listed by the app", "a value that no entry reads"])
+def test_an_smtp_entry_for_other_events_does_not_turn_on_the_email_of_an_app(
+        app, project, sent, monkeypatch, capsys, app_env, extra, used):
+    (project / "pdt.yml").write_text(ENTRY)
+    (app / "pdt.yml").write_text(app_env)
+    use(monkeypatch, {**PASSWORD, **extra})
+    assert send() == used
+    assert len(sent) == (used == "smtp")
+    assert ("body\n" in capsys.readouterr().out) == (used == "stdout")
+    # With no email_from, only an app that sends with the old settings has a problem.
+    assert bool(email_legacy.app_problems(config.merged_app("report"))) == (used == "smtp")
+
+
+@pytest.mark.parametrize(("reason", "said"), [
+    ("SmtpClientAuthentication is disabled for the Mailbox", "disabled for this mailbox"),
+    ("basic authentication is disabled", "Fix: set PDT_SMTP_AUTH=oauth2"),
+    ("something new", "Check that Authenticated SMTP is enabled")])
+def test_a_password_that_microsoft_365_refuses_ends_with_what_to_do(app, sent, monkeypatch, capsys,
+                                                                    reason, said):
+    def login(self, user, password):
+        raise email_alert.smtplib.SMTPAuthenticationError(535, f"5.7.139 {reason}".encode())
+
+    monkeypatch.setattr(email_alert.smtplib.SMTP, "login", login)
+    use(monkeypatch, PASSWORD)
+    with pytest.raises(SystemExit) as ended:
+        send()
+    assert ended.value.code == 3
+    assert said in capsys.readouterr().out
+
+
+def test_a_refused_graph_send_names_the_permission(app, tokens, monkeypatch, capsys):
+    def refuse(request, timeout=None):
+        raise urllib.error.HTTPError(request.full_url, 403, "", {}, io.BytesIO(b"denied"))
+
+    use(monkeypatch, {**GRAPH, "PDT_GRAPH_MAIL_CACHE_B64": microsoft_sign_in("graph")})
+    monkeypatch.setattr("urllib.request.urlopen", refuse)
+    with pytest.raises(SystemExit) as ended:
+        send()
+    assert ended.value.code == 3
+    assert "Delegated permissions > Mail.Send" in capsys.readouterr().out

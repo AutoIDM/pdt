@@ -138,7 +138,7 @@ pdt alert compliance:changed "3 devices changed." --link https://example.com/rep
 
 A setting that pdt does not know, such as `email.subjct`, stops the alert with an error that lists the settings.
 
-A delivery that fails prints a warning and the alert line in the run's output, and does not change the result of the run. When no entry lists the event name, the run's output shows one line, `[alert] Changed: my-app: 3 devices changed.` for the app `my-app`, and nothing is sent.
+pdt waits a maximum of about one minute for the mail server. A delivery that fails prints a warning and the alert line in the run's output, and does not change the result of the run. When no entry lists the event name, the run's output shows one line, `[alert] Changed: my-app: 3 devices changed.` for the app `my-app`, and nothing is sent.
 
 ## send_email
 
@@ -148,7 +148,7 @@ A delivery that fails prints a warning and the alert line in the run's output, a
 | --- | --- |
 | An email entry whose `events` list holds `email:send` or `all` | The entry sends the email to `to_addrs`, from the `from` of the entry. `from_addr` is not used. A failure is a warning, and the run continues. |
 | No such entry, and the email env vars of pdt 0.1.20 | pdt sends the email with those env vars, from `from_addr`. A failure ends the run with an error. |
-| Neither | pdt prints the body in the run's output. |
+| Neither | pdt prints the body in the run's output. An SMTP entry for other events does not change this: pdt uses its `PDT_SMTP_` values for `send_email` only when the app lists them under `env:`, or when an OAuth value or `PDT_SMTP_AUTH` is set. |
 
 To move an app to an email entry, run `pdt alerts setup`, then add `email:send` to the entry in `pdt.yml` by hand:
 

@@ -1,3 +1,5 @@
+import time
+import types
 from datetime import datetime, timezone
 
 import pytest
@@ -355,7 +357,7 @@ def test_acs_posts_the_signed_email_to_the_endpoint_of_the_connection_string(mon
     entry = {"type": "email", "method": "azure-communication-services",
              "from": "DoNotReply@example.com", "to": ["it-ops@example.com"]}
     email_alert.send(entry, entry["to"], "Subject", "text", "<p>html</p>")
-    (url, payload, service, headers), = posted
+    (url, payload, service, headers, _timeout), = posted
     assert (url, service) == ("https://contoso.communication.azure.com/emails:send"
                               "?api-version=2023-03-31", "Azure Communication Services")
     assert payload == {"senderAddress": "DoNotReply@example.com",
@@ -520,3 +522,45 @@ def test_setup_asks_for_email_writes_pdt_yml_and_env_and_test_sends_to_each_entr
     message = smtp[0][2]
     assert message["To"] == "it-ops@example.com, lead@example.com"
     assert message["Subject"] == "Success, you're ready!"
+
+
+@pytest.mark.parametrize("folder", ["project", "outside"])
+def test_send_email_uses_the_entry_when_run_py_works_in_another_folder(project, smtp, monkeypatch,
+                                                                       folder):
+    (project / "pdt.yml").write_text(ENTRY)
+    run_py = add_app(project, "report") / "run.py"
+    monkeypatch.setitem(config.sys.modules, "__main__", types.SimpleNamespace(__file__=str(run_py)))
+    monkeypatch.chdir(project if folder == "project" else project.parent)
+    with pytest.warns(DeprecationWarning):
+        assert send_email.send_email("", "lead@example.com", "Report", "body") == "smtp"
+    assert [message["To"] for _at, _user, message in smtp] == ["lead@example.com"]
+
+
+def test_an_email_shows_the_asterisks_and_backticks_of_the_app_and_formats_those_of_pdt(
+        project, smtp, monkeypatch):
+    (project / "pdt.yml").write_text(ENTRY.replace("compliance:changed", "unhandled"))
+    monkeypatch.chdir(add_app(project, "report"))
+    text = "Cron 0 2 * * 1 failed; 2*3*4 rows; files *.csv and *.txt; `id`"
+    alerts.send("report:checked", text, size="2*3*4")
+    plain, html = parts(smtp[0][2])
+    for body in (plain, html):
+        assert text in body and body.count("2*3*4") == 2
+    assert "Unhandled event. No alerts entry lists report:checked" in plain
+    assert "<b>Unhandled event.</b> No alerts entry lists <code>report:checked</code>" in html
+
+
+def test_an_email_gets_more_time_than_the_other_alerts(project, smtp, monkeypatch, capsys):
+    (project / "pdt.yml").write_text(ENTRY)
+    monkeypatch.setattr(lifecycle, "FLUSH_SECONDS", 0.05)
+    server = email_alert.smtplib.SMTP
+    fast = server.send_message
+
+    def slow(self, message):
+        time.sleep(0.4)
+        return fast(self, message)
+
+    monkeypatch.setattr(server, "send_message", slow)
+    lifecycle.emit("job:run-failed", app="report")
+    lifecycle.flush()
+    assert len(smtp) == 1
+    assert "not delivered" not in capsys.readouterr().out
