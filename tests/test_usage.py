@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -7,6 +8,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -645,6 +647,69 @@ def test_a_failed_send_is_silent(usage_on, monkeypatch, posts, capfd):
     usage.accept(event())
     usage.wait()
     assert capfd.readouterr() == ("", "")
+
+
+@pytest.fixture
+def backend(monkeypatch):
+    """A backend that gives use_01, use_02, ... and takes only the passes in `valid`."""
+    state = SimpleNamespace(passes=0, valid=set(), events=[])
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["content-length"]))
+            status, answer = 202, {}
+            if self.headers["x-amz-content-sha256"] != hashlib.sha256(body).hexdigest():
+                status = 403
+            elif self.path == "/v1/usage/pass":
+                state.passes += 1
+                status, answer = 200, {"pass": f"use_{state.passes:02}"}
+                state.valid.add(answer["pass"])
+            elif self.headers["authorization"].removeprefix("Bearer ") not in state.valid:
+                status = 401
+            else:
+                state.events += json.loads(body)["events"]
+            data = json.dumps(answer).encode()
+            self.send_response(status)
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv(usage.URL_ENV, f"http://127.0.0.1:{server.server_port}/v1/usage")
+    monkeypatch.setattr(usage, "_pass", None)
+    yield state
+    server.shutdown()
+    server.server_close()
+
+
+def test_the_next_command_uses_the_saved_pass(usage_on, monkeypatch, backend):
+    usage._post([{"name": "first"}])
+    monkeypatch.setattr(usage, "_pass", None)
+    usage._post([{"name": "second"}])
+    assert backend.passes == 1
+    assert backend.events == [{"name": "first"}, {"name": "second"}]
+
+
+def test_a_refused_or_damaged_pass_is_replaced(usage_on, monkeypatch, backend):
+    usage_on.mkdir(parents=True)
+    for number, saved in enumerate(("use_ff", "bad\npass"), start=1):
+        (usage_on / "pass").write_text(saved)
+        monkeypatch.setattr(usage, "_pass", None)
+        usage._post([{"name": saved}])
+        assert (usage_on / "pass").read_text() == f"use_{number:02}"
+    assert backend.events == [{"name": "use_ff"}, {"name": "bad\npass"}]
+
+
+def test_a_job_gets_one_pass_and_writes_no_file(usage_on, monkeypatch, backend):
+    monkeypatch.setenv(usage.JOB_ENV, "true")
+    usage._post([{"name": "first"}])
+    usage._post([{"name": "second"}])
+    assert backend.passes == 1 and len(backend.events) == 2
+    assert not usage_on.exists()
 
 
 def test_wait_gives_up_once_for_the_whole_process(usage_on, monkeypatch, posts):

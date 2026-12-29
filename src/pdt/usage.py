@@ -30,6 +30,10 @@ Under the data folder (`folder`), client.json is {"client_uuid": str | null, "as
     {"client_uuid": null,  "asked": true}   the person said no
     {"client_uuid": "...", "asked": false}  pdt sent with no one to ask (CI, an agent)
 
+Each request carries a usage pass in its Authorization header. `_post` gets the pass from
+USAGE_URL + "/pass", keeps it in the file `pass`, and gets another one after a 401. The
+pass says nothing about the user or the computer.
+
 projects/<sha256 of the project path> holds the project's UUID. The name stays on
 this computer, and no hash is ever sent.
 
@@ -68,7 +72,7 @@ from pathlib import Path
 
 from pdt import config
 
-USAGE_URL = "https://usage.pdt.autoidm.com/v1/usage"
+USAGE_URL = "https://pdt.autoidm.com/v1/usage"
 URL_ENV = "PDT_USAGE_URL"
 OFF_ENV = "PDT_ANONYMOUS_USAGE_STATS"
 OFF_VALUES = ("0", "false", "off", "no")
@@ -96,6 +100,7 @@ MAX_TEXT = 128
 MAX_FOLDER_NAME = 255
 MAX_COMMAND_LINE = 1024
 MAX_INT = 2**63
+PASS_SHAPE = re.compile(r"use_[0-9a-f]{1,100}")
 UUID_SHAPE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 CLOUD_CLIS = ("aws", "az", "gcloud")
 CLOUD_WORD = re.compile(r"[a-z][a-z0-9-]*")
@@ -120,6 +125,7 @@ _sending = False
 _sender: threading.Thread | None = None
 _gave_up = False
 _waited_seconds = 0.0
+_pass: str | None = None
 # What command_line and exception_fields built in this process; an app's own event cannot
 # send any other value in these params.
 _built: dict[str, object] = {}
@@ -370,14 +376,50 @@ def accept(event) -> None:
             _queued.clear()
 
 
-def _post(rows: list[dict]) -> None:
+def _request(url: str, document: dict, headers: dict[str, str]) -> bytes:
     import urllib.request
-    request = urllib.request.Request(
-        os.environ.get(URL_ENV) or USAGE_URL,
-        data=json.dumps({"version": 1, "events": rows}).encode(),
-        headers={"content-type": "application/json"}, method="POST")
+    data = json.dumps(document).encode()
+    request = urllib.request.Request(url, data=data, method="POST", headers={
+        "content-type": "application/json",
+        "x-amz-content-sha256": hashlib.sha256(data).hexdigest(), **headers})
     with urllib.request.urlopen(request, timeout=SEND_TIMEOUT_SECONDS) as response:
-        response.read()
+        return response.read()
+
+
+def _saved_pass() -> str | None:
+    try:
+        saved = (folder() / "pass").read_text(encoding="utf-8").strip()
+    except (OSError, ValueError):
+        return None
+    return saved if PASS_SHAPE.fullmatch(saved) else None
+
+
+def _new_pass(url: str) -> str:
+    found = json.loads(_request(url + "/pass", {}, {}))["pass"]
+    if not PASS_SHAPE.fullmatch(found):
+        raise ValueError("the backend sent no usage pass")
+    if JOB_ENV not in os.environ and CLIENT_ENV not in os.environ:
+        try:
+            _replace(folder() / "pass", found)
+        except OSError:
+            pass
+    return found
+
+
+def _post(rows: list[dict]) -> None:
+    import urllib.error
+    global _pass
+    url = os.environ.get(URL_ENV) or USAGE_URL
+    document = {"version": 1, "events": rows}
+    if _pass is None:
+        _pass = _saved_pass() or _new_pass(url)
+    try:
+        _request(url, document, {"authorization": f"Bearer {_pass}"})
+    except urllib.error.HTTPError as error:
+        if error.code != 401:
+            raise
+        _pass = _new_pass(url)
+        _request(url, document, {"authorization": f"Bearer {_pass}"})
 
 
 def _send_each() -> None:
