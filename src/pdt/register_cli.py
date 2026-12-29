@@ -24,13 +24,18 @@ from pdt.utils import autoidm
 # account that runs pdt register, so its terminals without Run as administrator can read the key.
 FOLDER_SDDL = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;{user})"
 SYSTEM_READ = "(A;OICI;FR;;;S-1-5-18)"
+# What %ProgramData% gives a folder in it: every account can read and add files and folders, as an
+# install of PowerShell does, and only an administrator can rename or replace registrations.
+PDT_FOLDER_SDDL = ("O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;GA;;;CO)"
+                   "(A;OICI;0x1200a9;;;BU)(A;CI;DCLCRPCR;;;BU)")
 FOLDER_ENV = "PDT_REGISTRATIONS_FOLDER"
+SDDL_ENV = "PDT_REGISTRATIONS_SDDL"
 # .NET calls only, not Get-Acl, Set-Acl, or New-Object: Windows PowerShell started under
 # PowerShell 7 inherits its PSModulePath and cannot load the modules that hold those commands.
 # .NET rewrites an access list, so this prints .NET's form of it both before and after it saves.
 SET_FOLDER_SDDL = ("$ErrorActionPreference = 'Stop'; "
                    f"$folder = [IO.DirectoryInfo]$env:{FOLDER_ENV}; "
-                   f"$sddl = '{FOLDER_SDDL}'.Replace('{{user}}', "
+                   f"$sddl = $env:{SDDL_ENV}.Replace('{{user}}', "
                    "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value)"
                    f".Replace('{SYSTEM_READ}', ''); "
                    "$acl = $folder.GetAccessControl(); "
@@ -40,11 +45,36 @@ SET_FOLDER_SDDL = ("$ErrorActionPreference = 'Stop'; "
                    "$folder.GetAccessControl().GetSecurityDescriptorSddlForm('Owner, Access')")
 
 
-def restrict_folder(folder: Path) -> None:
+def windows_powershell() -> str:
+    folder = ctypes.create_unicode_buffer(260)
+    ctypes.WinDLL("kernel32").GetSystemDirectoryW(folder, len(folder))
+    return str(Path(folder.value) / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+
+
+def make_folder(folder: Path) -> None:
+    """Make `folder` and the pdt folder that holds it. On Windows, lock both, and delete each file
+    in `folder` that an administrator does not own."""
     if os.name != "nt":
+        folder.mkdir(parents=True, exist_ok=True)
         return
-    shown = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                            SET_FOLDER_SDDL], env={**os.environ, FOLDER_ENV: str(folder)},
+    for path, sddl in ((folder.parent, PDT_FOLDER_SDDL), (folder, FOLDER_SDDL)):
+        path.mkdir(parents=True, exist_ok=True)
+        if path.is_symlink() or path.is_junction():
+            raise RuntimeError(f"{path} is a link to another folder; delete it")
+        restrict_folder(path, sddl)
+        if not autoidm.owned_by_administrators(path):
+            raise RuntimeError(f"an administrator does not own {path}")
+    for path in folder.iterdir():
+        if not autoidm.owned_by_administrators(path):
+            path.unlink()
+            console.warn(f"Deleted {console.value(path)}, because an administrator did not "
+                         "own it.")
+
+
+def restrict_folder(folder: Path, sddl: str) -> None:
+    shown = subprocess.run([windows_powershell(), "-NoProfile", "-NonInteractive", "-Command",
+                            SET_FOLDER_SDDL],
+                           env={**os.environ, FOLDER_ENV: str(folder), SDDL_ENV: sddl},
                            stdin=subprocess.DEVNULL, capture_output=True, text=True,
                            check=True).stdout.split()
     if len(shown) != 2:
@@ -72,9 +102,8 @@ def register(code: str, api_url: str) -> int:
                       f"starts with {console.value('https://')}, so nobody on the network can "
                       "read the code.")
         return 1
-    folder.mkdir(parents=True, exist_ok=True)
     try:
-        restrict_folder(folder)
+        make_folder(folder)
     except (OSError, RuntimeError, subprocess.CalledProcessError) as e:
         console.error(f"pdt could not limit {console.value(folder)} to SYSTEM, "
                       f"Administrators, and your account, so it wrote no key: "

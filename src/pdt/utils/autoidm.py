@@ -6,11 +6,13 @@ its own from SECRET_NAMES, in its environment or in PDT_ENV_JSON.
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import http.client
 import json
 import os
 import secrets
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -89,6 +91,25 @@ def files(customer: str) -> tuple[Path, Path]:
     return folder() / f"{customer}.json", folder() / f"{customer}.key"
 
 
+def owned_by_administrators(path: Path) -> bool:
+    """Whether SYSTEM or the Administrators group owns `path` on Windows, and it is no link."""
+    if path.is_symlink() or path.is_junction():
+        return False
+    advapi = ctypes.WinDLL("advapi32")
+    owner, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
+    file_object, owner_information = 1, 1
+    error = advapi.GetNamedSecurityInfoW(
+        ctypes.c_wchar_p(str(path)), file_object, owner_information, ctypes.byref(owner), None,
+        None, None, ctypes.byref(descriptor))
+    if error:
+        raise ctypes.WinError(error)
+    try:
+        system, administrators = 22, 26
+        return any(advapi.IsWellKnownSid(owner, kind) for kind in (system, administrators))
+    finally:
+        ctypes.WinDLL("kernel32").LocalFree(descriptor)
+
+
 def load_key(pem: bytes) -> Ed25519PrivateKey:
     key = load_pem_private_key(pem, password=None)
     if not isinstance(key, Ed25519PrivateKey):
@@ -140,6 +161,11 @@ def machine_registration(customer: str) -> Registration | None:
     if not info.is_file():
         return None
     try:
+        if os.name == "nt":
+            for path in (info.parent.parent, info.parent, info, key):
+                if not owned_by_administrators(path):
+                    raise AutoidmError(f"an administrator does not own {path}, so pdt does not "
+                                       "trust it; run pdt register with a new code")
         saved = json.loads(info.read_text(encoding="utf-8"))
         pem = key.read_bytes()
     except OSError as e:
@@ -166,6 +192,26 @@ def token(found: Registration, data: bytes) -> str:
 
 def send(url: str, data: bytes, headers: dict[str, str],
          timeout: int = TIMEOUT_SECONDS) -> dict:
+    """The answer to one POST, which ends within `timeout` seconds, however slowly it arrives."""
+    done = []
+
+    def run() -> None:
+        try:
+            done.append(send_now(url, data, headers, timeout))
+        except Exception as e:
+            done.append(e)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if not done:
+        raise AutoidmError(f"AutoIDM did not answer {url} within {timeout} seconds")
+    if isinstance(done[0], Exception):
+        raise done[0]
+    return done[0]
+
+
+def send_now(url: str, data: bytes, headers: dict[str, str], timeout: int) -> dict:
     try:
         request = urllib.request.Request(url, data=data, method="POST",
                                          headers={"Content-Type": "application/json", **headers})

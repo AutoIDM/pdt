@@ -3,7 +3,9 @@ import http.client
 import json
 import os
 import re
+import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import jwt
@@ -263,13 +265,13 @@ def test_the_folder_gets_system_administrators_and_the_user_and_is_read_back(
     def run(command, **kwargs):
         return register_cli.subprocess.CompletedProcess(command, 0, found, "")
 
-    monkeypatch.setattr(register_cli.os, "name", "nt")
+    monkeypatch.setattr(register_cli, "windows_powershell", lambda: "powershell")
     monkeypatch.setattr(register_cli.subprocess, "run", run)
     if error is None:
-        register_cli.restrict_folder(tmp_path)
+        register_cli.restrict_folder(tmp_path, register_cli.FOLDER_SDDL)
     else:
         with pytest.raises(RuntimeError, match=error):
-            register_cli.restrict_folder(tmp_path)
+            register_cli.restrict_folder(tmp_path, register_cli.FOLDER_SDDL)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="reads a Windows access list")
@@ -279,7 +281,7 @@ def test_after_register_the_registering_account_can_read_the_key(backend):
     assert register_cli.register("KQ7M-2RTX", url) == 0
     key = autoidm.files(CUSTOMER)[1]
     shown = register_cli.subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+        [register_cli.windows_powershell(), "-NoProfile", "-NonInteractive", "-Command",
          "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
          f"([IO.FileInfo]'{key}').GetAccessControl().GetAccessRules($true, $true, "
          "[Security.Principal.SecurityIdentifier]) | "
@@ -294,12 +296,54 @@ def test_after_register_the_registering_account_can_read_the_key(backend):
     assert autoidm.registration(CUSTOMER).installation_id == "ins_4f8a1c2e9b"
 
 
+def own(path, account):
+    """Make `account` the owner of a file or folder on Windows."""
+    register_cli.subprocess.run(["icacls", str(path), "/setowner", account], check=True,
+                                stdin=register_cli.subprocess.DEVNULL, capture_output=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="reads the owner of a Windows file")
+@pytest.mark.parametrize("target", ["pdt", "registrations", "json", "key"])
+def test_a_registration_that_no_administrator_owns_is_refused(folder, target):
+    registered("https://pdt.example")
+    info, key = autoidm.files(CUSTOMER)
+    paths = {"pdt": folder.parent, "registrations": folder, "json": info, "key": key}
+    for path in paths.values():
+        own(path, "*S-1-5-32-544")
+    assert autoidm.registration(CUSTOMER).api_url == "https://pdt.example"
+    own(paths[target], "*S-1-5-32-545")
+    with pytest.raises(autoidm.AutoidmError, match="an administrator does not own") as error:
+        autoidm.registration(CUSTOMER)
+    assert f"{paths[target]}, so pdt" in str(error.value)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="reads the owner of a Windows file")
+def test_register_replaces_a_registration_that_no_administrator_owns(backend, capsys):
+    url, _seen, answers = backend
+    registered("https://pdt.example", installation_id="ins_0000000000")
+    info, key = autoidm.files(CUSTOMER)
+    for path in (info.parent.parent, info.parent, info, key):
+        own(path, "*S-1-5-32-545")
+    answers.append((200, {"installation_id": "ins_4f8a1c2e9b", "customer_id": CUSTOMER}))
+    assert register_cli.register("KQ7M-2RTX", url) == 0
+    assert autoidm.registration(CUSTOMER).api_url == url
+    assert capsys.readouterr().out.count("Deleted") == 2
+
+
+@pytest.mark.skipif(os.name != "nt", reason="finds the Windows system folder")
+def test_register_starts_powershell_from_the_system_folder(monkeypatch):
+    monkeypatch.setenv("SystemRoot", r"C:\elsewhere")
+    path = register_cli.windows_powershell().lower()
+    assert path == r"c:\windows\system32\windowspowershell\v1.0\powershell.exe"
+
+
 def test_register_limits_the_folder_before_it_makes_any_key(backend, monkeypatch):
     url, _seen, answers = backend
     answers.append((200, {"installation_id": "ins_4f8a1c2e9b", "customer_id": CUSTOMER}))
     found = []
-    monkeypatch.setattr(register_cli, "restrict_folder",
-                        lambda folder: found.append(sorted(p.name for p in folder.iterdir())))
+    make_folder = register_cli.make_folder
+    monkeypatch.setattr(register_cli, "make_folder", lambda folder: (
+        make_folder(folder), found.append(sorted(p.name for p in folder.iterdir()))))
     assert register_cli.register("KQ7M-2RTX", url) == 0
     assert found == [[]]
 
@@ -312,9 +356,9 @@ def test_a_folder_pdt_cannot_limit_gets_no_key(backend, monkeypatch, capsys, err
     def refused(folder):
         raise error
 
-    monkeypatch.setattr(register_cli, "restrict_folder", refused)
+    monkeypatch.setattr(register_cli, "make_folder", refused)
     assert register_cli.register("KQ7M-2RTX", url) == 1
-    assert seen == [] and list(autoidm.folder().iterdir()) == []
+    assert seen == [] and not autoidm.folder().exists()
     assert "so it wrote no key" in " ".join(capsys.readouterr().out.split())
 
 
@@ -525,6 +569,34 @@ def test_a_redirect_is_a_failure_and_the_new_address_gets_nothing(folder, status
     finally:
         server.shutdown()
     assert seen == ["/v1/events"]
+
+
+@pytest.mark.parametrize("head", [b"", b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n"])
+def test_a_slow_answer_ends_at_the_time_limit(folder, monkeypatch, head):
+    server = socket.create_server(("127.0.0.1", 0))
+    stop = threading.Event()
+
+    def drip():
+        connection, _address = server.accept()
+        with connection:
+            connection.sendall(head)
+            while not stop.wait(0.2):
+                try:
+                    connection.sendall(b"H")
+                except OSError:
+                    return
+
+    threading.Thread(target=drip, daemon=True).start()
+    monkeypatch.setattr(autoidm.send, "__defaults__", (1,))
+    registered(f"http://127.0.0.1:{server.getsockname()[1]}")
+    began = time.monotonic()
+    try:
+        with pytest.raises(autoidm.AutoidmError, match="did not answer .* within 1 seconds"):
+            autoidm.post(autoidm.registration(CUSTOMER), "/v1/events", {})
+    finally:
+        stop.set()
+        server.close()
+    assert time.monotonic() - began < 3
 
 
 def test_pdt_register_uses_pdt_autoidm_com_without_an_api_url():
