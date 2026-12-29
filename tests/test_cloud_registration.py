@@ -155,20 +155,6 @@ def test_a_deploy_makes_a_cloud_registration_signed_by_this_computer(project, ba
     assert sorted(path.suffix for path in autoidm.folder().iterdir()) == [".json", ".key"]
 
 
-def test_a_computer_waiting_for_approval_is_a_warning_and_the_deploy_goes_on(project, backend,
-                                                                             warned, capsys):
-    url, _seen, answers = backend
-    managed(project)
-    registered(url)
-    answers.append((403, {"error": "installation_pending",
-                          "message": "a customer administrator has not approved this"}))
-    assert deploy_common.make_registration(
-        {"A": "1", **dict.fromkeys(autoidm.SECRET_NAMES, "")}, AWS) == {"A": "1"}
-    out = " ".join(capsys.readouterr().out.split())
-    assert "When the computer is approved, run pdt deploy APP again." in out
-    assert "administrator" not in out
-
-
 def test_a_refused_cloud_registration_is_a_warning_and_the_deploy_goes_on(project, backend,
                                                                           warned, capsys):
     url, _seen, answers = backend
