@@ -381,6 +381,7 @@ def test_google_credentials_are_a_token_file_in_a_memory_folder(monkeypatch, tmp
         "access_token": "ya29", "project": "my-project-1"}})
     assert open(env["CLOUDSDK_AUTH_ACCESS_TOKEN_FILE"]).read() == "ya29"
     assert env["CLOUDSDK_CORE_PROJECT"] == "my-project-1"
+    assert env["PDT_CLOUD_RUN_SERVICE_ACCOUNT"] == "pdt-runner@my-project-1.iam.gserviceaccount.com"
     assert env["CLOUDSDK_CONFIG"] == env[grants.GRANT_FOLDER_ENV]
 
 

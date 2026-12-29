@@ -64,8 +64,11 @@ def credentials(place: str, answer: dict) -> dict[str, str]:
     folder = memory_folder("pdt-gcloud-")
     token_file = folder / "token"
     token_file.write_text(found["access_token"], encoding="utf-8")
-    return {"CLOUDSDK_AUTH_ACCESS_TOKEN_FILE": str(token_file),
-            "CLOUDSDK_CORE_PROJECT": found.get("project") or scope,
+    project = found.get("project") or scope
+    # IAM conditions cannot limit a role to the pdt-job-<app> accounts, so the grant may use only
+    # pdt-runner.
+    return {"CLOUDSDK_AUTH_ACCESS_TOKEN_FILE": str(token_file), "CLOUDSDK_CORE_PROJECT": project,
+            "PDT_CLOUD_RUN_SERVICE_ACCOUNT": f"pdt-runner@{project}.iam.gserviceaccount.com",
             "CLOUDSDK_CONFIG": str(folder), GRANT_FOLDER_ENV: str(folder)}
 
 
