@@ -77,6 +77,11 @@ keeps for that run.py, which its pin chose; for a PowerShell app with no run.py,
 the PATH, which a cloud image installs at the deploying pdt's release. With no such pdt, or
 before uv has made the run.py's environment, the line is `pdt: version not found`. A SIGKILL, a Windows task that Task Scheduler ends, or a
 power loss stops pdt at once, so no event fires.
+
+When the project sets `managed_services`, `run_job` also gives the run to
+pdt.managed_services: its events, its output, and its output folder, which
+the command gets in PDT_OUTPUT_DIR. The only failure there that changes the
+exit code is a refused registration (UNAUTHORIZED_EXIT).
 """
 
 from __future__ import annotations
@@ -89,6 +94,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -103,7 +109,7 @@ if "pdt" not in sys.modules:
                                                    submodule_search_locations=[str(_package)])
     sys.modules["pdt"] = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(sys.modules["pdt"])
-from pdt import alert_message, config, console, email_alert, slack, teams
+from pdt import alert_message, config, console, email_alert, managed_services, slack, teams
 from pdt.utils import storage
 
 JOB_RUN_STARTED = "job:run-started"
@@ -376,7 +382,15 @@ def options_problem(options: object) -> str:
 
 
 def app_params(app: str, provider: str) -> dict[str, object]:
-    return {"project": config.find_project().name, "app": app, "provider": provider}
+    return {"project": config.project_name(), "app": app, "provider": provider}
+
+
+def monitored(what: str, call: Callable[[], object], default: object = None):
+    try:
+        return call()
+    except Exception as e:
+        console.warn(f"AutoIDM did not get {what}: {console.escape(f'{type(e).__name__}: {e}')}")
+        return default
 
 
 def signin_problem(app: str) -> str:
@@ -398,11 +412,30 @@ def run_job(app: str, provider: str, command: list[str], cwd: Path,
     """Run `command` as one run of the job. `deployed` is True for the deployed job (a cloud
     image, the Windows task), whose trigger is `manual` when PDT_TRIGGER says so, else
     `schedule`; a local `pdt run` is always `manual`. `server` is True for a deployed web
-    app. `popen` starts the command in place of subprocess.Popen."""
+    app. `popen` starts the command in place of subprocess.Popen, and passes what the command
+    prints to its `keep` option."""
     trigger = "manual" if not deployed or os.environ.get(TRIGGER_ENV) == "manual" else "schedule"
     params = {**app_params(app, provider), "run_id": storage.RUN_ID, "deployed": deployed,
               "trigger": trigger}
-    emit(JOB_RUN_STARTED, **params)
+    # A deployed web app has no cloud registration, and its run ends only when it stops.
+    sender = None if server else monitored("this run", lambda: managed_services.sender(app))
+    event = emit(JOB_RUN_STARTED, **params)
+    if sender is not None:
+        monitored(f"the {console.value(event.name)} event",
+                  lambda: sender.run_started(event.at, event.name, params))
+    scratch = log = output = None
+    if sender is not None and (sender.wants("send_logs") or sender.wants("send_artifacts")):
+        try:
+            scratch = Path(tempfile.mkdtemp(prefix=f"pdt-{storage.RUN_ID}-"))
+            if sender.wants("send_logs"):
+                log = OutputLog(scratch / f"{storage.RUN_ID}.log")
+        except OSError as e:
+            console.warn(f"pdt cannot keep the output or the artifacts of this run for AutoIDM: "
+                         f"{console.escape(str(e))}")
+    if scratch is not None and sender.wants("send_artifacts"):
+        output = monitored("the artifacts of this run", lambda: managed_services.output_folder(
+            cwd, storage.RUN_ID, scratch / "output"))
+    began = time.monotonic()
     stopped: list[int] = []
     child: subprocess.Popen | None = None
 
@@ -415,8 +448,22 @@ def run_job(app: str, provider: str, command: list[str], cwd: Path,
     # Before Popen, so the command does not inherit a SIGINT that a cloud image's sh ignores.
     previous = {signum: signal.signal(signum, stop) for signum in (signal.SIGINT, signal.SIGTERM)}
     try:
-        child = (popen or subprocess.Popen)(command, cwd=cwd, env={**(env or os.environ),
-                                                                   "PDT_RUN_ID": storage.RUN_ID})
+        child_env = {**(env or os.environ), "PDT_RUN_ID": storage.RUN_ID}
+        child_env.pop("PDT_OUTPUT_DIR", None)
+        if output is not None:
+            child_env["PDT_OUTPUT_DIR"] = str(output)
+        copier = None
+        if log is None:
+            child = (popen or subprocess.Popen)(command, cwd=cwd, env=child_env)
+        elif popen not in (None, subprocess.Popen):
+            child = popen(command, cwd=cwd, env=child_env, keep=log.write)
+        else:
+            # Python holds output to a pipe until a buffer fills, so a print() line would
+            # land after a later stderr line.
+            child = subprocess.Popen(command, cwd=cwd, env={"PYTHONUNBUFFERED": "1", **child_env},
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            copier = threading.Thread(target=copy_output, args=(child.stdout, log), daemon=True)
+            copier.start()
         while True:
             problem = signin_problem(app) if server else ""
             if problem:
@@ -426,24 +473,90 @@ def run_job(app: str, provider: str, command: list[str], cwd: Path,
                 break
             except subprocess.TimeoutExpired:
                 continue
+        if copier is not None:
+            copier.join(DRAIN_SECONDS)
         if code < 0:
             code = 128 - code
         state = f"runs/*-{storage.RUN_ID}/"
         if (stopped and server and stopped[0] == signal.SIGTERM
                 and code in (0, 128 + signal.SIGTERM)):
             code = 0
-            emit(JOB_RUN_COMPLETED, **params, exit_code=code, reason="stopped", state=state)
+            name = JOB_RUN_COMPLETED
+            details = {"exit_code": code, "reason": "stopped"}
         elif stopped:
-            emit(JOB_RUN_FAILED, **params, exit_code=code, reason="interrupted",
-                 signal=signal.Signals(stopped[0]).name, state=state)
+            name = JOB_RUN_FAILED
+            details = {"exit_code": code, "reason": "interrupted",
+                       "signal": signal.Signals(stopped[0]).name}
         else:
-            emit(JOB_RUN_COMPLETED if code == 0 else JOB_RUN_FAILED, **params, exit_code=code,
-                 state=state)
+            name = JOB_RUN_COMPLETED if code == 0 else JOB_RUN_FAILED
+            details = {"exit_code": code}
+        if sender is not None and monitored("the end of this run", lambda: sender.run_ended(
+                name, {**params, **details, "state": state}, time.monotonic() - began,
+                log and log.path, output), False):
+            console.error(sender.refusal())
+            if code == 0:
+                code = managed_services.UNAUTHORIZED_EXIT
+                name, details = JOB_RUN_FAILED, {"exit_code": code, "reason": "unauthorized"}
+        emit(name, **params, **details, state=state)
         flush()
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)
+        if log is not None:
+            log.close()
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
     return code
+
+
+# A process the command started in the background can hold the pipe open.
+DRAIN_SECONDS = 2
+
+
+class OutputLog:
+    """What a run printed, up to one byte over MAX_UPLOAD_BYTES, so the upload skips a longer
+    log. A failed write is a warning, and the run goes on."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.file = path.open("wb", buffering=0)
+        self.size = 0
+        self.writing = threading.Lock()
+
+    def write(self, chunk: bytes) -> None:
+        with self.writing:
+            piece = chunk[:managed_services.MAX_UPLOAD_BYTES + 1 - self.size]
+            if self.file.closed or not piece:
+                return
+            try:
+                self.file.write(piece)
+                self.size += len(piece)
+            except OSError as e:
+                self.file.close()
+                console.warn(f"pdt stopped keeping the output of this run for AutoIDM: "
+                             f"{console.escape(str(e))}")
+
+    def close(self) -> None:
+        with self.writing:
+            self.file.close()
+
+
+def copy_output(pipe, log: OutputLog) -> None:
+    """Print the command's output and keep it in `log`. A failed write to stdout stops only the
+    printing, so the command never waits on a pipe that no one reads."""
+    printing = True
+    while chunk := pipe.read1():
+        log.write(chunk)
+        if not printing:
+            continue
+        try:
+            sys.stdout.flush()
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+        except (OSError, ValueError, AttributeError) as e:
+            console.say(f"pdt stopped printing the output of this run: "
+                        f"{console.escape(str(e))}", stderr=True)
+            printing = False
 
 
 def app_pdt() -> str:

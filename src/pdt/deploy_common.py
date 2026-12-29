@@ -8,7 +8,9 @@ cloud job gets no files, only string secrets. One that names no file is
 a run-time location the app sets itself and goes through as is.
 
 PDT_ENV_SECRET_RESOURCE names that secret. The job's identity may update
-it and no other, through `pdt.utils.env_secret`.
+it and no other, through `pdt.utils.env_secret`. When the project sets
+`managed_services`, the secret also holds the job's AutoIDM cloud
+registration.
 
 A build context holds the app directory, pdt.yml, and in .pdt-lifecycle
 this pdt's lifecycle.py with the pdt modules it imports (LIFECYCLE_MODULES).
@@ -146,7 +148,8 @@ WORKDIR /workspace/{{app}}
 # The PEP 723 script block, with the reference regex of the PEP.
 SCRIPT_HEADER = re.compile(r"(?m)^# /// script$\s(?:^#(?:| .*)$\s)+^# ///$")
 LIFECYCLE_MODULES = ("__init__.py", "alert_message.py", "config.py", "console.py", "email_alert.py",
-                     "lifecycle.py", "slack.py", "teams.py", "utils/__init__.py", "utils/storage.py")
+                     "lifecycle.py", "managed_services.py", "slack.py", "teams.py",
+                     "utils/__init__.py", "utils/autoidm.py", "utils/storage.py")
 # Secret shapes and local state that never belong in an image. The version-control names are
 # the ones `az acr build` always leaves out, so every build place gets the same context.
 BUILD_EXCLUDES = (
@@ -338,9 +341,13 @@ def target_labels(app: dict, image_platform: str, secrets: dict[str, str],
     (a project, a region, a repository name, a service account). A missing input gives a stale
     deploy, so a provider passes each value it is not sure of. SECRET_TAG, only for an app with
     env values, is a PBKDF2 of the secret payload (never the payload): anyone who may read the
-    resource can read a label, so a guess of a value must cost time.
+    resource can read a label, so a guess of a value must cost time. Of a cloud registration it
+    holds only the customer, which is the same for each registration of the project.
     """
     from pdt import __version__
+    from pdt.utils import autoidm
+    secrets = {name: value for name, value in secrets.items()
+               if name == autoidm.CUSTOMER_ENV or name not in autoidm.SECRET_NAMES}
 
     stage = stage_build_context(app, note=False)
     try:
@@ -841,6 +848,106 @@ def gather_secrets(app: dict) -> dict[str, str]:
     return values
 
 
+def split_registration(current: str | None) -> tuple[dict[str, str], str | None]:
+    """The AutoIDM cloud registration in a deployed secret, and the secret without it. pdt
+    keeps the registration itself, so `pdt secrets` never shows, copies, or replaces it."""
+    from pdt.utils import autoidm
+    try:
+        values = json.loads(current or "")
+    except ValueError:
+        return {}, current
+    if not isinstance(values, dict):
+        return {}, current
+    kept = {name: values.pop(name) for name in autoidm.SECRET_NAMES if name in values}
+    return kept, json.dumps(values, sort_keys=True) if kept else current
+
+
+def reads_registration() -> bool:
+    """Whether the app's secret may hold an AutoIDM cloud registration: the project sets
+    `managed_services`."""
+    from pdt import managed_services
+    return managed_services.settings() is not None
+
+
+def registration_secrets(current: str | None) -> dict[str, str]:
+    """The AutoIDM cloud registration that belongs in the app's secret: the one the deployed
+    secret (`current`) holds, or empty values that make_registration fills after the plan, or {}
+    when this computer cannot make one."""
+    from pdt import managed_services
+    from pdt.utils import autoidm
+    found = managed_services.settings()
+    if found is None:
+        return {}
+    customer = found["customer"]
+    machine = (None if managed_services.in_ci()
+               else managed_services.find_registration(customer, machine=True))
+    kept, _rest = split_registration(current)
+    if kept.get(autoidm.ID_ENV):
+        other_customer = kept.get(autoidm.CUSTOMER_ENV) != customer
+        if not other_customer and (machine is None
+                                   or machine.api_url == kept.get(autoidm.URL_ENV)):
+            return kept
+        console.note(f"the app's secret holds the AutoIDM cloud registration "
+                     f"{console.value(kept[autoidm.ID_ENV])} of another "
+                     f"{'customer' if other_customer else 'AutoIDM address'}, so this deploy "
+                     f"replaces it with one for {console.value(customer)}")
+    return {} if machine is None else dict.fromkeys(autoidm.SECRET_NAMES, "")
+
+
+def job_target(app: dict, image_platform: str, values: dict[str, str], settings: dict[str, str],
+               deployed: dict) -> dict[str, str]:
+    """The `target_labels` of a job whose secret may hold a cloud registration. A computer that
+    can make one expects it, so a job deployed without one is not skipped. A computer that
+    cannot, such as a CI runner, accepts the labels of a job that has one."""
+    from pdt import managed_services
+    from pdt.utils import autoidm
+    target = target_labels(app, image_platform, values, settings)
+    found = managed_services.settings()
+    if found is None:
+        return target
+    registered = target_labels(app, image_platform,
+                               {**values, autoidm.CUSTOMER_ENV: found["customer"]}, settings)
+    if all(deployed.get(tag) == registered[tag] for tag in registered):
+        return registered
+    if managed_services.in_ci() or managed_services.find_registration(
+            found["customer"], machine=True) is None:
+        return target
+    return registered
+
+
+def make_registration(values: dict[str, str], platform: dict) -> dict[str, str]:
+    """`values` with a new AutoIDM cloud registration in place of the empty values of
+    registration_secrets, or without them, after a warning, when AutoIDM makes none."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from pdt import managed_services
+    from pdt.utils import autoidm
+    if values.get(autoidm.ID_ENV) != "":
+        return values
+    rest = {name: value for name, value in values.items() if name not in autoidm.SECRET_NAMES}
+    place = managed_services.place(platform)
+    customer = managed_services.settings()["customer"]
+    machine = autoidm.machine_registration(customer)
+    key = Ed25519PrivateKey.generate()
+    try:
+        answer = autoidm.answered(autoidm.post(machine, "/v1/installations", {
+            "version": 1, "public_key": autoidm.public_key(key), "place": place,
+            "hostname": None}), "/v1/installations", "installation_id")
+    except autoidm.AutoidmError as e:
+        console.warn(f"AutoIDM did not make a cloud registration for {console.value(place)}: "
+                     f"{console.escape(str(e))}. The job sends nothing to AutoIDM until a "
+                     "deploy makes one.")
+        if e.status == 401:
+            console.warn(f"AutoIDM refused the registration in {console.value(machine.source)}. "
+                         "Ask AutoIDM whether it was revoked.")
+        return rest
+    console.step(f"made AutoIDM cloud registration {console.value(answer['installation_id'])} "
+                 f"for {console.value(place)}")
+    return {**rest, autoidm.ID_ENV: answer["installation_id"],
+            autoidm.KEY_ENV: autoidm.private_pem(key).decode(), autoidm.URL_ENV: machine.api_url,
+            autoidm.CUSTOMER_ENV: customer}
+
+
 MASK_BOTH_ENDS_FROM = 12
 
 
@@ -880,10 +987,15 @@ def run_secrets(action: str, app: dict, current: str | None,
                 name: str | None = None) -> int:
     """`pdt secrets <app> diff|save|get|set`, once the provider has read the deployed secret."""
     from pdt.deploy import proceed
+    from pdt.utils import autoidm
+    kept, current = split_registration(current)
+    if action == "set" and name in autoidm.SECRET_NAMES:
+        fail(f"pdt keeps {console.value(name)} in the secret itself, so "
+             f"{console.value('pdt secrets ' + app['name'] + ' set')} does not change it.")
 
     def update(values: dict[str, str]) -> None:
         count = sum(kind != "unchanged" for kind, *_rest in secret_changes(current, values))
-        write(values)
+        write({**values, **kept})
         lifecycle.emit(lifecycle.APP_SECRETS_UPDATED,
                        **lifecycle.app_params(app["name"], app["platform"]["provider"]),
                        action=action, count=count)
@@ -1012,6 +1124,9 @@ def stage_build_context(app: dict, note: bool = True) -> Path:
             if source.is_file() and not target.is_symlink():
                 target.write_text(yaml.safe_dump(
                     runtime_config(config.load_yaml(source), app["name"]), sort_keys=True))
+        if reads_registration():
+            (stage / config.PROJECT_NAME_FILE).write_text(config.project_name() + "\n",
+                                                          encoding="utf-8")
         for module in LIFECYCLE_MODULES:
             target = stage / ".pdt-lifecycle" / "pdt" / module
             target.parent.mkdir(parents=True, exist_ok=True)

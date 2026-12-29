@@ -29,6 +29,8 @@ from datetime import date, timedelta
 from pathlib import Path
 
 PROJECT_FILE = "pdt.yml"
+# A cloud image holds the project in /workspace, so this file there keeps the project's name.
+PROJECT_NAME_FILE = ".pdt-project-name"
 APP_FILE = "pdt.yml"
 # The name an app's settings file had before it became pdt.yml. pdt reads it
 # when the app folder has no pdt.yml (see app_file).
@@ -44,6 +46,7 @@ SECRET_ACTIONS = ("diff", "save", "get", "set")
 STORAGE_COMMANDS = ("ls", "get", "query", "unlock", "destroy")
 # The local port `pdt gui` serves on unless --port names another.
 GUI_PORT = 8765
+AUTOIDM_API_URL = "https://pdt.autoidm.com"
 # Every cloud provider runs a job as a container image built from the app
 # folder: AWS on Fargate, Azure on Container Apps Jobs, Google Cloud on
 # Cloud Run Jobs. The windows provider runs the app directly.
@@ -55,7 +58,8 @@ SCHEDULE_SHORTHAND = {
     "monthly": "0 0 1 * *",
     "yearly": "0 0 1 1 *",
 }
-ROOT_KEYS = {"platform", "apps", "docker-build", "alerts", "error-watch", "pdt_migration"}
+ROOT_KEYS = {"platform", "apps", "docker-build", "alerts", "error-watch", "managed_services",
+             "pdt_migration"}
 APP_KEYS = {"name", "app_profile", "schedule", "timezone", "platform", "config", "env", "storage",
             "enabled", "run_scripts", "continue_on_error", "pause", "docker-build", "alerts",
             "web", "job", "resources", "permissions"}
@@ -111,6 +115,7 @@ KEY_HOME = {
     "docker-build": f"the top level of {PROJECT_FILE}, or {APP_LEVEL}",
     "alerts": f"the top level of {PROJECT_FILE}, or {APP_LEVEL}",
     "error-watch": f"the top level of {PROJECT_FILE}",
+    "managed_services": f"the top level of the project's {PROJECT_FILE}",
     "pdt_migration": f"the top level of the project's {PROJECT_FILE}",
     **{key: "the platform: section" for key in PLATFORM_KEYS},
     "timezone": f"the platform: section, or {APP_LEVEL}",
@@ -206,6 +211,14 @@ def find_project(start: Path | None = None) -> Path:
                 f"this is not a pdt project: no {PROJECT_FILE} here or in any "
                 "parent folder. Run `pdt init` to set one up.")
         folder = folder.parent
+
+
+def project_name() -> str:
+    project = find_project()
+    saved = project / PROJECT_NAME_FILE
+    if saved.is_file():
+        return saved.read_text(encoding="utf-8").strip() or project.name
+    return project.name
 
 
 def project_line() -> str:
@@ -566,6 +579,17 @@ def save_root_alerts(alerts: list[dict]) -> Path:
                 end -= 1
             lines[start:end] = block
         write_text_atomically(path, "\n".join(lines) + "\n")
+    return path
+
+
+def save_managed_customer(customer: str) -> Path:
+    path = find_project() / PROJECT_FILE
+    with locked(path):
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+        if not any(line.split("#")[0].rstrip() == "managed_services:" for line in lines):
+            lines += ([""] if lines and lines[-1].strip() else []) + [
+                "managed_services:", f"  customer: {_yaml_scalar(customer)}"]
+            write_text_atomically(path, "\n".join(lines) + "\n")
     return path
 
 
@@ -1249,6 +1273,9 @@ def validate_by_app(names: list[str] | None = None) -> list[tuple[str | None, st
             lifecycle.parse_alerts(root_cfg["alerts"], PROJECT_FILE)
         except ConfigError as e:
             problems.append(str(e))
+    if "managed_services" in root_cfg:
+        from pdt import managed_services
+        problems.extend(managed_services.problems(root_cfg["managed_services"], app_folders()))
     entries = root_cfg.get("apps")
     if entries is not None and not isinstance(entries, list):
         problems.append(f"{PROJECT_FILE}: apps must be a list, one `- name: <app>` per app")

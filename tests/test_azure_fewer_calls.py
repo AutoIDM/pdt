@@ -59,7 +59,8 @@ def deploy(monkeypatch, answers, job_after=None, plan_only=False, reconcile=None
 
     fake_azure_reads(monkeypatch, lambda *command: answer(command))
     if target:
-        monkeypatch.setattr(azure, "target_labels", lambda *args: target)
+        for name in ("target_labels", "job_target"):
+            monkeypatch.setattr(azure, name, lambda *args: target)
     for module in (azure, deploy_azure):
         monkeypatch.setattr(module, "az_json", lambda *args: answer(args))
         monkeypatch.setattr(module, "az_tsv", tsv)

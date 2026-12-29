@@ -10,7 +10,7 @@ MARKUP = {"say", "status", "error", "note", "warn", "step", "done", "failed", "h
           "detail", "bullet", "styled", "Markup"}
 WRAPPERS = {"value", "escape"}
 BUILDERS = {"project_line", "secret_contents", "store_description", "store_kept_line",
-            "kept_line", "_kept_storage_line", "users_note"}
+            "kept_line", "_kept_storage_line", "users_note", "refusal"}
 
 ALLOWED = {
     "alerts_cli.py": {"question", "len(options)", "names"},
@@ -36,6 +36,9 @@ ALLOWED = {
     "email_legacy.py": {"signin.name"},
     "email_setup.py": {"label", "shown", "email_alert.ACS_LIMITS['azure'][1]"},
     "gcloud_sdk.py": {"VERSION"},
+    "lifecycle.py": {"what"},
+    "managed_services.py": {"message", "what", "console.size(size)",
+                            "console.size(MAX_UPLOAD_BYTES)"},
     "powershell.py": {"found"},
     "pwsh.py": {"VERSION"},
     "regions.py": {"PROVIDER_NAMES[provider]"},

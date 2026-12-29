@@ -241,7 +241,7 @@ def test_a_failed_later_page_gives_only_the_gcloud_list(monkeypatch):
     assert listed == [{"name": "a/"}, {"name": "b/"}]
 
 
-def test_the_secret_value_is_the_decoded_payload(monkeypatch):
+def test_the_secret_value_is_the_decoded_payload(project, monkeypatch):
     payload = json.dumps({"TOKEN": "é>?~"})
     urls = pages(monkeypatch, [{"payload": {"data": base64.b64encode(payload.encode()).decode()}},
                                None])
@@ -250,7 +250,7 @@ def test_the_secret_value_is_the_decoded_payload(monkeypatch):
     assert gc.secret_value("p", "pdt-report-env") is None
 
 
-def test_the_secret_value_from_gcloud_is_url_safe_base64(monkeypatch):
+def test_the_secret_value_from_gcloud_is_url_safe_base64(project, monkeypatch):
     payload = json.dumps({"TOKEN": "é>?~"})
     data = base64.urlsafe_b64encode(payload.encode()).decode()
     assert "-" in data or "_" in data

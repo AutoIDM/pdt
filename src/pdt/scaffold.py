@@ -175,8 +175,9 @@ def main() -> int:
     store = storage.store() if app["storage"] else None
     code = 0
     with tempfile.TemporaryDirectory(prefix="pdt-run-") as local:
-        output, state = Path(local) / "output", Path(local) / "state"
-        output.mkdir()
+        output = Path(os.environ.get("PDT_OUTPUT_DIR") or Path(local) / "output")
+        output.mkdir(parents=True, exist_ok=True)
+        state = Path(local) / "state"
         state.mkdir()
         lease = store.pull("state/", state) if store is not None and reads_state(files) else None
         env = {**os.environ, "PDT_OUTPUT_DIR": str(output), "PDT_STATE_DIR": str(state),

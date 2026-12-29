@@ -3,7 +3,7 @@
 Inside an app folder, leave <app> off any command that takes one and pdt uses that app.
 Anywhere else, leave it off or mistype it and pdt lists the apps it found.
 
-Every command except init, examples, upgrade, completion, aws, az, and gcloud needs a project.
+Every command except init, examples, upgrade, completion, register, aws, az, and gcloud needs a project.
 pdt finds it by walking up from the working directory to the nearest pdt.yml that is not in an app folder (an app folder holds its own pdt.yml).
 """
 
@@ -28,14 +28,14 @@ from pdt.config import ConfigError
 
 if not completion.COMPLETING:
     from pdt import (alerts_cli, console, deploy, email_legacy, gui_cli, help_cli, jobs_cli,
-                     lifecycle, local_runs, migrations, powershell, pwsh, runs_cli, scaffold,
-                     storage_cli, upgrade)
+                     lifecycle, local_runs, migrations, powershell, pwsh, register_cli, runs_cli,
+                     scaffold, storage_cli, upgrade)
     from pdt.config import can_prompt
     from pdt.utils import alerts, jobs
 
 # The commands that need no project. `pdt upgrade` runs the migrations itself, after it raises
 # the app pins, and `pdt migrate` is the migrations.
-NO_PROJECT_COMMANDS = {"init", "examples", "upgrade", "completion"}
+NO_PROJECT_COMMANDS = {"init", "examples", "upgrade", "completion", "register"}
 OWN_MIGRATIONS = {"upgrade", "migrate"}
 # Commands that work but stay out of `pdt --help`, tab completion, and docs/commands.md. `pdt
 # migrate` is for pdt's own support: every command already migrates the project first.
@@ -686,6 +686,10 @@ def cmd_alerts(args) -> int:
     return alerts_cli.setup() if args.action == "setup" else alerts_cli.test()
 
 
+def cmd_register(args) -> int:
+    return register_cli.register(args.code, args.api_url)
+
+
 def cmd_alert(args) -> int:
     fields = {}
     for field in args.field or []:
@@ -793,7 +797,7 @@ class HelpFormatter(rich_argparse.RawDescriptionRichHelpFormatter):
 
 
 COMMAND_GROUPS = {
-    "Get started": ["init", "examples", "new", "upgrade", "completion", "help"],
+    "Get started": ["init", "examples", "new", "register", "upgrade", "completion", "help"],
     "Run and validate": ["list", "validate", "run"],
     "Deploy": ["deploy", "destroy", "login", "pause", "unpause"],
     "Check a deployed app": ["health", "runs", "logs", "alerts", "alert", "gui"],
@@ -988,6 +992,12 @@ def build_parser() -> argparse.ArgumentParser:
         "test", help="send a test message to every alert that is set up",
         formatter_class=HelpFormatter)
     p.set_defaults(func=cmd_alerts)
+    p = add_parser("register", help="connect this computer to AutoIDM managed services")
+    p.add_argument("--code", required=True,
+                   help="the one-time code from AutoIDM, such as KQ7M-2RTX")
+    p.add_argument("--api-url", default=config.AUTOIDM_API_URL,
+                   help=f"the AutoIDM address (default: {config.AUTOIDM_API_URL})")
+    p.set_defaults(func=cmd_register)
     p = add_parser("alert", help="send an alert of your app's own to the alerts that select it")
     p.add_argument("name", help="the event name, <group>:<name>, for example reports:over-limit")
     p.add_argument("text", help="the summary line of the message")
