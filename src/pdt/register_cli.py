@@ -28,6 +28,11 @@ SYSTEM_READ = "(A;OICI;FR;;;S-1-5-18)"
 # install of PowerShell does, and only an administrator can rename or replace registrations.
 PDT_FOLDER_SDDL = ("O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;GA;;;CO)"
                    "(A;OICI;0x1200a9;;;BU)(A;CI;DCLCRPCR;;;BU)")
+# SYSTEM, Administrators, and CREATOR OWNER, which Windows gives only to what an account adds.
+ADMINISTRATORS = ("S-1-5-18", "S-1-5-32-544", "S-1-3-0")
+# The rights that PDT_FOLDER_SDDL gives Users: on files, and on folders.
+FILE_RIGHTS, FOLDER_RIGHTS = 0x1200a9, 0x1201bf
+OBJECT_INHERIT = 2
 FOLDER_ENV = "PDT_REGISTRATIONS_FOLDER"
 SDDL_ENV = "PDT_REGISTRATIONS_SDDL"
 # .NET calls only, not Get-Acl, Set-Acl, or New-Object: Windows PowerShell started under
@@ -44,6 +49,15 @@ SET_FOLDER_SDDL = ("$ErrorActionPreference = 'Stop'; "
                    "$folder.SetAccessControl($acl); "
                    "$folder.GetAccessControl().GetSecurityDescriptorSddlForm('Owner, Access')")
 
+# One line for each entry of the access list: the account, Allow or Deny, the rights, and what
+# inherits them.
+SHOW_ACCESS = ("$ErrorActionPreference = 'Stop'; "
+               f"$folder = [IO.DirectoryInfo]$env:{FOLDER_ENV}; "
+               "foreach ($rule in $folder.GetAccessControl().GetAccessRules($true, $true, "
+               "[Security.Principal.SecurityIdentifier])) { '{0} {1} {2} {3}' -f "
+               "$rule.IdentityReference.Value, $rule.AccessControlType, "
+               "[int]$rule.FileSystemRights, [int]$rule.InheritanceFlags }")
+
 
 def windows_powershell() -> str:
     folder = ctypes.create_unicode_buffer(260)
@@ -53,7 +67,8 @@ def windows_powershell() -> str:
 
 def make_folder(folder: Path) -> None:
     """Make `folder` and the pdt folder that holds it. On Windows, lock both, and delete each file
-    in `folder` that an administrator does not own."""
+    in `folder` that an administrator does not own. A pdt folder that is already locked keeps its
+    access list."""
     if os.name != "nt":
         folder.mkdir(parents=True, exist_ok=True)
         return
@@ -61,7 +76,8 @@ def make_folder(folder: Path) -> None:
         path.mkdir(parents=True, exist_ok=True)
         if path.is_symlink() or path.is_junction():
             raise RuntimeError(f"{path} is a link to another folder; delete it")
-        restrict_folder(path, sddl)
+        if path == folder or not locked(path):
+            restrict_folder(path, sddl)
         if not autoidm.owned_by_administrators(path):
             raise RuntimeError(f"an administrator does not own {path}")
     for path in folder.iterdir():
@@ -71,12 +87,29 @@ def make_folder(folder: Path) -> None:
                          "own it.")
 
 
+def powershell(script: str, folder: Path, sddl: str = "") -> str:
+    return subprocess.run([windows_powershell(), "-NoProfile", "-NonInteractive", "-Command",
+                           script],
+                          env={**os.environ, FOLDER_ENV: str(folder), SDDL_ENV: sddl},
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          check=True).stdout
+
+
+def locked(folder: Path) -> bool:
+    """Whether an administrator owns `folder` and no other account has more rights than
+    PDT_FOLDER_SDDL gives Users."""
+    if not autoidm.owned_by_administrators(folder):
+        return False
+    for line in powershell(SHOW_ACCESS, folder).splitlines():
+        account, kind, rights, inherit = line.split()
+        allowed = FILE_RIGHTS if int(inherit) & OBJECT_INHERIT else FOLDER_RIGHTS
+        if kind == "Allow" and account not in ADMINISTRATORS and int(rights) & ~allowed:
+            return False
+    return True
+
+
 def restrict_folder(folder: Path, sddl: str) -> None:
-    shown = subprocess.run([windows_powershell(), "-NoProfile", "-NonInteractive", "-Command",
-                            SET_FOLDER_SDDL],
-                           env={**os.environ, FOLDER_ENV: str(folder), SDDL_ENV: sddl},
-                           stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                           check=True).stdout.split()
+    shown = powershell(SET_FOLDER_SDDL, folder, sddl).split()
     if len(shown) != 2:
         raise RuntimeError(f"PowerShell printed {' '.join(shown) or 'nothing'}, not the access "
                            "list pdt set and the one it read back")
