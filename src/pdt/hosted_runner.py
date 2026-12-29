@@ -60,16 +60,17 @@ SECRET_CREDENTIALS = ("secret_access_key", "session_token", "federated_token", "
 
 class Runner:
 
-    def __init__(self, api_url: str, command_id: str) -> None:
+    def __init__(self, api_url: str, command_id: str, token: str) -> None:
         self.api_url = api_url.rstrip("/")
         self.command_id = command_id
-        self.run_token: str | None = None
+        # The claim token, until the claim gives the run token.
+        self.token = token
         self.seq = 0
 
     def post(self, path: str, body: dict) -> dict:
-        headers = {"Authorization": f"Bearer {self.run_token}"} if self.run_token else {}
-        return autoidm.retried(lambda: autoidm.send(
-            f"{self.api_url}{path}", json.dumps({"version": 1, **body}).encode(), headers))
+        return autoidm.retried(lambda: autoidm.send_json(
+            f"{self.api_url}{path}", json.dumps({"version": 1, **body}).encode(),
+            {"Authorization": f"Bearer {self.token}"}))
 
     def report(self, **facts) -> dict:
         return self.post("/v1/runner/report", {"command_id": self.command_id, **facts})
@@ -234,7 +235,7 @@ def run(runner: Runner, answer: dict, work: Path) -> dict:
         extra[deploy.TIMEZONE_ENV] = args["timezone"]
     if operation == "deploy":
         extra[autoidm.RUNNER_ENV] = json.dumps({"api_url": runner.api_url, "command_id": runner.command_id,
-                                                "run_token": runner.run_token})
+                                                "run_token": runner.token})
     value = (answer.get("input") or {}).get("value")
     base = dict(os.environ)
     user = run_user()
@@ -248,7 +249,7 @@ def run(runner: Runner, answer: dict, work: Path) -> dict:
     log = work / "output.log"
     found = answer.get("credentials") or {}
     cloud = found.get(found.get("provider")) if isinstance(found, dict) else None
-    known = [value, runner.run_token, *(cloud.get(name) for name in SECRET_CREDENTIALS
+    known = [value, runner.token, *(cloud.get(name) for name in SECRET_CREDENTIALS
                                         if isinstance(cloud, dict))]
     secrets = service_runner.secret_values([text for text in known if isinstance(text, str)])
     units = [] if operation == "run_mr" else (answer.get("copy") or {}).get("units") or []
@@ -406,13 +407,13 @@ def main(argv: list[str] | None = None) -> int:
         console.error(f"{console.value(CLAIM_ENV)}, {console.value(autoidm.URL_ENV)}, and "
                       f"{console.value(COMMAND_ENV)} must be set.")
         return 2
-    runner = Runner(autoidm.check_url(api_url, COMMAND_ENV), command_id)
+    runner = Runner(autoidm.check_url(api_url, COMMAND_ENV), command_id, claim)
     try:
-        answer = runner.post("/v1/runner/claim", {"command_id": command_id, "claim_token": claim})
+        answer = runner.post("/v1/runner/claim", {"command_id": command_id})
     except autoidm.AutoidmError as e:
         console.error(console.escape(str(e)))
         return 0 if e.code in ("already_claimed", "cancelled", "claim_expired") else 1
-    runner.run_token = answer.get("run_token")
+    runner.token = answer.get("run_token")
     with tempfile.TemporaryDirectory(prefix="pdt-runner-") as folder:
         try:
             result = run(runner, answer, Path(folder))

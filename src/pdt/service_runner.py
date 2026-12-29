@@ -357,7 +357,7 @@ class Job:
 
 def report(registration: autoidm.Registration, command_id: str, **facts) -> dict:
     return autoidm.post(registration, "/v1/commands/report",
-                        {"version": 1, "command_id": command_id, **facts}, retry=False)
+                        {"version": 1, "command_id": command_id, **facts})
 
 
 def sent_again_later(error: autoidm.AutoidmError) -> bool:
@@ -454,7 +454,7 @@ def upload_log(job: Job) -> tuple[str | None, str | None]:
     try:
         return autoidm.upload(job.registration, {
             "kind": "log", "project": job.args["project"], "app": job.args["app"],
-            "run_id": job.command_id, "filename": f"{job.command_id}.log"}, data), None
+            "run_id": job.command_id, "filename": f"{job.command_id}.log"}, data, retry=True), None
     except autoidm.AutoidmError as e:
         return None, f"AutoIDM did not get the log: {e}"
 
@@ -484,7 +484,8 @@ def artifact_key(job: Job, output: Path) -> tuple[str | None, str | None]:
         try:
             return autoidm.upload(job.registration, {
                 "kind": "artifact", "project": job.args["project"], "app": job.args["app"],
-                "run_id": job.command_id, "filename": ARTIFACT_NAME}, archive), None
+                "run_id": job.command_id, "filename": ARTIFACT_NAME}, archive,
+                retry=True), None
         except autoidm.AutoidmError as e:
             return None, f"AutoIDM did not get the artifact: {e}"
 
@@ -597,7 +598,8 @@ def command_input(job: Job) -> str:
     entry = journal_read(job.command_id) or {}
     try:
         answer = autoidm.post(job.registration, "/v1/commands/input", {
-            "version": 1, "command_id": job.command_id, "claim_id": entry.get("claim_id")})
+            "version": 1, "command_id": job.command_id, "claim_id": entry.get("claim_id")},
+            retry=True)
     except autoidm.AutoidmError as e:
         raise Refused(f"AutoIDM gave no value for this command: {e}") from None
     value = answer.get("value")

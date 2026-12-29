@@ -112,6 +112,8 @@ class FakePortal:
                 if self.path == "/bucket":
                     owner.uploads.append(raw)
                     return self.answer(204)
+                if self.headers.get("x-amz-content-sha256") != hashlib.sha256(raw).hexdigest():
+                    return self.answer(403)
                 body = json.loads(raw)
                 owner.seen.append((self.path, body, self.headers.get("Authorization")))
                 route = owner.routes.get(self.path)

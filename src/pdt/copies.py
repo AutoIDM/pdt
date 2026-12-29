@@ -325,7 +325,7 @@ def fetch(entry: dict, target: Path) -> list[dict]:
 
 def get(found: autoidm.Registration, project: str, unit: str | None = None) -> list[dict]:
     body = {"version": 1, "project": project, **({"unit": unit} if unit else {})}
-    units = autoidm.post(found, "/v1/copies/get", body).get("units")
+    units = autoidm.post(found, "/v1/copies/get", body, retry=True).get("units")
     return [entry for entry in units or [] if isinstance(entry, dict)
             and isinstance(entry.get("unit"), str) and UNIT.fullmatch(entry["unit"])]
 
@@ -356,11 +356,12 @@ def send(found: autoidm.Registration, project: str, unit: str, folder: Path,
     digest = hashlib.sha256(data).hexdigest()
     answer = autoidm.post(found, "/v1/copies/start", {
         "version": 1, "project": project, "unit": unit, "sha256": digest, "size": len(data),
-        "files": files})
+        "files": files}, retry=True)
     if answer.get("upload"):
         put(answer["upload"], data, digest)
     autoidm.post(found, "/v1/copies/finish",
-                 {"version": 1, "project": project, "unit": unit, "sha256": digest})
+                 {"version": 1, "project": project, "unit": unit, "sha256": digest},
+                 retry=True)
     return digest
 
 

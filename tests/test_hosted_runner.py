@@ -82,7 +82,9 @@ def test_the_runner_claims_runs_list_with_the_credentials_and_reports(portal, mo
                        "print('boundary', os.environ['PDT_PERMISSIONS_BOUNDARY'])\n")
     assert hosted_runner.main([]) == 0
     claimed = portal.bodies("/v1/runner/claim")[0]
-    assert claimed == {"version": 1, "command_id": COMMAND, "claim_token": "claim-1"}
+    assert claimed == {"version": 1, "command_id": COMMAND}
+    tokens = [auth for path, _body, auth in portal.seen]
+    assert tokens[0] == "Bearer claim-1" and "Bearer claim-1" not in tokens[1:]
     output = "".join(body["text"] for body in reports(portal) if body["fact"] == "output")
     assert "'pdt.yml'" in output and "key AKIA" in output and "claim None" in output
     assert "pdt-autoidm-boundary" in output

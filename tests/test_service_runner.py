@@ -61,27 +61,12 @@ def machine(tmp_path, monkeypatch, portal):
     return root
 
 
-class NoConnection:
-    def read(self):
-        return False, 0, None
-
-    def clear_wanted(self):
-        pass
-
-    def start(self, _url):
-        pass
-
-    def stop(self):
-        pass
-
-
 TICKS: dict = {}
 
 
 def tick() -> int:
     if "served" not in TICKS:
         TICKS["served"] = service.machine_served(settings())
-        TICKS["served"].connection = NoConnection()
         TICKS["pool"] = Pool()
     found, pool = TICKS["served"], TICKS["pool"]
     state = service.read_state()
@@ -705,7 +690,6 @@ def run_loop(steps):
 
 def test_a_failed_check_in_after_a_change_stays_due(machine, portal, monkeypatch):
     item = served()
-    item.connection = NoConnection()
     portal.routes["/v1/service/checkin"] = lambda _body: (500, {"error": "boom"})
     service.check(item, settings(), Pool(), {})
     assert item.schedule.wanted is True and item.schedule.retry_at > time.time()

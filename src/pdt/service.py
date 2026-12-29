@@ -2,10 +2,9 @@
 
 The service serves one registration: `<data folder>/service/settings.json` names the customer. A
 job runs as SYSTEM or root and has the identity of the service, so one computer serves one
-customer. `run` is the only loop, and `python -m pdt.service_main` starts it. A WebSocket
-connection on its own thread brings a notice (pdt.service_delivery), and the loop reads a
-presigned doorbell URL and checks in on the timers of `Schedule`. A failure of one pass is
-logged, and the next pass runs. For each command in a check-in, the service verifies the token
+customer. `run` is the only loop, and `python -m pdt.service_main` starts it. The loop reads a
+presigned doorbell URL and checks in on the timers of `Schedule` (pdt.service_delivery). A failure
+of one pass is logged, and the next pass runs. For each command in a check-in, the service verifies the token
 against the pinned keys, writes the journal, claims it, and starts it (pdt.service_runner).
 
 The service reads the settings at each pass. A change starts a check-in at once. When `pdt service
@@ -40,7 +39,7 @@ from pdt import (__version__, config, console, managed_services, register_cli, s
                  service_runner)
 from pdt.config import can_prompt
 from pdt.service_commands import Clock, Refused
-from pdt.service_delivery import Connection, Schedule
+from pdt.service_delivery import Schedule
 from pdt.service_install import InstallError
 from pdt.service_runner import Job, Pool
 from pdt.utils import autoidm
@@ -301,7 +300,6 @@ class Served:
     keys_version: int = 1
     clock: Clock = field(default_factory=Clock)
     schedule: Schedule = field(default_factory=Schedule)
-    connection: Connection | None = None
     keys_file: Path | None = None
     clock_warned_at: float = 0.0
     checked_projects: set[Path] = field(default_factory=set)
@@ -329,12 +327,12 @@ def machine_served(settings: dict) -> Served | None:
         return None
     keys = saved.get("command_keys")
     keys = keys if isinstance(keys, list) else []
-    if not keys:
-        console.warn_once(f"The registration of {console.value(customer)} has no command "
-                          "keys, so the service refuses each command for it.")
     version = saved.get("command_keys_version")
-    return Served(customer, found, keys, version if type(version) is int else 1,
-                  connection=Connection(found, say), keys_file=autoidm.files(customer)[0])
+    if not keys:
+        version = 0
+    elif type(version) is not int:
+        version = 1
+    return Served(customer, found, keys, version, keys_file=autoidm.files(customer)[0])
 
 
 def refuse(served: Served, command_id: str, message: str, keep_journal: bool = False) -> None:
@@ -466,6 +464,25 @@ def set_clock(served: Served, server_time: object) -> None:
             "pdt corrects its own checks. Set the clock, because the jobs read it too.")
 
 
+def save_keys(served: Served) -> None:
+    if served.keys_file is not None:
+        saved = json.loads(served.keys_file.read_text(encoding="utf-8"))
+        config.write_text_atomically(served.keys_file, json.dumps(
+            {**saved, "command_keys": served.keys,
+             "command_keys_version": served.keys_version}) + "\n")
+    say(f"Now holds command keys of version {served.keys_version}.")
+
+
+def first_keys(served: Served, answer: dict) -> None:
+    """The keys of a computer that registered before its customer had any. A computer that holds
+    keys takes new ones only from a key set that one of them signed."""
+    keys, version = answer.get("command_keys"), answer.get("command_keys_version")
+    if served.keys or not isinstance(keys, list) or not keys or type(version) is not int:
+        return
+    served.keys, served.keys_version = keys, version
+    save_keys(served)
+
+
 def apply_key_sets(served: Served, key_sets: object) -> None:
     for token in key_sets if isinstance(key_sets, list) else []:
         try:
@@ -476,32 +493,24 @@ def apply_key_sets(served: Served, key_sets: object) -> None:
             say(message)
             service_runner.write_log_line(message, KEY_SET_EVENT)
             return
-        if served.keys_file is not None:
-            saved = json.loads(served.keys_file.read_text(encoding="utf-8"))
-            config.write_text_atomically(served.keys_file, json.dumps(
-                {**saved, "command_keys": served.keys,
-                 "command_keys_version": served.keys_version}) + "\n")
-        say(f"Now holds command keys of version {served.keys_version}.")
+        save_keys(served)
 
 
 def checkin_answer(served: Served, settings: dict, running: list[str], claiming: list[str],
                    state: dict) -> dict:
-    connected = served.connection.read()[0] if served.connection else False
-    now = time.time()
-    interval = served.schedule.checkin_interval(connected, now)
     answer = autoidm.post(served.registration, "/v1/service/checkin", {
         "version": 1, "pdt_version": __version__, "after": state.get("after"),
         "running": running[:MAX_LISTED_IDS], "claiming": claiming[:MAX_LISTED_IDS],
-        "interval_seconds": max(60, min(86400, interval)),
+        "interval_seconds": max(60, min(86400, served.schedule.checkin_seconds)),
         "clock_offset_seconds": round(served.clock.offset),
         "command_keys_version": served.keys_version,
-        "projects": checkin_projects(settings, served.customer), **served.facts},
-        retry=False)
+        "projects": checkin_projects(settings, served.customer), **served.facts})
     if answer.get("schema") not in (None, 1):
         raise autoidm.AutoidmError(f"AutoIDM answered /v1/service/checkin with the schema "
                                    f"{answer['schema']!r}, which this pdt does not read")
     set_clock(served, answer.get("server_time"))
     served.schedule.apply(answer)
+    first_keys(served, answer)
     apply_key_sets(served, answer.get("key_sets"))
     return answer
 
@@ -509,15 +518,12 @@ def checkin_answer(served: Served, settings: dict, running: list[str], claiming:
 def check_in(served: Served, settings: dict, pool: Pool, state: dict) -> bool:
     answer = checkin_answer(served, settings, pool.ids(), service_runner.claiming_ids(), state)
     state["last_checkin"] = time.time()
-    state["status"] = answer.get("status")
+    state["commands_approved"] = answer.get("commands_approved") is True
     if answer.get("doorbell_url"):
         state["doorbell_url"] = answer["doorbell_url"]
-    if answer.get("ws_url") and served.connection:
-        served.connection.keepalive_seconds = served.schedule.ws_keepalive_seconds
-        served.connection.start(answer["ws_url"])
-    if answer.get("status") == "pending":
-        say_once("A customer administrator must approve this installation. The service keeps "
-                 "checking in.")
+    if not state["commands_approved"]:
+        say_once("This computer receives no commands until a customer administrator approves it "
+                 "on the Registrations tab of the portal. The service keeps checking in.")
     commands = answer.get("commands") if isinstance(answer.get("commands"), list) else []
     settled = True
     for item in commands:
@@ -547,21 +553,15 @@ def apply_cancel(item: object, served: Served, pool: Pool) -> None:
 def check(served: Served, settings: dict, pool: Pool, state: dict) -> None:
     schedule = served.schedule
     now = time.time()
-    connected, frames, wanted_at = served.connection.read()
-    schedule.frames_seen(frames)
-    if wanted_at is not None and now >= wanted_at:
-        schedule.wanted = True
-        served.connection.clear_wanted()
     url = state.get("doorbell_url")
-    if url and schedule.doorbell_due(connected, now):
-        known = state.get("etag")
-        status, etag = doorbell(url, known)
-        schedule.doorbell_read(status, frames, connected, bool(known), now)
+    if url and schedule.doorbell_due(now):
+        status, etag = doorbell(url, state.get("etag"))
+        schedule.doorbell_read(status, now)
         if status:
             state["last_doorbell"] = now
         if etag:
             state["etag"] = etag
-    if schedule.checkin_due(connected, now):
+    if schedule.checkin_due(now):
         try:
             more = check_in(served, settings, pool, state)
         except autoidm.AutoidmError as e:
@@ -617,7 +617,6 @@ def loop(served: Served, settings: dict, stop: threading.Event) -> int:
             console.drain()
             stop.wait(LOOP_SECONDS)
     finally:
-        served.connection.stop()
         pool.stop_all()
         write_state(state)
         console.drain()
@@ -992,7 +991,7 @@ def status_record() -> dict:
                 if not entry.get("result") and entry.get("state") in ("claimed", "started")]
     return {"installed": name in service_backends.BACKENDS, "backend": name or "none",
             "running": running or pid is not None, "backend_running": running, "pid": pid,
-            "customer": settings.get("customer"), "status": states.get("status"),
+            "customer": settings.get("customer"), "commands_approved": states.get("commands_approved"),
             "pdt_version": settings.get("pdt_version"),
             "projects_folder": str(projects_folder(settings)),
             "projects": sorted(projects_of(settings)),
@@ -1019,6 +1018,8 @@ def status(as_json: bool = False) -> int:
         words = "none (not running)"
     console.field("Backend", words)
     console.field("Customer", found["customer"] or "")
+    if found["commands_approved"] is False:
+        console.field("Commands", "waiting for a customer administrator to approve this computer")
     console.field("Version", found["pdt_version"] or "")
     console.field("Projects folder", found["projects_folder"])
     console.field("Projects", ", ".join(found["projects"]) or "none")
