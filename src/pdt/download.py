@@ -36,9 +36,9 @@ def fetch_verified(url: str, sha256: str, stage: Path, error) -> Path:
                 digest.update(chunk)
                 tmp.write(chunk)
                 done += len(chunk)
-                if total and sys.stdout.isatty():
+                if total and console.isatty(sys.stdout):
                     console.progress(f"  {done // 2**20} / {total // 2**20} MB")
-        if sys.stdout.isatty():
+        if console.isatty(sys.stdout):
             console.say()
         else:
             console.status(f"downloaded {console.value(Path(url).name)}")

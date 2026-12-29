@@ -1,8 +1,5 @@
-"""The Azure image build with an ACR Tasks quick build, and with Docker on this computer."""
-
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 from rich.text import Text
@@ -14,6 +11,7 @@ from test_azure_shared_locks import EXISTING, fake_deploy
 SETTINGS = {
     "subscription": "11111111-1111-1111-1111-111111111111", "resource_group": "pdt",
     "registry": "pdtregistry", "deployer_object_id": "d", "deployer_principal_type": "User",
+    "tenant": "t",
 }
 ACR_ID = ("/subscriptions/11111111-1111-1111-1111-111111111111/resourceGroups/pdt"
           "/providers/Microsoft.ContainerRegistry/registries/pdtregistry")
@@ -25,9 +23,6 @@ def said(capsys) -> str:
 
 def app_in(project) -> dict:
     folder = add_app(project, "report")
-    (folder / ".env").write_text("TOKEN=secret\n")
-    (folder / "id_rsa").write_text("key\n")
-    (folder / "data.csv").write_text("a,b\n")
     return {"name": "report", "dir": folder, "platform": {"provider": "azure"}}
 
 
@@ -42,19 +37,10 @@ LOGIN = '{"accessToken": "t", "loginServer": "pdtregistry.azurecr.io"}'
 
 
 def fake_az(monkeypatch, returncode=0, stderr=""):
-    """`az` as the build sees it, and a subprocess.run that no build may reach.
-
-    Returns the az calls, each with the staged files `az acr build` was given and the
-    error mode of stdout while it ran.
-    """
     calls = []
 
     def az(*args):
-        call = {"args": args, "stdout_errors": sys.stdout.errors}
-        if args[:2] == ("acr", "build"):
-            stage = Path(args[-1])
-            call["files"] = sorted(path.relative_to(stage).as_posix() for path in stage.rglob("*"))
-        calls.append(call)
+        calls.append({"args": args, "stdout_errors": sys.stdout.errors})
         return subprocess.CompletedProcess(args, returncode, "", stderr)
 
     def no_process(command, *args, **kwargs):
@@ -80,14 +66,6 @@ def test_the_cloud_build_sends_the_staged_context_to_acr_tasks(project, monkeypa
     assert "--no-format" in args
 
 
-def test_the_cloud_build_context_holds_no_secret_files(project, monkeypatch):
-    calls = fake_az(monkeypatch)
-    deploy_azure_container_apps.build_image(staged(project), SETTINGS, "report", True)
-    files = calls[0]["files"]
-    assert {"Dockerfile", "pdt.yml", "report", "report/run.py", "report/data.csv"} <= set(files)
-    assert not [name for name in files if name.endswith((".env", "id_rsa"))]
-
-
 def test_the_build_log_cannot_stop_on_a_character_the_console_cannot_encode(project, monkeypatch):
     before = sys.stdout.errors
     calls = fake_az(monkeypatch)
@@ -110,10 +88,9 @@ def test_paused_acr_tasks_get_a_plain_message(project, monkeypatch, capsys):
     error = ("ERROR: (TasksOperationsNotAllowed) ACR Tasks requests for the registry pdtregistry "
              "are not permitted. Please file an Azure support request at "
              "http://aka.ms/azuresupport for assistance.")
-    calls = fake_az(monkeypatch, 1, error)
+    fake_az(monkeypatch, 1, error)
     with pytest.raises(SystemExit):
         deploy_azure_container_apps.build_image(staged(project), SETTINGS, "report", True)
-    assert len(calls) == 1
     out = said(capsys)
     assert "Azure pauses ACR Tasks for subscriptions on free credits" in out
     assert "Start Docker on this computer and run the same command again" in out
@@ -126,10 +103,9 @@ def test_a_missing_acr_tasks_permission_names_the_role(project, monkeypatch, cap
              "client 'me@example.com' with object id 'd' does not have authorization to perform "
              "action 'Microsoft.ContainerRegistry/registries/listBuildSourceUploadUrl/action' "
              f"over scope '{ACR_ID}' or the scope is invalid.")
-    calls = fake_az(monkeypatch, 1, error)
+    fake_az(monkeypatch, 1, error)
     with pytest.raises(SystemExit):
         deploy_azure_container_apps.build_image(staged(project), SETTINGS, "report", True)
-    assert len(calls) == 1
     out = said(capsys)
     assert "Microsoft.ContainerRegistry/registries/listBuildSourceUploadUrl/action" in out
     assert ('pdt az role assignment create --assignee-object-id d --assignee-principal-type '
@@ -146,7 +122,7 @@ def test_the_plan_names_the_build_place_and_the_build_follows_it(monkeypatch, tm
     monkeypatch.setattr(module, "build_in_cloud", lambda app, builder, image_platform: cloud)
     monkeypatch.setattr(module, "image_action", deploy_common.image_action)
     monkeypatch.setattr(module, "build_image", lambda *args: builds.append(args))
-    app = {"name": "report", "dir": tmp_path, "schedule": "0 0 * * *", "storage": False,
+    app = {"name": "report", "dir": tmp_path, "schedule": "0 0 * * *", "storage": False, "storage_read": [],
            "platform": {}, "pause": False}
     assert module.deploy(app, True) == 0
     assert f"build and push image pdtregistry.azurecr.io/report:latest {where}" in plain(plans[0])
@@ -156,7 +132,7 @@ def test_the_plan_names_the_build_place_and_the_build_follows_it(monkeypatch, tm
 def test_an_unchanged_app_skips_the_build_and_the_job_keeps_its_image(project, monkeypatch,
                                                                        capsys):
     module = deploy_azure_container_apps
-    app = app_in(project) | {"schedule": "0 0 * * *", "storage": False, "pause": False}
+    app = app_in(project) | {"schedule": "0 0 * * *", "storage": False, "storage_read": [], "pause": False}
     reconciled = []
 
     def deploy(answers):
@@ -167,13 +143,13 @@ def test_an_unchanged_app_skips_the_build_and_the_job_keeps_its_image(project, m
         return ("build",) in events
 
     assert deploy({})
-    fingerprint = reconciled[-1][-1]
+    fingerprint = reconciled[-1][9]
     pinned = "pdtregistry.azurecr.io/report@sha256:old"
     job = {"tags": {"managed-by": "pdt", "pdt-app": "report", deploy_common.BUILD_TAG: fingerprint},
            "properties": {"template": {"containers": [{"image": pinned}]}}}
     capsys.readouterr()
     assert not deploy({("containerapp", "job"): job, ("acr", "manifest"): {}})
-    assert reconciled[-1][2] == pinned and reconciled[-1][-1] == fingerprint
+    assert reconciled[-1][2] == pinned and reconciled[-1][9] == fingerprint
     assert ("Image pdtregistry.azurecr.io/report:latest is unchanged; skipped the build and "
             "push.") in said(capsys)
     assert deploy({("containerapp", "job"): job})

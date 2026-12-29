@@ -17,6 +17,7 @@ own lookup to `judge`, so no test reaches the network.
 from __future__ import annotations
 
 import atexit
+import contextlib
 import hashlib
 import json
 import os
@@ -742,7 +743,7 @@ def find_in_gallery(commands: list[str]) -> dict[str, list[dict]]:
     """The gallery modules that export each command, as {name, author}, cached on disk.
     One pwsh looks up every command the cache does not hold yet."""
     cache = {}
-    if GALLERY_CACHE.is_file():
+    with contextlib.suppress(FileNotFoundError, ValueError):
         cache = json.loads(GALLERY_CACHE.read_text())
     new = [command for command in commands if command not in cache]
     if new:

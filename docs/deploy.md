@@ -18,11 +18,15 @@ pdt deploy my-report
 
 A deploy to AWS, Azure, or Google Cloud builds the app's image with Docker on your computer when Docker is running, and in the cloud when it is not (see [Choosing where apps run](platforms.md)). The command prints a resource plan and a monthly cost estimate before it changes anything. Add `--yes` (or `-y`) to skip the question, or `--rebuild` to rebuild and push the image even when the app did not change.
 
+pdt builds the image again only when something in it changed: the app folder, the Dockerfile, or the app's own settings. A change to another app's entry in the project `pdt.yml`, or to a schedule, does not build the image again, and neither does a newer pdt by itself.
+
+On AWS, Azure, and Google Cloud, deploy skips unchanged apps. When only the `.env` values of a job changed, deploy updates only its secret. Add `--force` to deploy an app anyway, for example after someone changed a resource in the cloud console.
+
 The cost estimate shows prices in the currency of your computer's regional setting, or in US dollars when pdt cannot read it. pdt takes the price in that currency from the cloud when the cloud lists one. Otherwise it converts from US dollars at the cloud's own exchange rate, or at the European Central Bank's daily reference rate, and the estimate names the rate it used.
 
 For a **scheduled job**, after each deploy pdt asks `Start a run now and show its log? [y/N]`. Typing `y` starts one run (as `pdt run my-report --deployed` does) and prints the run's log lines as they arrive (as `pdt logs my-report --follow` does). The deploy then exits with the run's result: `0` when the run succeeded, `1` when it failed. Because a run can have side effects—such as sending email—the default is no. With `--yes`, or with no terminal (a build server), pdt does not ask and starts no run. Add `--run` to start the run and follow its log with no question.
 
-For a **web app** (`app_profile: web`), `pdt deploy` prints the deployed URL instead of asking to start a run, and restarts the service with the new code.
+For a **web app** (`app_profile: web`), `pdt deploy` prints the deployed URL instead of asking to start a run, and restarts the service with the new code. To find the URL later, run `pdt health APP` or `pdt list --json`. Both give the URL of the app that this project deployed, not of another app with a similar name.
 
 To deploy every enabled app in the project:
 
@@ -30,6 +34,8 @@ To deploy every enabled app in the project:
 pdt deploy --all
 pdt deploy --all --yes --skip-failures --run
 ```
+
+At a terminal without `--yes`, `pdt deploy --all` deploys the apps one after the other, because each app asks `Proceed? [y/N]`. With `--yes`, or with no terminal (a build server), pdt deploys one app alone first, so the resources that every app shares exist, and then deploys the other apps at the same time, at most 4 at once, each in its own process. pdt holds the lines of each of those apps and prints them in one block when its deploy ends, and every minute it names the apps still deploying. The deploy order has no effect on when a job runs. A failed deploy stops the command unless you add `--skip-failures`: no other app starts, and the apps already deploying finish.
 
 `pdt deploy --all` does not offer a run per app; adding `--run` starts and follows a run of each deployed job one at a time after all deploys finish.
 
@@ -39,11 +45,14 @@ To start one run of a deployed job now (or open a deployed web app in your brows
 
 ```
 pdt run my-report --deployed
-pdt run my-report --deployed --follow
 pdt logs my-report
 pdt runs my-report
 pdt health
 ```
+
+At a terminal, `pdt run my-report --deployed` prints the run's log as it arrives and exits with the run's result, the same as the run a deploy offers; `--no-follow` only starts it. With no terminal, add `--follow` to wait for the result. `pdt logs my-report` on a run that is still running also keeps printing its lines until it ends.
+
+Each run's log starts with a line such as `pdt: version 0.1.20`. It is the pdt the app itself runs with, as that pdt's own `pdt --version` reports it: for a Python app, the version its `run.py` pins in `pdt-cli[apps]==...`; for a PowerShell app, the version of the pdt that deployed it. So when a run behaves differently from your computer, you can see at a glance whether the deployed app is on an older pdt. When the run cannot find the app's pdt, the line says `pdt: version not found`, which can happen on the first run of a Windows task before uv has installed the app's packages. `pdt upgrade` raises the pin, and the next `pdt deploy` ships it.
 
 To compare or update a deployed app's secrets without running a full deploy:
 
@@ -56,7 +65,7 @@ echo "secret" | pdt secrets my-report set API_TOKEN
 
 `diff` (the default) shows which `.env` keys differ from the deployed app, `save` uploads local `.env` values to the cloud secret store, `get` writes deployed values into `.env.<provider>`, and `set` updates one key from stdin.
 
-To send deploy and run notifications to Slack or Microsoft Teams, run `pdt alerts setup` and `pdt alerts test` (see [Alerts](alerts.md)).
+To send deploy and run notifications to Slack, Microsoft Teams, or email, run `pdt alerts setup` and `pdt alerts test` (see [Alerts](alerts.md)).
 
 To sign in again, or to switch to a different cloud account:
 
@@ -83,7 +92,7 @@ Every command reads its values from the environment it runs in. A build server s
 
 - A `.env` file is a convenience for a person working on their own machine. A value that is already in the environment wins over the same name in a `.env` file.
 - `PDT_ENV_JSON` holds every value as one JSON object, for a CI system that keeps one secret instead of many. For example, `PDT_ENV_JSON={"PDT_TOKEN": "abc", "PDT_SMTP_USER": "reports@example.com"}`.
-- pdt creates no `.env` file on a build server. It looks for the `CI` variable that build systems set, and for a missing terminal. Email authorization must therefore be done first: run `pdt run APP` once on a machine with a browser, then copy `PDT_SMTP_OAUTH_CACHE_B64` (or `PDT_GRAPH_MAIL_CACHE_B64` for Microsoft Graph) from your `.env` into the CI variables.
+- pdt creates no `.env` file on a build server. It looks for the `CI` variable that build systems set, and for a missing terminal.
 - `pdt deploy APP` and `pdt destroy APP` ask before they change anything. Add `--yes` (or `-y`) so they proceed without asking. On a build server, `pdt deploy APP` starts no run after the deploy; add `--run` to start a run and follow its log.
 
 ## Troubleshooting common issues

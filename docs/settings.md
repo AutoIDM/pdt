@@ -56,12 +56,15 @@ Each kind of setting merges in its own way:
 | `apps` | A list of [app entries](#app-keys). Each entry needs `name`. | No list. | Holds settings for each app. pdt finds an app from its folder, so an app does not need an entry. |
 | `docker-build` | `auto`, `local`, or `cloud`. | `auto` | Sets where a deploy builds the image. See [`docker-build`](#app-keys). |
 | `alerts` | A list of [alert entries](#alerts-entries), or `false`. | No list. | Sets where pdt sends events. An app can replace the list. |
-| `error-watch` | `true` or `false`. | `true` | After a command fails at a terminal, pdt prints one line with a link to the pdt community. `false` turns off that line. pdt sends nothing anywhere. |
+| `error-watch` | `true` or `false`. | `true` | After a command fails at a terminal, pdt prints one line with a link to the AutoIDM help page. `false` turns off that line. pdt sends nothing anywhere. |
+| `pdt_migration` | The id of a pdt migration, such as `1797609708`. | No migration. | Records the newest pdt migration the project went through. pdt writes it and moves it forward; see [Migrations](migrations.md). |
 
 This `pdt.yml` shows every key at the top level:
 
 ```yaml
 # pdt.yml
+pdt_migration: 1797609708
+
 platform:
   provider: aws
   region: us-east-1
@@ -95,7 +98,7 @@ Put these keys under `platform:` in the project's `pdt.yml`, in an `apps:` entry
 | `provider` | `aws`, `azure`, `google-cloud`, or `windows`. | No default. `pdt init` writes it. `pdt validate` reports an app with no provider. | Selects where the app runs. |
 | `region` | A region name of the cloud provider, for example `us-east-1`. | No default. The first deploy suggests a region, asks you to confirm it, and saves the answer. With `--yes`, the deploy takes the suggestion. | Selects where the job and its data live. The `windows` provider does not use it. |
 | `timezone` | See [`job:` keys](#job-keys). | | The time zone of a job's schedule. The same as `job.timezone`. |
-| `job` | A block of [`job:` keys](#job-keys). | Empty. | Sets when a job runs. Only a job takes it. |
+| `job` | A block of [`job:` keys](#job-keys). | Empty. | Sets when a job runs and how large its container is. Only a job takes it. |
 
 ### AWS keys
 
@@ -119,7 +122,7 @@ platform:
 | --- | --- | --- | --- |
 | `subscription` | An Azure subscription ID. | The active subscription of the Azure CLI (`az account show`). A deploy at a terminal saves it; a deploy with no one to ask (CI) uses it and does not save it. pdt asks nothing. When you are not logged in, pdt asks at a terminal to open the browser login, and a deploy with no one to ask stops. | Selects the subscription. When the Azure CLI uses another subscription, the deploy switches the Azure CLI to this one. |
 | `resource_group` | A resource group name. | `pdt` | Names the resource group that holds the project's resources. |
-| `environment` | An environment you already own, written as `<resource-group>/<name>`. | The shared environment `pdt-<region>` in the resource group `pdt-shared`. | Selects the Container Apps environment. pdt never creates, changes, or deletes an environment that you name here. |
+| `environment` | An environment you already own, written as `<resource-group>/<name>`. | The shared environment `pdt-<region>` in the resource group `pdt-shared`. | Selects the Container Apps environment. pdt never creates, changes, or deletes an environment that you name here. See [Azure environment trust boundary](platforms.md#azure-environment-trust-boundary). |
 
 ```yaml
 # pdt.yml
@@ -136,6 +139,7 @@ platform:
 | Key | Allowed values | Default | What it does |
 | --- | --- | --- | --- |
 | `project` | A Google Cloud project ID. | The deploy lists your projects, asks you to choose one, and saves the answer. | Selects the project. |
+| `oauth_client_id` | A Google OAuth 2.0 Web application client ID for Identity-Aware Proxy. | Empty (uses IAP's Google-managed client). | Signs web app visitors in with your own External OAuth client so accounts from outside the project's organization can enter. Keep its secret in `.env` as `PDT_GOOGLE_OAUTH_CLIENT_SECRET`. See [Your own OAuth client on Google Cloud](#your-own-oauth-client-on-google-cloud). |
 
 ```yaml
 # pdt.yml
@@ -143,6 +147,8 @@ platform:
   provider: google-cloud
   region: us-central1
   project: my-starter-project
+  # Optional. Set to let Google accounts outside the project's organization sign in.
+  # oauth_client_id: 123-abc.apps.googleusercontent.com
 ```
 
 ### Windows keys
@@ -169,7 +175,9 @@ Put these keys at the top level of the app's `pdt.yml`, or in its entry in the `
 | `config` | A block of your own keys. See [`config:` keys](#config-keys). | Empty. | Holds the settings that your app reads. |
 | `env` | A block with [`env:` keys](#env-keys). | Empty. | Names the env vars that the app needs. |
 | `storage` | `true`, `false`, or a block of [`storage:` keys](#storage-keys). | `true` | Gives the app a storage folder. See [Keeping files between runs](storage.md). |
-| `web` | A block of [`web:` keys](#web-keys). | Empty. | Sets the port, the health check, the sign-in, and the size of a web app. Only a web app takes it. |
+| `permissions` | A block of [`permissions:` keys](#permissions-keys). | Empty. | Lets the app start runs of other jobs of the project. |
+| `web` | A block of [`web:` keys](#web-keys). | Empty. | Sets the port, the health check, the sign-in, the request timeout, and the instance limits of a web app. Only a web app takes it. |
+| `resources` | A block of [`resources:` keys](#resources-keys). | The provider's default size. | Sets the vCPU and memory of the app's container: each run of a job, or each instance of a web app. The `windows` provider refuses it. |
 | `enabled` | `true` or `false`. | `true` | With `false`, every command except `pdt list` acts as if the app is not there. `pdt destroy` still accepts the app while it is deployed. A deployed schedule keeps running. Run `pdt pause` or `pdt destroy` first. |
 | `pause` | `true` or `false`. | `false` | With `true`, the deployed schedule starts no runs. You can still start a run with `pdt run APP --deployed`. A paused web app is stopped. `pdt pause` and `pdt unpause` write this key. |
 | `docker-build` | `auto`, `local`, or `cloud`. | The top-level `pdt.yml` value, then `auto`. | Sets where a deploy builds the image. `auto` uses Docker on this computer when Docker answers, else the cloud. `local` uses only Docker. `cloud` uses only the cloud. `pdt validate` reports this key for the `windows` provider. |
@@ -189,14 +197,13 @@ enabled: true
 pause: false
 
 config:
-  email_from: reports@example.com
   lookback_hours: 72
 
 env:
-  required: [PDT_SMTP_HOST, PDT_SMTP_USER]
+  required: [REPORT_API_URL]
   one_of:
-    - [PDT_SMTP_PASSWORD]
-    - [PDT_SMTP_OAUTH_CLIENT_ID]
+    - [REPORT_API_KEY]
+    - [REPORT_CLIENT_ID, REPORT_CLIENT_SECRET]
   optional: [REPORT_GREETING]
 ```
 
@@ -204,7 +211,7 @@ A cron value that starts with `*` must be in quotes, for example `"*/15 * * * *"
 
 ### `job:` keys
 
-These keys apply only to a job. Each one also works at the top level of the app's `pdt.yml`, where older apps have it. New apps put them in `job:`. When both places set a key, `job:` wins.
+These keys apply only to a job. `schedule` and `timezone` also work at the top level of the app's `pdt.yml`, where older apps have them. New apps put them in `job:`. When both places set a key, `job:` wins.
 
 | Key | Allowed values | Default | What it does |
 | --- | --- | --- | --- |
@@ -218,6 +225,35 @@ job:
   timezone: America/Chicago
 ```
 
+### `resources:` keys
+
+These keys set the size of the app's container: what each run of a job gets, or each instance of a web app. Raise `memory` when a run stops with no error of its own, or when the cloud's log says the container ran out of memory. A job and a web app take the same sizes.
+
+| Key | Allowed values | Default | What it does |
+| --- | --- | --- | --- |
+| `cpu` | A vCPU count the provider takes; see [Sizes each provider takes](#sizes-each-provider-takes). | The fewest vCPU that can hold `memory`. Without `memory`, the provider's default. | Sets the vCPU count of the container. |
+| `memory` | A size in `MiB` or `GiB` that the provider takes with that vCPU count. | The least memory the vCPU count takes. | Sets the memory of the container. |
+
+#### Sizes each provider takes
+
+| Provider | vCPU | Memory | Default size |
+| --- | --- | --- | --- |
+| Google Cloud | `1`, `2`, `4`, `6`, or `8` | Any size in this range:<br>1 vCPU: `512MiB` to `4GiB`<br>2 vCPU: `512MiB` to `8GiB`<br>4 vCPU: `2GiB` to `16GiB`<br>6 vCPU: `4GiB` to `24GiB`<br>8 vCPU: `4GiB` to `32GiB` | 1 vCPU / `512MiB` |
+| AWS | `0.25`, `0.5`, `1`, `2`, `4`, `8`, or `16` | The sizes Fargate takes:<br>0.25 vCPU: `512MiB`, `1GiB`, or `2GiB`<br>0.5 vCPU: `1GiB` to `4GiB`, in steps of `1GiB`<br>1 vCPU: `2GiB` to `8GiB`, in steps of `1GiB`<br>2 vCPU: `4GiB` to `16GiB`, in steps of `1GiB`<br>4 vCPU: `8GiB` to `30GiB`, in steps of `1GiB`<br>8 vCPU: `16GiB` to `60GiB`, in steps of `4GiB`<br>16 vCPU: `32GiB` to `120GiB`, in steps of `8GiB` | 0.25 vCPU / `512MiB` |
+| Azure | `0.25` to `2`, in steps of `0.25` | `2GiB` per vCPU, and nothing else: `512MiB` for 0.25 vCPU, up to `4GiB` for 2 vCPU | A job: 0.5 vCPU / `1GiB`<br>A web app: 1 vCPU / `2GiB` |
+
+pdt runs web apps only on Google Cloud and Azure. The default sizes are the sizes pdt deployed before `resources:` existed, so an app that sets no `resources:` keeps its size.
+
+Setting only `memory` is enough on every provider: pdt picks the fewest vCPU that can have it. `pdt validate` names the sizes a provider takes when a value does not fit. A larger size costs more per run or per hour, and the cost estimate of `pdt deploy` shows the size it priced. A size set by hand in the cloud console goes back to this size on the next deploy.
+
+```yaml
+# my-warehouse/pdt.yml
+job:
+  schedule: daily
+resources:
+  memory: 2GiB
+```
+
 ### `storage:` keys
 
 `storage: true` is the same as `storage: {enabled: true}`, and `storage: false` is the same as `storage: {enabled: false}`.
@@ -225,7 +261,7 @@ job:
 | Key | Allowed values | Default | What it does |
 | --- | --- | --- | --- |
 | `enabled` | `true` or `false`. | `true` | Gives the app its own storage folder. |
-| `read` | A list of names of other apps in the project. | Empty. | Lets this app read the storage folder of each named app. A deployed web app finds each folder as read-only files under `/pdt/storage/<app>/`. A job opens it with `pdt.utils.storage.store(app="<app>")`; for a job, this works with the `azure` provider only. Run `pdt deploy APP` after you change the list. `pdt validate` reports a name that is not an app of the project, the app's own name, and an app with `storage: false`. |
+| `read` | A list of other app names in the project. | Empty. | Grants read-only access to each named app's storage folder. Run `pdt deploy APP` after changing the list. `pdt validate` rejects unknown names, the app's own name, and apps with `storage: false`. See [Reading another app's files](storage.md#reading-another-apps-files) for how each provider reads them. |
 
 ```yaml
 # dashboard/pdt.yml
@@ -234,41 +270,47 @@ storage:
   read: [github-data]
 ```
 
+### `permissions:` keys
+
+| Key | Allowed values | Default | What it does |
+| --- | --- | --- | --- |
+| `start` | A list of other job names in the project. | Empty. | Lets the app start a run of each named job, with [`jobs.start`](writing-apps.md#starting-another-job-pdtutilsjobs) or `pdt run JOB --deployed`. Run `pdt deploy APP` after changing the list. `pdt validate` rejects unknown names, the app's own name, web apps, and apps on another provider. The `windows` provider refuses this key. |
+
+```yaml
+# dashboard/pdt.yml
+app_profile: web
+permissions:
+  start: [github-data]
+```
+
+A deploy gives the app's own identity the right to start each named job, and takes it back from a job that left the list:
+
+| Provider | What the app gets |
+| --- | --- |
+| Google Cloud | The role [`roles/run.invoker`](https://cloud.google.com/run/docs/reference/iam/roles) on the job's Cloud Run job. The app starts the job as it is deployed and cannot change anything about the run. |
+| Azure | The role [Container Apps Jobs Operator](https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/containers#container-apps-jobs-operator) on the job's Container Apps Job. |
+| AWS | `batch:SubmitJob` on the job's Batch job definition and the `pdt` queue, and `batch:TagResource` on the runs it submits. |
+
+On Azure and AWS, the cloud lets whoever may start a job also change its env vars or its command for that run. So on those two, an app that may start a job could also read what the job can read, its secrets included. Name a job there only for an app you trust with them.
+
+The named job must be deployed first: a deploy stops before any change when it is not. `pdt deploy --all` deploys each job before the apps that may start it.
+
 ### `web:` keys
 
 These keys apply only to an app with `app_profile: web`.
 
 | Key | Allowed values | Default | What it does |
 | --- | --- | --- | --- |
-| `port` | A number from 1 to 65535. | `8080` | Sets the port that the app listens on. pdt gives the app this number in `PDT_PORT`. The app must listen on `0.0.0.0`. |
-| `health_path` | A path that starts with `/`. | `/` | Sets the path that the startup check requests. The deployed app must answer it with a 2xx or 3xx status within 90 seconds of its start, or the deploy fails. |
-| `auth` | A block of [`web.auth:` keys](#webauth-keys). | No default. `pdt validate` reports a web app with no `auth`. | Sets who may use the app. |
-| `resources` | A block of [`web.resources:` keys](#webresources-keys). | The default of each key. | Sets the size and the scale of the deployed app. |
+| `port` | A whole number from 1 to 65535. | `8080` | Sets the port your app listens on. pdt passes this number in `PDT_PORT`, and your app must listen on `0.0.0.0`. |
+| `health_path` | A URL path starting with `/`. | `/` | Sets the startup probe path. Your app must return a 2xx or 3xx status within 90 seconds of starting, or the deploy fails. |
+| `auth` | A block of [`web.auth:` keys](#webauth-keys). | No default. Required. | Controls who can sign in to the app. |
+| `timeout` | A whole number of seconds from 1 to 3600 on Google Cloud. `240` on Azure. | `300` on Google Cloud. `240` on Azure. | Sets the maximum duration of one HTTP request. Azure stops every request after 240 seconds, so leave `timeout` out on Azure or set it to `240`. |
+| `min_instances` | A whole number from 0 to `max_instances`. | `0` | Sets the minimum running instances. Running instances bill continuously. Setting `0` scales to zero when idle and cold-starts on the next request. |
+| `max_instances` | A whole number from 1 to 1000 on Google Cloud. 1 to 300 on Azure. | `3` | Sets the maximum concurrent instances. |
+| `concurrency` | A whole number from 1 to 1000. | `80` | Sets the maximum concurrent requests per instance. |
+| `domain` | A host name of your own, such as `dashboards.example.com`. Google Cloud only for now. | None. | Serves the app at that domain too, behind the same sign-in. The deploy prints the DNS record to add. See [Custom domains](types-of-apps.md#custom-domains). |
 
-### `web.auth:` keys
-
-Every web app has a sign-in. `web.auth` needs `provider`, and `allowed_domains`, `allowed_groups`, or both.
-
-| Key | Allowed values | Default | What it does |
-| --- | --- | --- | --- |
-| `provider` | `google`. | No default. The block needs it. | Puts Identity-Aware Proxy (IAP) in front of the app. A visitor signs in with a Google account before any request reaches the app. |
-| `allowed_domains` | A list of Google Workspace domains, for example `[example.com]`. | Empty. | Lets every account of each domain enter. |
-| `allowed_groups` | A list of Google group addresses, for example `[sales@example.com]`. | Empty. | Lets every member of each group enter. |
-
-IAP signs visitors in with a Google-managed OAuth client, which serves only accounts of the Google Cloud project's own organization. A group member from outside the organization cannot sign in. A deploy stops before it changes anything when the project has no organization. It also stops when a domain in `allowed_domains` is not a domain of the organization. pdt can list the organization's domains only when the deployer is a Google Workspace admin and the token has the `admin.directory.domain.readonly` scope. Otherwise, pdt accepts the organization's primary domain and the deployer's own domain, and warns about each other domain.
-
-IAP sends the email of the visitor to the app in the header `X-Goog-Authenticated-User-Email`, as `accounts.google.com:<email>`.
-
-### `web.resources:` keys
-
-| Key | Allowed values | Default | What it does |
-| --- | --- | --- | --- |
-| `cpu` | `1`, `2`, `4`, `6`, or `8`. | `1` | Sets the vCPUs of each instance. |
-| `memory` | A size in `MiB` or `GiB`, from `512MiB`. At most 4 GiB for each vCPU. | `512MiB` | Sets the memory of each instance. Files that the app writes to its local disk use this memory. |
-| `timeout` | A number of seconds from 1 to 3600. | `300` | Sets the longest time that one request may take. |
-| `min_instances` | A number from 0 to `max_instances`. | `0` | Sets the instances that keep running with no requests. Each one costs money all the time. With `0`, the first request after an idle time waits for an instance to start. |
-| `max_instances` | A number from 1 to 1000. | `3` | Sets the most instances that run at the same time. |
-| `concurrency` | A number from 1 to 1000. | `80` | Sets the most requests that one instance serves at the same time. |
+The size of each instance is the app's [`resources:`](#resources-keys).
 
 ```yaml
 # dashboard/pdt.yml
@@ -280,14 +322,133 @@ web:
     provider: google
     allowed_domains: [example.com]
     allowed_groups: [sales@example.com]
-  resources:
-    cpu: 1
-    memory: 1GiB
-    max_instances: 5
+  max_instances: 5
+resources:
+  cpu: 1
+  memory: 1GiB
 storage:
   enabled: false
   read: [github-data]
 ```
+
+### `web.auth:` keys
+
+Every web app requires a sign-in. Set `provider`, and list who may enter in `allowed_domains`, `allowed_groups`, or `allowed_users` (any combination). To see how each cloud handles sign-in behind the scenes, see [How sign-in works](types-of-apps.md#how-sign-in-works).
+
+| Key | Allowed values | Default | What it does |
+| --- | --- | --- | --- |
+| `provider` | `google` on Google Cloud. `microsoft` on Azure. | No default. Required. | Chooses the platform sign-in: Identity-Aware Proxy on Google Cloud, or Container Apps built-in authentication on Azure. |
+| `allowed_domains` | Verified domains for your organization, for example `[example.com]`. | Empty. | Lets accounts from those domains enter on Google Cloud, or tenant accounts on Azure. See [Who can sign in](#who-can-sign-in). |
+| `allowed_groups` | Group email addresses, for example `[sales@example.com]`. Azure also accepts a group display name or object ID. | Empty. | Lets every member of each listed group enter. See [Who can sign in](#who-can-sign-in). |
+| `allowed_users` | User email addresses, for example `[alice@example.com]`. Azure also accepts a user sign-in name (UPN) or object ID. | Empty. | Lets each listed account enter. See [Who can sign in](#who-can-sign-in). |
+| `external_accounts` | `true` or `false`. Google Cloud only for now. | `false` | Declares that visitors include Google accounts from outside the project's organization, requiring your own External OAuth client (`platform.oauth_client_id` in `pdt.yml` and `PDT_GOOGLE_OAUTH_CLIENT_SECRET` in `.env`). |
+
+**Google Cloud.** By default Identity-Aware Proxy uses a Google-managed OAuth client tied to your project's Google Cloud organization, so accounts outside that organization cannot sign in. `pdt deploy` stops before changing anything if the project has no organization or if a domain in `allowed_domains` or an account in `allowed_users` does not belong to it, and warns about each group in `allowed_groups` whose address is not in one of the organization's domains. To list every domain in the organization, the deploying account needs Google Workspace admin access with the `admin.directory.domain.readonly` scope. Otherwise, pdt accepts the organization's primary domain and your own domain, and warns about any other domain you list. To let in accounts from another organization, such as a client's Google group when the app runs in your own Google Cloud project, set `external_accounts: true` and give the project [your own OAuth client](#your-own-oauth-client-on-google-cloud). After sign-in, Identity-Aware Proxy sends the visitor's email in `X-Goog-Authenticated-User-Email` as `accounts.google.com:<email>`.
+
+**Azure.** `pdt deploy` registers a Microsoft Entra application named `pdt-<app>-<hash>` in your tenant, so your Azure account needs a role that can register apps, such as Application Developer. Built-in authentication strips incoming `X-MS-CLIENT-PRINCIPAL*` headers on external requests and passes the signed-in visitor's claims in `X-MS-CLIENT-PRINCIPAL` as base64 JSON. `pdt.utils.auth.current_user` returns the visitor's sign-in name (`preferred_username`, else `upn`), or `""` if neither claim is present. Never rely on `X-MS-CLIENT-PRINCIPAL-NAME` or the `email` claim for access decisions: display names are not unique, and Microsoft Entra does not verify the `email` claim. If you run other workloads in `pdt-shared`, read [Azure environment trust boundary](platforms.md#azure-environment-trust-boundary).
+
+### Who can sign in
+
+On both clouds, `allowed_domains`, `allowed_groups`, and `allowed_users` add to each other. Anyone who matches a listed domain, group, or user can enter. Listing a group or user does not narrow `allowed_domains`.
+
+| Setting | Google Cloud (Identity-Aware Proxy) | Azure (built-in authentication) |
+| --- | --- | --- |
+| Account scope | Accounts in your project's Google Cloud organization, or any Google account with [your own OAuth client](#your-own-oauth-client-on-google-cloud). | Accounts in your deploying Azure account's Microsoft Entra tenant. |
+| `allowed_domains` | Lets Google accounts in the listed domains enter. | With Entra ID P1 or P2, lets tenant member accounts whose sign-in name (`userPrincipalName`) ends in a listed domain enter, excluding guests. Without P1 or P2, lets every account in the tenant enter across all domains, including guests. Every listed domain must belong to the tenant, or `pdt deploy` stops. |
+| `allowed_groups` | Lets members of the listed Google groups enter. | Lets members of the listed Entra security groups enter, except when `allowed_domains` runs without a P1 or P2 license. Non-security-enabled Microsoft 365 groups and distribution lists never appear in the sign-in token, so `pdt deploy` rejects them. |
+| `allowed_users` | Lets the listed Google accounts enter. | Lets the listed Microsoft Entra users enter (resolved by sign-in name, email, or object ID), except when `allowed_domains` runs without a P1 or P2 license. |
+
+#### Your own OAuth client on Google Cloud
+
+The Google-managed OAuth client signs in only accounts of the project's organization. That is a problem when the people who use the app work somewhere else: for example, you host a client's dashboard in your own Google Cloud project, and the client's staff sign in with their company's Google accounts. Identity-Aware Proxy lets them in once the project signs visitors in with an OAuth client of your own whose audience is External. Google has no API that creates such a client, so this is the one step a person does by hand, once per project:
+
+1. Open Google Auth Platform for the project, `https://console.cloud.google.com/auth/overview?project=<project>`. If it shows **Get started**, click it and fill in an app name (visitors see it on Google's sign-in page), a support email, the audience **External**, and a contact email, then click **Create**.
+2. Open **Audience** and click **Publish app**. While the app is in testing, only the test users it lists can sign in.
+3. Open **Clients**, click **Create client**, and fill in:
+   - Application type: **Web application**
+   - Name: anything; visitors do not see it
+   - Authorized JavaScript origins: leave empty
+   - Authorized redirect URIs: `http://127.0.0.1:<web.port>/_pdt/oauth/callback` (`http://127.0.0.1:8080/_pdt/oauth/callback` by default), so you can [sign in during `pdt run`](#signing-in-during-pdt-run)
+
+   Click **Create**, and copy the client ID and secret from the dialog Google shows.
+4. Google makes the client ID only when you create the client, so the redirect URI that Identity-Aware Proxy needs comes now. Open the client again, add the authorized redirect URI `https://iap.googleapis.com/v1/oauth/clientIds/<client id>:handleRedirect` with the whole client ID (ending `.apps.googleusercontent.com`) in place of `<client id>`, and click **Save**. Until it is there, visitors to the deployed app see Google's `redirect_uri_mismatch` error.
+5. Put the client ID in the project's `pdt.yml` under `platform:` (or in `.env` as `PDT_GOOGLE_OAUTH_CLIENT_ID`), and put its secret in `.env`, then run `pdt deploy <app>`:
+
+   ```yaml
+   # pdt.yml
+   platform:
+     provider: google-cloud
+     project: my-starter-project
+     oauth_client_id: 123-abc.apps.googleusercontent.com
+   ```
+
+   ```
+   # .env
+   PDT_GOOGLE_OAUTH_CLIENT_SECRET=GOCSPX-...
+   ```
+
+Google has no API that reads a client either, so pdt checks it the way a browser would. It asks Google's sign-in endpoint about each redirect URI (without signing anyone in), and its token endpoint about the client ID and secret. Each `pdt deploy` stops when Google does not know the client or refuses the secret, and warns when the client does not list the IAP redirect URI. `pdt run` warns when the client does not list its own URI. Google shows neither the audience nor the publishing status until someone signs in, so pdt cannot check those.
+
+When `web.auth.external_accounts: true` is set and no client is configured yet, an interactive `pdt deploy <app>` walks you through these steps and writes `platform.oauth_client_id` to `pdt.yml` and `PDT_GOOGLE_OAUTH_CLIENT_SECRET` to `.env` for you.
+
+#### Signing in during `pdt run`
+
+With `provider: google` and your own OAuth client (`platform.oauth_client_id` and `PDT_GOOGLE_OAUTH_CLIENT_SECRET`), `pdt run <app>` signs visitors in the way Identity-Aware Proxy does once the app is deployed:
+
+- pdt listens on `http://127.0.0.1:<web.port>/` and sends a visitor with no session to Google's sign-in page, with the client's redirect URI `http://127.0.0.1:<web.port>/_pdt/oauth/callback`. Add that URI to the client once, as in step 3 above.
+- pdt lets in an account that `allowed_users` names, or whose Google Workspace domain `allowed_domains` names. It cannot see who is in a group on this computer, so a member of `allowed_groups` signs in here only when `allowed_users` names them too.
+- The app runs on `127.0.0.1` at a free port of its own: pdt sets `PDT_HOST` to `127.0.0.1` and `PDT_PORT` to that port, so only the sign-in reaches it. Listen on `PDT_HOST` when it is set, and on `0.0.0.0` otherwise.
+- Each request reaches the app with `X-Goog-Authenticated-User-Email: accounts.google.com:<email>` and `X-Goog-Authenticated-User-Id`, as from Identity-Aware Proxy. pdt drops any `X-Goog-` headers the browser sent, so `pdt.utils.auth.current_user` returns the signed-in email.
+- `?gcp-iap-mode=CLEAR_LOGIN_COOKIE` on any path signs the visitor out. A sign-in lasts 12 hours, or until `pdt run` stops.
+- The client secret stays with pdt; the app's environment does not get it.
+
+Without a client, or with `pdt run <app> --no-sign-in`, the app serves `http://127.0.0.1:<web.port>/` with no sign-in, and `current_user` returns `""`. `provider: microsoft` has no sign-in during `pdt run` yet. The sign-in in front of the app passes on ordinary HTTP requests, not WebSockets.
+
+Each deploy then sets that client on the app's Identity-Aware Proxy settings, before it grants `allowed_domains`, `allowed_groups`, and `allowed_users`, and skips the organization checks above, because IAM alone now decides who enters. Who may enter does not widen: an External audience only lets Google sign the account in, and the visitor still needs to match `allowed_domains`, `allowed_groups`, or `allowed_users`. The secret stays on the deploying computer: the app never gets it, the deploy sends it only to the Identity-Aware Proxy API, and the label pdt keeps on the service holds only a hash of it. A new secret in `.env` deploys again.
+
+| Scenario | What happens | What to do |
+| --- | --- | --- |
+| `web.auth.external_accounts: true`, with no client yet | `pdt validate` reports the missing client. An interactive `pdt deploy` guides you through setup and saves it; a non-interactive deploy stops. | Run `pdt deploy <app>` interactively, or set `platform.oauth_client_id` and `PDT_GOOGLE_OAUTH_CLIENT_SECRET`. |
+| A group of another organization, with no client of your own | The deploy warns (or offers setup interactively), and the group's members from elsewhere see Google's sign-in error. | Set `external_accounts: true` and make your own OAuth client as above. |
+| `platform.oauth_client_id` is set without `PDT_GOOGLE_OAUTH_CLIENT_SECRET` (or vice versa) | `pdt validate` and non-interactive deploys stop before changing anything. | Set both, or neither. |
+| The deployer may not change the Identity-Aware Proxy settings | The deploy stops after it deploys the service and before it grants anyone, and names the role `roles/iap.settingsAdmin`. | Grant the role, and deploy again. |
+| The service already has a client someone set by hand, and `pdt.yml` and `.env` name none | The deploy leaves that client in place, skips the organization checks, and says so. | Put `platform.oauth_client_id` in `pdt.yml` and its secret in `.env` so each deploy sets it, or remove it in the console. |
+| A domain policy of the organization (`iam.allowedPolicyMemberDomains`) leaves the other organization out | Granting its group or domain fails. | Add the other organization's customer ID to that [organization policy](https://cloud.google.com/resource-manager/docs/organization-policy/restricting-domains). |
+
+See Google's [Identity-Aware Proxy for Cloud Run](https://cloud.google.com/run/docs/securing/identity-aware-proxy-cloud-run) for the OAuth client.
+
+#### How `allowed_domains` works on Azure
+
+Azure's built-in authentication checks group IDs and user IDs, not domain names. On a tenant with an Entra ID P1 or P2 license, pdt bridges that gap by creating one shared dynamic security group per listed domain (`pdt-domain-<domain>`) with the rule `(user.userType -eq "Member") -and (user.userPrincipalName -endsWith "@<domain>")`. That matches only member accounts whose sign-in name ends in that domain, keeping out other tenant domains and external guests.
+
+Two things to keep in mind with dynamic domain groups on P1 or P2:
+
+- **Initial evaluation delay.** Microsoft Entra populates a brand-new dynamic group asynchronously, which usually takes a few seconds to a few minutes. The very first sign-in right after creating a new domain group can briefly return HTTP 403 until Entra finishes evaluating the rule.
+- **Matches `userPrincipalName`, not `mail`.** The rule checks `userPrincipalName` (the same sign-in name `current_user` returns), not the unverified `mail` attribute. If a user's `userPrincipalName` uses a different domain than their email address, add them through a group in `allowed_groups` instead.
+
+| Tenant license state | What happens | What to do |
+| --- | --- | --- |
+| Active Entra ID P1 or P2 | pdt creates one shared dynamic security group per listed domain (`pdt-domain-<domain>`) matching member accounts whose `userPrincipalName` ends in `@<domain>`, and admits those groups. Accounts in other tenant domains and external guests cannot enter. `pdt destroy` removes these groups with your last pdt web app. | Nothing extra. Because any user in a tenant can create a group with that name, pdt refuses to use a `pdt-domain-<domain>` group that does not match its exact rule, active state, description, and uniqueness. |
+| No P1 or P2 license | Dynamic groups are unavailable, so `allowed_domains` admits every account in the tenant across all domains, including external guests, and `allowed_groups` adds no restriction. Every deploy warns with the other tenant domains and the guest count, even when it is 0, because guests invited later can also enter. | To limit access by domain or keep guests out without P1, remove `allowed_domains` and list specific security groups in `allowed_groups`. |
+| Deployer cannot read licenses | `pdt deploy` stops before making changes because pdt cannot tell whether it can create dynamic domain groups. | Sign in with an account that has Directory Readers, or replace `allowed_domains` with `allowed_groups`. |
+
+#### Azure client secrets and consent
+
+You do not need to create or rotate Entra credentials by hand. During `pdt deploy`, pdt creates a 365-day client secret (`pdt-signin`), saves its value only in your project's Key Vault (`pdt-<app>-signin`), and wires the Container App to read it via managed identity (`microsoft-provider-authentication-secret`). That secret lets Azure read group memberships and return a clean HTTP 403 to unauthorized users. pdt never prints the secret or writes it to a file, tag, or command line, and `pdt destroy` purges it.
+
+pdt also grants [tenant-wide admin consent](https://learn.microsoft.com/en-us/entra/identity-platform/consent-types-developer) for `openid`, `profile`, and `email` so visitors do not get a consent prompt on their first visit.
+
+Because client secrets rotate only during a deploy, redeploy each Azure web app at least once every 10 months. When pdt replaces a secret, the previous secret stays valid until it expires so running instances do not drop active logins mid-restart, and the following renewal removes it.
+
+| Scenario | What happens | What to do |
+| --- | --- | --- |
+| Fewer than 60 days left (or 1/3 of a shorter tenant cap) | `pdt runs APP` and `pdt health` print a warning. The next `pdt deploy` runs in full, creates a fresh secret, updates Key Vault, and restarts the app. | Run `pdt deploy APP`. |
+| 14 days before expiry | The running app emits `job:run-failed` on startup and once a day while staying online, firing any matching [`alerts:`](#alerts-entries) entry. | Run `pdt deploy APP` to rotate the secret and clear the alerts. |
+| Past expiry | Entra rejects the secret, sign-in stops working, and `pdt health` and `pdt runs` report the app as `failed`. | Run `pdt deploy APP`. |
+| Secret needs early rotation | The current secret stays active until replaced. | Run `pdt deploy APP --force` to rotate it immediately. |
+| Tenant policy limits secret lifetime | If Entra's error names the allowed limit (days, months, or years), pdt retries with that limit minus one day to avoid clock-skew errors. | Nothing extra. For caps under 180 days, pdt starts the renewal window at one third of the lifetime before expiry. |
+| Tenant policy forbids client secrets | `pdt deploy` warns and keeps an unexpired secret if one exists, or deploys without one. Without a secret, unauthorized users see HTTP 500 instead of HTTP 403, and users in more than 6 groups cannot sign in. | Allow client secrets for the app in Entra, or keep visitors in 6 or fewer groups. |
+| Deployer cannot grant tenant-wide consent | `pdt deploy` warns and continues. Visitors see a consent prompt on first sign-in, or get blocked if the tenant restricts user consent. | Sign in as a Cloud Application Administrator, Application Administrator, or Global Administrator and run `pdt deploy APP --force`. |
 
 ### `config:` keys
 
@@ -296,7 +457,7 @@ The `config:` block is free-form. You choose the keys and the values. A Python a
 pdt checks only two things in this block:
 
 - The block cannot hold a name of an app key, such as `schedule`, except `name`.
-- An app that sends email with `pdt.utils.send_email` needs `email_from` here when an email env var is set. See [Sending email](email.md).
+- An app that calls `pdt.utils.send_email` with the [email env vars of pdt 0.1.20](email.md#the-email-env-vars-of-pdt-0120) needs `email_from` here.
 
 ### `env:` keys
 
@@ -406,12 +567,13 @@ TEAMS_WEBHOOK_0123456789ABCDEF=https://example.api.powerplatform.com/workflows/0
 | `job:run-failed` | A run fails. |
 | `job:paused` | `pdt pause` stops the schedule. |
 | `job:unpaused` | `pdt unpause` lets the schedule start runs again. |
+| `<group>:<name>`, for example `reports:over-limit` | An app sends its own alert with `alerts.send` or `pdt alert`. See [Send your own alert](alerts.md#send-your-own-alert). |
 
 These names have a special meaning in `events` and `exclude-events`:
 
 | Name | What it matches |
 | --- | --- |
-| `all` | Every event. |
+| `all` | Every event, also the alerts that apps send. |
 | A name with `*`, for example `job:*` in quotes | Every event that matches the pattern. |
 | `unhandled` | Every event that no entry receives through another name. |
 
@@ -431,6 +593,7 @@ Set these in the terminal or in the CI variables. pdt reads some of them before 
 | `CI` | Any text. | Not set. Build servers set it. | pdt treats the computer as a build server. pdt asks no sign-in questions, creates no `.env` file, and prints no `error-watch` line. See [Running pdt from CI](deploy.md#running-pdt-from-ci). |
 | `NO_COLOR` | Any text. | Not set. | Turns off color in the output. |
 | `XDG_DATA_HOME` | A folder path. | `~/.local/share` | Sets the data folder on macOS and Linux. pdt keeps its downloads in a `pdt` folder inside it. |
+| `XDG_STATE_HOME` | A folder path. | `~/.local/state` | Sets where pdt keeps the logs of local runs on macOS and Linux, in a `pdt/logs` folder inside it. |
 | `XDG_CONFIG_HOME` | A folder path. | `~/.config` | Sets where `pdt completion` writes the fish shell file. |
 | `ZDOTDIR` | A folder path. | Your home folder. | Sets where `pdt completion` finds the zsh `.zshrc` file. |
 | `TZ` | A time zone name. | The time zone setting of the computer. | Sets the time zone that pdt uses to suggest a region. |
@@ -481,9 +644,11 @@ Set the last five of these only to use a resource with another name. Each defaul
 | --- | --- | --- | --- |
 | `PDT_GOOGLE_CLOUD_PROJECT` | A Google Cloud project ID. | Not set. | Selects the project when `platform.project` is empty. |
 | `PDT_GOOGLE_CLOUD_REGION` | A Google Cloud region name. | Not set. | Selects the region when `platform.region` is empty. The deploy then asks no region question. |
+| `PDT_GOOGLE_OAUTH_CLIENT_ID` | A Google OAuth 2.0 Web application client ID. | Not set. | Selects the IAP OAuth client ID when `platform.oauth_client_id` is empty. |
+| `PDT_GOOGLE_OAUTH_CLIENT_SECRET` | A Google OAuth 2.0 Web application client secret. | Not set. | Holds the secret for `platform.oauth_client_id` (or `PDT_GOOGLE_OAUTH_CLIENT_ID`). Stays on the deploying computer and is never sent to the app. |
 | `PDT_ARTIFACT_REGISTRY_REPO` | An Artifact Registry repository name. | `pdt` | Names the image repository. |
-| `PDT_CLOUD_RUN_SERVICE_ACCOUNT` | A service account email address. | `pdt-runner@<project>.iam.gserviceaccount.com` | Names the service account that jobs run as. |
-| `GOOGLE_APPLICATION_CREDENTIALS` | The path of a key file. | Not set. | pdt signs in with this file when you have no other sign-in. |
+| `PDT_CLOUD_RUN_SERVICE_ACCOUNT` | A service account email address. | `pdt-job-<app>@<project>.iam.gserviceaccount.com`, one for each app | Names the service account that jobs run as. |
+| `GOOGLE_APPLICATION_CREDENTIALS` | The path of a key file. | Not set. | pdt signs in with this file when you have no other sign-in. When the Google Cloud CLI is not installed, as in CI, pdt reads the file itself and installs the CLI only when a step needs it, such as a Cloud Build build. |
 | `CLOUDSDK_CONFIG` | A folder path. | `~/.config/gcloud`, or `%APPDATA%\gcloud` on Windows. | Names the gcloud settings folder that pdt reads to suggest a region. |
 | `CLOUDSDK_ACTIVE_CONFIG_NAME` | A gcloud configuration name. | The active gcloud configuration. | Selects the gcloud configuration that pdt reads to suggest a region. |
 | `CLOUDSDK_PYTHON` | The path of a Python interpreter. | On macOS and Linux, the Python that runs pdt. | Names the Python that the gcloud copy pdt downloaded runs with. pdt keeps your value. |
@@ -498,29 +663,9 @@ Set the last five of these only to use a resource with another name. Each defaul
 
 ### Email env vars
 
-Your app reads these through `pdt.utils.send_email`. Set one group only. With no group set, pdt prints the message instead of sending it. List each name that your app uses under [`env:`](#env-keys). For the setup steps, see [Sending email](email.md).
+The email alert type reads the values of the `method` of its entry in `pdt.yml`. `pdt alerts setup` writes them to `.env`, and `pdt deploy` sends them with each app's other secrets, so no app lists them under [`env:`](#env-keys). For the entry, see [The entry in pdt.yml](email.md#the-entry-in-pdtyml). For the env vars of each method (`azure-communication-services`, `microsoft-365`, and `smtp`), see [The methods](email.md#the-methods).
 
-| Env var | Allowed values | Default | What it does |
-| --- | --- | --- | --- |
-| `PDT_SMTP_HOST` | A mail server name. | Not set. | Names the SMTP server. SMTP needs it. |
-| `PDT_SMTP_USER` | A mailbox address. | Not set. | Names the SMTP user. SMTP needs it. |
-| `PDT_SMTP_PORT` | A port number. | `587` | Sets the SMTP port. Port 587 uses STARTTLS. Port 465 uses implicit TLS. |
-| `PDT_SMTP_PASSWORD` | A password. | Not set. | Holds the SMTP password. |
-| `PDT_SMTP_AUTH` | `password` or `oauth2`. | pdt selects `oauth2` for `smtp.gmail.com`, `smtp.office365.com`, and `smtp-mail.outlook.com` when no password is set. | Selects the SMTP sign-in method. |
-| `PDT_SMTP_OAUTH_CLIENT_ID` | An OAuth client ID. | Not set. | Selects the OAuth client. OAuth needs it. |
-| `PDT_SMTP_OAUTH_CLIENT_SECRET` | An OAuth client secret. | Not set. | Holds the OAuth client secret. Google needs it. |
-| `PDT_SMTP_OAUTH_TENANT_ID` | A Microsoft tenant ID. | `common` | Selects the Microsoft tenant. |
-| `PDT_SMTP_OAUTH_CACHE_B64` | The value that pdt writes. | pdt writes it to `.env` after you sign in. | Holds the saved authorization. Copy it to your CI variables for a build server. |
-| `PDT_GRAPH_MAIL_USER` | A mailbox address. | Not set. | Names the mailbox that sends the mail. Microsoft Graph needs it. It must match `email_from`. |
-| `PDT_GRAPH_MAIL_CLIENT_ID` | An app registration client ID. | Not set. | Selects the app registration. Microsoft Graph needs it. |
-| `PDT_GRAPH_MAIL_TENANT_ID` | A Microsoft tenant ID. | `common` | Selects the Microsoft tenant. |
-| `PDT_GRAPH_MAIL_CACHE_B64` | The value that pdt writes. | pdt writes it to `.env` after you sign in. | Holds the saved authorization. Copy it to your CI variables for a build server. |
-| `PDT_SES_REGION` | An AWS region name. | Not set. | Selects the SES region. SES needs it. |
-| `PDT_SES_ACCESS_KEY_ID` | An AWS access key. | The standard AWS credentials. | Holds the SES access key. |
-| `PDT_SES_SECRET_ACCESS_KEY` | An AWS secret key. | The standard AWS credentials. | Holds the SES secret key. |
-| `PDT_RESEND_API_KEY` | A Resend API key. | Not set. | Holds the Resend API key. Resend needs it. |
-| `PDT_EMAIL_FROM` | An email address. | Not set. | Sets the sender for `python -m pdt.utils.send_email` when `--from` is missing. |
-| `PDT_EMAIL_TO` | An email address. | Not set. | Sets the recipient for `python -m pdt.utils.send_email` when `--to` is missing. |
+An app that calls `pdt.utils.send_email` can still use the [email env vars of pdt 0.1.20](email.md#the-email-env-vars-of-pdt-0120).
 
 ### Microsoft Graph sign-in env vars
 
@@ -544,9 +689,11 @@ Do not set these env vars yourself.
 | --- | --- |
 | `PDT_STORAGE_URL` | The app's [storage folder](storage.md). When it is not set, `pdt.utils.storage` uses `.pdt/storage/<app>/` in the project. |
 | `PDT_STORAGE_READ_URLS` | JSON of the storage folder URL of each app in `storage.read`. |
-| `PDT_STORAGE_READ_DIR` | A web app: the folder that holds a read-only folder for each app in `storage.read`. `/pdt/storage` when deployed. |
-| `PDT_PORT` | A web app: the port to listen on, from `web.port`. |
-| `PDT_URL` | A deployed web app: its own URL, `https://pdt-<app>-<project number>.<region>.run.app/`. |
+| `PDT_STORAGE_READ_DIR` | For a Google Cloud web app, the folder holding read-only mounts for each app in `storage.read` (`/pdt/storage` when deployed). Not set on Azure. |
+| `PDT_START_TARGETS` | JSON of what `jobs.start` starts for each job in `permissions.start`: the deployed job, or a run on this computer during `pdt run`. |
+| `PDT_PORT` | A web app: the port to listen on, from `web.port`. During `pdt run` with [sign-in](#signing-in-during-pdt-run), a free port behind the sign-in. |
+| `PDT_HOST` | Set only during `pdt run` with [sign-in](#signing-in-during-pdt-run), to `127.0.0.1`: the address to listen on. When it is not set, listen on `0.0.0.0`. |
+| `PDT_URL` | A deployed web app: its URL. Google Cloud sets `https://pdt-<app>-<project number>.<region>.run.app/`, or `https://<web.domain>/` when the app has a [custom domain](types-of-apps.md#custom-domains). Azure sets `https://pdt-<app>-<hash>.<environment domain>/`. |
 | `PDT_RUN_ID` | The ID of this run. |
 | `PDT_CONFIG_JSON` | The app's merged `config:` block as JSON, for a PowerShell script. |
 | `PDT_OUTPUT_DIR` | The folder for a PowerShell script's files. pdt keeps each file in the storage folder. |
@@ -577,7 +724,7 @@ pdt creates this folder in the project and keeps it out of git. Do not edit the 
 
 | File | What it holds |
 | --- | --- |
-| `.pdt/state` | The deployed apps, and where each one is deployed. |
+| `.pdt/state` | The deployed apps, where each one is deployed, and the URL of each web app. |
 | `.pdt/storage/<app>/` | The storage folder of `pdt run` on your computer. |
 
 `.pdt/state` changes what pdt does in these ways:

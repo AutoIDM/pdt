@@ -1,0 +1,17 @@
+# Meltano job that reads from one system, prepares the changes with dbt, and
+# loads them into another. It runs as it is, with a CSV file as the first
+# system and a local file as the second.
+
+# How often this app runs.
+# Shorthand: hourly, daily, weekly, monthly, yearly.
+# Or a 5-field cron expression, for example "0 * * * *".
+schedule: "daily"
+
+# Env vars the app needs. `pdt validate` checks them against your .env,
+# and `pdt deploy` uploads the ones that are set as cloud secrets.
+env:
+  required: []
+  optional:
+    # The Meltano jobs to run, for example "extract transform load". Without
+    # it, a run is a test that does not run `load`.
+    - PDT_STEPS

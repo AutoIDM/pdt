@@ -12,17 +12,14 @@ def test_every_provider_choice_has_questions_defined():
         assert provider in PROVIDER_QUESTIONS
 
 
-def test_azure_asks_only_for_the_region():
-    assert keys("azure") == ["region"]
-
-
 @pytest.mark.parametrize("provider,expected", [
+    ("azure", ["region"]),
     ("aws", ["region", "timezone"]),
     ("google-cloud", ["region", "timezone"]),
     ("windows", []),
     ("", []),
 ])
-def test_the_other_providers_ask_only_what_pdt_cannot_supply(provider, expected):
+def test_each_provider_asks_only_what_pdt_cannot_supply(provider, expected):
     assert keys(provider) == expected
 
 

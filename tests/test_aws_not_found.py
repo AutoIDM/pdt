@@ -1,23 +1,15 @@
+import pytest
 from botocore.exceptions import ClientError
 
 from pdt.deploy_aws import not_found
 
 
-def client_error(code: str, message: str = "") -> ClientError:
-    return ClientError({"Error": {"Code": code, "Message": message}}, "Describe")
-
-
-def test_a_missing_task_definition_family_counts_as_not_found():
-    assert not_found(client_error("ClientException", "Unable to describe task definition."))
-
-
-def test_other_ecs_client_exceptions_still_raise():
-    assert not not_found(client_error("ClientException", "Invalid revision number."))
-
-
-def test_the_named_not_found_codes_still_count():
-    assert not_found(client_error("ResourceNotFoundException"))
-
-
-def test_a_missing_batch_job_queue_counts_as_not_found():
-    assert not_found(client_error("ClientException", "Job queue pdt does not exist"))
+@pytest.mark.parametrize("code, message, expected", [
+    ("ClientException", "Unable to describe task definition.", True),
+    ("ClientException", "Job queue pdt does not exist", True),
+    ("ClientException", "Invalid revision number.", False),
+    ("ResourceNotFoundException", "", True),
+])
+def test_not_found(code, message, expected):
+    error = ClientError({"Error": {"Code": code, "Message": message}}, "Describe")
+    assert not_found(error) is expected

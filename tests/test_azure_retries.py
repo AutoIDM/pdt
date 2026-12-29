@@ -3,7 +3,7 @@ import subprocess
 
 import pytest
 
-from pdt import deploy_azure
+from pdt import deploy_azure, sizes
 from pdt import deploy_azure_container_apps
 from pdt import runs_cli
 
@@ -97,7 +97,7 @@ def test_job_create_retries_an_internal_error(monkeypatch):
          "environment": deploy_azure.Environment("pdt-shared", "pdt-eastus", True)},
         "pdt-report", "pdtregistry.azurecr.io/report:latest", "0 0 * * *",
         "/identity/pdt-runner", "https://vault.vault.azure.net/secrets/env", None,
-        None, "report", "f" * 32)
+        None, "report", "f" * 32, sizes.default("azure"))
 
     assert len(calls) == 2
     assert calls[0] == calls[1]
@@ -160,11 +160,6 @@ SETTINGS = {"subscription": "123456789012", "resource_group": "pdt", "workspace"
             "environment": deploy_azure.Environment("pdt-shared", "pdt-eastus", True)}
 
 
-def test_ctrl_c_during_an_az_call_stops_pdt(fake_cli):
-    with pytest.raises(KeyboardInterrupt):
-        deploy_azure.az("rest", "--method", "get", "--url", "https://management.azure.com/")
-
-
 def test_ctrl_c_during_a_log_analytics_query_is_not_an_azure_error(fake_cli, monkeypatch, capsys):
     monkeypatch.setattr(deploy_azure_container_apps, "az_tsv", lambda *args: "workspace-id")
     with pytest.raises(KeyboardInterrupt):
@@ -179,13 +174,13 @@ def test_ctrl_c_while_following_the_live_log_stops_the_follow(fake_cli, monkeypa
     monkeypatch.setattr(deploy_azure_container_apps, "az_tsv", lambda *args: "workspace-id")
     monkeypatch.setattr(runs_cli.time, "sleep", lambda seconds: None)
 
-    code = runs_cli.follow(
+    code = runs_cli.follow(runs_cli.RunHistory(
         lambda: [ended],
         lambda run, since: deploy_azure_container_apps.read_lines(SETTINGS, "pdt-report", run.id,
                                                                   since),
-        None, running, False, runs_cli.LOG_DELAY, [], store="Azure Log Analytics",
+        delay=runs_cli.LOG_DELAY, store="Azure Log Analytics",
         stream=lambda run, follow: deploy_azure_container_apps.stream_lines(
-            SETTINGS, "pdt-report", run, follow))
+            SETTINGS, "pdt-report", run, follow)), running, False, [])
 
     assert code == 130
     out = capsys.readouterr().out

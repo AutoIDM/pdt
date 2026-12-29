@@ -26,7 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       # A scaffolded run.py pins the pdt-cli that wrote it, so the template
       # audits the newest pdt-cli release.
       - run: |
@@ -50,7 +50,7 @@ jobs:
       TRIVY_SHA256: c7cbe3137fb8a48a17574bede3dd6beb16742d1e9772929940fc90082c39d9c0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
@@ -58,12 +58,10 @@ jobs:
           curl -sSfL -o "$RUNNER_TEMP/trivy.tar.gz" "https://github.com/aquasecurity/trivy/releases/download/v$TRIVY_VERSION/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
           echo "$TRIVY_SHA256  $RUNNER_TEMP/trivy.tar.gz" | sha256sum -c
           tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$RUNNER_TEMP" trivy
-      # Both job Dockerfiles uninstall pip first, so its vendored packages
-      # never reach a job image.
       - run: |
-          image=$(uv run python -c 'from pdt.deploy_common import BASE_IMAGE; print(BASE_IMAGE)')
-          echo "$image"
-          "$RUNNER_TEMP/trivy" image --quiet --skip-dirs '**/site-packages/pip*' --format json --output "$RUNNER_TEMP/trivy.json" "$image"
+          uv run python -c 'from pdt.deploy_common import BASE_DOCKERFILE; print(BASE_DOCKERFILE)' | tee "$RUNNER_TEMP/Dockerfile"
+          docker build --tag pdt-base - < "$RUNNER_TEMP/Dockerfile"
+          "$RUNNER_TEMP/trivy" image --quiet --format json --output "$RUNNER_TEMP/trivy.json" pdt-base
           jq -r '[.Results[].Vulnerabilities[]?] | group_by(.Severity)[] | "\(.[0].Severity): \(length), \(map(select((.FixedVersion // "") != "")) | length) with a fix"' "$RUNNER_TEMP/trivy.json"
           jq -r '.Results[] | .Target as $t | .Vulnerabilities[]? | select(.Severity == "HIGH" or .Severity == "CRITICAL") | select((.FixedVersion // "") != "")
             | "::error file=src/pdt/deploy_common.py::\(.PkgName) \(.InstalledVersion) (\($t | split("@")[0]), layer \(.Layer.DiffID[7:19])): \(.VulnerabilityID), fixed in \(.FixedVersion)"' "$RUNNER_TEMP/trivy.json" | tee "$RUNNER_TEMP/errors.txt"

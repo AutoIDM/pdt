@@ -9,7 +9,7 @@ A Python app has a `run.py` with a `main()` function. It declares its dependenci
 ```python
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["pdt-cli[apps]==0.1.15"]
+# dependencies = ["pdt-cli[apps]==0.1.20"]
 # ///
 from pathlib import Path
 
@@ -49,7 +49,7 @@ This writes `requirements.psd1` (which replaces module auto-detection; `pdt vali
 
 ## Web apps
 
-A web app is an HTTP server that pdt deploys behind a platform sign-in gate. Set `app_profile: web` in the app's `pdt.yml` (do not set `schedule`). Web apps deploy to Google Cloud Run behind Identity-Aware Proxy (IAP).
+A web app runs an HTTP server in your cloud account behind the platform's sign-in. Set `app_profile: web` in the app's `pdt.yml`, leave out `schedule`, and deploy to Google Cloud Run (`provider: google`) or Azure Container Apps (`provider: microsoft`). For how sign-in and access rules work on each cloud, see [How sign-in works](types-of-apps.md#how-sign-in-works) and [Who can sign in](settings.md#who-can-sign-in).
 
 ```yaml
 app_profile: web
@@ -64,11 +64,11 @@ storage:
   read: [warehouse]
 ```
 
-A web app is either a `run.py` or a folder with a `Dockerfile` and `pdt.yml`. It must listen on `0.0.0.0` at the port given in `PDT_PORT` and respond `2xx` or `3xx` on `health_path` within 90 seconds of startup.
+Put either a `run.py` file or a `Dockerfile` next to `pdt.yml`. Listen on `0.0.0.0` (or on `PDT_HOST` when it is set) at the port in `PDT_PORT`, and return a 2xx or 3xx status on `health_path` within 90 seconds of startup.
 
-Visitors sign in at IAP before any request reaches your server, so the app needs no login code. Read the signed-in visitor's email with `pdt.utils.auth.current_user(headers)` (from `X-Goog-Authenticated-User-Email`; returns `""` during local `pdt run`).
+Your app needs no sign-in code. Call `pdt.utils.auth.current_user(headers)` to get the signed-in visitor's email or Microsoft Entra sign-in name (during `pdt run` it returns the email of the visitor who [signed in](settings.md#signing-in-during-pdt-run), or `""` when pdt serves the app with no sign-in). See [`web.auth:` keys](settings.md#webauth-keys) for the exact headers and claims each cloud sends.
 
-`pdt run APP` serves the app on `http://127.0.0.1:<port>/` and opens it in your browser (`Ctrl+C` stops it). `pdt run APP --deployed` opens the deployed URL.
+`pdt run APP` serves the app on `http://127.0.0.1:<port>/` and opens your browser. With `provider: google` and your own OAuth client, it signs you in with Google first, as the deployed app does; `--no-sign-in` skips that. Press `Ctrl+C` to stop it. `pdt run APP --deployed` opens the deployed URL.
 
 ## Built-in Python helpers (`pdt.utils`)
 
@@ -85,35 +85,50 @@ die(1, "missing input", path="data.csv")  # logs error and exits with code 1
 
 Levels are `debug`, `info`, `warning`, and `error`. Output is human-readable text locally and one JSON object per line when `LOG_FORMAT=json` (the default on Cloud Run).
 
+### Alerts (`pdt.utils.alerts`)
+
+- `alerts.send("reports:over-limit", "summary text", link=url, name=value)` — Send an alert of the app's own to each `alerts:` entry that selects its name. An empty or blank text raises `ValueError` and sends nothing. `pdt alert` does the same from PowerShell or any other program. See [Send your own alert](alerts.md#send-your-own-alert).
+
 ### Storage (`pdt.utils.storage`)
 
 - `storage.store()` — Open this app's persistent store (`open()`, `fs()`, `run_folder()`, `pull()`, `push()`, `abort()`).
 - `storage.sync(push_state_on_error=False)` — Context manager yielding `run.state` and `run.output` with locked state sync.
 - `storage.store(app="other-app")` / `storage.read_only("other-app").fetch(remote_path, local_path)` — Read another app's files declared in `storage.read`. See [Keeping files between runs](storage.md).
 
-### Sending email (`pdt.utils.send_email`)
+### Starting another job (`pdt.utils.jobs`)
+
+`jobs.start("other-job")` starts one run of a job that the app's [`permissions.start`](settings.md#permissions-keys) lists, and returns the new run's ID, the ID that `pdt runs` and `pdt logs --id` show. It does not wait for the run to end. On Azure and AWS the run counts as a manual run, like one that `pdt run JOB --deployed` starts; on Google Cloud an alert about it says `Trigger: Schedule`. It raises `jobs.StartError` when the job is not in the list, or the cloud refuses; the message names the key or the role to fix.
 
 ```python
-from pdt.utils.send_email import send_email
+from pdt.utils import jobs
 
-send_email(
-    from_addr=app["config"]["email_from"],
-    to_addrs="team@example.com",  # string or list of strings
-    subject="Daily report",
-    body="Plain-text summary.",
-    html="<p>Optional HTML version.</p>",
-)
+run_id = jobs.start("github-data")
 ```
 
-Uses whichever transport env vars are configured (SMTP, Microsoft Graph, SES, or Resend), or prints to stdout when none are set. See [Sending email](email.md).
+A deployed app starts the deployed job as itself, with the right that `pdt deploy` gave it. During `pdt run`, `jobs.start` runs `pdt run JOB` on this computer in the background instead, so the run writes the same `.pdt/storage/JOB/` folder that [`storage.read`](storage.md#reading-another-apps-files) reads during `pdt run`. In a web app that `pdt run` serves in Docker, it raises `jobs.StartError` and names the `pdt run` command to start yourself.
+
+A PowerShell app, or any program in the app's container, runs `pdt run JOB --deployed` instead. Inside an app that may start `JOB`, that command does what `jobs.start` does and prints the run ID.
+
+### Sending an alert (`pdt.utils.alerts`)
+
+```python
+from pdt.utils import alerts
+
+alerts.send("compliance:changed", "3 devices changed.", devices=3,
+            options={"email": {"subject": "Compliance changed"}})
+```
+
+Sends one event with the name you choose to every entry under `alerts:` whose `events` match it, such as an email entry. `pdt.utils.send_email.send_email` still works, with a `DeprecationWarning`. See [Sending email](email.md).
 
 ### Web app visitor identity (`pdt.utils.auth`)
 
 ```python
 from pdt.utils.auth import current_user
 
-email = current_user(self.headers)  # returns email behind IAP, or "" locally
+email = current_user(self.headers)  # returns the visitor's email, or "" locally
 ```
+
+For a Sign out link, point it at `sign_out_url()`. It returns the sign-out address of the gate on the cloud the app runs on: `/?gcp-iap-mode=CLEAR_LOGIN_COOKIE` on Google Cloud, which ends the IAP session and shows Google's account chooser, and `/.auth/logout?post_logout_redirect_uri=/` on Azure, which ends the Container Apps sign-in and sends the visitor to the Microsoft sign-in. Show the link only when `current_user` names someone: a local `pdt run` has no sign-in. The `web-hello` example draws the visitor's email and the link in its page header; copy it, or draw them in your own page. A page that names the visitor should be sent with `Cache-Control: private, no-store`. An app that does not use Python can link to the same addresses.
 
 ### Microsoft Graph app-only auth (`pdt.utils.entra`)
 

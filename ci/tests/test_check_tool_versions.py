@@ -1,5 +1,3 @@
-"""check_tool_versions.py: which pins warn and which fail."""
-
 import importlib.util
 import sys
 from pathlib import Path

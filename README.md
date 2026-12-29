@@ -10,7 +10,7 @@ pdt builds, runs, and deploys apps—scheduled jobs and web apps—to AWS, Azure
 
 1. **Bring your scripts** - Drop in your PowerShell or Python files, or a web app with its own `Dockerfile`. pdt finds what they need and runs them.
 2. **One command to deploy** - No cloud skills needed. `pdt deploy` installs the tools it needs and opens the sign-in page for you.
-3. **Any cloud** - Move a job between AWS, Azure, Google Cloud, and Windows by changing one line, or deploy a web app behind Google sign-in on Google Cloud.
+3. **Any cloud** - Move a job between AWS, Azure, Google Cloud, and Windows by changing one line, or deploy a web app with Google sign-in on Google Cloud or Microsoft sign-in on Azure.
 4. **Know the cost first** - See the plan and a monthly cost estimate before anything changes.
 5. **Know when it breaks** - Health checks, logs, a local dashboard, and alerts to Slack, Teams, or email.
 
@@ -29,7 +29,7 @@ Every app gets the same building blocks for its [app profile](docs/types-of-apps
 | **Logs** | CloudWatch Logs | Log Analytics | Cloud Logging | Log files |
 | **Alerts** | Slack, Teams, email | Slack, Teams, email | Slack, Teams, email | Slack, Teams, email |
 
-Web apps (`app_profile: web`) run on Google Cloud Run behind Identity-Aware Proxy; see [Types of apps](docs/types-of-apps.md).
+Web apps (`app_profile: web`) run on Google Cloud Run with [Identity-Aware Proxy](https://cloud.google.com/iap/docs/concepts-overview) or on Azure Container Apps with [built-in authentication](https://learn.microsoft.com/en-us/azure/container-apps/authentication). Neither pdt nor your image runs sign-in code. See [Web apps](docs/types-of-apps.md#web-apps) and [Who can sign in](docs/settings.md#who-can-sign-in).
 
 ### Practices
 
@@ -47,13 +47,33 @@ Web apps (`app_profile: web`) run on Google Cloud Run behind Identity-Aware Prox
 
 Download and run the [pdt installer](https://github.com/AutoIDM/pdt/releases/latest/download/pdt-windows-x64.msi).
 
-### macOS / Linux - with uv
-
-Install [uv](https://docs.astral.sh/uv/), then pdt:
+Or install pdt with winget, then open a new terminal:
 
 ```
-curl -LsSf https://astral.sh/uv/install.sh | sh
-source $HOME/.local/bin/env
+winget install AutoIDM.pdt
+```
+
+Or paste this line into PowerShell or Command Prompt. It installs [uv](https://docs.astral.sh/uv/) if you do not have it, then installs pdt:
+
+```
+powershell -ExecutionPolicy ByPass -c "irm https://github.com/AutoIDM/pdt/releases/latest/download/install.ps1 | iex"
+```
+
+### macOS / Linux
+
+Paste this line into a terminal. It installs [uv](https://docs.astral.sh/uv/) if you do not have it, then installs pdt. To update pdt later, run `pdt upgrade`, or paste this line again.
+
+```
+curl -LsSf https://github.com/AutoIDM/pdt/releases/latest/download/install.sh | sh
+```
+
+Without `curl`, use `wget -qO- https://github.com/AutoIDM/pdt/releases/latest/download/install.sh | sh`. To check the script before it runs, see [Check a download](docs/install.md#check-a-download).
+
+### With uv
+
+If you already have [uv](https://docs.astral.sh/uv/), on any system:
+
+```
 uv tool install pdt-cli
 uv tool update-shell
 ```
@@ -125,16 +145,21 @@ A PowerShell job whose one script, `hello.ps1`, writes "Hello, world!". It is th
 
 PowerShell job. Writes a small CSV report with `Export-Csv`, and pdt keeps the file in the app's data store.
 
+### starter-integration
+
+A [Meltano app](docs/platforms.md#meltano-apps) to build an integration from. It reads customers from a CSV file, prepares the changes with dbt in DuckDB, and loads them into a local file, so it runs before you connect a system.
+
 ### web-hello
 
 A web app (`app_profile: web`) that greets the person who signed in.
 
 ## Support
 
-[AutoIDM](https://autoidm.com/service) makes pdt. Any issues, questions, ideas, or concerns? Use any of these methods to get a hold of us:
+[AutoIDM](https://www.autoidm.com/service?utm_source=pdt_readme&utm_medium=referral&utm_campaign=pdt) makes pdt. Any issues, questions, ideas, or concerns? Use any of these methods to get a hold of us:
 
-1. [Discord](https://autoidm.com/discord)
-2. Report a problem at https://github.com/AutoIDM/pdt/issues.
+1. Run `pdt help` to book a call, ask on Discord, or send us a message.
+2. [Discord](https://autoidm.com/discord)
+3. Report a problem at https://github.com/AutoIDM/pdt/issues.
 
 ## Documentation
 
@@ -152,12 +177,13 @@ A web app (`app_profile: web`) that greets the person who signed in.
 - [Choosing where apps run](docs/platforms.md): AWS, Azure, Google Cloud, Windows Task Scheduler, cloud builds, and custom Dockerfiles
 - [Deploying and operating](docs/deploy.md): plan, deploy, run, pause, secrets, destroy, CI, and troubleshooting
 - [Keeping files between runs](docs/storage.md): app storage, locked state sync, querying files with DuckDB, and reading another app's files
-- [Alerts](docs/alerts.md): send deploy and run notifications to Slack or Microsoft Teams
-- [Sending email](docs/email.md): send mail from an app over SMTP, Microsoft Graph, SES, or Resend
+- [Alerts](docs/alerts.md): send deploy and run notifications to Slack, Microsoft Teams, or email
+- [Sending email](docs/email.md): get alerts by email through Azure Communication Services, Microsoft 365, or an SMTP server
 - [The dashboard](docs/dashboard.md): `pdt gui`, the local browser view of every app's runs, logs, files, and SQL workbench
 
 ### Reference and AI agents
 
 - [Commands](docs/commands.md): every `pdt` command, its flags, exit codes, and `--json` output
 - [Settings](docs/settings.md): every key in the project and app `pdt.yml` files, every env var, precedence rules, and `.pdt/` files
+- [Migrations](docs/migrations.md): how pdt moves a project's settings when a release changes them, and every migration
 - [Using pdt with AI agents](docs/agents.md): safe non-interactive workflow, JSON schemas, guardrails, and project `AGENTS.md` (see also [llms.txt](llms.txt))

@@ -1,5 +1,3 @@
-"""A deploy of an app with no schedule asks for one and saves it in the app's pdt.yml."""
-
 import pytest
 import yaml
 
@@ -10,7 +8,6 @@ from pdt.config import merged_app
 
 @pytest.fixture
 def ps_app(project):
-    # A PowerShell app is a folder of .ps1 files; it needs no pdt.yml.
     folder = project / "ps-report"
     folder.mkdir()
     (folder / "report.ps1").write_text("Write-Output 'hi'\n")

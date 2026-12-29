@@ -9,8 +9,6 @@ from dotenv import dotenv_values
 
 from conftest import add_app
 from pdt import cli, config, deploy, deploy_common
-from pdt.utils import email_auth
-from pdt.utils.send_email import auth_env_file
 
 APP_YAML = """\
 env:
@@ -40,38 +38,28 @@ def clear(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
-def test_an_app_with_no_values_set_reports_both_problems(project, monkeypatch):
-    folder = add_app(project, "my-report", APP_YAML)
-    clear(monkeypatch)
-    config.load_env(folder)
-    assert config.check_env(config.merged_app("my-report")["env"]) == [
-        "missing required env var PDT_TOKEN",
-        "set one of: PDT_SECRET or PDT_KEY_B64",
-    ]
-
-
 def test_a_dot_env_file_the_environment_and_env_json_agree(project, monkeypatch):
     folder = add_app(project, "my-report", APP_YAML)
-    spec = config.merged_app("my-report")["env"]
+    app = config.merged_app("my-report")
 
     clear(monkeypatch)
     (folder / ".env").write_text("".join(f"{k}={v}\n" for k, v in VALUES.items()))
     config.load_env(folder)
-    from_file = config.check_env(spec)
+    from_file = config.check_env(app["env"]), deploy_common.gather_secrets(app)
 
     clear(monkeypatch)
     (folder / ".env").unlink()
     for name, value in VALUES.items():
         monkeypatch.setenv(name, value)
     config.load_env(folder)
-    from_environment = config.check_env(spec)
+    from_environment = config.check_env(app["env"]), deploy_common.gather_secrets(app)
 
     clear(monkeypatch)
     monkeypatch.setenv("PDT_ENV_JSON", json.dumps(VALUES))
     config.load_env(folder)
-    from_json = config.check_env(spec)
+    from_json = config.check_env(app["env"]), deploy_common.gather_secrets(app)
 
-    assert from_file == from_environment == from_json == []
+    assert from_file == from_environment == from_json == ([], VALUES)
 
 
 def test_the_environment_beats_a_dot_env_file_that_sets_the_same_name(project, monkeypatch):
@@ -110,11 +98,18 @@ def test_deploy_all_gives_each_app_its_own_dot_env(project, monkeypatch, first_e
     deployed = {}
 
     def fake_dispatch(provider, command, app_name, assume_yes, extra=None, rebuild=False,
-                      platform=None):
+                      platform=None, force=False):
         deployed[app_name] = os.environ.get("PDT_TOKEN")
         return 0
 
+    def child_process(app_name, args, env):
+        assert "PDT_TOKEN" not in env
+        os.environ.clear()
+        os.environ.update(env)
+        return deploy.deploy(app_name, assume_yes="--yes" in args), ""
+
     monkeypatch.setattr(deploy, "dispatch", fake_dispatch)
+    monkeypatch.setattr(deploy, "deploy_process", child_process)
     monkeypatch.setattr("sys.argv", ["pdt", "deploy", "--all", "--yes"])
     assert cli.main() == 0
     assert deployed == {"alerts": first_token, "vendor_status_alerts": "from-vendor"}
@@ -195,53 +190,6 @@ def test_a_run_py_started_from_the_project_root_uses_its_own_app_folder(project,
     }
 
 
-def test_gather_secrets_is_the_same_from_a_file_and_from_the_environment(project, monkeypatch):
-    folder = add_app(project, "my-report", APP_YAML)
-    app = config.merged_app("my-report")
-
-    clear(monkeypatch)
-    (folder / ".env").write_text("".join(f"{k}={v}\n" for k, v in VALUES.items()))
-    config.load_env(folder)
-    from_file = deploy_common.gather_secrets(app)
-
-    clear(monkeypatch)
-    (folder / ".env").unlink()
-    for name, value in VALUES.items():
-        monkeypatch.setenv(name, value)
-    config.load_env(folder)
-    from_environment = deploy_common.gather_secrets(app)
-
-    assert from_file == from_environment == VALUES
-
-
-def test_auth_env_file_uses_an_existing_dot_env_even_without_a_terminal(project):
-    folder = add_app(project, "my-report")
-    (folder / ".env").write_text("PDT_TOKEN=t-1\n")
-    assert auth_env_file(folder, interactive=False) == (folder / ".env").resolve()
-
-
-def test_auth_env_file_names_a_new_dot_env_when_pdt_can_ask(project):
-    folder = add_app(project, "my-report")
-    assert auth_env_file(folder, interactive=True) == folder / ".env"
-
-
-def test_saving_authorization_creates_no_file_in_a_ci_checkout(project, monkeypatch):
-    folder = add_app(project, "my-report")
-    clear(monkeypatch)
-    monkeypatch.delenv("PDT_ENV_SECRET_RESOURCE", raising=False)
-    monkeypatch.delenv(email_auth.CACHE_ENV, raising=False)
-    before = sorted(path.name for path in folder.iterdir())
-
-    env_file = auth_env_file(folder, interactive=False)
-    assert env_file is None
-    email_auth._save_cache(env_file, {"client_id": "abc"})
-
-    assert sorted(path.name for path in folder.iterdir()) == before
-    assert not (folder / ".env").exists()
-    cached = json.loads(base64.b64decode(os.environ[email_auth.CACHE_ENV]))
-    assert cached == {"client_id": "abc"}
-
-
 def refuse_input(prompt=""):
     raise AssertionError("confirm asked a question with no one to answer")
 
@@ -267,21 +215,12 @@ def test_confirm_treats_a_person_pressing_ctrl_d_as_no_without_advice(monkeypatc
         raise EOFError
 
     monkeypatch.delenv("CI", raising=False)
-    # Windows reads the line with input(); macOS and Linux read it key by key.
     monkeypatch.setattr("builtins.input", raise_eof)
     press("eof")
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.setattr("sys.stdout.isatty", lambda: True)
     assert deploy.confirm(["do a thing"], assume_yes=False) is False
     assert "--yes" not in capsys.readouterr().out
-
-
-def test_a_build_server_with_a_terminal_still_gets_no_dot_env(project, monkeypatch):
-    folder = add_app(project, "my-report")
-    monkeypatch.setenv("CI", "true")
-    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
-    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
-    assert auth_env_file(folder) is None
 
 
 PATH_YAML = """\

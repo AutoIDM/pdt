@@ -41,7 +41,7 @@ def deploy_settings(environment) -> dict:
         "subscription": SUBSCRIPTION, "resource_group": "pdt", "region": "eastus2",
         "registry": "pdtregistry", "environment": environment, "identity": "pdt-runner",
         "workspace": "pdt-logs", "vault": "pdt-vault", "deployer_object_id": "d",
-        "deployer_principal_type": "User", "suffix": "abc1234def", "token": "t",
+        "deployer_principal_type": "User", "suffix": "abc1234def", "token": "t", "tenant": "t",
     }
 
 
@@ -59,6 +59,8 @@ def plan_for(monkeypatch, settings, resources):
     monkeypatch.setattr(deploy_azure_container_apps, "gather_secrets", lambda app: {})
     monkeypatch.setattr(deploy_azure_container_apps, "check_shared_names",
                         lambda settings, resources: None)
+    monkeypatch.setattr(deploy_azure_container_apps, "refuse_profile_change",
+                        lambda resources, name, profile: None)
     fake_azure_reads(monkeypatch, read)
     monkeypatch.setattr(deploy_azure_container_apps, "az_json", read)
     monkeypatch.setattr(deploy_azure, "az_json", read)
@@ -74,7 +76,7 @@ def test_a_user_environment_creates_no_workspace_and_no_shared_group(monkeypatch
     plans, calls = plan_for(monkeypatch, deploy_settings(OWN),
                             lambda args: TAGGED if args[:3] == ("containerapp", "env", "show") else None)
     assert deploy_azure_container_apps.deploy(
-        {"name": "report", "schedule": "0 0 * * *", "storage": False, "platform": {}, "pause": False}, True) == DECLINED
+        {"name": "report", "schedule": "0 0 * * *", "storage": False, "storage_read": [], "platform": {}, "pause": False}, True) == DECLINED
     plan = "\n".join(plans[0])
     assert "use your own Container Apps environment my-group/my-env" in plan
     assert "workspace" not in plan
@@ -86,7 +88,7 @@ def test_a_missing_user_environment_fails_before_the_plan(monkeypatch, capsys):
     plans, _ = plan_for(monkeypatch, deploy_settings(OWN), lambda args: None)
     with pytest.raises(SystemExit):
         deploy_azure_container_apps.deploy(
-            {"name": "report", "schedule": "0 0 * * *", "storage": False, "platform": {}, "pause": False}, True)
+            {"name": "report", "schedule": "0 0 * * *", "storage": False, "storage_read": [], "platform": {}, "pause": False}, True)
     assert plans == []
     assert "my-group/my-env" in capsys.readouterr().out
 
@@ -96,7 +98,7 @@ def test_a_user_environment_in_another_region_fails_before_the_plan(monkeypatch,
                         lambda args: TAGGED | {"location": "West US"})
     with pytest.raises(SystemExit):
         deploy_azure_container_apps.deploy(
-            {"name": "report", "schedule": "0 0 * * *", "storage": False, "platform": {}, "pause": False}, True)
+            {"name": "report", "schedule": "0 0 * * *", "storage": False, "storage_read": [], "platform": {}, "pause": False}, True)
     assert plans == []
     assert "westus" in capsys.readouterr().out
 
@@ -104,7 +106,7 @@ def test_a_user_environment_in_another_region_fails_before_the_plan(monkeypatch,
 def test_the_default_plan_creates_the_shared_group_workspace_and_environment(monkeypatch):
     plans, _ = plan_for(monkeypatch, deploy_settings(SHARED), lambda args: None)
     deploy_azure_container_apps.deploy(
-        {"name": "report", "schedule": "0 0 * * *", "storage": False, "platform": {}, "pause": False}, True)
+        {"name": "report", "schedule": "0 0 * * *", "storage": False, "storage_read": [], "platform": {}, "pause": False}, True)
     plan = plans[0]
     assert "create resource group pdt-shared (shared by every pdt project in this subscription)" in plan
     assert "create Log Analytics workspace pdt-logs in pdt-shared" in plan
@@ -137,7 +139,7 @@ def test_destroy_releases_the_environment_and_the_shared_group_when_nothing_uses
     release = release_with(monkeypatch, [job_in("pdt", SHARED)])
     assert release == deploy_azure_container_apps.Release(environment=True, group=True)
     assert plain(deploy_azure_container_apps.release_actions(deploy_settings(SHARED), release)) == [
-        "delete Container Apps environment pdt-shared/pdt-eastus2 (no other job uses it)",
+        "delete Container Apps environment pdt-shared/pdt-eastus2 (no other app uses it)",
         "delete resource group pdt-shared and the Log Analytics workspace pdt-logs in it",
     ]
 
@@ -194,7 +196,7 @@ def test_destroy_keeps_the_environment_another_project_uses(monkeypatch):
                                          job_in("pdt-other", OWN)])
     assert (release.environment, release.group) == (False, False)
     assert plain([release.note]) == [
-        "Container Apps environment pdt-shared/pdt-eastus2 still runs 1 job "
+        "Container Apps environment pdt-shared/pdt-eastus2 still runs 1 app "
         "in resource group pdt-other; keeping it"]
 
 
@@ -217,7 +219,7 @@ def test_destroy_with_the_project_group_already_gone_still_releases_the_environm
     monkeypatch.setattr(deploy_azure_container_apps, "az_json", lambda *args: None)
     monkeypatch.setattr(deploy_azure_container_apps, "az_tsv", lambda *args: "false")
     fake_azure_reads(monkeypatch, lambda *args: None)
-    monkeypatch.setattr(deploy_azure_container_apps, "managed_secret", lambda *args: False)
+    monkeypatch.setattr(deploy_azure_container_apps, "secret_owned", lambda *args: False)
     monkeypatch.setattr(deploy_azure_container_apps, "environment_release",
                         lambda settings: deploy_azure_container_apps.Release(environment=True, group=True))
     monkeypatch.setattr(deploy_azure_container_apps, "confirm",

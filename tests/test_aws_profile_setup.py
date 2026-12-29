@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import stat
+import threading
 from pathlib import Path
 
 import boto3
@@ -75,7 +76,10 @@ def aws(project, tmp_path, monkeypatch):
     monkeypatch.setattr(deploy_aws, "can_ask", lambda: True)
     monkeypatch.setattr(deploy_aws.webbrowser, "open", lambda url: True)
     monkeypatch.setattr(deploy_aws, "portal_html", no_portal)
-    return home
+    yield home
+    for thread in threading.enumerate():
+        if thread.name.startswith("ThreadPoolExecutor"):
+            thread.join()
 
 
 def no_portal(start_url):
@@ -89,7 +93,6 @@ def answers(monkeypatch, *replies):
 
 
 def clients(monkeypatch, oidc, sso=None, accepts="us-east-1"):
-    """Fake AWS clients; IAM Identity Center accepts the start URL only in `accepts`."""
     made = []
 
     def client(service, region_name, **kwargs):

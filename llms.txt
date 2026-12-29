@@ -16,12 +16,13 @@
 - [Choosing where apps run](docs/platforms.md): AWS, Azure, Google Cloud, Windows Task Scheduler, cloud builds, custom Dockerfiles
 - [Deploying and operating](docs/deploy.md): `--plan`, deploy, run, secrets, pause/unpause, destroy, CI, troubleshooting
 - [Keeping files between runs](docs/storage.md): Persistent storage, locked state sync, `pdt storage query` (DuckDB), cross-app reads
-- [Alerts](docs/alerts.md): Slack and Microsoft Teams notifications (`pdt alerts setup`, `pdt alerts test`)
-- [Sending email](docs/email.md): SMTP, Microsoft Graph, SES, and Resend transports
+- [Alerts](docs/alerts.md): Slack, Microsoft Teams, and email notifications (`pdt alerts setup`, `pdt alerts test`), and alerts that an app sends itself (`pdt.utils.alerts.send`, `pdt alert`)
+- [Sending email](docs/email.md): email alerts over Azure Communication Services, Microsoft 365, or SMTP, and the email options of `alerts.send`
 - [The dashboard](docs/dashboard.md): `pdt gui` local browser dashboard and CSV SQL workbench
 
 ## Reference and AI agents
 
 - [Commands](docs/commands.md): Full CLI command reference, flags, `--json` behavior, and exit codes
 - [Settings](docs/settings.md): Complete `pdt.yml` schema, env vars, merge order, `.env`, and `.pdt/` files
-- [Using pdt with AI agents](docs/agents.md): Non-interactive workflow, JSON schemas, and guardrails for LLMs
+- [Migrations](docs/migrations.md): `pdt_migration`, how pdt moves a project's settings to the shape it reads, and every migration
+- [Using pdt with AI agents](docs/agents.md): Non-interactive workflow, JSON schemas (including web app URLs), and guardrails for LLMs

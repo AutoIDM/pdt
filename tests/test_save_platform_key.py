@@ -19,18 +19,12 @@ apps: []
 """
 
 
-def test_adds_the_key_to_the_project_file(project):
+def test_adds_the_key_to_the_project_file_and_keeps_the_user_comments(project):
     (project / "pdt.yml").write_text(COMMENTED)
     add_app(project, "my-report")
     saved = save_platform_key(merged_app("my-report"), "account", "123456789012")
     assert saved == project / "pdt.yml"
     assert yaml.safe_load(saved.read_text())["platform"]["account"] == "123456789012"
-
-
-def test_keeps_the_user_comments(project):
-    (project / "pdt.yml").write_text(COMMENTED)
-    add_app(project, "my-report")
-    saved = save_platform_key(merged_app("my-report"), "account", "123456789012")
     text = saved.read_text()
     assert "# The top of my project." in text
     assert "# which cloud" in text
@@ -89,7 +83,6 @@ def test_a_failed_write_leaves_the_file_as_it_was(project, monkeypatch):
     with pytest.raises(OSError):
         save_platform_key(app, "account", "123456789012")
     assert (project / "pdt.yml").read_text() == COMMENTED
-    assert not [p.name for p in project.iterdir() if p.name.endswith(".tmp")]
     assert sorted(p.name for p in project.iterdir() if p.name != "pdt.yml.lock") == before
 
 

@@ -1,6 +1,4 @@
-"""Managed services: what a project sends to AutoIDM, and the one sender every provider uses.
-
-A project turns it on in pdt.yml:
+"""What a project sends to AutoIDM when its pdt.yml has `managed_services`:
 
     managed_services:
       customer: cus_7a1c09e4b2
@@ -8,62 +6,21 @@ A project turns it on in pdt.yml:
       send_logs: [report]       # or true; false by default
       send_artifacts: false     # or a list, or true; false by default
 
-With no `managed_services`, pdt sends nothing and says nothing. Otherwise
-`sender` finds the registration (pdt.utils.autoidm): the cloud registration in
-the environment of a cloud job, else this computer's registration for the
-customer. When the env var CI is set, it finds none, so a CI job sends nothing.
-A project with no registration gets one warning in each pdt command, and
-sends nothing; WARNED_ENV keeps it to one warning across the processes of the
-command.
-
-pdt sends the same things for a scheduled run on every provider and for a
-`pdt run` on this computer:
-
-- send_run_history: the job:run-started event, then job:run-completed or
-  job:run-failed with exit_code, duration_seconds, and artifacts: the path and size
-  of each file in the run's output folder, also with send_artifacts off, at most
-  MAX_LISTED_ARTIFACTS, with artifacts_more for the rest (`artifact_list`). So
-  the run always gets an output folder in PDT_OUTPUT_DIR. And app:deployed after
-  each deploy, with the schedule, its time zone, the provider, and the place.
-  app:destroy-completed after each destroy, so AutoIDM forgets the app.
-- send_logs: the run's output as one upload, <run_id>.log. run_job writes the
-  command's output to a file as it prints it, because a cloud job's output goes
-  from the container to the cloud's log service, and the run cannot read it
-  back from there.
-- send_artifacts: the run's storage output folder (`output_folder`, the folder
-  pdt.utils.storage.sync and pdt.run_powershell upload), zipped as one upload,
-  <run_id>.zip. A link to a place outside the folder, or into a loop, is
-  skipped with a warning, and an output folder that is itself a link sends
-  nothing.
-
-A log or zip over MAX_UPLOAD_BYTES is skipped with a warning.
-
-Every event and upload names the project and the app by `backend_name`.
-
-A network error, an HTTP 5xx, a file pdt cannot read or zip, or a late send is
-one warning, and the run goes on with its own exit code. A 401 means AutoIDM
-refused the registration, as it does for a job whose parent installation was
-revoked: the sender sends nothing more, and run_job prints one warning that names
-the registration (`refusal`). The run keeps its own exit code.
-
-This module is in deploy_common.LIFECYCLE_MODULES, so it imports only what
-lifecycle.py's script header installs.
+A request that fails is a warning, and pdt does not send it again. After a 401,
+which means AutoIDM refused the registration, pdt sends nothing more. A deployed
+web app and a run in CI send nothing.
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
-import queue
 import re
 import tempfile
-import threading
-import time
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
 
 from pdt import config, console
 
@@ -73,24 +30,29 @@ CUSTOMER = re.compile(r"cus_[0-9a-f]{10}")
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 MAX_LISTED_ARTIFACTS = 500
 WARNED_ENV = "PDT_MANAGED_SERVICES_WARNED"
-JOB_RUN_STARTED = "job:run-started"
-APP_DEPLOY_COMPLETED = "app:deploy-completed"
 APP_DEPLOYED = "app:deployed"
-APP_DESTROY_COMPLETED = "app:destroy-completed"
-TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
-EXIT_WAIT_SECONDS = 15.0
-WAIT_STEP_SECONDS = 0.1
+APP_DESTROYED = "app:destroy-completed"
+# The project, app, run, and file names that AutoIDM takes.
 BACKEND_NAME = re.compile(r"(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}")
 
 
 def backend_name(name: str) -> str:
+    """`name` as AutoIDM takes it. The hash keeps `My Jobs` apart from `My-Jobs`."""
     if BACKEND_NAME.fullmatch(name):
         return name
     readable = re.sub(r"[^A-Za-z0-9._-]+", "-", name)[:119]
     return f"{readable}-{hashlib.sha256(name.encode()).hexdigest()[:8]}"
 
 
+def event_body(name: str, at: str, params: dict) -> dict:
+    params = {**params, "project": backend_name(params["project"]),
+              "app": backend_name(params["app"])}
+    return {"version": 1, "event": {"name": name, "at": at, "params": params}}
+
+
 def output_folder(app_dir: Path, run_id: str, fallback: Path) -> Path:
+    """The folder that storage.sync gives the run, or `fallback` when pdt cannot write in the
+    app folder."""
     folder = app_dir / ".pdt" / "runs" / run_id / "output"
     try:
         folder.parent.mkdir(parents=True, exist_ok=True)
@@ -101,6 +63,8 @@ def output_folder(app_dir: Path, run_id: str, fallback: Path) -> Path:
 
 
 def artifact_files(output: Path) -> list[Path]:
+    """Leaves out each link to a place outside `output`, so a run cannot send a file from
+    elsewhere on the computer."""
     if not output.is_dir():
         return []
     if output.is_symlink() or output.is_junction():
@@ -186,32 +150,17 @@ def warn_once(message: str) -> None:
     console.warn(message)
 
 
-def monitored(what: str, call: Callable[[], object], default: object = None):
-    try:
-        return call()
-    except Exception as e:
-        console.warn(f"AutoIDM did not get {what}: {console.escape(f'{type(e).__name__}: {e}')}")
-        return default
-
-
-def started(target: Callable[..., object], *args: object,
-            message: str = "") -> threading.Thread | None:
-    thread = threading.Thread(target=target, args=args, daemon=True)
-    try:
-        thread.start()
-    except RuntimeError as e:
-        if message:
-            console.warn(f"{message}: {console.escape(str(e))}")
-        return None
-    return thread
-
-
 def place(platform: dict) -> str | None:
+    """`<provider>:<account, subscription, or project>:<region>`, or None for windows."""
     provider = platform.get("provider")
     if provider not in config.CONTAINER_PROVIDERS:
         return None
     scope = next((str(platform[key]) for key in config.FOUND_KEYS if platform.get(key)), "")
     return f"{provider}:{scope}:{platform.get('region') or ''}"
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 @dataclass
@@ -224,30 +173,60 @@ class Sender:
     def wants(self, key: str) -> bool:
         return sends(self.settings, key, self.app)
 
-    def send(self, call) -> None:
+    def send(self, what: str, call) -> None:
         from pdt.utils import autoidm
         if self.refused:
             return
         try:
             call()
         except autoidm.AutoidmError as e:
-            if e.status != 401:
-                raise
-            self.refused = True
+            if e.status == 401:
+                self.refused = True
+                console.warn(self.refusal())
+            else:
+                console.warn(f"AutoIDM did not get {what}: {console.escape(str(e))}")
 
     def event(self, name: str, at: str, params: dict) -> None:
         from pdt.utils import autoidm
-        params = {**params, "project": backend_name(params["project"]),
-                  "app": backend_name(params["app"])}
-        body = {"version": 1, "event": {"name": name, "at": at, "params": params}}
-        self.send(lambda: autoidm.post(self.registration, "/v1/events", body))
+        body = event_body(name, at, params)
+        self.send(f"the {console.value(name)} event",
+                  lambda: autoidm.post(self.registration, "/v1/events", body))
 
     def upload(self, kind: str, data: bytes, filename: str, params: dict) -> None:
         from pdt.utils import autoidm
         body = {"kind": kind, "project": backend_name(params["project"]),
                 "app": backend_name(params["app"]),
                 "run_id": params["run_id"], "filename": filename}
-        self.send(lambda: autoidm.upload(self.registration, body, data))
+        self.send(f"the {kind} {console.value(filename)}",
+                  lambda: autoidm.upload(self.registration, body, data))
+
+    def run_started(self, at: datetime, name: str, params: dict) -> None:
+        if self.wants("send_run_history"):
+            self.event(name, at.strftime("%Y-%m-%dT%H:%M:%SZ"), params)
+
+    def run_ended(self, name: str, params: dict, duration: float, log: Path | None,
+                  output: Path | None) -> None:
+        run_id = str(params["run_id"])
+        files = None
+        listed = {}
+        if output is not None and (self.wants("send_run_history") or self.wants("send_artifacts")):
+            try:
+                files = artifact_files(output)
+                listed = artifact_list(output, files)
+            except OSError as e:
+                console.warn(f"AutoIDM did not get the artifact list of this run: "
+                             f"{console.escape(str(e))}")
+        if self.wants("send_run_history"):
+            self.event(name, now(), {**params, "duration_seconds": round(duration, 1), **listed})
+        if log is not None:
+            self.upload_log(log, f"{run_id}.log", params)
+        if files and self.wants("send_artifacts") and not self.refused:
+            try:
+                self.upload_artifacts(output, files, f"{run_id}.zip", params)
+            except (OSError, RuntimeError, ValueError, zipfile.BadZipFile,
+                    zipfile.LargeZipFile) as e:
+                console.warn(f"AutoIDM did not get the artifacts {console.value(run_id + '.zip')}: "
+                             f"{console.escape(str(e))}")
 
     def upload_log(self, log: Path, filename: str, params: dict) -> None:
         try:
@@ -284,35 +263,54 @@ class Sender:
                 return
             self.upload("artifact", archive.read_bytes(), filename, params)
 
+    def deployed(self, params: dict, app: dict, platform: dict) -> None:
+        from pdt import regions
+        if not self.wants("send_run_history"):
+            return
+        zone = regions.local_timezone() if app["timezone"] == "local" else app["timezone"]
+        schedule = config.cron_expression(app["schedule"]) if app["schedule"] else None
+        self.event(APP_DEPLOYED, now(), {**params, "schedule": schedule, "timezone": zone,
+                                         "place": place(platform)})
+
+    def destroyed(self, params: dict, platform: dict) -> None:
+        if self.wants("send_run_history"):
+            self.event(APP_DESTROYED, now(), {**params, "place": place(platform)})
+
     def refusal(self) -> str:
         from pdt.utils import autoidm
         found = self.registration
         if found.source == autoidm.ID_ENV:
             return (f"AutoIDM refused the cloud registration "
                     f"{console.value(found.installation_id)} of {console.value(self.app)} "
-                    f"({console.value(autoidm.ID_ENV)} in the app's secret), so it got nothing "
-                    "from this run. Ask AutoIDM whether it was revoked.")
+                    f"({console.value(autoidm.ID_ENV)} in the app's secret), so it isn't "
+                    f"receiving this app's runs. To make a new one, run "
+                    f"{console.value(f'pdt deploy {self.app} --force')} on a computer that is "
+                    "registered to AutoIDM.")
         key = Path(found.source).with_suffix(".key")
         return (f"AutoIDM refused the registration {console.value(found.installation_id)} in "
-                f"{console.value(found.source)}, so it got nothing from this run. Ask AutoIDM "
-                f"whether it was revoked. To register this computer again, delete "
+                f"{console.value(found.source)}, so it isn't receiving this app's runs on this "
+                f"computer. Ask AutoIDM whether it was revoked. To register this computer again, delete "
                 f"{console.value(found.source)} and {console.value(key)}, then run "
-                f"{console.value('pdt register')} in the project folder.")
+                f"{console.value('pdt register --code CODE')} with a new code.")
 
 
-def find_registration(customer: str, machine: bool = False):
+def find_registration(customer: str, machine: bool = False, warn: bool = True):
+    """Only this computer's own registration when `machine`. None comes with one warning,
+    unless `warn` is false."""
     from pdt.utils import autoidm
     try:
         found = (autoidm.machine_registration(customer) if machine
                  else autoidm.registration(customer))
     except (autoidm.AutoidmError, ValueError, KeyError) as e:
+        if not warn:
+            return None
         warn_once(f"pdt cannot use the AutoIDM registration for {console.value(customer)}: "
-                  f"{console.escape(str(e))}. pdt sends nothing to AutoIDM.")
+                  f"{console.escape(str(e))}. This computer sends nothing to AutoIDM.")
         return None
-    if found is None:
+    if found is None and warn:
         warn_once(f"This computer is not registered to AutoIDM for {console.value(customer)}, "
-                  f"so pdt sends nothing to AutoIDM. To register it, run "
-                  f"{console.value('pdt register')} in the project folder.")
+                  f"so it sends nothing to AutoIDM. To register it, run "
+                  f"{console.value('pdt register --code CODE')} with the code from AutoIDM.")
     return found
 
 
@@ -320,16 +318,7 @@ def in_ci() -> bool:
     return os.environ.get("CI", "").strip() != ""
 
 
-_senders: dict[str, Sender | None] = {}
-
-
-def sender(app: str) -> Sender | None:
-    if app not in _senders:
-        _senders[app] = monitored("this run", lambda: find_sender(app))
-    return _senders[app]
-
-
-def find_sender(app: str) -> Sender | None:
+def sender(app: str, warn: bool = True) -> Sender | None:
     if in_ci():
         return None
     try:
@@ -339,144 +328,5 @@ def find_sender(app: str) -> Sender | None:
         return None
     if found is None:
         return None
-    registration = find_registration(found["customer"])
+    registration = find_registration(found["customer"], warn=warn)
     return None if registration is None else Sender(app, found, registration)
-
-
-_queue: queue.Queue = queue.Queue()
-_open: list[list] = []
-_lock = threading.Condition()
-_thread: threading.Thread | None = None
-
-
-def _send_each() -> None:
-    while True:
-        item = _queue.get()
-        found, what, call, _state = item
-        with _lock:
-            skip = item[3] != "open"
-        if skip:
-            continue
-        try:
-            if not found.refused:
-                call()
-        except Exception as e:
-            with _lock:
-                if item[3] == "open":
-                    console.warn(f"AutoIDM did not get {what}: {console.escape(str(e))}")
-        with _lock:
-            if item[3] == "open":
-                item[3] = "done"
-            _lock.notify_all()
-
-
-def queue_send(found: Sender, what: str, call: Callable[[], None]) -> None:
-    global _thread
-    item = [found, what, call, "open"]
-    with _lock:
-        if _thread is None:
-            _thread = started(_send_each, message=f"AutoIDM did not get {what}")
-            if _thread is None:
-                return
-        _open.append(item)
-        _queue.put(item)
-
-
-def wait(seconds: float | None = None) -> None:
-    """On Windows before Python 3.14, a long wait on a lock does not see a Ctrl+C, so each wait
-    is short."""
-    deadline = time.monotonic() + (EXIT_WAIT_SECONDS if seconds is None else seconds)
-    with _lock:
-        try:
-            while time.monotonic() < deadline:
-                if _lock.wait_for(lambda: all(item[3] != "open" for item in _open),
-                                  min(WAIT_STEP_SECONDS, deadline - time.monotonic())):
-                    break
-        except KeyboardInterrupt:
-            pass
-        for item in _open:
-            if item[3] == "open":
-                item[3] = "late"
-                what = item[1]
-                console.warn(f"AutoIDM did not get {what}: pdt stopped waiting for it.")
-        _open.clear()
-    console.drain()
-
-
-def accept(event) -> None:
-    if event.name not in (JOB_RUN_STARTED, APP_DEPLOY_COMPLETED, APP_DESTROY_COMPLETED):
-        return
-    app = str(event.params["app"])
-    found = sender(app)
-    if found is None or not found.wants("send_run_history"):
-        return
-    at = event.at.strftime(TIME_FORMAT)
-    if event.name in (JOB_RUN_STARTED, APP_DESTROY_COMPLETED):
-        queue_send(found, f"the {console.value(event.name)} event",
-                   lambda: found.event(event.name, at, event.params))
-    else:
-        queue_send(found, f"the {console.value(APP_DEPLOYED)} event",
-                   lambda: found.event(APP_DEPLOYED, at,
-                                       {**event.params, **deployed_params(app)}))
-
-
-def deployed_params(app_name: str) -> dict[str, object]:
-    from pdt import regions
-    app = config.merged_app(app_name)
-    zone = regions.local_timezone() if app["timezone"] == "local" else app["timezone"]
-    schedule = config.cron_expression(app["schedule"]) if app["schedule"] else None
-    return {"schedule": schedule, "timezone": zone,
-            "place": place(config.deployed_platform(app_name))}
-
-
-@dataclass(frozen=True)
-class Run:
-    sender: Sender | None = None
-    scratch: Path | None = None
-    log: Path | None = None
-    output: Path | None = None
-
-
-def start_run(app: str, run_id: str, app_dir: Path) -> Run:
-    found = sender(app)
-    if found is None or not any(found.wants(key) for key in SEND_DEFAULTS):
-        return Run(found)
-    try:
-        scratch = Path(tempfile.mkdtemp(prefix=f"pdt-{run_id}-"))
-    except OSError as e:
-        console.warn(f"pdt cannot keep the output or the artifacts of this run for AutoIDM: "
-                     f"{console.escape(str(e))}")
-        return Run(found)
-    log = scratch / f"{run_id}.log" if found.wants("send_logs") else None
-    output = None
-    if found.wants("send_run_history") or found.wants("send_artifacts"):
-        output = monitored("the artifacts of this run",
-                           lambda: output_folder(app_dir, run_id, scratch / "output"))
-    return Run(found, scratch, log, output)
-
-
-def end_run(run: Run, name: str, params: dict, duration: float) -> bool:
-    found = run.sender
-    if found is None:
-        return False
-    run_id = str(params["run_id"])
-    files = None
-    if run.output is not None:
-        files = monitored("the artifacts of this run", lambda: artifact_files(run.output))
-    if found.wants("send_run_history"):
-        at = datetime.now(timezone.utc).strftime(TIME_FORMAT)
-        ended = {**params, "duration_seconds": round(duration, 1)}
-        if files is not None:
-            ended.update(monitored("the artifact list of this run",
-                                   lambda: artifact_list(run.output, files), {}))
-        queue_send(found, f"the {console.value(name)} event", lambda: found.event(name, at, ended))
-    if run.log is not None:
-        filename = f"{run_id}.log"
-        queue_send(found, f"the log {console.value(filename)}",
-                   lambda: found.upload_log(run.log, filename, params))
-    if files and found.wants("send_artifacts"):
-        zipname = f"{run_id}.zip"
-        queue_send(found, f"the artifacts {console.value(zipname)}",
-                   lambda: found.upload_artifacts(run.output, files, zipname, params))
-    wait()
-    return found.refused

@@ -4,7 +4,6 @@ RG = "pdt-verify"
 
 
 def reads(monkeypatch, answers):
-    """Answer az_json from answers, keyed by the first two words of the command."""
     def fake_az(*args):
         answer = answers.get(args[:2])
         return answer(*args) if callable(answer) else answer

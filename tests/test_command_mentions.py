@@ -1,12 +1,3 @@
-"""Every `pdt <command>` that the docs or pdt's own hints name exists in the parser.
-
-The mentions come from the Markdown docs, the example apps, the GUI templates,
-and the string literals in src/pdt other than docstrings: each `pdt ...` in
-backticks, each string given to a call that shows a command (`console.command`
-and the like), and each "run pdt ..." or "with: pdt ..." in a message. The check
-is the subcommand, its --options, and the action of `pdt storage` and `pdt secrets`.
-"""
-
 import argparse
 import ast
 import re
@@ -20,7 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src" / "pdt"
 DOCS = [ROOT / "README.md", ROOT / "AGENTS.md", ROOT / "verify" / "README.md",
         *sorted((ROOT / "docs").rglob("*.md"))]
-NOT_COMMANDS = {"pdt lgos", "pdt job runner", "pdt jobs in {}?"}
+NOT_COMMANDS = {"pdt lgos", "pdt job runner"}
 COMMAND_CALLS = {"command", "field", "next_steps", "deployed_next_steps"}
 SPAN = re.compile(r"`(pdt [^`]+)`")
 SAID = re.compile(r"(?i:\brun|\bwith:?|\bexample:?)\s+(pdt [^`;,)\n]+)")
@@ -41,7 +32,6 @@ def markdown_mentions(text: str) -> list[str]:
 
 
 def text_of(node) -> str | None:
-    """A string literal's text, with "{}" for each value an f-string fills in."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     if isinstance(node, ast.JoinedStr):
@@ -98,7 +88,6 @@ PARSER = cli.build_parser()
 
 
 def problem(command: str) -> str:
-    """Why `command` would not run as written, or "" when its command and options exist."""
     words = command.replace("\\|", "|").split()
     if command in NOT_COMMANDS or "{}" in words[1:2]:
         return ""

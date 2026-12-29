@@ -9,16 +9,27 @@ one environment per region, unless the user names an environment of their
 own. Each app owns one tagged job, named by `job_name`. A job named the
 old way, by `legacy_job_name`, is deleted on the next deploy of its app.
 
+The job holds DEPLOY_TAG and SECRET_TAG (`deploy_common.target_labels`),
+which deploy removes before its first write and writes as its last step, in
+a PATCH of the tags alone, so Azure starts no update of the job. A deploy
+that finds the tags it would write stops after one read of the job and
+changes nothing. When only the env values
+changed, deploy writes the Key Vault secret and the tags and nothing else,
+because the job reads its secret at the start of each run.
+
 The shared identity pulls the image and reads the app's Key Vault
 secret. Each job's own system-assigned identity holds the grants that
 name one app: its secret, and its folder of the data store.
 
-Deploy holds a CanNotDelete lock per app on the environment and on the
-ACR before the image build (`shared_locks`), so a destroy of another app
-that runs meanwhile cannot delete either; Azure refuses the delete while a
-lock exists, and destroy reports the refusal as "kept". Destroy removes its
-own locks first and re-reads `environment_users` right before it deletes
-the environment. The project lock sits on the ACR rather than on the
+A deploy holds a CanNotDelete lock per app on the environment and on the
+ACR from before the image build until the job exists (`shared_locks`), so a
+destroy of another app that runs meanwhile cannot delete either; Azure
+refuses the delete while a lock exists, and destroy reports the refusal as
+"kept". After the deploy the job itself keeps both: destroy re-reads
+`environment_users` and the project group right before it deletes them. A
+lock for the app's whole life would stop a deploy at Azure's limit of 20
+locks on one resource. A deploy that fails leaves its locks and no deploy
+tags, so the next deploy of the app, or its destroy, removes them. The project lock sits on the ACR rather than on the
 resource group, because a group lock is inherited by every resource in it
 and would stop a sibling app from deleting its own job; a locked ACR still
 blocks `az group delete`. The lock on the environment carries the
@@ -49,37 +60,40 @@ import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import Future, ThreadPoolExecutor
+from decimal import Decimal
 from pathlib import Path
 from typing import Callable, Iterator
 
-from pdt import config, console, lifecycle, regions, runs_cli
+from pdt import config, console, lifecycle, regions, runs_cli, sizes
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_azure import (
-    COMMON_PROVIDERS, ENVIRONMENT_TYPE, GRANT_NAME, JOBS_API_VERSION, MANAGEMENT_API, RECENT_RUNS, SECRET_ROLE,
+    COMMON_PROVIDERS, ENVIRONMENT_TYPE, GRANT_NAME, JOBS_API_VERSION, MANAGEMENT_API, READ_OPENER,
+    RECENT_RUNS, ROLE_IDS, ROLES_API_VERSION, SECRET_ROLE, START_ROLE,
     STORAGE_RESOURCE, STORE_ROLE, VAULT_RESOURCE, access_token, arm_get, arm_list, arm_url,
     assign_role, az, az_json, az_tsv,
     azure_settings, check_condition_size, check_shared_names, clean_name, cli_credential_store, cost_estimate,
     deleted_vault, delete_unless_locked,
-    destroy_group, disable_old_secret_versions, exchange_rate, ensure_group, ensure_group_and_vault,
+    destroy_group, disable_secret_version, exchange_rate, ensure_group, ensure_group_and_vault,
     ensure_secret, ensure_store, ensure_workspace, granted_secret_value, group_can_be_deleted,
     held_token_store, kept_group_deletes, list_remaining,
-    managed_by_pdt, managed_secret, note_if_unreadable, other_pdt_apps, owned_by, preflight,
-    portal_url, purge_secret, purge_vault, report_shared_kept, require_managed, resource_id, retail_price,
-    retained, revoke_app_registration, revoke_role, run_basis, run_quiet, secret_actions, secret_name,
-    secret_reads, secret_scope, secret_state, secret_versions, store_condition, store_description,
-    store_exists, store_plan, store_reads, store_settings, store_url, store_usage, workspace_keys,
-    workspace_resource,
+    managed_by_pdt, note_if_unreadable, other_pdt_apps, owned_by, preflight,
+    portal_url, purge_secret, purge_vault, report_shared_kept, refuse_profile_change, require_managed,
+    resource_id, retail_price,
+    ReadError, read_json, read_roles, retained, revoke_role, run_basis, run_quiet, secret_actions, secret_name,
+    secret_owned, secret_reads, secret_scope, secret_state, set_key_vault_secret,
+    store_condition, store_description, store_exists, store_plan, store_reads, store_settings,
+    store_url, store_usage, workspace_keys, workspace_resource,
 )
 from pdt.deploy_common import (
-    BUILD_TAG, CostEstimate, build_in_cloud, convert_from_usd, ensure_image, fail, gather_secrets,
-    image_action, keep_paused, keeps_secret, make_registration, reads_registration, registration_secrets,
-    run_build,
-    ignore_sigterm, run_secrets, ssh_build_args, stop_on_sigterm, store_cost_label, store_kept_line, warn_if_locked)
+    BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, cancel_registration,
+    convert_from_usd, ensure_image, fail, gather_secrets, held_registration, ignore_sigterm,
+    image_action, job_target, keep_paused, keeps_secret, make_registration, only_secrets_changed,
+    reads_registration, registration_secrets, report_cloud_name, report_job_page,
+    require_start_jobs, run_build, run_secrets, secret_contents, skip_unchanged, ssh_build_args,
+    stop_on_sigterm, store_cost_label, store_kept_line, target_labels, warn_if_locked)
 
 PROVIDERS = ("Microsoft.App", "Microsoft.ContainerRegistry",
              "Microsoft.OperationalInsights")
-CPU = "0.5"
-MEMORY = "1.0Gi"
 # A job update takes a few seconds; `az containerapp job update` waits a fixed 15.
 JOB_UPDATE_POLLS = 150
 JOB_UPDATE_POLL_SECONDS = 2
@@ -107,6 +121,92 @@ def build_image(stage: Path, settings: dict, image_name: str, cloud: bool) -> No
     run_build(["docker", "push", image])
 
 
+# A Basic registry has no policy that deletes an old image, so each deploy deletes the manifests
+# with no tag that are this old. A new build takes the tag `latest` from the image before it.
+IMAGE_KEEP = datetime.timedelta(days=7)
+# What a manifest read accepts: an index, as a Docker build pushes, or one image's manifest.
+MANIFEST_TYPES = ", ".join((
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json"))
+
+
+def registry_reader(settings: dict, repository: str) -> Callable[[str], dict | None]:
+    """A read of a path of the ACR's own API for `repository`, which answers None when the ACR
+    does not hold it.
+
+    The token for the ACR comes from the ARM token in two requests (the exchange and the
+    token endpoints of "Azure Container Registry authentication with tokens"). `az acr
+    manifest show` makes the same requests after it lists every resource of the subscription
+    to find the registry, which took 1 to 5 seconds a call.
+    """
+    server = f"{settings['registry']}.azurecr.io"
+    command = ("acr", "manifest", "show", "--registry", settings["registry"])
+    access = registry_token(settings, repository, "pull,metadata_read")
+    return lambda path: read_json(urllib.request.Request(f"https://{server}{path}", headers={
+        "Authorization": f"Bearer {access}", "Accept": MANIFEST_TYPES}), command)
+
+
+def registry_token(settings: dict, repository: str, actions: str) -> str:
+    server = f"{settings['registry']}.azurecr.io"
+    command = ("acr", "manifest", "show", "--registry", settings["registry"])
+
+    def token(endpoint: str, **fields: str) -> str:
+        form = urllib.parse.urlencode({"service": server, **fields}).encode()
+        answer = read_json(urllib.request.Request(f"https://{server}/oauth2/{endpoint}", form),
+                           command) or {}
+        return answer.get("refresh_token") or answer.get("access_token") or ""
+
+    refresh = token("exchange", grant_type="access_token", tenant=settings["tenant"],
+                    access_token=settings["token"])
+    return token("token", grant_type="refresh_token", refresh_token=refresh,
+                 scope=f"repository:{repository}:{actions}")
+
+
+def old_images(manifests: list[dict], kept: set[str], now: datetime.datetime) -> list[str]:
+    """The digests of the manifests with no tag that are IMAGE_KEEP old or more, but for `kept`."""
+    old = []
+    for manifest in manifests:
+        created = datetime.datetime.fromisoformat(
+            manifest["createdTime"][:19]).replace(tzinfo=datetime.UTC)
+        if (not manifest.get("tags") and manifest["digest"] not in kept
+                and now - created >= IMAGE_KEEP
+                and (manifest.get("changeableAttributes") or {}).get("deleteEnabled", True)):
+            old.append(manifest["digest"])
+    return old
+
+
+def delete_old_images(settings: dict, image_name: str, pinned: str) -> None:
+    """Delete the old images of the app from the ACR. The manifest of the tag `latest`, each
+    manifest that it names, and the image that the job runs stay.
+
+    A failed request stops the clean-up and not the deploy: the job already runs the new image.
+    """
+    registry = settings["registry"]
+    try:
+        read = registry_reader(settings, image_name)
+        latest = read(f"/v2/{image_name}/manifests/latest") or {}
+        kept = {entry["digest"] for entry in latest.get("manifests") or []}
+        kept.add(pinned.rpartition("@")[2])
+        listed = read(f"/acr/v1/{image_name}/_manifests?orderby=timeasc") or {}
+        old = old_images(listed.get("manifests") or [], kept, datetime.datetime.now(datetime.UTC))
+        if not old:
+            return
+        console.step(f"deleting {console.value(len(old))} old image manifest(s) of "
+                     f"{console.value(image_name)} from "
+                     f"ACR {console.value(registry)}")
+        access = registry_token(settings, image_name, "delete")
+        for digest in old:
+            request = urllib.request.Request(
+                f"https://{registry}.azurecr.io/v2/{image_name}/manifests/{digest}",
+                method="DELETE", headers={"Authorization": f"Bearer {access}"})
+            READ_OPENER.open(request, timeout=30).close()
+    except (ReadError, OSError) as exc:
+        console.note(f"ACR {console.value(registry)} kept the old images of "
+                     f"{console.value(image_name)}: {console.escape(str(exc))}")
+
+
 def pushed_image(settings: dict, image_name: str) -> str:
     """The image the job runs, by the digest of its linux/amd64 manifest.
 
@@ -115,13 +215,15 @@ def pushed_image(settings: dict, image_name: str) -> str:
     digest changes only with the image. A build that pushes no index has its tag's digest.
     """
     registry = settings["registry"]
-    manifest = json.loads(run_quiet("acr", "manifest", "show", "--registry", registry,
-                                    "--name", f"{image_name}:latest", "--output", "json"))
+    read = registry_reader(settings, image_name)
+    manifest = read(f"/v2/{image_name}/manifests/latest") or {}
     digests = [entry["digest"] for entry in manifest.get("manifests") or []
                if (entry.get("platform") or {}).get("architecture") == "amd64"]
-    digest = digests[0] if digests else az_tsv(
-        "acr", "repository", "show", "--name", registry, "--image", f"{image_name}:latest",
-        "--query", "digest")
+    digest = digests[0] if digests else (
+        (read(f"/acr/v1/{image_name}/_tags/latest") or {}).get("tag") or {}).get("digest")
+    if not digest:
+        fail(f"ACR {console.value(registry)} holds no image {console.value(image_name)}:latest "
+             "after the build")
     return f"{registry}.azurecr.io/{image_name}@{digest}"
 
 
@@ -309,9 +411,16 @@ def set_job_secret(job: str, rg: str, secret_uri: str, identity_id: str) -> None
         retry_access=True)
 
 
+def azure_memory(size: sizes.Size) -> str:
+    """"1.0Gi" for 1024 MiB, as `az containerapp` takes it."""
+    return f"{Decimal(size.memory_mib) / 1024:.1f}Gi"
+
+
 def job_body(registry: str, job: str, image: str, cron: str, identity_id: str,
              secret_uri: str | None, storage_url: str | None, app_name: str,
-             fingerprint: str) -> dict:
+             fingerprint: str, size: sizes.Size,
+             read_urls: dict[str, str] | None = None,
+             start_targets: dict[str, dict] | None = None) -> dict:
     """The parts of the job resource that deploy sets, as the resource manager API takes them."""
     env = []
     if secret_uri:
@@ -319,11 +428,16 @@ def job_body(registry: str, job: str, image: str, cron: str, identity_id: str,
         env.append({"name": "PDT_ENV_SECRET_RESOURCE", "value": secret_uri})
     if storage_url:
         env.append({"name": "PDT_STORAGE_URL", "value": storage_url})
+    if read_urls:
+        env.append({"name": "PDT_STORAGE_READ_URLS", "value": json.dumps(read_urls, sort_keys=True)})
+    if start_targets:
+        env.append({"name": "PDT_START_TARGETS",
+                    "value": json.dumps(start_targets, sort_keys=True)})
     secrets = [{"name": "pdt-env", "keyVaultUrl": secret_uri, "identity": identity_id}]
     return {
         "identity": {"type": "SystemAssigned,UserAssigned",
                      "userAssignedIdentities": {identity_id: {}}},
-        "tags": {"managed-by": "pdt", "pdt-app": app_name, BUILD_TAG: fingerprint},
+        "tags": job_tags(app_name, fingerprint),
         "properties": {
             "configuration": {
                 "triggerType": "Schedule", "replicaTimeout": 1800, "replicaRetryLimit": 0,
@@ -334,7 +448,8 @@ def job_body(registry: str, job: str, image: str, cron: str, identity_id: str,
             },
             "template": {"containers": [{
                 "name": job, "image": image, "env": env,
-                "resources": {"cpu": float(CPU), "memory": MEMORY},
+                # The resource manager API takes the vCPU count as a JSON number.
+                "resources": {"cpu": float(size.cpu), "memory": azure_memory(size)},
             }]},
         },
     }
@@ -360,7 +475,7 @@ def normalized_job(resource: dict) -> dict:
     return {
         "identity": sorted(part.strip() for part in (identity.get("type") or "").split(",")),
         "user_identities": sorted(key.lower() for key in identity.get("userAssignedIdentities") or {}),
-        "tags": resource.get("tags") or {},
+        "tags": without_target(resource.get("tags") or {}),
         "trigger": configuration.get("triggerType"),
         "replica_timeout": configuration.get("replicaTimeout"),
         "retry_limit": configuration.get("replicaRetryLimit"),
@@ -384,17 +499,20 @@ def normalized_job(resource: dict) -> dict:
 
 def reconcile_job(settings: dict[str, str], job: str, image: str, cron: str,
                   identity_id: str, secret_uri: str | None, storage_url: str | None,
-                  current: dict | None, app_name: str, fingerprint: str) -> dict | None:
+                  current: dict | None, app_name: str, fingerprint: str,
+                  size: sizes.Size,
+                  read_urls: dict[str, str] | None = None,
+                  start_targets: dict[str, dict] | None = None) -> dict | None:
     """Create or update the job. Return it as Azure now holds it, or None after a create."""
     rg = settings["resource_group"]
     body = job_body(settings["registry"], job, image, cron, identity_id, secret_uri,
-                    storage_url, app_name, fingerprint)
+                    storage_url, app_name, fingerprint, size, read_urls, start_targets)
     if current is None:
         env = body["properties"]["template"]["containers"][0]["env"]
         args = [
             "containerapp", "job", "create",
             "--name", job, "--resource-group", rg, "--image", image,
-            "--cron-expression", cron, "--cpu", CPU, "--memory", MEMORY,
+            "--cron-expression", cron, "--cpu", size.cpu_text(), "--memory", azure_memory(size),
             "--replica-timeout", "1800", "--replica-retry-limit", "0",
             "--parallelism", "1", "--replica-completion-count", "1",
             "--tags", "managed-by=pdt", f"pdt-app={app_name}", f"{BUILD_TAG}={fingerprint}",
@@ -496,10 +614,13 @@ def execution_run(execution: dict) -> runs_cli.Run:
     return runs_cli.Run(str(execution.get("name") or ""), started, ended, status)
 
 
-def list_runs(settings: dict, job: str) -> list[runs_cli.Run]:
-    execs = az_json("containerapp", "job", "execution", "list", "--name", job,
-                    "--resource-group", settings["resource_group"]) or []
-    found = [execution_run(execution) for execution in execs]
+def list_runs(settings: dict, job: str, required: bool = False) -> list[runs_cli.Run]:
+    command = ("containerapp", "job", "execution", "list", "--name", job,
+               "--resource-group", settings["resource_group"])
+    execs = (json.loads(run_quiet(*command, "--output", "json") or "null") if required
+             else az_json(*command)) or []
+    found = [execution_run(execution) for execution in execs
+             if (execution.get("properties") or {}).get("startTime")]
     found.sort(key=lambda run: run.started, reverse=True)
     if not found:
         return found
@@ -518,9 +639,16 @@ def list_runs(settings: dict, job: str) -> list[runs_cli.Run]:
 
 
 def log_query(settings: dict, query: str) -> list[list]:
-    workspace_id = az_tsv("monitor", "log-analytics", "workspace", "show",
-                          "--resource-group", settings["environment"].resource_group,
-                          "--workspace-name", settings["workspace"], "--query", "customerId")
+    workspace = az("monitor", "log-analytics", "workspace", "show",
+                   "--resource-group", settings["environment"].resource_group,
+                   "--workspace-name", settings["workspace"], "--query", "customerId",
+                   "--output", "tsv")
+    if workspace.returncode != 0:
+        console.warn_once(f"pdt cannot read Log Analytics workspace "
+                          f"{console.value(settings['workspace'])}, so it shows no logs or exit "
+                          f"codes: {console.escape(workspace.stderr.strip())}")
+        return []
+    workspace_id = workspace.stdout.strip()
     # `az monitor log-analytics query` needs an extension that pip cannot install
     # into pdt's uv environment, so this calls the query API directly.
     proc = az("rest", "--method", "post", "--resource", LOG_ANALYTICS_API,
@@ -537,7 +665,7 @@ def log_query(settings: dict, query: str) -> list[list]:
                               f"{console.escape(proc.stderr.strip())}")
         return []
     result = json.loads(proc.stdout or "null") or {}
-    return result.get("tables", [{}])[0].get("rows", [])
+    return (result.get("tables") or [{}])[0].get("rows") or []
 
 
 def read_lines(settings: dict, job: str, execution: str,
@@ -663,10 +791,28 @@ def stream_lines(settings: dict, job: str, run: runs_cli.Run,
         raise runs_cli.StreamError(f"Azure sent a log stream pdt cannot read: {exc!r}") from exc
 
 
+def history(app: dict, settings: dict) -> runs_cli.RunHistory:
+    job, current = find_job(settings, app["name"])
+    return runs_cli.RunHistory(
+        lambda: list_runs(settings, job, required=current is not None),
+        lambda run, since: read_lines(settings, job, run.id, since),
+        deployed=current is not None, page=lambda: job_history_url(settings, job),
+        store="Azure Log Analytics", delay=runs_cli.LOG_DELAY,
+        # Measured in October 2026: Log Analytics showed a line up to 133 s
+        # after the write. Only a run with no live log reads it.
+        hold=datetime.timedelta(seconds=150),
+        read_many=lambda chosen: read_many(settings, job, [run.id for run in chosen]),
+        stream=lambda run, follow: stream_lines(settings, job, run, follow),
+        place=runs_cli.LogPlace(
+            "Log Analytics workspace",
+            f"{settings['workspace']}, by execution name", "Execution",
+            lambda runs: [run.id for run in runs],
+            lambda: logs_query_url(settings, job),
+            lambda execution: logs_query_url(settings, job, execution)))
+
+
 def runs(app: dict, settings: dict, rest: list[str]) -> int:
-    job, _current = find_job(settings, app["name"])
-    return runs_cli.runs(lambda: list_runs(settings, job), app["name"], rest,
-                         page=job_history_url(settings, job))
+    return runs_cli.runs(history(app, settings), app["name"], rest)
 
 
 def job_url(settings: dict, job: str, action: str = "") -> str:
@@ -703,8 +849,14 @@ def pause(app: dict, settings: dict, paused: bool) -> int:
     return 0
 
 
+def deployed(app: dict, settings: dict) -> int:
+    _job, current = find_job(settings, app["name"])
+    console.data(json.dumps(current is not None))
+    return 0
+
+
 def kill(app: dict, settings: dict) -> int:
-    job = f"pdt-{app['name']}"
+    job, _current = find_job(settings, app["name"])
     running = [run for run in list_runs(settings, job) if run.status == "running"]
     for run in running:
         run_quiet("containerapp", "job", "stop", "--name", job,
@@ -736,6 +888,7 @@ def mr_run(app: dict, settings: dict, iid: str) -> int:
     env += [f"{lifecycle.TRIGGER_ENV}={lifecycle.MR_TRIGGER}", f"{lifecycle.MR_IID_ENV}={iid}"]
     env += [f"{name}={os.environ[name]}" for name in MR_ENV_NAMES if os.environ.get(name)]
     resources = container.get("resources") or {}
+    default = sizes.default("azure")
     name = None
     try:
         ensure_image(app, image, "linux/amd64", "ACR Tasks" if cloud else "", None,
@@ -743,8 +896,8 @@ def mr_run(app: dict, settings: dict, iid: str) -> int:
         output = run_quiet("containerapp", "job", "start", "--name", job,
                            "--resource-group", settings["resource_group"],
                            "--container-name", container["name"], "--image", image,
-                           "--cpu", str(resources.get("cpu", CPU)),
-                           "--memory", resources.get("memory", MEMORY),
+                           "--cpu", str(resources.get("cpu", default.cpu_text())),
+                           "--memory", resources.get("memory", azure_memory(default)),
                            "--env-vars", *env, "--output", "json",
                            slow=f"starting: Container Apps Job {console.value(job)}")
         try:
@@ -786,11 +939,12 @@ def start(app: dict, settings: dict, follow: bool = False) -> int:
            else f"{var['name']}={var.get('value', '')}"
            for var in container.get("env") or [] if var["name"] != lifecycle.TRIGGER_ENV]
     resources = container.get("resources") or {}
+    default = sizes.default("azure")
     output = run_quiet("containerapp", "job", "start", "--name", job,
                        "--resource-group", settings["resource_group"],
                        "--container-name", container["name"], "--image", container["image"],
-                       "--cpu", str(resources.get("cpu", CPU)),
-                       "--memory", resources.get("memory", MEMORY),
+                       "--cpu", str(resources.get("cpu", default.cpu_text())),
+                       "--memory", resources.get("memory", azure_memory(default)),
                        "--env-vars", *env, f"{lifecycle.TRIGGER_ENV}=manual", "--output", "json",
                        slow=f"starting: Container Apps Job {console.value(job)}")
     try:
@@ -807,23 +961,7 @@ def start(app: dict, settings: dict, follow: bool = False) -> int:
 
 def logs(app: dict, settings: dict, rest: list[str],
          new: Callable[[runs_cli.Run], bool] | None = None) -> int:
-    job, _current = find_job(settings, app["name"])
-    return runs_cli.logs(lambda: list_runs(settings, job),
-                         lambda run, since: read_lines(settings, job, run.id, since),
-                         app["name"], rest,
-                         store="Azure Log Analytics", delay=runs_cli.LOG_DELAY,
-                         # Measured in October 2026: Log Analytics showed a line up to 133 s
-                         # after the write. Only a run with no live log reads it.
-                         hold=datetime.timedelta(seconds=150),
-                         read_many=lambda chosen: read_many(settings, job,
-                                                            [run.id for run in chosen]),
-                         stream=lambda run, follow: stream_lines(settings, job, run, follow),
-                         new=new, place=runs_cli.LogPlace(
-                             "Log Analytics workspace",
-                             f"{settings['workspace']}, by execution name", "Execution",
-                             lambda runs: [run.id for run in runs],
-                             lambda: logs_query_url(settings, job),
-                             lambda execution: logs_query_url(settings, job, execution)))
+    return runs_cli.logs(history(app, settings), app["name"], rest, new=new)
 
 
 def unit_prices(region: str, currency: str, secrets: bool, storage: bool) -> dict[str, float]:
@@ -854,11 +992,12 @@ def price_list(region: str, currency: str, secrets: bool,
 
 def cost_estimate_for(region: str, cron: str, run_seconds: float | None, num_secrets: int,
                       usage: tuple[int, int] | None,
-                      price_read: Future[tuple[dict[str, float], str, str]]) -> CostEstimate:
+                      price_read: Future[tuple[dict[str, float], str, str]],
+                      size: sizes.Size) -> CostEstimate:
     try:
         unit, shown, converted = price_read.result()
         items = priced_items(config.runs_per_month(cron), *run_basis(run_seconds), num_secrets,
-                             usage, unit)
+                             usage, unit, size)
     except Exception as exc:
         fail(f"could not calculate the required monthly cost estimate: "
              f"{console.escape(str(exc))}")
@@ -868,12 +1007,12 @@ def cost_estimate_for(region: str, cron: str, run_seconds: float | None, num_sec
 
 
 def priced_items(runs: float, seconds: float, basis: str, num_secrets: int,
-                 usage: tuple[int, int] | None, prices: dict[str, float]) -> list[tuple[str, float]]:
-    gib = float(MEMORY.rstrip("Gi"))
-    run_cost = runs * seconds * (float(CPU) * prices["vCPU"] + gib * prices["memory"])
+                 usage: tuple[int, int] | None, prices: dict[str, float],
+                 size: sizes.Size) -> list[tuple[str, float]]:
+    run_cost = runs * seconds * (float(size.cpu) * prices["vCPU"]
+                                 + size.memory_mib / 1024 * prices["memory"])
     items = [
-        (f"Container Apps job: ~{runs:.0f} runs x {basis} "
-         f"x {float(CPU):g} vCPU / {gib:g} GiB", run_cost),
+        (f"Container Apps job: ~{runs:.0f} runs x {basis} x {size.describe()}", run_cost),
         ("Container Registry (Basic, shared)", prices["registry"] * 30.44),
     ]
     if num_secrets:
@@ -984,7 +1123,7 @@ def lock_owner(app_name: str) -> str:
 
 
 def shared_locks(settings: dict, owner: str) -> list[Lock]:
-    """The locks one app holds while deployed. A user's own environment gets none."""
+    """The locks one app holds during its deploy. A user's own environment gets none."""
     locks = [registry_lock(settings, owner)]
     if settings["environment"].managed:
         locks.append(environment_lock(settings, owner))
@@ -1033,11 +1172,73 @@ def legacy_job_name(app_name: str) -> str:
     return clean_name(f"pdt-{app_name}")
 
 
+def start_jobs(settings: dict[str, str], others: list[str]) -> dict[str, str]:
+    """The resource id of the Container Apps Job of each app `permissions.start` names, or ""
+    for one that is not deployed."""
+    found = {}
+    for other in others:
+        job, current = find_job(settings, other)
+        found[other] = (resource_id(settings, "Microsoft.App", "jobs", job)
+                        if current is not None and owned_by(current, other) else "")
+    return found
+
+
+def start_targets(found: dict[str, str]) -> dict[str, dict]:
+    """PDT_START_TARGETS: the Container Apps Job of each app `pdt.utils.jobs.start` may start."""
+    return {other: {"provider": "azure", "job": job_id, "api_version": JOBS_API_VERSION}
+            for other, job_id in found.items() if job_id}
+
+
+def held_starts(settings: dict[str, str], principal: str) -> list[str]:
+    """The Container Apps Jobs of the resource group on which `principal` holds START_ROLE:
+    what a deploy or a destroy must check, whatever the config says now."""
+    if not principal:
+        return []
+    query = urllib.parse.quote(f"principalId eq '{principal}'")
+    url = (f"{MANAGEMENT_API}/subscriptions/{settings['subscription']}/resourceGroups/"
+           f"{settings['resource_group']}/providers/Microsoft.Authorization/roleAssignments"
+           f"?$filter={query}&api-version={ROLES_API_VERSION}")
+    try:
+        found = arm_list(settings["token"], url, ("role", "assignment", "list",
+                                                   "--assignee-object-id", principal, "--all"))
+    except ReadError as exc:
+        console.note(f"pdt could not read which Container Apps Jobs {console.value(principal)} "
+                     f"may start ({console.escape(str(exc))}); it keeps those roles")
+        return []
+    found = found or []
+    # The resource manager API nests each assignment's fields in properties; the CLI does not.
+    assignments = [item.get("properties") or item for item in found]
+    return [item["scope"] for item in assignments
+            if str(item.get("roleDefinitionId") or "").endswith(f"/{ROLE_IDS[START_ROLE]}")
+            and "/providers/microsoft.app/jobs/" in str(item.get("scope") or "").lower()]
+
+
+def stale_starts(held: list[str], found: dict[str, str]) -> list[str]:
+    wanted = {job_id.lower() for job_id in found.values() if job_id}
+    return [scope for scope in held if scope.lower() not in wanted]
+
+
+def start_plan_lines(who: str, found: dict[str, str], stale: list[str]) -> list:
+    return ([console.Markup(f"allow {console.value(who)} to start Container Apps Job "
+                            f"{console.value(job_id.rsplit('/', 1)[-1])} "
+                            f"({console.value(START_ROLE)})")
+             for job_id in found.values() if job_id]
+            + [console.Markup(f"remove {console.value(who)} access to start Container Apps Job "
+                              f"{console.value(scope.rsplit('/', 1)[-1])}") for scope in stale])
+
+
+def grant_starts(principal: str, found: dict[str, str], stale: list[str]) -> None:
+    for job_id in found.values():
+        if job_id:
+            assign_role(job_id, principal, START_ROLE)
+    for scope in stale:
+        revoke_role(scope, principal, START_ROLE)
+
+
 def find_job(settings: dict[str, str], app_name: str) -> tuple[str, dict | None]:
     """The app's job under its current name, else under the name pdt used before `job_name`."""
     job = job_name(settings, app_name)
-    current = arm_get(settings["token"], job_url(settings, job),
-                      ("containerapp", "job", "show", "--name", job))
+    current = job_resource_or_none(settings, job)
     if current is None:
         legacy = legacy_job_name(app_name)
         old = arm_get(settings["token"], job_url(settings, legacy),
@@ -1047,6 +1248,30 @@ def find_job(settings: dict[str, str], app_name: str) -> tuple[str, dict | None]
     return job, current
 
 
+def without_target(tags: dict[str, str]) -> dict[str, str]:
+    return {key: tag for key, tag in tags.items() if key not in (DEPLOY_TAG, SECRET_TAG)}
+
+
+def place_values(settings: dict) -> dict[str, str]:
+    """Each value of `settings` that changes what a deploy writes, for `target_labels`."""
+    return {"environment": repr(settings["environment"]),
+            **{key: settings[key] for key in (
+                "subscription", "region", "resource_group", "identity", "workspace", "registry",
+                "vault")}}
+
+
+def write_tags(settings: dict, job: str, tags: dict[str, str]) -> bool:
+    """Replace the job's tags with `tags`. A PATCH of the tags alone starts no update of the
+    job. The tags API is not used: right after a job update it wrote back the tags the job
+    had before the update. False when the write failed."""
+    return az_json("rest", "--method", "patch", "--url", job_url(settings, job),
+                   "--body", json.dumps({"tags": tags})) is not None
+
+
+def job_tags(app_name: str, fingerprint: str) -> dict[str, str]:
+    return {"managed-by": "pdt", "pdt-app": app_name, BUILD_TAG: fingerprint}
+
+
 @dataclasses.dataclass(frozen=True)
 class JobReads:
     current: dict | None
@@ -1054,9 +1279,14 @@ class JobReads:
     executions: list
 
 
-def job_reads(settings: dict, job: str, legacy: str) -> JobReads:
+def job_resource_or_none(settings: dict, job: str) -> dict | None:
+    return arm_get(settings["token"], job_url(settings, job),
+                   ("containerapp", "job", "show", "--name", job))
+
+
+def job_reads(settings: dict, job: str, legacy: str, current: dict | None) -> JobReads:
+    """The reads that follow `current`, the job as `job_resource_or_none` read it."""
     token = settings["token"]
-    current = arm_get(token, job_url(settings, job), ("containerapp", "job", "show", "--name", job))
     if current is None:
         old = arm_get(token, job_url(settings, legacy), (
             "containerapp", "job", "show", "--name", legacy)) if legacy != job else None
@@ -1067,20 +1297,30 @@ def job_reads(settings: dict, job: str, legacy: str) -> JobReads:
 
 
 def store_state(token: str, store: dict, deployer) -> tuple[tuple, tuple[int, int] | None]:
-    reads = store_reads(token, store)
-    return reads, store_usage(deployer) if reads[2] else None
+    if deployer is None:
+        return store_reads(token, store), None
+    with ThreadPoolExecutor(2) as pool:
+        reads_fut = pool.submit(store_reads, token, store)
+        usage_fut = pool.submit(store_usage, deployer)
+        reads = reads_fut.result()
+        if not reads[2]:
+            return reads, None
+        return reads, usage_fut.result()
 
 
-READ_THREADS = 12
+READ_THREADS = 16
 
 
-def read_state(settings: dict, job: str, legacy: str, sid: str, wanted_secret: bool,
-               locks: list[Lock], store: dict | None, deployer, currency: str) -> dict:
+def read_state(settings: dict, name: str, wanted_secret: bool, vault_token: str,
+               locks: list[Lock], store: dict | None, deployer, currency: str,
+               job: tuple[str, str, dict | None] | None = None) -> dict:
+    """The reads a deploy plans from, at the same time. `vault_token` reads the app's Key Vault
+    secret; the caller gets it on the main thread, because `az` runs in this process. `job` is
+    (job name, legacy name, the job as read) for a job, and None for a web app."""
     token = settings["token"]
     rg = settings["resource_group"]
     environment = settings["environment"]
     group_id = f"/subscriptions/{settings['subscription']}/resourceGroups/{rg}"
-    vault_token = access_token(VAULT_RESOURCE) if wanted_secret else ""
     with console.waiting("reading: resources and prices"), \
             ThreadPoolExecutor(READ_THREADS) as pool:
         price_read = pool.submit(price_list, settings["region"], currency, wanted_secret, bool(store))
@@ -1098,13 +1338,38 @@ def read_state(settings: dict, job: str, legacy: str, sid: str, wanted_secret: b
             reads["shared_group"] = pool.submit(arm_get, token, arm_url(shared_group_id(settings)), (
                 "group", "show", "--name", environment.resource_group))
             reads["workspace"] = pool.submit(workspace_resource, settings)
-        reads["job"] = pool.submit(job_reads, settings, job, legacy)
-        reads["missing_locks"] = pool.submit(
-            lambda: [lock for lock in locks if not lock.exists(token)])
-        reads["secret"] = pool.submit(secret_reads, settings, vault_token, sid, wanted_secret)
+        if job:
+            reads["job"] = pool.submit(job_reads, settings, *job)
+        lock_reads = [(lock, pool.submit(lock.exists, token)) for lock in locks]
+        reads["secret"] = pool.submit(secret_reads, settings, vault_token, name, wanted_secret)
         if store:
             reads["store"] = pool.submit(store_state, token, store, deployer)
-    return {**{key: read.result() for key, read in reads.items()}, "price_read": price_read}
+        missing_locks = [lock for lock, fut in lock_reads if not fut.result()]
+    return {**{key: read.result() for key, read in reads.items()},
+            "missing_locks": missing_locks, "price_read": price_read}
+
+
+def read_held_roles(settings: dict, sid: str, values: dict, store: dict | None,
+                    store_present: bool, vault_exists: bool, identity: dict | None,
+                    job: dict | None, extra: list[tuple[str, str, str]] = ()) -> None:
+    """Read at the same time each role assignment that the deploy checks and whose scope and
+    principal exist before it writes (`read_roles`), so each check reads nothing."""
+    vault_id = resource_id(settings, "Microsoft.KeyVault", "vaults", settings["vault"])
+    deployer = settings["deployer_object_id"]
+    runner = ((identity or {}).get("properties") or {}).get("principalId")
+    principal = ((job or {}).get("identity") or {}).get("principalId")
+    held = [(vault_id, deployer, SECRET_ROLE)] if vault_exists else []
+    if runner:
+        held += [(resource_id(settings, "Microsoft.ContainerRegistry", "registries",
+                              settings["registry"]), runner, "AcrPull"),
+                 (vault_id, runner, "Key Vault Secrets User")]
+    if store and store_present:
+        held.append((store["container_id"], deployer, STORE_ROLE))
+    if principal and values:
+        held.append((secret_scope(settings, sid), principal, SECRET_ROLE))
+    if principal and store and store_present:
+        held.append((store["container_id"], principal, STORE_ROLE))
+    read_roles(settings["token"], held + list(extra))
 
 
 def retire_job(settings: dict[str, str], job: str, current: dict, store: dict | None,
@@ -1128,9 +1393,11 @@ def secrets(app: dict, action: str, assume_yes: bool, name: str | None = None) -
     sid = secret_name(app_name)
     with console.waiting("reading: resources"), ThreadPoolExecutor(READ_THREADS) as pool:
         job_read = pool.submit(find_job, settings, app_name)
-        secret_read = pool.submit(secret_reads, settings, access_token(VAULT_RESOURCE), sid, True)
+        secret_read = pool.submit(secret_reads, settings, access_token(VAULT_RESOURCE), app_name, True)
     job, _current = job_read.result()
-    _vault_exists, current = secret_state(settings, sid, app_name, secret_read.result())
+    secret_result = secret_read.result()
+    previous_secret_id = (secret_result[1] or {}).get("id") if secret_result else None
+    _vault_exists, current = secret_state(settings, sid, app_name, secret_result)
 
     def write(values: dict[str, str]) -> None:
         payload = json.dumps(values, sort_keys=True)
@@ -1138,19 +1405,62 @@ def secrets(app: dict, action: str, assume_yes: bool, name: str | None = None) -
         identity_id = az_tsv("identity", "show", "--name", settings["identity"],
                              "--resource-group", settings["resource_group"], "--query", "id")
         set_job_secret(job, settings["resource_group"], secret_uri, identity_id)
-        disable_old_secret_versions(settings, sid)
+        if current != payload:
+            disable_secret_version(previous_secret_id)
 
     return run_secrets(action, app, current, write, assume_yes, name)
 
 
+def deploy_secret(settings: dict, name: str, job: str, values: dict[str, str],
+                  tags: dict[str, str], assume_yes: bool, plan_only: bool) -> int:
+    """The deploy of a job whose env values are its one change: a new version of its Key Vault
+    secret, which the job reads at the start of each run. `tags` are the job's tags with the
+    new DEPLOY_TAG and SECRET_TAG."""
+    sid = secret_name(name)
+    actions = [console.Markup(f"update Key Vault secret {console.value(sid)} "
+                              f"({secret_contents(values)})")]
+    if plan_only:
+        return show_plan(actions)
+    if not confirm(actions, assume_yes):
+        console.warn("Aborted; nothing was changed.")
+        return DECLINED
+    previous = az_json("keyvault", "secret", "show", "--vault-name", settings["vault"],
+                       "--name", sid)
+    console.step(f"writing Key Vault secret {console.value(sid)}")
+    set_key_vault_secret(settings["vault"], sid, json.dumps(values, sort_keys=True), name)
+    disable_secret_version((previous or {}).get("id"))
+    if not write_tags(settings, job, tags):
+        console.warn(f"Writing tag {console.value(DEPLOY_TAG)} on Container Apps Job "
+                     f"{console.value(job)} failed, so the next deploy deploys every resource "
+                     "again.")
+    console.done(f"Deployed {console.value(name)}.")
+    return 0
+
+
 def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
-    cloud = build_in_cloud(app, "ACR Tasks", "linux/amd64")
     console.status("Checking your Azure sign-in...")
     settings = preflight(app, azure_settings(app))
     name = app["name"]
     job = job_name(settings, name)
-    cron = config.cron_expression(app["schedule"])
+    words = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    reason = "" if job == f"pdt-{words}-{job[-7:]}" else " (Azure allows at most 32 characters)"
+    report_cloud_name(f"Azure job {console.value(name)} -> {console.value(job)}{reason}")
+    report_job_page(portal_url(settings, "resource" + resource_id(settings, "Microsoft.App", "jobs", job)
+                               + "/overview"))
     values = gather_secrets(app)
+    with console.waiting(f"reading: Container Apps Job {console.value(job)}"):
+        current_job = job_resource_or_none(settings, job)
+    held_tags = (current_job or {}).get("tags") or {}
+    place = place_values(settings)
+    target = job_target(app, "linux/amd64", values, place, held_tags)
+    if skip_unchanged(app, held_tags, target, plan_only):
+        return 0
+    if only_secrets_changed(held_tags, target) and not reads_registration():
+        return deploy_secret(settings, name, job, values, without_target(held_tags) | target,
+                             assume_yes, plan_only)
+    cloud = build_in_cloud(app, "ACR Tasks", "linux/amd64")
+    cron = config.cron_expression(app["schedule"])
+    size = sizes.size(app, "azure")
     sid = secret_name(name)
     rg = settings["resource_group"]
 
@@ -1159,12 +1469,17 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                    f"({console.value(settings['region'])})...")
     locks = shared_locks(settings, lock_owner(name))
     legacy = legacy_job_name(name)
-    store = store_settings(settings) if app["storage"] else None
+    read_apps = config.storage_read(app)
+    has_own_store = bool(app["storage"])
+    store = store_settings(settings) if (has_own_store or read_apps) else None
     wanted_secret = bool(values) or reads_registration()
-    state = read_state(settings, job, legacy, sid, wanted_secret, locks, store,
+    state = read_state(settings, name, wanted_secret,
+                       access_token(VAULT_RESOURCE) if wanted_secret else "", locks, store,
                        held_token_store(settings, name, access_token(STORAGE_RESOURCE))
-                       if store else None, regions.local_currency())
+                       if has_own_store else None, regions.local_currency(),
+                       (job, legacy, current_job))
     check_shared_names(settings, state["resources"])
+    refuse_profile_change(state["resources"], name, "job")
     group = state["group"]
     require_managed(group, f"resource group {console.value(rg)}")
     group_exists = group is not None
@@ -1207,11 +1522,16 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if store:
         store_found, store_used = state["store"]
         store_present = store_exists(store, store_found)
-        usage = store_used if store_present else (0, 0)
-        note_if_unreadable(usage)
+        if has_own_store:
+            usage = store_used if store_present else (0, 0)
+            note_if_unreadable(usage)
 
     image = f"{settings['registry']}.azurecr.io/{name}:latest"
     deployed = ((current_job or {}).get("tags") or {}).get(BUILD_TAG)
+    starts = start_jobs(settings, app.get("permissions_start", []))
+    require_start_jobs(app, [other for other, job_id in starts.items() if not job_id],
+                       "Container Apps Job", plan_only)
+    held_principal = ((current_job or {}).get("identity") or {}).get("principalId") or ""
     actions = ["register required Azure resource providers"]
     actions += environment_actions(settings, environment_exists, logs_exist,
                                    shared_group_exists)
@@ -1225,10 +1545,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         "(required for managed-identity image pulls)"))
     for lock in locks:
         actions.append(console.Markup(
-            f"create lock {console.value(lock.name)} on {lock.label} (keeps it while "
-            f"{console.value(name)} is deployed)"
-            if lock in missing_locks
-            else f"use existing lock {console.value(lock.name)} on {lock.label}"))
+            f"hold lock {console.value(lock.name)} on {lock.label} during the deploy"))
     actions.append(console.Markup(("use existing" if identity else "create")
                                   + f" managed identity {console.value(settings['identity'])}"))
     actions.append(console.Markup(("use existing" if vault_exists else "create")
@@ -1236,9 +1553,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     actions.append("ensure scoped Key Vault secret permissions for the deployer "
                    "and managed identity")
     if store:
-        read_apps = config.storage_read(app)
-        check_condition_size(name, read_apps)
-        actions += store_plan(store, store_present, name, job, read_apps)
+        check_condition_size(name, read_apps, write=has_own_store)
+        actions += store_plan(store, store_present, name, job, read_apps, write=has_own_store)
     actions.append(image_action(
         app, console.Markup(f"build and push image {console.value(image)}"),
         "ACR Tasks" if cloud else ""))
@@ -1251,18 +1567,27 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if values:
         actions.append(console.Markup(f"allow {console.value(job)} to update its own Key Vault "
                                       f"secret {console.value(sid)}"))
+    actions += start_plan_lines(job, starts,
+                                stale_starts(held_starts(settings, held_principal), starts))
     actions.append(console.Markup(("update, if it changed," if current_job else "create")
-                                  + f' Container Apps Job {console.value(job)}: '
+                                  + f' Container Apps Job {console.value(job)} '
+                                  f'({console.value(size.describe())}): '
                                   f'"{console.value(cron)}" (UTC)'
                                   + (" (paused)" if app["pause"] else "")))
     cost = cost_estimate_for(settings["region"], cron, average_run_seconds(executions),
-                             1 if values else 0, usage, state["price_read"])
+                             1 if values else 0, usage, state["price_read"], size)
     if plan_only:
         return show_plan(actions, cost)
     if not confirm(actions, assume_yes, cost):
         console.warn("Aborted; nothing was changed.")
         return DECLINED
 
+    if without_target(held_tags) != held_tags and not write_tags(settings, job,
+                                                                 without_target(held_tags)):
+        fail(f"removing tag {console.value(DEPLOY_TAG)} from Container Apps Job "
+             f"{console.value(job)} failed; nothing was changed. Run the deploy again.")
+    read_held_roles(settings, sid, values, store, store_present, vault_exists, identity,
+                    current_job)
     found = {"Microsoft.App": environment_exists or current_job is not None,
              "Microsoft.ContainerRegistry": registry_exists,
              "Microsoft.OperationalInsights": logs_exist,
@@ -1272,7 +1597,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     vault_id = ensure_group_and_vault(
         settings, tuple(name for name in (*COMMON_PROVIDERS, *PROVIDERS) if not found[name]),
         vault_exists, group)
-    if vault_exists and current_secret is None and wanted_secret and not keeps_secret():
+    if vault_exists and current_secret is None and reads_registration() and not keeps_secret():
         current_secret = granted_secret_value(settings, sid)
         values.update(registration_secrets(current_secret))
     if not registry_exists:
@@ -1311,8 +1636,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     pinned = containers[0].get("image") or ""
 
     def current() -> bool:
-        return az_json("acr", "manifest", "show", "--registry", settings["registry"],
-                       "--name", pinned.rpartition("/")[2]) is not None
+        repository, _, digest = pinned.rpartition("/")[2].partition("@")
+        return registry_reader(settings, repository)(
+            f"/v2/{repository}/manifests/{digest}") is not None
 
     def build(stage: Path) -> None:
         nonlocal pinned
@@ -1333,8 +1659,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     console.step(f"reconciling Container Apps Job {console.value(job)}")
     try:
         resource = reconcile_job(settings, job, pinned, cron, identity_id, secret_uri,
-                                 store_url(store, name) if store else None, current_job, name,
-                                 fingerprint)
+                                 store_url(store, name) if has_own_store else None, current_job,
+                                 name, fingerprint, size,
+                                 {other: store_url(store, other) for other in read_apps},
+                                 start_targets(starts))
     except SystemExit:
         report_job_failure(settings, job)
         raise
@@ -1343,28 +1671,41 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         job, rg)
     if secret_uri:
         if current_secret != payload and not kept_secret:
-            disable_old_secret_versions(settings, sid)
+            previous_secret = state["secret"][1] if state["secret"] else None
+            disable_secret_version((previous_secret or {}).get("id"))
         assign_role(secret_scope(settings, sid), principal, SECRET_ROLE)
     if store:
         assign_role(store["container_id"], principal, STORE_ROLE,
-                    condition=store_condition(name, config.storage_read(app)))
+                    condition=store_condition(name, read_apps, write=has_own_store))
+    grant_starts(principal, starts, stale_starts(held_starts(settings, principal), starts))
+    for lock in locks:
+        lock.remove()
+    delete_old_images(settings, name, pinned)
+    target = target_labels(app, "linux/amd64", values, place)
+    if not write_tags(settings, job, job_tags(name, fingerprint) | target):
+        console.warn(f"Writing tag {console.value(DEPLOY_TAG)} on Container Apps Job "
+                     f"{console.value(job)} failed, so the next deploy deploys every resource "
+                     "again.")
     console.done(f"Deployed {console.value(name)}.")
     return 0
 
 
 def environment_users(settings: dict, token: str) -> dict[str, int]:
-    """Jobs outside this project's group that run in the environment, by group."""
+    """Jobs and web apps outside this project's group that run in the environment, by group."""
     wanted = settings["environment"].resource_id(settings["subscription"]).lower()
     users: dict[str, int] = {}
-    for job in arm_list(token, arm_url(
-            f"/subscriptions/{settings['subscription']}/providers/Microsoft.App/jobs"),
-            ("containerapp", "job", "list")) or []:
-        match = re.search(r"/resourceGroups/([^/]+)/", str(job.get("id") or ""), re.IGNORECASE)
-        group = match.group(1) if match else ""
-        if group.lower() == settings["resource_group"].lower():
-            continue
-        if str((job.get("properties") or {}).get("environmentId") or "").lower() == wanted:
-            users[group] = users.get(group, 0) + 1
+    for kind, az_command in (("jobs", ("containerapp", "job", "list")),
+                             ("containerApps", ("containerapp", "list"))):
+        for item in arm_list(token, arm_url(
+                f"/subscriptions/{settings['subscription']}/providers/Microsoft.App/{kind}"),
+                az_command) or []:
+            match = re.search(r"/resourceGroups/([^/]+)/", str(item.get("id") or ""),
+                              re.IGNORECASE)
+            group = match.group(1) if match else ""
+            if group.lower() == settings["resource_group"].lower():
+                continue
+            if str((item.get("properties") or {}).get("environmentId") or "").lower() == wanted:
+                users[group] = users.get(group, 0) + 1
     return users
 
 
@@ -1409,7 +1750,7 @@ def environment_release(settings: dict) -> Release:
 def users_note(settings: dict, users: dict[str, int]) -> str:
     count = sum(users.values())
     return (f"Container Apps environment {console.value(settings['environment'])} still runs "
-            f"{count} job{'s' if count != 1 else ''} in resource group"
+            f"{count} app{'s' if count != 1 else ''} in resource group"
             f"{'s' if len(users) != 1 else ''} "
             f"{', '.join(console.value(group) for group in sorted(users))}; keeping it")
 
@@ -1419,7 +1760,7 @@ def release_actions(settings: dict, release: Release) -> list[console.Markup]:
     actions = []
     if release.environment:
         actions.append(console.Markup(f"delete Container Apps environment "
-                                      f"{console.value(environment)} (no other job uses it)"))
+                                      f"{console.value(environment)} (no other app uses it)"))
     if release.group:
         actions.append(console.Markup(
             f"delete resource group {console.value(environment.resource_group)} and the Log "
@@ -1478,6 +1819,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
                    f"({console.value(settings['region'])})...")
     release_read = vault_read = None
     image_exists = False
+    vault_token = access_token(VAULT_RESOURCE)
     with console.waiting("reading: resources"), ThreadPoolExecutor(READ_THREADS) as pool:
         job_read = pool.submit(find_job, settings, name)
         group_read = pool.submit(arm_get, token, arm_url(group_id), ("group", "show", "--name", rg))
@@ -1486,10 +1828,9 @@ def destroy(app: dict, assume_yes: bool) -> int:
         registry_read = pool.submit(registry_resource, settings)
         held_read = pool.submit(lambda: [lock for lock in locks if lock.exists(token)])
         store_read = pool.submit(store_reads, token, store) if store else None
-        vault_token = access_token(VAULT_RESOURCE)
-        vault, _secret, _versions = secret_reads(settings, vault_token, sid, False)
-        versions_read = pool.submit(secret_versions, settings, vault_token, sid) if vault else None
+        secret_owned_read = pool.submit(secret_owned, settings, vault_token, sid, name)
         group_exists = group_read.result() is not None
+        refuse_profile_change(resources_read.result(), name, "job")
         others = other_pdt_apps(resources_read.result() or [], name)
         # A run that stopped after the project group went may still owe the
         # environment, so a missing group takes the same path as a deletable one.
@@ -1504,7 +1845,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
             image_exists = has_image(settings, name, registry_read.result())
         job, current_job = job_read.result()
         managed_job = owned_by(current_job, name)
-        secret_owned = managed_secret(versions_read.result() if versions_read else [], name)
+        owned_secret = secret_owned_read.result()
         if current_job and not managed_job:
             console.note(f"Container Apps Job {console.value(job)} is not owned by this app; "
                          "keeping it")
@@ -1516,6 +1857,11 @@ def destroy(app: dict, assume_yes: bool) -> int:
             grant = console.Markup(f"revoke {console.value(job)}'s write access to "
                                    f"{console.value(f'{name}/')} in {store_description(store)}")
             warn_if_locked(deployer, name)
+
+    def secret_read() -> str | None:
+        current = secret_reads(settings, access_token(VAULT_RESOURCE), name, True)[1]
+        return current.get("value") if current else None
+
     held = held_read.result()
     unlock = [console.Markup(f"remove lock {console.value(lock.name)} from {lock.label}")
               for lock in held]
@@ -1556,8 +1902,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
         if not confirm(actions, assume_yes):
             console.warn("Aborted; nothing was changed.")
             return DECLINED
-        if secret_owned and reads_registration():
-            revoke_app_registration(settings, sid)
+        registration = held_registration(secret_read) if owned_secret else {}
         for lock in held:
             lock.remove()
         if grant:
@@ -1569,10 +1914,12 @@ def destroy(app: dict, assume_yes: bool) -> int:
             # way it would have with a sibling: its own job, image, and secret.
             # The token preflight read can expire while the user reads the question.
             settings["token"] = access_token()
-            remove_app(settings, name, job, sid, managed_job, secret_owned, principal_id,
+            remove_app(settings, name, job, sid, managed_job, owned_secret, principal_id,
                        has_image(settings, name, registry_resource(settings)))
             list_remaining(rg)
+            cancel_registration(name, "azure", registration)
         else:
+            cancel_registration(name, "azure", registration)
             release_environment(settings, release)
         if deployer:
             console.say(kept_line(store, deployer, name))
@@ -1580,12 +1927,16 @@ def destroy(app: dict, assume_yes: bool) -> int:
     actions = unlock[:]
     if grant:
         actions.append(grant)
+    # The jobs this one may start (permissions.start) lose its identity's role, which would
+    # outlive the identity.
+    revoke_starts = held_starts(settings, principal_id) if managed_job and principal_id else []
+    actions += start_plan_lines(job, {}, revoke_starts)
     if managed_job:
         actions.append(console.Markup(f"delete Container Apps Job {console.value(job)}"))
     if image_exists:
         actions.append(console.Markup(f"delete image repository {console.value(name)} from ACR "
                                       f"{console.value(settings['registry'])}"))
-    if secret_owned:
+    if owned_secret:
         actions.append(console.Markup(f"delete and purge Key Vault secret {console.value(sid)}"))
     if not actions:
         console.done(f"Nothing owned by {console.value(name)} to remove in resource group "
@@ -1594,13 +1945,15 @@ def destroy(app: dict, assume_yes: bool) -> int:
     if not confirm(actions, assume_yes):
         console.warn("Aborted; nothing was changed.")
         return DECLINED
-    if secret_owned and reads_registration():
-        revoke_app_registration(settings, sid)
+    registration = held_registration(secret_read) if owned_secret else {}
     for lock in held:
         lock.remove()
     if grant:
         revoke_role(store["container_id"], principal_id, STORE_ROLE)
-    remove_app(settings, name, job, sid, managed_job, secret_owned, principal_id, image_exists)
+    for scope in revoke_starts:
+        revoke_role(scope, principal_id, START_ROLE)
+    remove_app(settings, name, job, sid, managed_job, owned_secret, principal_id, image_exists)
+    cancel_registration(name, "azure", registration)
     report_shared_kept(rg, others)
     if deployer:
         console.say(kept_line(store, deployer, name))

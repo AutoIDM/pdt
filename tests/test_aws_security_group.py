@@ -2,6 +2,7 @@ import pytest
 
 from conftest import plain
 from pdt.deploy import DECLINED
+from pdt.deploy_common import DEPLOY_TAG
 from pdt import deploy_aws_batch as batch_deploy
 from pdt.deploy_aws_batch import (
     COMPUTE_ENVIRONMENT, SECURITY_GROUP, ensure_compute_environment, ensure_security_group,
@@ -31,8 +32,6 @@ class FakeEc2:
 
 
 class FakeBatch:
-    """The shared compute environment; an update settles at once."""
-
     def __init__(self, groups=None):
         self.environment = None if groups is None else self.item(groups)
         self.calls = []
@@ -98,11 +97,8 @@ def test_an_environment_on_the_default_group_moves_to_the_pdt_group_in_place():
     assert batch.calls == [("update", ["sg-pdt"])]
 
 
-
-
 @pytest.fixture
 def plan(monkeypatch):
-    """The deploy's plan lines; the deploy stops at the question."""
     shown = []
 
     def confirm(actions, assume_yes, estimate):
@@ -115,6 +111,10 @@ def plan(monkeypatch):
         "aws_settings": lambda app, session: ("123456789012", "us-east-1"),
         "preflight": lambda *args: ("123456789012", lambda: None),
         "gather_secrets": lambda app: {},
+        "target_labels": lambda *args: {DEPLOY_TAG: "0" * 32},
+        "job_target": lambda *args: {DEPLOY_TAG: "0" * 32},
+        "reads_registration": lambda: False,
+        "registration_secrets": lambda current: {},
         "cost_estimate_for": lambda *args: None,
         "resource_exists": lambda *args, **kwargs: False,
         "confirm": confirm,
@@ -126,28 +126,23 @@ def plan(monkeypatch):
         clients = {"ec2": ec2, "batch": batch, "logs": None, "scheduler": None,
                    "secretsmanager": None, "sts": None, "iam": None}
         monkeypatch.setattr(batch_deploy, "batch_clients", lambda session: clients)
-        app = {"name": "my-app", "storage": False, "schedule": "0 6 * * *",
+        app = {"name": "my-app", "storage": False, "storage_read": [], "schedule": "0 6 * * *",
                "timezone": "UTC", "dir": ".", "pause": False}
         assert batch_deploy.deploy(app, assume_yes=False) == DECLINED
         return [line for line in shown if "security group" in line]
     return run
 
 
-def test_the_plan_names_a_new_group_for_a_first_deploy(plan):
-    assert plan(FakeEc2(), FakeBatch()) == [
-        f"create security group {SECURITY_GROUP} (no inbound rules, all outbound) "
-        "in default VPC vpc-1"]
+CREATE_LINE = (f"create security group {SECURITY_GROUP} (no inbound rules, all outbound) "
+               "in default VPC vpc-1")
 
 
-def test_the_plan_names_the_move_off_the_default_group(plan):
-    assert plan(FakeEc2(), FakeBatch(["sg-default"])) == [
-        f"create security group {SECURITY_GROUP} (no inbound rules, all outbound) "
-        "in default VPC vpc-1",
-        f"move Batch compute environment {COMPUTE_ENVIRONMENT.name} from "
-        f"security group sg-default to {SECURITY_GROUP}"]
-
-
-def test_the_plan_reuses_the_group_an_environment_already_has(plan):
-    ec2 = FakeEc2([{"GroupId": "sg-pdt", "Tags": MANAGED_TAGS}])
-    assert plan(ec2, FakeBatch(["sg-pdt"])) == [
-        f"use security group {SECURITY_GROUP} (sg-pdt) in default VPC vpc-1"]
+@pytest.mark.parametrize("groups, environment, expected", [
+    ((), None, [CREATE_LINE]),
+    ((), ["sg-default"], [CREATE_LINE, f"move Batch compute environment {COMPUTE_ENVIRONMENT.name} "
+                                       f"from security group sg-default to {SECURITY_GROUP}"]),
+    (({"GroupId": "sg-pdt", "Tags": MANAGED_TAGS},), ["sg-pdt"],
+     [f"use security group {SECURITY_GROUP} (sg-pdt) in default VPC vpc-1"]),
+])
+def test_the_plan_names_the_security_group_action(plan, groups, environment, expected):
+    assert plan(FakeEc2(groups), FakeBatch(environment)) == expected

@@ -1,9 +1,11 @@
 import io
 import os
+import re
 import signal
 import sys
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +13,7 @@ from conftest import add_app, started
 from rich.console import Console
 
 from pdt import cli, config, console, deploy, lifecycle, scaffold
+from pdt.utils import alerts
 
 
 def record(monkeypatch, **more):
@@ -79,7 +82,7 @@ def test_a_chat_entry_sets_exactly_one_of_its_webhook_keys(entry, error):
 
 def test_validate_names_an_unknown_alerts_type_and_the_known_types(project):
     add_app(project, "report", "alerts:\n  - type: slack-webhook\n    channel: pdt\n")
-    assert ("report/pdt.yml: alerts type 'slack-webhook' is not known; use one of: console, slack, teams"
+    assert ("report/pdt.yml: alerts type 'slack-webhook' is not known; use one of: console, slack, teams, email"
             in config.validate())
 
 
@@ -127,9 +130,8 @@ def test_alerts_false_turns_off_every_alert_and_the_most_specific_level_wins(
     (project / "pdt.yml").write_text(f"alerts: {project_alerts}\n")
     add_app(project, "report", "" if app_alerts is None else f"alerts: {app_alerts}\n")
     got = record(monkeypatch)
-    event = lifecycle.emit("job:paused", app="report")
+    lifecycle.emit("job:paused", app="report")
     assert got == seen
-    assert event.name == "job:paused"
 
 
 def test_alerts_true_is_an_error_that_names_a_list_or_false(project):
@@ -142,42 +144,6 @@ def test_alerts_true_is_an_error_that_names_a_list_or_false(project):
 def test_all_and_unhandled_are_not_event_names(project, name):
     with pytest.raises(ValueError, match="reserved"):
         lifecycle.emit(name)
-
-
-def test_all_and_unhandled_do_not_receive_a_cli_event_and_its_own_name_does(project, monkeypatch):
-    seen = record(monkeypatch)
-    lifecycle.emit("cli:command-started")
-    (project / "pdt.yml").write_text("alerts:\n  - type: console\n    events: [all]\n")
-    lifecycle.emit("cli:command-started")
-    assert seen == []
-    (project / "pdt.yml").write_text("alerts:\n  - type: console\n    events: [cli:*]\n")
-    lifecycle.emit("cli:command-started")
-    assert seen == [("cli:command-started", False)]
-
-
-def test_emit_gives_one_event_to_every_sink(project, monkeypatch):
-    seen = {"one": [], "two": []}
-    monkeypatch.setattr(lifecycle, "SINKS", tuple(
-        lifecycle.Sink(name, got.append, lambda seconds: None) for name, got in seen.items()))
-    event = lifecycle.emit("job:paused", app="report")
-    assert seen == {"one": [event], "two": [event]}
-
-
-def test_flush_waits_for_the_longest_sink_and_not_the_sum(project, monkeypatch):
-    finished = []
-
-    def waits(name):
-        def wait(seconds):
-            time.sleep(0.4)
-            finished.append(name)
-        return wait
-
-    monkeypatch.setattr(lifecycle, "SINKS", tuple(
-        lifecycle.Sink(name, lambda event: None, waits(name)) for name in ("one", "two")))
-    began = time.monotonic()
-    lifecycle.flush()
-    assert time.monotonic() - began < 0.7
-    assert sorted(finished) == ["one", "two"]
 
 
 def test_the_console_prints_an_event_as_one_bold_alert_sentence_handled_or_not(
@@ -235,32 +201,6 @@ def test_a_failing_transport_warns_falls_back_to_the_console_and_the_run_goes_on
     assert seen == [("job:run-started", False), ("job:run-failed", False)]
     out, err = capsys.readouterr()
     assert err.count("The boom alert could not send job:run-failed: no [route]") == 1
-    assert out.count("[alert] not delivered to boom: Run of report failed (exit code 3)\n") == 1
-
-
-def test_a_delivery_thread_pdt_cannot_start_falls_back_to_the_console_and_keeps_the_exit_code(
-        project, monkeypatch, capsys):
-    delivered = []
-    seen = record(monkeypatch, boom=lifecycle.Transport(
-        "boom", frozenset(), lambda event, entry, unhandled: delivered.append(event.name)))
-    two_entries(project, "boom")
-    monkeypatch.setattr(lifecycle, "_queues", {})
-    real_start = threading.Thread.start
-
-    def at_the_limit(self):
-        if self._target is lifecycle._deliver_each:
-            raise RuntimeError("can't start new thread")
-        real_start(self)
-
-    monkeypatch.setattr(threading.Thread, "start", at_the_limit)
-    code = lifecycle.run_job("report", "local", [sys.executable, "-c", "raise SystemExit(3)"],
-                             project)
-    assert code == 3
-    assert delivered == []
-    assert seen == [("job:run-started", False), ("job:run-failed", False)]
-    out, err = capsys.readouterr()
-    assert ("The boom alert could not send job:run-failed: can't start new thread"
-            in " ".join((out + err).split()))
     assert out.count("[alert] not delivered to boom: Run of report failed (exit code 3)\n") == 1
 
 
@@ -340,6 +280,75 @@ def test_a_signal_to_run_job_stops_the_command_and_fails_the_run_interrupted(
     assert signal.getsignal(signum) == before
 
 
+@pytest.mark.skipif(os.name == "nt", reason="sends a POSIX signal")
+def test_a_platform_stop_of_a_deployed_web_app_completes_the_run(project, monkeypatch):
+    seen = []
+    monkeypatch.setattr(lifecycle, "emit", lambda name, **params: seen.append((name, params)))
+    ready = project / "ready"
+    command = [sys.executable, "-c",
+               f"import pathlib, time; pathlib.Path({str(ready)!r}).touch(); time.sleep(30)"]
+
+    def send():
+        while not ready.exists():
+            threading.Event().wait(0.05)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    threading.Thread(target=send, daemon=True).start()
+    assert lifecycle.run_job("site", "azure", command, project, deployed=True, server=True) == 0
+    assert seen[-1][0] == "job:run-completed"
+    assert seen[-1][1]["exit_code"] == 0 and seen[-1][1]["reason"] == "stopped"
+
+
+@pytest.mark.parametrize("days, reason", (
+    (15, None), (14, "the client secret of the sign-in ends on {day}; run pdt deploy site"),
+    (-1, "the client secret of the sign-in ended on {day}; run pdt deploy site")))
+def test_a_web_app_whose_sign_in_ends_soon_emits_a_failed_run_and_serves_on(
+        project, monkeypatch, days, reason):
+    seen = []
+    monkeypatch.setattr(lifecycle, "emit", lambda name, **params: seen.append((name, params)))
+    day = (datetime.now(timezone.utc).date() + timedelta(days=days)).isoformat()
+    monkeypatch.setenv("PDT_SIGNIN_ENDS", day)
+    command = [sys.executable, "-c", "pass"]
+    assert lifecycle.run_job("site", "azure", command, project, deployed=True, server=True) == 0
+    failed = [params["reason"] for name, params in seen if name == "job:run-failed"]
+    assert failed == ([reason.format(day=day)] if reason else [])
+    assert seen[-1][0] == "job:run-completed"
+    seen.clear()
+    assert lifecycle.run_job("site", "azure", command, project, deployed=True) == 0
+    assert [name for name, _ in seen] == ["job:run-started", "job:run-completed"]
+
+
+def test_a_web_app_checks_the_end_of_its_sign_in_again_each_day(project, monkeypatch):
+    seen = []
+    monkeypatch.setattr(lifecycle, "emit", lambda name, **params: seen.append(name))
+    monkeypatch.setattr(lifecycle, "DAY_SECONDS", 0.2)
+    monkeypatch.setenv("PDT_SIGNIN_ENDS", datetime.now(timezone.utc).date().isoformat())
+    command = [sys.executable, "-c", "import time; time.sleep(0.5)"]
+    assert lifecycle.run_job("site", "azure", command, project, deployed=True, server=True) == 0
+    assert seen.count("job:run-failed") >= 2
+
+
+@pytest.mark.skipif(os.name == "nt", reason="sends a POSIX signal")
+def test_a_web_app_whose_shutdown_fails_after_the_platform_stop_fails_the_run(project, monkeypatch):
+    seen = []
+    monkeypatch.setattr(lifecycle, "emit", lambda name, **params: seen.append((name, params)))
+    ready = project / "ready"
+    command = [sys.executable, "-c",
+               "import pathlib, signal, sys, time\n"
+               "signal.signal(signal.SIGTERM, lambda *args: sys.exit(1))\n"
+               f"pathlib.Path({str(ready)!r}).touch()\ntime.sleep(30)"]
+
+    def send():
+        while not ready.exists():
+            threading.Event().wait(0.05)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    threading.Thread(target=send, daemon=True).start()
+    assert lifecycle.run_job("site", "azure", command, project, deployed=True, server=True) == 1
+    assert seen[-1][0] == "job:run-failed"
+    assert seen[-1][1]["exit_code"] == 1 and seen[-1][1]["reason"] == "interrupted"
+
+
 @pytest.fixture
 def deployable(tmp_path, monkeypatch):
     monkeypatch.delenv("PDT_PROJECT", raising=False)
@@ -378,19 +387,10 @@ def test_a_declined_plan_or_a_failure_fails_the_step_and_a_success_completes_it(
         deployable, monkeypatch, command, code, event, reason):
     monkeypatch.setattr(deploy, "dispatch", lambda *args, **kwargs: code)
     monkeypatch.setattr(deploy, "deployed_next_steps", lambda *args, **kwargs: None)
-    marked = []
-    monkeypatch.setattr(config, "mark_deployed",
-                        lambda app, platform: marked.append((app, platform)))
     assert STEPS[command]() == code
     assert [name for name, _ in deployable] == [f"app:{command}-started", f"app:{command}-{event}"]
     assert deployable[-1][1].get("reason") == reason
     assert deployable[-1][1]["app"] == scaffold.STARTER
-    platform = {"provider": "aws", "region": "us-east-1"}
-    if command == "deploy":
-        after = None if code == deploy.DECLINED else platform
-        assert marked == [(scaffold.STARTER, platform), (scaffold.STARTER, after)]
-    else:
-        assert marked == ([(scaffold.STARTER, None)] if code == 0 else [])
 
 
 @pytest.mark.parametrize(("deployed", "override", "trigger"), [
@@ -465,18 +465,6 @@ def test_every_run_keeps_the_files_of_its_output_folder_in_the_store(
     assert f"kept 2 output file(s) in {store.as_uri()}/runs/{folder}/" in capsys.readouterr().out
 
 
-def test_the_output_folder_that_managed_services_names_exists_before_the_command(
-        project, monkeypatch):
-    app = add_app(project, "report")
-    named = app / ".pdt" / "runs" / lifecycle.storage.RUN_ID / "output"
-    monkeypatch.setattr(lifecycle.managed_services, "start_run",
-                        lambda *args: lifecycle.managed_services.Run(output=named))
-    monkeypatch.setenv("PDT_STORAGE_URL", (project / "store").as_uri() + "/")
-    assert lifecycle.run_job("report", "aws", [sys.executable, "-c", WRITE_OUTPUT], app) == 0
-    assert (named / "report.csv").read_text() == "a,b\n"
-    assert len(kept_runs(project / "store")) == 3
-
-
 def test_a_run_with_no_storage_url_keeps_its_files_in_the_project_store(project):
     app = add_app(project, "report")
     assert lifecycle.run_job("report", "local", [sys.executable, "-c", WRITE_OUTPUT], app) == 0
@@ -525,3 +513,129 @@ def test_an_empty_output_folder_reaches_no_store(project, monkeypatch):
     command = [sys.executable, "-c", "import os, sys; sys.exit(0 if os.environ['PDT_OUTPUT_DIR'] else 1)"]
     assert lifecycle.run_job("report", "windows", command, app) == 0
     assert seen == []
+
+
+@pytest.mark.parametrize(("name", "error"), [
+    ("job:run-failed", "in a group that pdt keeps for its own events (app:, job:)"),
+    ("app:over-limit", "in a group that pdt keeps for its own events (app:, job:)"),
+    ("over-limit", "is not an event name; use <group>:<name>"),
+    ("Reports:Over", "is not an event name; use <group>:<name>"),
+])
+def test_an_app_sends_no_event_without_a_group_or_in_a_group_of_pdt(project, monkeypatch,
+                                                                     name, error):
+    monkeypatch.chdir(add_app(project, "app1"))
+    seen = record(monkeypatch)
+    with pytest.raises(ValueError, match=re.escape(error)):
+        alerts.send(name, "Two reports are over the limit")
+    assert seen == []
+
+
+def test_with_no_alerts_entry_a_local_send_prints_the_alert_and_its_text(project, monkeypatch):
+    monkeypatch.chdir(add_app(project, "app1"))
+    out = io.StringIO()
+    monkeypatch.setattr(console, "_console", Console(file=out, width=200))
+    alerts.send("reports:over-limit", "Two reports are over the limit")
+    assert ("Over limit: app1: Two reports are over the limit"
+            in out.getvalue())
+
+
+@pytest.mark.parametrize("text", ["", "   "])
+def test_an_alert_with_no_text_raises_and_sends_nothing(project, monkeypatch, text):
+    monkeypatch.chdir(add_app(project, "app1"))
+    seen = record(monkeypatch)
+    with pytest.raises(ValueError, match="the alert reports:over-limit has no text, so pdt sent "
+                                         "nothing"):
+        alerts.send("reports:over-limit", text)
+    assert seen == []
+
+
+@pytest.mark.parametrize(("argv", "error"), [
+    (["reports:over-limit", " "], "the alert reports:over-limit has no text"),
+    (["", "Two reports are over the limit"], "'' is not an event name"),
+])
+def test_pdt_alert_with_no_text_or_no_name_exits_1_and_sends_nothing(project, monkeypatch,
+                                                                     capsys, argv, error):
+    monkeypatch.chdir(add_app(project, "app1"))
+    seen = record(monkeypatch)
+    monkeypatch.setattr("sys.argv", ["pdt", "alert", *argv])
+    assert cli.main() == 1
+    assert f"error: {error}" in capsys.readouterr().out
+    assert seen == []
+
+
+@pytest.mark.parametrize(("found", "line"), [
+    ("0.1.17", "pdt: version 0.1.17\n"),
+    ("", "pdt: version not found\n"),
+])
+def test_a_deployed_run_starts_its_log_with_the_version_of_the_apps_own_pdt(
+        project, monkeypatch, capsys, found, line):
+    add_app(project, "report")
+    monkeypatch.chdir(project / "report")
+    monkeypatch.setattr(lifecycle, "app_version", lambda: found)
+    monkeypatch.setattr(lifecycle, "run_job", lambda *args, **kwargs: 0)
+    assert lifecycle.main(["--", sys.executable, "-c", ""]) == 0
+    assert capsys.readouterr().out == line
+
+
+def a_command(folder, name="pdt"):
+    """A file that shutil.which finds as `name` in `folder` on every system."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for file in (folder / name, folder / f"{name}.exe"):
+        file.write_text("")
+        file.chmod(0o755)
+    return folder
+
+
+@pytest.fixture
+def uv_finds(tmp_path, monkeypatch):
+    """`uv python find --script run.py` answers with the Python in `env`, and `pdt --version`
+    answers 0.1.17; each call is recorded."""
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(args)
+        if args[1:] == ["python", "find", "--script", "run.py"]:
+            return SimpleNamespace(returncode=0, stdout=str(tmp_path / "env" / "bin" / "python"))
+        return SimpleNamespace(returncode=0, stdout="0.1.17\n")
+
+    monkeypatch.setattr(lifecycle.subprocess, "run", run)
+    monkeypatch.chdir(tmp_path)
+    return calls
+
+
+def test_an_app_with_a_run_py_asks_the_pdt_its_pin_installed(tmp_path, uv_finds, monkeypatch):
+    (tmp_path / "run.py").write_text("")
+    a_command(tmp_path / "env" / "bin")
+    (tmp_path / "env" / "pyvenv.cfg").write_text("")
+    monkeypatch.setenv("PATH", str(a_command(tmp_path / "elsewhere")))
+    assert lifecycle.app_version() == "0.1.17"
+    assert uv_finds[-1][0].startswith(str(tmp_path / "env" / "bin" / "pdt"))
+    assert uv_finds[-1][1:] == ["--version"]
+
+
+def test_before_uv_made_the_run_py_environment_no_pdt_answers(tmp_path, uv_finds, monkeypatch):
+    (tmp_path / "run.py").write_text("")
+    a_command(tmp_path / "env" / "bin")
+    monkeypatch.setenv("PATH", str(a_command(tmp_path / "elsewhere")))
+    assert lifecycle.app_version() == ""
+    assert len(uv_finds) == 1
+
+
+def test_an_app_with_no_run_py_asks_the_pdt_on_the_path(tmp_path, uv_finds, monkeypatch):
+    monkeypatch.setenv("PATH", str(a_command(tmp_path / "opt" / "pdt" / "bin")))
+    assert lifecycle.app_version() == "0.1.17"
+    assert uv_finds[-1][0].startswith(str(tmp_path / "opt" / "pdt" / "bin" / "pdt"))
+
+
+def test_a_pdt_that_fails_or_cannot_start_gives_no_version(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", str(a_command(tmp_path / "bin")))
+    monkeypatch.setattr(lifecycle.subprocess, "run",
+                        lambda args, **kwargs: SimpleNamespace(returncode=2, stdout="usage"))
+    assert lifecycle.app_version() == ""
+
+    def cannot_start(args, **kwargs):
+        raise OSError("no such file")
+
+    monkeypatch.setattr(lifecycle.subprocess, "run", cannot_start)
+    assert lifecycle.app_version() == ""

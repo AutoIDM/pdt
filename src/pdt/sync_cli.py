@@ -29,9 +29,9 @@ from pathlib import Path
 import yaml
 
 from pdt import config, console, copies, managed_services, register_cli, service_runner
+from pdt.config import can_prompt
 from pdt.deploy import DECLINED
 from pdt.utils import autoidm
-from pdt.utils.email_auth import can_prompt
 
 def context() -> tuple[Path, str, str, autoidm.Registration]:
     named = os.environ.get(service_runner.SERVICE_PROJECT_ENV, "").strip()

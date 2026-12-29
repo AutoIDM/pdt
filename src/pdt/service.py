@@ -38,12 +38,12 @@ from pathlib import Path
 from pdt import (__version__, config, console, managed_services, register_cli, service_access,
                  service_backends, service_commands, service_install,
                  service_runner)
+from pdt.config import can_prompt
 from pdt.service_commands import Clock, Refused
 from pdt.service_delivery import Connection, Schedule
 from pdt.service_install import InstallError
 from pdt.service_runner import Job, Pool
 from pdt.utils import autoidm
-from pdt.utils.email_auth import can_prompt
 
 LOG_LIMIT_BYTES = 1024 * 1024
 LOOP_SECONDS = 1.0

@@ -7,7 +7,7 @@ from pdt import (deploy_aws_batch, deploy_azure_container_apps, deploy_google_cl
 
 def captured(monkeypatch):
     calls = []
-    monkeypatch.setattr(runs_cli, "logs", lambda *args, **kwargs: calls.append(kwargs) or 0)
+    monkeypatch.setattr(runs_cli, "logs", lambda history, *args, **kwargs: calls.append(history) or 0)
     return calls
 
 
@@ -27,7 +27,7 @@ def test_every_cloud_waits_5_minutes_for_its_log_store(monkeypatch):
     deploy_aws_batch.logs(app, Session(), [])
     deploy_google_cloud.logs(app, [], False)
     deploy_azure_container_apps.logs(app, {"workspace": "pdt-logs", "subscription": "s"}, [])
-    assert [call["delay"] for call in calls] == [timedelta(minutes=5)] * 3
+    assert [history.delay for history in calls] == [timedelta(minutes=5)] * 3
 
 
 def test_windows_reads_a_local_file_with_no_delay(project, monkeypatch):
@@ -37,4 +37,4 @@ def test_windows_reads_a_local_file_with_no_delay(project, monkeypatch):
     monkeypatch.setattr(deploy_windows.sys, "platform", "win32")
     monkeypatch.setattr("sys.argv", ["deploy_windows.py", "logs", "report"])
     assert deploy_windows.main() == 0
-    assert "delay" not in calls[0]
+    assert calls[0].delay == timedelta(0)

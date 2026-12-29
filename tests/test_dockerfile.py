@@ -2,12 +2,14 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 
 import pytest
 
 from conftest import add_app, plain
-from pdt import __version__, powershell
+from pdt import powershell
+from pdt.version import release
 from pdt.config import validate_app
 from pdt.deploy_common import (
     DOCKERFILE, ENTRYPOINT, POWERSHELL_DOCKERFILE, image_action, run_build,
@@ -29,6 +31,7 @@ def test_an_app_without_a_dockerfile_gets_the_generated_one(tmp_path):
     app, stage = staged(tmp_path, "my-report")
     write_dockerfile(stage, app)
     assert (stage / "Dockerfile").read_text() == DOCKERFILE.format(app="my-report")
+    assert not (stage / ".dockerignore").exists()
     assert image_action(app, "build image x") == "build image x with Docker on this computer"
     assert plain([image_action(app, "build image x", "Cloud Build")]) == [
         "build image x in the cloud with Cloud Build"]
@@ -83,12 +86,6 @@ def test_an_app_dockerignore_is_moved_to_the_context_root(tmp_path):
     write_dockerfile(stage, app)
     expected = "# local state\nmy-report/.meltano\nmy-report/output\n!my-report/output/keep\n\n"
     assert (stage / ".dockerignore").read_text() == expected
-
-
-def test_no_dockerignore_means_no_ignore_files(tmp_path):
-    app, stage = staged(tmp_path, "my-report")
-    write_dockerfile(stage, app)
-    assert not (stage / ".dockerignore").exists()
 
 
 @pytest.mark.skipif(shutil.which("sh") is None, reason="needs a POSIX shell")
@@ -148,10 +145,10 @@ def test_a_powershell_app_gets_the_powershell_dockerfile_with_its_modules(powers
     command = powershell.install_command(app["modules"])
     install = f'RUN {json.dumps(["pwsh", "-NoProfile", "-Command", command])}\n'
     assert text == POWERSHELL_DOCKERFILE.format(
-        app="my-report", version=__version__, modules=install, sync="",
+        app="my-report", version=release(), modules=install, sync="",
         start="/opt/pdt/bin/python -m pdt.run_powershell .")
     assert scans == ["aws"]
-    pdt_line = f'RUN uv venv /opt/pdt && uv pip install --python /opt/pdt "pdt-cli[apps]=={__version__}"\n'
+    pdt_line = f'RUN uv venv /opt/pdt && uv pip install --python /opt/pdt "pdt-cli[apps]=={release()}" && ln -s /opt/pdt/bin/pdt /usr/local/bin/pdt\n'
     pwsh_line = 'RUN pwsh="$(XDG_DATA_HOME=/opt/pwsh-data /opt/pdt/bin/python -m pdt.pwsh)" && ln -s "$pwsh" /usr/local/bin/pwsh'
     assert text.index(pdt_line) < text.index(pwsh_line) < text.index(install)
     assert "curl" not in text
@@ -205,7 +202,6 @@ def test_the_powershell_entrypoint_runs_the_app_in_lifecycle_with_its_exit_code(
 
 
 def test_python_writes_each_line_as_it_prints_it_in_every_image():
-    # A held stdout would put a print() line after a later stderr line in the log.
     for dockerfile in (DOCKERFILE, POWERSHELL_DOCKERFILE):
         env = next(line for line in dockerfile.splitlines() if line.startswith("ENV "))
         assert "PYTHONUNBUFFERED=1" in env.split()
@@ -224,3 +220,24 @@ def test_a_wheel_link_to_an_excluded_file_stays_a_link(tmp_path):
     (app["dir"] / "x-1-py3-none-any.whl").symlink_to(app["dir"] / "credentials.json")
     write_dockerfile(stage, app)
     assert (stage / ".pdt-script" / "x-1-py3-none-any.whl").is_symlink()
+
+
+def test_two_docker_logins_at_once_run_one_after_the_other(monkeypatch):
+    running = []
+    overlapped = []
+
+    def login(*args, **kwargs):
+        running.append(1)
+        overlapped.append(len(running) > 1)
+        time.sleep(0.2)
+        running.pop()
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(subprocess, "run", login)
+    logins = [threading.Thread(target=run_build, args=(["docker", "login", "registry"],))
+              for _ in range(2)]
+    for thread in logins:
+        thread.start()
+    for thread in logins:
+        thread.join()
+    assert overlapped == [False, False]

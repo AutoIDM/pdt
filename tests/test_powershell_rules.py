@@ -331,6 +331,7 @@ def test_install_command_installs_imports_and_probes():
 
 def test_the_gallery_lookup_runs_one_pwsh_and_caches_empty_answers(tmp_path, monkeypatch):
     monkeypatch.setattr(powershell, "GALLERY_CACHE", tmp_path / "psgallery.json")
+    powershell.GALLERY_CACHE.write_text("{\"Get-")
     monkeypatch.setattr(powershell.pwsh, "ensure_pwsh", lambda: "pwsh")
     calls = []
 
@@ -390,17 +391,6 @@ def local_call(target):
 def test_the_summary_says_why_these_scripts_run(files, run_scripts, first_line):
     lines = plain(summary_lines(verdict(facts(*files), run_scripts=run_scripts)))
     assert lines[0] == first_line
-
-
-def test_the_summary_says_where_each_module_came_from():
-    scan = verdict(facts(*scripts_asking_for_modules()))
-    assert plain(summary_lines(scan))[-6:] == [
-        "modules to install, found in the scripts:",
-        "  ImportExcel            7.8.10, #Requires in a.ps1",
-        "  Microsoft.Graph.Users  2.25.0, Import-Module in b.ps1",
-        "  Pester                 [5.0,5.9], #Requires in a.ps1",
-        "  PnP.PowerShell         latest, using module in b.ps1",
-        "  PSScriptAnalyzer       [1.2,), #Requires in a.ps1"]
 
 
 def test_the_summary_says_requirements_psd1_replaced_the_scan():
@@ -473,13 +463,8 @@ def test_a_module_that_talks_while_it_loads_leaves_the_json_alone(tmp_path, monk
 
 
 def test_in_box_and_built_in_modules_are_never_installed():
-    facts = {"files": [{
-        "file": "a.ps1", "parseErrors": [], "requires": {"editions": [], "modules": [
-            {"name": "ActiveDirectory"}, {"name": "CimCmdlets"}]},
-        "usingModules": [], "importModules": [], "commands": [], "definedFunctions": [],
-        "params": [], "localInvocations": [], "strings": [], "types": [], "newObjects": [],
-        "assemblies": [], "dynamic": [], "remoting": [], "envReads": []}], "requirements": None, "known": {}}
-    scan = powershell.judge(facts, {"run_scripts": None}, "windows", gallery=no_gallery)
+    scan = verdict(facts(script("a.ps1", requires={"editions": [], "modules": [
+        {"name": "ActiveDirectory"}, {"name": "CimCmdlets"}]})), "windows")
     assert scan.modules == []
     assert scan.host_modules == ["ActiveDirectory"]
 

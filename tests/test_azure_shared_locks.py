@@ -8,7 +8,7 @@ from pdt import deploy_azure, deploy_azure_container_apps
 SUBSCRIPTION = "11111111-1111-1111-1111-111111111111"
 SHARED = deploy_azure.Environment("pdt-shared", "pdt-eastus2", True)
 MANAGED = {"tags": {"managed-by": "pdt"}, "location": "East US 2"}
-APP = {"name": "report", "schedule": "0 0 * * *", "storage": False, "platform": {}, "pause": False}
+APP = {"name": "report", "schedule": "0 0 * * *", "storage": False, "storage_read": [], "platform": {}, "pause": False}
 LOCKED = (
     "ERROR: (ScopeLocked) The scope '/subscriptions/x/resourceGroups/pdt' cannot perform "
     "delete operation because following scope(s) are locked: '/subscriptions/x/resourceGroups"
@@ -21,16 +21,11 @@ def settings() -> dict:
         "subscription": SUBSCRIPTION, "resource_group": "pdt", "region": "eastus2",
         "registry": "pdtregistry", "environment": SHARED, "identity": "pdt-runner",
         "workspace": "pdt-logs", "vault": "pdt-vault", "deployer_object_id": "d",
-        "deployer_principal_type": "User", "suffix": "abc1234def", "token": "t",
+        "deployer_principal_type": "User", "suffix": "abc1234def", "token": "t", "tenant": "t",
     }
 
 
 def fake_deploy(monkeypatch, answers):
-    """Drive deploy through the plan and the act phase with a fake az.
-
-    Reads come from answers, keyed by the first two words of the command.
-    Writes and the image build land in the returned events list, in order.
-    """
     events, plans = [], []
     module = deploy_azure_container_apps
 
@@ -65,7 +60,7 @@ def fake_deploy(monkeypatch, answers):
     monkeypatch.setattr(module, "ensure_image", built_image)
     monkeypatch.setattr(module, "pushed_image", lambda settings, name: f"{name}@sha256:1")
     monkeypatch.setattr(module, "ensure_secret", lambda *args: None)
-    monkeypatch.setattr(module, "reconcile_job", lambda *args: None)
+    monkeypatch.setattr(module, "reconcile_job", lambda *args: events.append(("job",)))
     monkeypatch.setattr(module, "job_principal_id", lambda *args: "p")
     return events, plans
 
@@ -82,27 +77,31 @@ def test_a_plan_shows_the_plan_and_changes_nothing(monkeypatch, capsys):
     events, plans = fake_deploy(monkeypatch, EXISTING)
     assert deploy_azure_container_apps.deploy(APP, False, plan_only=True) == 0
     assert plans == [] and events == []
-    assert "create lock pdt-report on ACR pdtregistry" in capsys.readouterr().out
+    assert "hold lock pdt-report on ACR pdtregistry" in capsys.readouterr().out
 
 
-def test_deploy_locks_the_registry_and_the_environment_before_the_build(monkeypatch):
+def test_deploy_locks_the_registry_and_the_environment_from_the_build_to_the_job(monkeypatch):
     events, plans = fake_deploy(monkeypatch, EXISTING)
     assert deploy_azure_container_apps.deploy(APP, True) == 0
     plan = plans[0]
-    assert "create lock pdt-report on ACR pdtregistry (keeps it while report is deployed)" in plan
-    assert ("create lock pdt-report-in-pdt on Container Apps environment pdt-shared/pdt-eastus2 "
-            "(keeps it while report is deployed)") in plan
+    assert "hold lock pdt-report on ACR pdtregistry during the deploy" in plan
+    assert ("hold lock pdt-report-in-pdt on Container Apps environment pdt-shared/pdt-eastus2 "
+            "during the deploy") in plan
     locks = [event for event in events if event[:2] == ("lock", "create")]
     assert [event[3] for event in locks] == ["pdt-report", "pdt-report-in-pdt"]
     assert all("CanNotDelete" in event for event in locks)
     assert all(events.index(event) < events.index(("build",)) for event in locks)
+    removed = [event for event in events if event[:2] == ("lock", "delete")]
+    assert [event[3] for event in removed] == ["pdt-report", "pdt-report-in-pdt"]
+    assert all(events.index(event) > events.index(("job",)) for event in removed)
 
 
-def test_deploy_leaves_its_own_lock_in_place(monkeypatch):
+def test_deploy_removes_a_lock_that_an_earlier_deploy_left(monkeypatch):
     events, plans = fake_deploy(monkeypatch, EXISTING | {("lock", "show"): {"name": "pdt-report"}})
     assert deploy_azure_container_apps.deploy(APP, True) == 0
-    assert "use existing lock pdt-report on ACR pdtregistry" in plans[0]
     assert not any(event[:2] == ("lock", "create") for event in events)
+    assert [event[3] for event in events if event[:2] == ("lock", "delete")] == [
+        "pdt-report", "pdt-report-in-pdt"]
 
 
 def fake_destroy(monkeypatch, answers, locked_by):
@@ -131,7 +130,7 @@ def fake_destroy(monkeypatch, answers, locked_by):
     monkeypatch.setattr(deploy_azure, "run_quiet", write)
     monkeypatch.setattr(deploy_azure, "delete_unless_locked", delete)
     monkeypatch.setattr(module, "delete_unless_locked", delete)
-    monkeypatch.setattr(module, "managed_secret", lambda *args: False)
+    monkeypatch.setattr(module, "secret_owned", lambda *args: False)
     monkeypatch.setattr(module, "confirm", lambda actions, *args: plans.append(plain(actions)) or True)
     return events, plans
 
@@ -174,7 +173,7 @@ def test_destroy_does_not_delete_an_environment_a_job_joined_since_the_plan(monk
                         lambda *args: pytest.fail(f"deleted with {args}"))
     deploy_azure_container_apps.release_environment(
         settings(), deploy_azure_container_apps.Release(environment=True, group=True))
-    assert "still runs 1 job in resource group pdt-other; keeping it" in capsys.readouterr().out
+    assert "still runs 1 app in resource group pdt-other; keeping it" in capsys.readouterr().out
 
 
 def test_destroy_does_not_delete_a_group_an_app_joined_since_the_plan(monkeypatch, capsys):
@@ -201,7 +200,7 @@ def test_any_other_delete_error_still_fails(monkeypatch, capsys):
     assert "boom" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("current, disabled", [('{"TOKEN": "a"}', []), ('{"TOKEN": "old"}', ["pdt-report-env"])])
+@pytest.mark.parametrize("current, disabled", [('{"TOKEN": "a"}', []), ('{"TOKEN": "old"}', [None])])
 def test_deploy_disables_old_secret_versions_only_after_it_writes_the_secret(
         monkeypatch, current, disabled):
     module = deploy_azure_container_apps
@@ -210,6 +209,6 @@ def test_deploy_disables_old_secret_versions_only_after_it_writes_the_secret(
     monkeypatch.setattr(module, "gather_secrets", lambda app: {"TOKEN": "a"})
     monkeypatch.setattr(module, "secret_state", lambda *args: (True, current))
     monkeypatch.setattr(module, "ensure_secret", lambda *args: "https://pdt-vault/secrets/report-env")
-    monkeypatch.setattr(module, "disable_old_secret_versions", lambda settings, sid: seen.append(sid))
+    monkeypatch.setattr(module, "disable_secret_version", lambda version_id: seen.append(version_id))
     assert module.deploy(APP, True) == 0
     assert seen == disabled

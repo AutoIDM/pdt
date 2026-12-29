@@ -11,9 +11,10 @@
 #     "pyyaml",
 #     "rich",
 #     "python-dotenv",
-#     "backoff",
 #     "cryptography",
 #     "pyjwt",
+#     "certifi",
+#     "backoff",
 # ]
 #
 # [tool.uv]
@@ -23,7 +24,8 @@
 
 Shared login, subscription, resource group, Key Vault, price, and cost code
 lives here. The job itself, a scheduled Container Apps Job, is in
-deploy_azure_container_apps.py.
+deploy_azure_container_apps.py. A web app, a Container App behind built-in
+authentication, is in deploy_azure_web.py.
 
 The Azure CLI is a Python package, so the script header installs it and
 `az` runs it inside this process. A new `python -m azure.cli` process for
@@ -82,6 +84,7 @@ import urllib.request
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -94,8 +97,8 @@ if "pdt" not in sys.modules:
 from pdt import config, console, storage_cli
 from pdt.deploy_common import (
     STORE_TAGS, CostEstimate, FatalAPIError, RetriableAPIError, cached_price, fail, fetch_json,
-    keeps_secret, revoke_registration, run_main, secret_contents, store_plan_lines, store_suffix)
-from pdt.utils.email_auth import can_prompt
+    keeps_secret, run_main, secret_contents, store_plan_lines, store_suffix)
+from pdt.config import can_prompt
 from pdt.utils.storage import Store
 
 AZ = [sys.executable, "-m", "azure.cli"]
@@ -129,7 +132,12 @@ ROLE_IDS = {
     "Key Vault Reader": "21090545-7ca7-4776-b22c-e363652d74d2",
     "Role Based Access Control Administrator": "f58310d9-a9f6-439a-9e8d-f62e7b41a168",
     "Reader": "acdd72a7-3385-48ef-bd42-f606fba81ae7",
+    "Container Apps Jobs Operator": "b9a307c4-5aa3-4b52-ba60-2b17c136cd7b",
 }
+# What an app's identity holds on each job its `permissions.start` names: read, start, and stop
+# that one job, the narrowest built-in role that starts a job with an env override.
+# https://learn.microsoft.com/azure/role-based-access-control/built-in-roles/containers
+START_ROLE = "Container Apps Jobs Operator"
 STORE_TAG_ARGS = tuple(f"{key}={value}" for key, value in STORE_TAGS.items())
 STORE_METADATA_ARGS = tuple(
     f"{key.replace('-', '_')}={value}" for key, value in STORE_TAGS.items())
@@ -289,7 +297,14 @@ def arm_url(path: str) -> str:
 
 def arm_get(token: str, url: str, az_command: tuple[str, ...],
             missing: tuple[int, ...] = (404,)) -> dict | None:
-    request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+    return read_json(urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"}),
+                     az_command, missing)
+
+
+def read_json(request: urllib.request.Request, az_command: tuple[str, ...],
+              missing: tuple[int, ...] = (404,)) -> dict | None:
+    """The JSON answer to `request`, or None when its status is in `missing`. Raises ReadError,
+    which names `az_command`, the command that reads the same thing."""
     try:
         return fetch_json(request, timeout=30, open_url=READ_OPENER.open)
     except (FatalAPIError, RetriableAPIError) as exc:
@@ -454,11 +469,11 @@ def preflight(app: dict, settings: dict) -> dict:
                  f"`{console.value('pdt az account set --subscription ' + account['id'])}`, "
                  "then run the plan again")
         run_quiet("account", "set", "--subscription", account["id"])
-    elif not requested and can_ask:
-        save_subscription(app, account)
     problem = subscription_problem(account)
     if problem:
         fail(console.escape(problem))
+    if not requested and can_ask:
+        save_subscription(app, account)
     settings["subscription"] = str(account["id"])
     settings["tenant"] = str(account.get("tenantId") or "")
     # A first deploy learns the subscription here, and its names must match
@@ -485,7 +500,18 @@ WRITABLE_SUBSCRIPTION_STATES = ("enabled", "pastdue")
 SUBSCRIPTIONS_URL = "https://portal.azure.com/#view/Microsoft_Azure_Billing/SubscriptionsBladeV2"
 
 
+# `az login --allow-no-subscriptions` lists each directory with no subscription as an
+# account whose id is the tenant id. Azure bills no resource to it.
+def tenant_level(account: dict) -> bool:
+    return (account.get("id") == account.get("tenantId")
+            or account.get("name") == "N/A(tenant level account)")
+
+
 def subscription_problem(account: dict) -> str:
+    if tenant_level(account):
+        return (f"{account.get('id')} is an Azure tenant (directory) id, not a subscription id. "
+                f"Create a subscription at {SUBSCRIPTIONS_URL}, or set platform.subscription in "
+                f"{config.PROJECT_FILE} to a subscription id.")
     state = str(account.get("state") or "")
     if not state or state.lower() in WRITABLE_SUBSCRIPTION_STATES:
         return ""
@@ -529,7 +555,8 @@ def save_subscription(app: dict, sub: dict) -> None:
 
 
 def choose_subscription(app: dict, requested: str, can_ask: bool) -> dict:
-    available = az_json("account", "list", "--all") or []
+    available = [sub for sub in az_json("account", "list", "--all") or []
+                 if not tenant_level(sub)]
     if not available:
         fail("your Azure account has no subscription yet; create one at "
              f"{console.value(SUBSCRIPTIONS_URL)}")
@@ -652,7 +679,38 @@ def set_key_vault_secret(vault: str, name: str, payload: str, app_name: str) -> 
         Path(filename).unlink(missing_ok=True)
 
 
+READ_ROLES: dict[tuple[str, str, str], list[dict]] = {}
+ROLES_API_VERSION = "2022-04-01"
+
+
+def read_roles(token: str, wanted: list[tuple[str, str, str]]) -> None:
+    """Read the role assignments of each (scope, principal id, role) in `wanted` at the same
+    time over ARM, as `az role assignment list` reads one: the assignments at the scope, of
+    that principal and role. A read that fails is left to `role_assignments`."""
+    def read(key: tuple[str, str, str]) -> list[dict] | None:
+        scope, principal_id, role = key
+        try:
+            found = arm_list(token, f"{MANAGEMENT_API}{scope}/providers/Microsoft.Authorization/"
+                             f"roleAssignments?$filter=atScope()&api-version={ROLES_API_VERSION}",
+                             ("role", "assignment", "list"))
+        except ReadError:
+            return None
+        return [{"id": item["id"], "name": item["name"], **item["properties"]}
+                for item in found or []
+                if item["properties"]["scope"].lower() == scope.lower()
+                and item["properties"]["principalId"] == principal_id
+                and item["properties"]["roleDefinitionId"].endswith(f"/{ROLE_IDS[role]}")]
+
+    with ThreadPoolExecutor(max(len(wanted), 1)) as pool:
+        for key, found in zip(wanted, pool.map(read, wanted)):
+            if found is not None:
+                READ_ROLES[key] = found
+
+
 def role_assignments(scope: str, principal_id: str, role: str) -> list[dict]:
+    held = READ_ROLES.pop((scope, principal_id, role), None)
+    if held is not None:
+        return held
     return az_json(
         "role", "assignment", "list", "--assignee-object-id", principal_id,
         "--role", ROLE_IDS[role], "--scope", scope,
@@ -775,16 +833,32 @@ def check_shared_names(settings: dict[str, str], group_resources: list | None) -
                  f"  {console.value(delete_command)}")
 
 
+PROFILE_TYPES = {"job": "microsoft.app/jobs", "web": "microsoft.app/containerapps"}
+
+
+def refuse_profile_change(group_resources: list | None, name: str, profile: str) -> None:
+    """Stop when the app is deployed under its other profile: neither profile's deploy or
+    destroy removes the other's resources."""
+    other = "job" if profile == "web" else "web"
+    if any(str(item.get("type")).lower() == PROFILE_TYPES[other] and owned_by(item, name)
+           for item in group_resources or []):
+        fail(f"{console.value(name)} is still deployed from when it was a {console.value(other)} "
+             f"app; set app_profile: {console.value(other)} and run "
+             f"{console.value(f'pdt destroy {name}')}, then set app_profile: "
+             f"{console.value(profile)} and run {console.value(f'pdt deploy {name}')} again")
+
+
 SECRET_MISSING_OR_NOT_GRANTED = (403, 404)
 
 
-def secret_reads(settings: dict[str, str], vault_token: str, sid: str,
+def secret_reads(settings: dict[str, str], vault_token: str, app_name: str,
                  wanted: bool) -> tuple[dict | None, dict | None, list]:
     vault = arm_get(settings["token"], arm_url(resource_id(
         settings, "Microsoft.KeyVault", "vaults", settings["vault"])),
         ("keyvault", "show", "--name", settings["vault"]))
     if vault is None or not wanted:
         return vault, None, []
+    sid = secret_name(app_name)
     url = f"https://{settings['vault']}.vault.azure.net/secrets/{sid}"
     if keeps_secret():
         return vault, None, secret_versions(settings, vault_token, sid)
@@ -793,6 +867,8 @@ def secret_reads(settings: dict[str, str], vault_token: str, sid: str,
                       missing=SECRET_MISSING_OR_NOT_GRANTED)
     if current is None:
         return vault, None, []
+    if owned_by(current, app_name):
+        return vault, current, [current]
     return vault, current, secret_versions(settings, vault_token, sid)
 
 
@@ -802,6 +878,22 @@ def secret_versions(settings: dict[str, str], vault_token: str, sid: str) -> lis
     return arm_list(vault_token, f"{url}?api-version={VAULT_API_VERSION}",
                     ("keyvault", "secret", "list-versions", "--vault-name", settings["vault"]),
                     missing=SECRET_MISSING_OR_NOT_GRANTED) or []
+
+
+def secret_owned(settings: dict[str, str], vault_token: str, sid: str, app_name: str) -> bool:
+    """Whether the secret belongs to `app_name`, checking the latest version before listing all."""
+    vault = arm_get(settings["token"], arm_url(resource_id(
+        settings, "Microsoft.KeyVault", "vaults", settings["vault"])),
+        ("keyvault", "show", "--name", settings["vault"]))
+    if vault is None:
+        return False
+    url = f"https://{settings['vault']}.vault.azure.net/secrets/{sid}"
+    current = arm_get(vault_token, f"{url}?api-version={VAULT_API_VERSION}",
+                      ("keyvault", "secret", "show", "--vault-name", settings["vault"]),
+                      missing=SECRET_MISSING_OR_NOT_GRANTED)
+    if current is not None and owned_by(current, app_name):
+        return True
+    return managed_secret(secret_versions(settings, vault_token, sid), app_name)
 
 
 def secret_state(settings: dict[str, str], sid: str, app_name: str,
@@ -814,23 +906,9 @@ def secret_state(settings: dict[str, str], sid: str, app_name: str,
     return vault is not None, current.get("value") if current else None
 
 
-def revoke_app_registration(settings: dict[str, str], sid: str) -> None:
-    """Revoke the AutoIDM cloud registration that the app's secret holds, before destroy deletes
-    the secret. A failed read warns and does not stop the destroy."""
-    url = (f"https://{settings['vault']}.vault.azure.net/secrets/{sid}"
-           f"?api-version={VAULT_API_VERSION}")
-    try:
-        current = arm_get(access_token(VAULT_RESOURCE), url,
-                          ("keyvault", "secret", "show", "--vault-name", settings["vault"]),
-                          missing=SECRET_MISSING_OR_NOT_GRANTED)
-    except ReadError as exc:
-        console.warn(f"pdt could not read Key Vault secret {console.value(sid)}, so AutoIDM "
-                     f"keeps its cloud registration: {console.escape(str(exc))}")
-        return
-    revoke_registration((current or {}).get("value"))
-
-
 def granted_secret_value(settings: dict[str, str], sid: str) -> str | None:
+    """The secret's value, or None when the vault holds no such secret. A role that
+    ensure_group_and_vault just gave this login can take a minute to reach the vault."""
     url = (f"https://{settings['vault']}.vault.azure.net/secrets/{sid}"
            f"?api-version={VAULT_API_VERSION}")
     command = ("keyvault", "secret", "show", "--vault-name", settings["vault"])
@@ -996,15 +1074,11 @@ def ensure_secret(settings: dict[str, str], sid: str, values: dict,
     return uri.rsplit("/", 1)[0]
 
 
-def disable_old_secret_versions(settings: dict[str, str], sid: str) -> None:
-    """Key Vault cannot delete one version, so every version but the latest is disabled."""
-    versions = az_json("keyvault", "secret", "list-versions", "--vault-name",
-                       settings["vault"], "--name", sid) or []
-    versions.sort(key=lambda version: version["attributes"]["created"])
-    for version in versions[:-1]:
-        if version["attributes"]["enabled"]:
-            run_quiet("keyvault", "secret", "set-attributes", "--id", version["id"],
-                      "--enabled", "false", retry_access=True)
+def disable_secret_version(version_id: str | None) -> None:
+    """Key Vault cannot delete one version, so the previous version is disabled."""
+    if version_id:
+        run_quiet("keyvault", "secret", "set-attributes", "--id", version_id,
+                  "--enabled", "false", retry_access=True)
 
 
 def managed_secret(versions: list, app_name: str) -> bool:
@@ -1205,13 +1279,16 @@ def store_description(store: dict[str, str]) -> console.Markup:
 
 
 def store_reads(token: str, store: dict[str, str]) -> tuple[dict | None, dict | None, dict | None]:
-    group = arm_get(token, arm_url(store["group_id"]), ("group", "show", "--name", store["group"]))
-    account = arm_get(token, arm_url(store["account_id"]),
-                      ("storage", "account", "show", "--name", store["account"]))
-    container = arm_get(token, arm_url(store["container_id"]), (
-        "storage", "container-rm", "show", "--storage-account", store["account"])
-    ) if account else None
-    return group, account, container
+    with ThreadPoolExecutor(3) as pool:
+        group = pool.submit(arm_get, token, arm_url(store["group_id"]),
+                            ("group", "show", "--name", store["group"]))
+        account = pool.submit(arm_get, token, arm_url(store["account_id"]),
+                              ("storage", "account", "show", "--name", store["account"]))
+        container = pool.submit(arm_get, token, arm_url(store["container_id"]), (
+            "storage", "container-rm", "show", "--storage-account", store["account"]))
+        group_val, account_val = group.result(), account.result()
+        container_val = container.result() if account_val else None
+    return group_val, account_val, container_val
 
 
 def store_exists(store: dict[str, str],
@@ -1227,38 +1304,33 @@ def store_exists(store: dict[str, str],
     return bool(metadata)
 
 
-def store_condition(app_name: str, read_apps: list[str] | tuple[str, ...] = ()) -> str:
+def store_condition(app_name: str, read_apps: list[str] | tuple[str, ...] = (),
+                    write: bool = True) -> str:
     """The grammar and the action names come from "Example Azure role assignment
     conditions for Blob Storage":
     https://learn.microsoft.com/en-us/azure/storage/blobs/storage-auth-abac-examples
     """
     read = f"ActionMatches{{'{BLOB_ACTION}/read'}}"
-    if read_apps:
-        folders = [f"{name}/" for name in [app_name, *read_apps]]
-        paths = " OR ".join(f"@Resource[{BLOB_ACTION}:path] StringStartsWith '{folder}'"
-                            for folder in folders)
-        prefixes = " OR ".join(f"@Request[{BLOB_ACTION}:prefix] StringStartsWith '{folder}'"
-                               for folder in folders)
-        return (
-            f"((!(ActionMatches{{'{BLOB_ACTION}/write'}})"
-            f" AND !(ActionMatches{{'{BLOB_ACTION}/add/action'}})"
-            f" AND !(ActionMatches{{'{BLOB_ACTION}/delete'}}))"
-            f" OR (@Resource[{BLOB_ACTION}:path] StringStartsWith '{app_name}/'))"
-            f" AND ((!({read} AND NOT SubOperationMatches{{'Blob.List'}}))"
-            f" OR ({paths}))"
-            f" AND ((!({read} AND SubOperationMatches{{'Blob.List'}}))"
-            f" OR ({prefixes}))")
+    folders = [f"{name}/" for name in ([app_name, *read_apps] if write else read_apps)]
+    paths = " OR ".join(f"@Resource[{BLOB_ACTION}:path] StringStartsWith '{folder}'"
+                        for folder in folders)
+    prefixes = " OR ".join(f"@Request[{BLOB_ACTION}:prefix] StringStartsWith '{folder}'"
+                           for folder in folders)
+    writes = (f"!(ActionMatches{{'{BLOB_ACTION}/write'}})"
+              f" AND !(ActionMatches{{'{BLOB_ACTION}/add/action'}})"
+              f" AND !(ActionMatches{{'{BLOB_ACTION}/delete'}})")
+    write_clause = (f"(({writes}) OR (@Resource[{BLOB_ACTION}:path] StringStartsWith "
+                    f"'{app_name}/'))" if write else f"({writes})")
     return (
-        f"((!({read} AND NOT SubOperationMatches{{'Blob.List'}})"
-        f" AND !(ActionMatches{{'{BLOB_ACTION}/write'}})"
-        f" AND !(ActionMatches{{'{BLOB_ACTION}/delete'}}))"
-        f" OR (@Resource[{BLOB_ACTION}:path] StringStartsWith '{app_name}/'))"
+        f"{write_clause}"
+        f" AND ((!({read} AND NOT SubOperationMatches{{'Blob.List'}}))"
+        f" OR ({paths}))"
         f" AND ((!({read} AND SubOperationMatches{{'Blob.List'}}))"
-        f" OR (@Request[{BLOB_ACTION}:prefix] StringStartsWith '{app_name}/'))")
+        f" OR ({prefixes}))")
 
 
-def check_condition_size(app_name: str, read_apps: list[str]) -> None:
-    condition = store_condition(app_name, read_apps).encode()
+def check_condition_size(app_name: str, read_apps: list[str], write: bool = True) -> None:
+    condition = store_condition(app_name, read_apps, write=write).encode()
     if len(condition) > CONDITION_LIMIT:
         fail(f"storage.read in {console.value(f'{app_name}/{config.APP_FILE}')} names "
              f"{len(read_apps)} apps. The access rule that names them is {len(condition)} "
@@ -1267,8 +1339,12 @@ def check_condition_size(app_name: str, read_apps: list[str]) -> None:
 
 def store_plan(store: dict[str, str], exists: bool, app_name: str,
                identity: str,
-               read_apps: list[str] | tuple[str, ...] = ()) -> list[console.Markup]:
-    return store_plan_lines(store_description(store), exists, identity, app_name) + [
+               read_apps: list[str] | tuple[str, ...] = (),
+               write: bool = True) -> list[console.Markup]:
+    base = store_plan_lines(store_description(store), exists, identity, app_name)
+    if not write:
+        base = base[:1]
+    return base + [
         console.Markup(f"grant {console.value(identity)} read access to "
                        f"{console.value(f'{name}/')} in {store_description(store)}")
         for name in read_apps
@@ -1371,7 +1447,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command",
                         choices=("deploy", "destroy", "login", "storage", "secrets", "runs", "logs",
-                                 "pause", "unpause", "start", "kill", "mr-run"))
+                                 "pause", "unpause", "start", "deployed", "kill", "mr-run"))
     parser.add_argument("app")
     parser.add_argument("rest", nargs="*")
     parser.add_argument("--yes", action="store_true")
@@ -1421,6 +1497,9 @@ def run_command(app: dict, args: argparse.Namespace) -> int:
         return relogin("" if requested == PLACEHOLDER_SUBSCRIPTION else requested)
     if args.command == "storage":
         return storage(app, preflight(app, azure_settings(app)), args.rest, args.yes)
+    if app["app_profile"] == "web":
+        from pdt import deploy_azure_web as web_module
+        return web_module.command(app, args.command, args.rest, args.yes, args.plan)
     from pdt import deploy_azure_container_apps as module
     if args.command == "runs":
         return module.runs(app, preflight(app, azure_settings(app)), args.rest)
@@ -1430,6 +1509,8 @@ def run_command(app: dict, args: argparse.Namespace) -> int:
         return module.pause(app, preflight(app, azure_settings(app)), args.command == "pause")
     if args.command == "start":
         return module.start(app, preflight(app, azure_settings(app)), "--follow" in args.rest)
+    if args.command == "deployed":
+        return module.deployed(app, preflight(app, azure_settings(app)))
     if args.command == "kill":
         return module.kill(app, preflight(app, azure_settings(app)))
     if args.command == "mr-run":

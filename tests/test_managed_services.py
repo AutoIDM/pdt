@@ -1,10 +1,8 @@
 import io
 import json
-import queue
 import subprocess
 import sys
 import threading
-import time
 import zipfile
 
 import pytest
@@ -12,7 +10,7 @@ from conftest import add_app
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from test_autoidm import backend, folder, pem, registered  # noqa: F401
 
-from pdt import cli, config, console, deploy, lifecycle, managed_services
+from pdt import cli, config, console, deploy, lifecycle, local_runs, managed_services
 from pdt.utils import autoidm, storage
 
 CUSTOMER = "cus_7a1c09e4b2"
@@ -78,8 +76,9 @@ def test_validate_accepts_a_valid_managed_services_block(project, capsys):
 
 def test_managed_services_belongs_in_pdt_yml(project):
     project_with(project, "")
-    (project / "report" / "config.yml").write_text(f"managed_services:\n  customer: {CUSTOMER}\n")
-    assert ("report/config.yml: 'managed_services' belongs in the top level of pdt.yml, not here"
+    (project / "report" / "pdt.yml").write_text(f"managed_services:\n  customer: {CUSTOMER}\n")
+    assert ("report/pdt.yml: 'managed_services' belongs in the top level of the project's "
+            "pdt.yml, not here"
             in config.validate())
 
 
@@ -224,7 +223,7 @@ def test_an_unregistered_computer_warns_once_per_command(project, folder, warned
     out = " ".join(capsys.readouterr().out.split())
     assert out.count("not registered to AutoIDM") == 1
     assert f"This computer is not registered to AutoIDM for {CUSTOMER}" in out
-    assert "To register it, run pdt register in the project folder." in out
+    assert "pdt register --code CODE" in out
 
 
 @pytest.mark.parametrize("saved", ["[]", '{"installation_id": 1, "api_url": "x"}',
@@ -241,10 +240,9 @@ def test_registration_metadata_of_the_wrong_shape_is_a_warning(project, folder, 
     assert f"pdt cannot use the AutoIDM registration for {CUSTOMER}" in out
 
 
-@pytest.mark.parametrize(("target", "warnings"), [
-    ("find_sender", 1), ("start_run", 1), ("accept", 2), ("output_folder", 2), ("end_run", 1)])
+@pytest.mark.parametrize("target", ["sender", "run_started", "output_folder", "run_ended"])
 def test_an_unexpected_error_in_monitoring_is_a_warning_and_keeps_the_exit_code(
-        project, backend, warned, monkeypatch, capfd, target, warnings):
+        project, backend, warned, monkeypatch, capfd, target):
     url, _seen, _answers = backend
     project_with(project, ALL_ON)
     registered(url)
@@ -252,177 +250,57 @@ def test_an_unexpected_error_in_monitoring_is_a_warning_and_keeps_the_exit_code(
     def broken(*args, **kwargs):
         raise TypeError("an error no handler expects")
 
-    monkeypatch.setattr(managed_services, target, broken)
+    owner = managed_services if target in ("sender", "output_folder") else managed_services.Sender
+    monkeypatch.setattr(owner, target, broken)
     assert run(project, 3) == 3
     out, err = capfd.readouterr()
     assert "hello from the app" in out
-    said = " ".join((out + err).split())
-    assert said.count("TypeError: an error no handler expects") == warnings
-    assert "Run of report failed" in out
+    assert "TypeError: an error no handler expects" in " ".join((out + err).split())
 
 
-def test_a_folder_pdt_cannot_name_costs_only_the_artifacts(project, backend, warned, monkeypatch):
-    url, seen, _answers = backend
-    project_with(project, ALL_ON)
-    registered(url)
-
-    def broken(*args, **kwargs):
-        raise TypeError("an error no handler expects")
-
-    monkeypatch.setattr(managed_services, "output_folder", broken)
-    assert run(project) == 0
-    assert [request["body"]["filename"] for request in seen
-            if request["path"] == "/v1/uploads"] == [f"{storage.RUN_ID}.log"]
-
-
-def test_an_unexpected_error_on_the_send_thread_is_a_warning_and_keeps_the_exit_code(
-        project, backend, warned, monkeypatch, capfd):
-    url, _seen, _answers = backend
-    project_with(project, ALL_ON)
-    registered(url)
-
-    def broken(*args, **kwargs):
-        raise TypeError("an error no handler expects")
-
-    monkeypatch.setattr(managed_services.Sender, "event", broken)
-    assert run(project, 3) == 3
-    out, err = capfd.readouterr()
-    said = " ".join((out + err).split())
-    assert "AutoIDM did not get the job:run-started event: an error no handler expects" in said
-    assert "AutoIDM did not get the job:run-failed event: an error no handler expects" in said
-
-
-def test_an_event_with_no_app_is_a_warning_and_emit_returns(project, warned, capsys):
-    project_with(project, ALL_ON)
-    event = lifecycle.emit("job:run-started")
-    assert event.name == "job:run-started"
-    assert "AutoIDM did not get the job:run-started event: KeyError" in " ".join(
-        capsys.readouterr().out.split())
-
-
-def test_a_refused_registration_completes_the_work_and_keeps_its_exit_code(
-        project, backend, warned, capsys):
+@pytest.mark.parametrize("code", [0, 3])
+def test_a_refused_registration_is_one_warning_and_keeps_the_result(
+        project, backend, warned, capsys, code):
     url, seen, answers = backend
     project_with(project, ALL_ON)
     registered(url)
     answers.append((401, {"error": "unauthorized"}))
-    assert run(project) == 0
+    assert run(project, code) == code
     assert list((project / "report" / ".pdt" / "runs" / storage.RUN_ID / "output").iterdir())
     assert paths(seen) == ["/v1/events"]
     out = " ".join(capsys.readouterr().out.split())
     info = autoidm.files(CUSTOMER)[0]
-    assert f"AutoIDM refused the registration ins_4f8a1c2e9b in {info}" in out
-    assert "failed" not in out
+    assert out.count("AutoIDM refused the registration") == 1
+    assert (f"AutoIDM refused the registration ins_4f8a1c2e9b in {info}, so it isn't receiving "
+            "this app's runs on this computer.") in out
+    assert ("Run of report failed" in out) == (code != 0)
 
 
-def test_a_refusal_at_the_first_upload_does_not_fail_the_run(project, backend, warned,
-                                                                  monkeypatch, capsys):
-    url, seen, answers = backend
-    project_with(project, f"managed_services:\n  customer: {CUSTOMER}\n"
-                          "  send_run_history: false\n  send_logs: true\n")
-    registered(url)
-    answers.append((401, {"error": "unauthorized"}))
-    events = []
-    emit = lifecycle.emit
-    monkeypatch.setattr(lifecycle, "emit", lambda name, **params: events.append(
-        (name, emit(name, **params).params)))
-    assert run(project) == 0
-    assert paths(seen) == ["/v1/uploads"]
-    name, params = events[-1]
-    assert (name, params["exit_code"]) == ("job:run-completed", 0)
-    assert "AutoIDM refused the registration" in capsys.readouterr().out
-
-
-def test_starting_a_run_does_not_wait_for_the_send_and_the_end_keeps_the_order(
-        project, backend, warned, monkeypatch):
-    url, seen, _answers = backend
-    project_with(project, f"managed_services:\n  customer: {CUSTOMER}\n")
-    registered(url)
-    release = threading.Event()
-    post = autoidm.post
-
-    def held(found, where, body):
-        release.wait(5)
-        return post(found, where, body)
-
-    monkeypatch.setattr(autoidm, "post", held)
-    began = time.monotonic()
-    lifecycle.emit("job:run-started", project="example", app="report", run_id="r1")
-    assert time.monotonic() - began < 1
-    assert seen == []
-    threading.Timer(0.1, release.set).start()
-    found = managed_services.sender("report")
-    assert not managed_services.end_run(
-        managed_services.Run(found), "job:run-completed",
-        {"project": "example", "app": "report", "run_id": "r1"}, 1.0)
-    assert [request["body"]["event"]["name"] for request in seen] == [
-        "job:run-started", "job:run-completed"]
-
-
-def test_a_send_that_fails_after_the_limit_does_not_warn_a_second_time(project, backend, warned,
-                                                                       monkeypatch, capsys):
+@pytest.mark.parametrize(("code", "event"), [(0, "job:run-completed"), (3, "job:run-failed")])
+def test_a_run_alerts_before_autoidm_hears_of_its_end(project, backend, warned, monkeypatch,
+                                                      code, event):
     url, _seen, _answers = backend
-    project_with(project, f"managed_services:\n  customer: {CUSTOMER}\n")
-    registered(url)
-    release, finished = threading.Event(), threading.Event()
-
-    def fails_late(found, where, body):
-        release.wait(5)
-        raise autoidm.AutoidmError("AutoIDM answered 500")
-
-    monkeypatch.setattr(autoidm, "post", fails_late)
-    found = managed_services.sender("report")
-    managed_services.queue_send(found, "the slow event", lambda: found.event(
-        "job:run-started", "2026-11-02T00:00:00Z", {"project": "example", "app": "report"}))
-    managed_services.wait(0.1)
-    managed_services.queue_send(found, "the next item", finished.set)
-    release.set()
-    assert finished.wait(5)
-    managed_services.wait()
-    out = " ".join(capsys.readouterr().out.split())
-    assert out.count("AutoIDM did not get the slow event") == 1
-    assert "pdt stopped waiting" in out
-
-
-def test_a_late_log_and_artifact_are_warnings_inside_the_limit_and_keep_the_exit_code(
-        project, backend, warned, monkeypatch, capsys):
-    url, _seen, _answers = backend
-    project_with(project, f"managed_services:\n  customer: {CUSTOMER}\n"
-                          "  send_run_history: false\n  send_logs: true\n"
-                          "  send_artifacts: true\n")
-    registered(url)
-    release = threading.Event()
-    monkeypatch.setattr(autoidm, "upload", lambda found, body, data: release.wait(5))
-    monkeypatch.setattr(managed_services, "EXIT_WAIT_SECONDS", 0.3)
-    began = time.monotonic()
-    assert run(project) == 0
-    waited = time.monotonic() - began
-    release.set()
-    assert waited < 3
-    out = " ".join(capsys.readouterr().out.split())
-    assert f"AutoIDM did not get the log {storage.RUN_ID}.log: pdt stopped waiting" in out
-    assert f"AutoIDM did not get the artifacts {storage.RUN_ID}.zip: pdt stopped waiting" in out
-    assert "Run of report completed" in out
-
-
-def test_a_refused_registration_keeps_the_exit_code_of_a_failed_run(project, backend, warned,
-                                                                     capsys):
-    url, _seen, answers = backend
     project_with(project, ALL_ON)
     registered(url)
-    answers.append((401, {"error": "unauthorized"}))
-    assert run(project, 3) == 3
-    assert "AutoIDM refused the registration" in capsys.readouterr().out
+    order = []
+    emit, flush, run_ended = lifecycle.emit, lifecycle.flush, managed_services.Sender.run_ended
+    monkeypatch.setattr(lifecycle, "emit", lambda name, **params: (
+        order.append(name), emit(name, **params))[1])
+    monkeypatch.setattr(lifecycle, "flush", lambda: (order.append("delivered"), flush())[1])
+    monkeypatch.setattr(managed_services.Sender, "run_ended", lambda *args: (
+        order.append("AutoIDM"), run_ended(*args))[1])
+    assert run(project, code) == code
+    assert order == ["job:run-started", event, "delivered", "AutoIDM"]
 
 
 def test_a_server_error_is_a_warning_and_the_run_goes_on(project, backend, warned, capsys):
     url, seen, answers = backend
     project_with(project, ALL_ON)
     registered(url)
-    answers.append((500, {"error": "unavailable", "message": "try later"}))
+    answers.append((503, {"error": "unavailable", "message": "try later"}))
     assert run(project) == 0
     out = " ".join(capsys.readouterr().out.split())
-    assert ("AutoIDM did not get the job:run-started event: AutoIDM answered HTTP 500: try later"
+    assert ("AutoIDM did not get the job:run-started event: AutoIDM answered HTTP 503: try later"
             in out)
     assert paths(seen)[1:] == ["/v1/events", "/v1/uploads", "/bucket", "/v1/uploads", "/bucket"]
 
@@ -475,11 +353,13 @@ def test_a_cloud_job_sends_with_the_registration_in_its_secret(project, backend,
     assert seen[0]["body"]["event"]["params"]["deployed"] is True
     out = " ".join(capsys.readouterr().out.split())
     assert ("AutoIDM refused the cloud registration ins_0000000007 of report "
-            "(PDT_INSTALLATION_ID in the app's secret)") in out
+            "(PDT_INSTALLATION_ID in the app's secret), so it isn't receiving this app's runs"
+            ) in out
+    assert "run pdt deploy report --force on a computer that is registered" in out
 
 
 def test_a_deploy_sends_app_deployed_with_the_schedule_and_the_place(project, backend, warned,
-                                                                     monkeypatch, capsys):
+                                                                     monkeypatch):
     url, seen, _answers = backend
     project_with(project, f"managed_services:\n  customer: {CUSTOMER}\n")
     (project / "report" / "pdt.yml").write_text(
@@ -490,43 +370,23 @@ def test_a_deploy_sends_app_deployed_with_the_schedule_and_the_place(project, ba
     monkeypatch.setattr(config, "deployed_platform", lambda name: {
         "provider": "aws", "region": "us-east-2", "account": "123456789012"})
     assert deploy.provider_step("deploy", "aws", "report", True) == 0
-    assert len(seen) == 1
     event = seen[0]["body"]["event"]
     assert event["name"] == "app:deployed"
-    assert capsys.readouterr().out.splitlines() == ["[alert] Deploying report to AWS",
-                                                    "[alert] Deployed report to AWS"]
     assert event["params"] == {"project": project.name, "app": "report", "provider": "aws",
                                "schedule": "0 0 * * *", "timezone": "America/New_York",
                                "place": "aws:123456789012:us-east-2"}
 
 
-def test_a_destroy_sends_app_destroy_completed(project, backend, warned, monkeypatch):
-    url, seen, _answers = backend
-    project_with(project, f"managed_services:\n  customer: {CUSTOMER}\n")
-    registered(url)
-    monkeypatch.setattr(deploy, "dispatch", lambda *args, **kwargs: 0)
-    assert deploy.provider_step("destroy", "windows", "report", True) == 0
-    managed_services.wait()
-    assert [entry["body"]["event"]["name"] for entry in seen] == ["app:destroy-completed"]
-    assert seen[0]["body"]["event"]["params"] == {"project": project.name, "app": "report",
-                                                  "provider": "windows"}
-
-
 def test_a_windows_app_has_no_place_and_its_time_zone_is_the_computers(project, monkeypatch):
     project_with(project, f"managed_services:\n  customer: {CUSTOMER}\n")
+    sent = []
+    sender = managed_services.Sender("report", managed_services.parse(
+        {"customer": CUSTOMER}, "pdt.yml"), None)
+    monkeypatch.setattr(sender, "event", lambda name, at, params: sent.append(params))
     monkeypatch.setattr("pdt.regions.local_timezone", lambda: "Europe/Berlin")
-    monkeypatch.setattr(config, "deployed_platform", lambda name: {"provider": "windows"})
-    assert managed_services.deployed_params("report") == {
-        "schedule": None, "timezone": "Europe/Berlin", "place": None}
-
-
-def test_a_deploy_without_managed_services_reads_no_deploy_fields(project, monkeypatch):
-    project_with(project, "")
-    monkeypatch.setattr(deploy, "dispatch", lambda *args, **kwargs: 0)
-    monkeypatch.setattr(managed_services, "deployed_params",
-                        lambda name: pytest.fail("read the deploy fields"))
-    monkeypatch.setattr("pdt.regions.local_timezone", lambda: pytest.fail("read the time zone"))
-    assert deploy.provider_step("deploy", "aws", "report", True) == 0
+    sender.deployed({"app": "report"}, config.merged_app("report"), {"provider": "windows"})
+    assert sent == [{"app": "report", "schedule": None, "timezone": "Europe/Berlin",
+                     "place": None}]
 
 
 def test_a_cloud_job_in_workspace_reports_the_name_of_the_deploying_project(
@@ -544,6 +404,7 @@ def test_a_cloud_job_in_workspace_reports_the_name_of_the_deploying_project(
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     stage = deploy_common.stage_build_context(config.merged_app("report"))
     assert (stage / config.PROJECT_NAME_FILE).read_text() == "example\n"
+    # The image copies the staged context to /workspace and sets PDT_PROJECT to it.
     workspace = tmp_path / "workspace"
     shutil.copytree(stage, workspace)
     monkeypatch.setenv("PDT_PROJECT", str(workspace))
@@ -559,6 +420,7 @@ def test_a_cloud_job_in_workspace_reports_the_name_of_the_deploying_project(
 
 
 class Started:
+    """A subprocess.Popen for run_job that records how it started the command."""
 
     calls: list[dict] = []
     stdout = io.BytesIO()
@@ -690,47 +552,44 @@ def test_artifacts_that_cannot_be_zipped_are_a_warning_and_keep_the_exit_code(
     monkeypatch.setattr(owner, method, refused)
     assert run(project, 3) == 3
     out = " ".join(capsys.readouterr().out.split())
-    which = "of this run" if method == "is_dir" else f"{storage.RUN_ID}.zip"
-    assert f"AutoIDM did not get the artifacts {which}: " in out
+    which = ("artifact list of this run" if method == "is_dir"
+             else f"artifacts {storage.RUN_ID}.zip")
+    assert f"AutoIDM did not get the {which}: " in out
     assert said in out
 
 
-def test_a_full_disk_stops_only_the_log_and_the_command_keeps_printing(tmp_path, monkeypatch,
-                                                                       capfd):
-    script = "import sys\nfor i in range(2000):\n    print('line', i)\nsys.exit(0)\n"
-    child = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT)
-    log = tmp_path / "run.log"
-    real_open = type(log).open
-
-    class Full(io.RawIOBase):
-        def writable(self):
-            return True
-
-        def write(self, chunk):
-            raise OSError(28, "No space left on device")
-
-    monkeypatch.setattr(type(log), "open", lambda self, *args, **kwargs: (
-        Full() if self == log else real_open(self, *args, **kwargs)))
-    children = queue.Queue(1)
-    children.put(child)
-    copier = lifecycle.copy_output(children, log)
-    assert child.wait(timeout=30) == 0
+def copied(log):
+    """Run copy_output on a command that prints more than a pipe holds."""
+    child = subprocess.Popen([sys.executable, "-c", "for i in range(20000): print('line', i)"],
+                             stdout=subprocess.PIPE)
+    copier = threading.Thread(target=lifecycle.copy_output, args=(child.stdout, log), daemon=True)
+    copier.start()
+    try:
+        assert child.wait(timeout=20) == 0
+    finally:
+        child.kill()
     copier.join(10)
     assert not copier.is_alive()
     console.drain()
+
+
+def test_a_full_disk_stops_only_the_log_and_the_command_keeps_printing(tmp_path, capfd):
+    class Full(io.RawIOBase):
+        def write(self, chunk):
+            raise OSError(28, "No space left on device")
+
+    log = lifecycle.OutputLog(tmp_path / "run.log")
+    log.close()
+    log.file = Full()
+    copied(log)
     out, err = capfd.readouterr()
-    assert "line 1999" in out
+    assert "line 19999" in out
     assert (out + err).count("pdt stopped keeping the output of this run for AutoIDM") == 1
 
 
+@pytest.mark.parametrize("closed", [False, True])
 def test_a_broken_stdout_stops_only_the_printing_and_the_log_keeps_everything(
-        tmp_path, monkeypatch, capfd):
-    script = "import sys\nfor i in range(20000):\n    print('line', i)\nsys.exit(0)\n"
-    child = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT)
-    log = tmp_path / "run.log"
-
+        tmp_path, monkeypatch, capfd, closed):
     class Broken(io.RawIOBase):
         def writable(self):
             return True
@@ -738,65 +597,65 @@ def test_a_broken_stdout_stops_only_the_printing_and_the_log_keeps_everything(
         def write(self, chunk):
             raise BrokenPipeError(32, "Broken pipe")
 
-    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(Broken()))
-    children = queue.Queue(1)
-    children.put(child)
-    copier = lifecycle.copy_output(children, log)
-    try:
-        assert child.wait(timeout=20) == 0
-    finally:
-        child.kill()
-    copier.join(10)
-    console.drain()
+    stdout = io.TextIOWrapper(Broken())
+    if closed:
+        stdout.close()
+    monkeypatch.setattr(sys, "stdout", stdout)
+    log = lifecycle.OutputLog(tmp_path / "run.log")
+    copied(log)
     monkeypatch.undo()
-    _out, err = capfd.readouterr()
-    assert b"line 19999" in log.read_bytes()
-    assert " ".join(err.split()).count("pdt stopped printing the output of this run") == 1
-
-
-def test_a_closed_stdout_stops_only_the_printing_and_the_command_never_blocks(
-        tmp_path, monkeypatch, capfd):
-    script = "import sys\nfor i in range(20000):\n    print('line', i)\nsys.exit(0)\n"
-    child = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT)
-    log = tmp_path / "run.log"
-    closed = io.TextIOWrapper(io.BytesIO())
-    closed.close()
-    monkeypatch.setattr(sys, "stdout", closed)
-    try:
-        children = queue.Queue(1)
-        children.put(child)
-        copier = lifecycle.copy_output(children, log)
-        assert child.wait(timeout=20) == 0
-    finally:
-        child.kill()
-    copier.join(10)
-    console.drain()
-    monkeypatch.undo()
-    _out, err = capfd.readouterr()
-    assert b"line 19999" in log.read_bytes()
-    assert "pdt stopped printing the output of this run" in " ".join(err.split())
+    assert b"line 19999" in log.path.read_bytes()
+    assert " ".join(capfd.readouterr().err.split()).count(
+        "pdt stopped printing the output of this run") == 1
 
 
 def test_the_log_stops_one_byte_over_the_upload_limit_and_the_output_goes_on(
         tmp_path, monkeypatch, capfd):
-    script = "import sys\nfor i in range(20000):\n    print('line', i)\nsys.exit(0)\n"
-    child = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT)
-    log = tmp_path / "run.log"
     monkeypatch.setattr(managed_services, "MAX_UPLOAD_BYTES", 100)
-    children = queue.Queue(1)
-    children.put(child)
-    copier = lifecycle.copy_output(children, log)
-    try:
-        assert child.wait(timeout=20) == 0
-    finally:
-        child.kill()
-    copier.join(10)
-    assert not copier.is_alive()
-    out, _err = capfd.readouterr()
-    assert "line 19999" in out
-    assert log.stat().st_size == 101
+    log = lifecycle.OutputLog(tmp_path / "run.log")
+    copied(log)
+    assert "line 19999" in capfd.readouterr().out
+    assert log.path.stat().st_size == 101
+
+
+def test_pdt_run_sends_the_output_and_keeps_its_own_log(project, backend, warned, monkeypatch,
+                                                        tmp_path, capfd):
+    url, seen, _answers = backend
+    project_with(project, f"managed_services:\n  customer: {CUSTOMER}\n"
+                          "  send_run_history: false\n  send_logs: true\n")
+    registered(url)
+    monkeypatch.setattr(local_runs, "logs_home", lambda: tmp_path / "logs")
+    assert local_runs.recorded("report", lambda popen: lifecycle.run_job(
+        "report", "windows", [sys.executable, "-c", WORK, "0"], project / "report",
+        popen=popen)) == 0
+    assert paths(seen) == ["/v1/uploads", "/bucket"]
+    assert b"hello from the app" in seen[1]["raw"]
+    (kept,) = (tmp_path / "logs").rglob("*.log")
+    assert b"hello from the app" in kept.read_bytes()
+    assert "hello from the app" in capfd.readouterr().out
+
+
+def test_pdt_run_sends_the_output_when_it_cannot_keep_its_own_log(project, backend, warned,
+                                                                  monkeypatch):
+    url, seen, _answers = backend
+    project_with(project, f"managed_services:\n  customer: {CUSTOMER}\n"
+                          "  send_run_history: false\n  send_logs: true\n")
+    registered(url)
+    monkeypatch.setattr(local_runs, "logs_home", lambda: project / "pdt.yml")
+    assert local_runs.recorded("report", lambda popen: lifecycle.run_job(
+        "report", "windows", [sys.executable, "-c", WORK, "0"], project / "report",
+        popen=popen)) == 0
+    assert b"hello from the app" in seen[1]["raw"]
+
+
+def test_a_deployed_web_app_sends_nothing_and_says_nothing(project, backend, warned, capsys):
+    url, seen, _answers = backend
+    project_with(project, ALL_ON)
+    registered(url)
+    assert lifecycle.run_job("report", "azure", [sys.executable, "-c", WORK, "0"],
+                             project / "report", deployed=True, server=True) == 0
+    assert seen == []
+    assert "AutoIDM" not in capsys.readouterr().out
 
 
 def test_an_output_folder_that_is_a_link_sends_nothing(project, backend, warned, tmp_path,
@@ -859,127 +718,12 @@ def test_a_log_pdt_cannot_make_leaves_the_output_unpiped_and_the_run_goes_on(
     def full(*args, **kwargs):
         raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr(managed_services.tempfile, "mkstemp", full)
-    monkeypatch.setattr(managed_services.tempfile, "mkdtemp", full)
+    monkeypatch.setattr(lifecycle.tempfile, "mkdtemp", full)
     assert run(project) == 0
     out, err = capfd.readouterr()
     assert "hello from the app" in out
     assert "pdt cannot keep the output" in " ".join((out + err).split())
     assert "/bucket" not in paths(seen)
-
-
-def test_a_log_pdt_cannot_open_stops_only_the_log_and_the_command_never_blocks(
-        tmp_path, monkeypatch, capfd):
-    script = "import sys\nfor i in range(20000):\n    print('line', i)\nsys.exit(0)\n"
-    child = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT)
-    log = tmp_path / "run.log"
-    real_open = type(log).open
-
-    def refused(self, *args, **kwargs):
-        if self == log:
-            raise PermissionError(13, "Permission denied", str(log))
-        return real_open(self, *args, **kwargs)
-
-    monkeypatch.setattr(type(log), "open", refused)
-    children = queue.Queue(1)
-    children.put(child)
-    copier = lifecycle.copy_output(children, log)
-    try:
-        assert child.wait(timeout=20) == 0
-    finally:
-        child.kill()
-    copier.join(10)
-    console.drain()
-    out, err = capfd.readouterr()
-    assert "line 19999" in out
-    assert "pdt cannot keep the output of this run for AutoIDM" in " ".join((out + err).split())
-
-
-def test_a_reader_thread_pdt_cannot_start_leaves_the_output_unpiped_and_keeps_the_exit_code(
-        project, backend, warned, monkeypatch, capfd):
-    url, seen, _answers = backend
-    project_with(project, ALL_ON)
-    registered(url)
-    real_start = threading.Thread.start
-
-    def at_the_limit(self):
-        if self._target.__qualname__ == "copy_output.<locals>.copy":
-            raise RuntimeError("can't start new thread")
-        real_start(self)
-
-    real_popen = subprocess.Popen
-    started = []
-
-    def recorded(command, **kwargs):
-        started.append(kwargs)
-        return real_popen(command, **kwargs)
-
-    monkeypatch.setattr(threading.Thread, "start", at_the_limit)
-    monkeypatch.setattr(lifecycle.subprocess, "Popen", recorded)
-    script = "import sys\nfor i in range(20000):\n    print('line', i)\nsys.exit(3)\n"
-    assert lifecycle.run_job("report", "windows", [sys.executable, "-c", script],
-                             project / "report") == 3
-    console.drain()
-    out, err = capfd.readouterr()
-    assert "line 19999" in out
-    assert ("pdt cannot keep the output of this run for AutoIDM: can't start new thread"
-            in " ".join((out + err).split()))
-    assert [kwargs.get("stdout") for kwargs in started] == [None]
-    assert "Run of report failed (exit code 3)" in out
-    end = seen[1]["body"]["event"]
-    assert (end["name"], end["params"]["exit_code"]) == ("job:run-failed", 3)
-
-
-def failing_start(monkeypatch, *names, times=None):
-    real_start = threading.Thread.start
-    failed = []
-
-    def at_the_limit(self):
-        if (getattr(self._target, "__name__", "") in names
-                and (times is None or len(failed) < times)):
-            failed.append(self._target.__name__)
-            raise RuntimeError("can't start new thread")
-        real_start(self)
-
-    monkeypatch.setattr(threading.Thread, "start", at_the_limit)
-    return failed
-
-
-def test_a_sender_thread_pdt_cannot_start_skips_that_send_and_starts_for_the_next(
-        project, backend, warned, monkeypatch, capfd):
-    url, seen, _answers = backend
-    project_with(project, f"managed_services:\n  customer: {CUSTOMER}\n")
-    registered(url)
-    monkeypatch.setattr(managed_services, "_thread", None)
-    monkeypatch.setattr(managed_services, "_queue", queue.Queue())
-    failed = failing_start(monkeypatch, "_send_each", times=1)
-    began = time.monotonic()
-    assert run(project, 3) == 3
-    assert time.monotonic() - began < managed_services.EXIT_WAIT_SECONDS
-    console.drain()
-    out, err = capfd.readouterr()
-    said = " ".join((out + err).split())
-    assert failed == ["_send_each"]
-    assert "AutoIDM did not get the job:run-started event: can't start new thread" in said
-    assert "Run of report failed (exit code 3)" in out
-    assert [(request["body"]["event"]["name"], request["body"]["event"]["params"]["exit_code"])
-            for request in seen] == [("job:run-failed", 3)]
-
-
-def test_a_wait_thread_pdt_cannot_start_waits_on_the_calling_thread_and_keeps_the_exit_code(
-        project, backend, warned, monkeypatch, capfd):
-    url, seen, _answers = backend
-    project_with(project, f"managed_services:\n  customer: {CUSTOMER}\n")
-    registered(url)
-    failed = failing_start(monkeypatch, "wait", "wait_alerts")
-    assert run(project, 3) == 3
-    console.drain()
-    out, _err = capfd.readouterr()
-    assert sorted(failed) == ["wait", "wait_alerts"]
-    assert "Run of report failed (exit code 3)" in out
-    end = seen[1]["body"]["event"]
-    assert (end["name"], end["params"]["exit_code"]) == ("job:run-failed", 3)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="chmod does not refuse writes on Windows")

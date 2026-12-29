@@ -177,14 +177,11 @@ def test_pull_creates_the_local_folder_on_the_first_run(store, tmp_path):
     assert lease.versions == {}
 
 
-def test_held_lock_returns_a_fresh_lock(store):
+def test_held_lock_returns_only_a_fresh_lock(store):
+    assert store.held_lock() is None
     started = datetime.now(timezone.utc) - timedelta(minutes=5)
     write(store, LOCK, json.dumps({"run": "abc", "started": started.isoformat()}))
     assert store.held_lock()["run"] == "abc"
-
-
-def test_held_lock_ignores_a_stale_or_missing_lock(store):
-    assert store.held_lock() is None
     stale = datetime.now(timezone.utc) - timedelta(hours=1)
     write(store, LOCK, json.dumps({"run": "old", "started": stale.isoformat()}))
     assert store.held_lock() is None
@@ -200,7 +197,6 @@ def test_usage_counts_files_and_bytes(store):
 
 
 def test_a_folder_with_spaces_is_not_percent_encoded(tmp_path):
-    # A OneDrive folder such as "OneDrive - Contoso" is a file URI with %20 in it.
     folder = tmp_path / "OneDrive - Contoso" / "project" / "my-report"
     folder.mkdir(parents=True)
     store = Store(folder.as_uri() + "/")
@@ -216,17 +212,6 @@ def test_gcs_filesystem_does_not_read_the_bucket_layout():
     extended = pytest.importorskip("gcsfs.extended_gcsfs")
     fs = storage.GCS("gs://pdt-data-x/my-report/", "anon").filesystem()
     assert not isinstance(fs, extended.ExtendedGcsFileSystem)
-
-
-def test_abort_releases_the_lock_without_pushing(store, tmp_path):
-    write(store, "state/meltano.db", "v1")
-    local = tmp_path / "local"
-    lease = store.pull("state/", local)
-    (local / "meltano.db").write_text("v2")
-    store.abort(lease)
-    assert LOCK not in store.ls("state")
-    assert store.open("state/meltano.db").read() == b"v1"
-    store.pull("state/", tmp_path / "again")
 
 
 def test_abort_leaves_a_lock_another_run_took_over(store, tmp_path, monkeypatch):

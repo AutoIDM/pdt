@@ -5,6 +5,9 @@
 #     "pyyaml",
 #     "rich",
 #     "python-dotenv",
+#     "cryptography",
+#     "pyjwt",
+#     "certifi",
 #     "backoff",
 #     "gcsfs",
 #     "fsspec",
@@ -12,23 +15,22 @@
 #     "google-auth",
 #     "google-cloud-logging==3.17.0",
 #     "duckdb",
-#     "cryptography",
-#     "pyjwt",
 # ]
 # ///
 """Deploy an app to Google Cloud as a scheduled Cloud Run job.
 
 Resources per app, created in the configured project/region:
-  Cloud Run job          pdt-<app>      (labeled managed-by=pdt)
+  Cloud Run job          pdt-<app>      (labeled managed-by=pdt, pdt-build=<fingerprint>,
+                                         pdt-deploy and pdt-secret=<target hashes>)
   Cloud Scheduler job    pdt-<app>      (triggers the Run job)
   Secret Manager secret  pdt-<app>-env  (all env vars as one json blob)
+  Service account        pdt-job-<app>  (the job runs as it; the
+                         PDT_CLOUD_RUN_SERVICE_ACCOUNT env var names another)
 Shared across apps:
   Artifact Registry repo PDT_ARTIFACT_REGISTRY_REPO env var, default "pdt"
-  Service account        PDT_CLOUD_RUN_SERVICE_ACCOUNT env var, default
-                         pdt-runner@<project> (created if missing)
   Storage bucket         pdt-data-<suffix> (kept after destroy; one managed
-                         folder per app, the runner may list and write only
-                         its own)
+                         folder per app, each job may list and write only
+                         its own, and read the folders its storage.read names)
 Shared across apps, created only by a deploy that builds in the cloud:
   Service account        pdt-builder@<project>, the identity of each Cloud
                          Build build (Artifact Registry writer on the repo,
@@ -40,6 +42,11 @@ Shared across apps, created only by a deploy that builds in the cloud:
 
 If gcloud is not installed, pdt/gcloud_sdk.py downloads a
 pinned copy to the pdt data folder and every call here uses that copy.
+With no gcloud installed and a key file in GOOGLE_APPLICATION_CREDENTIALS,
+pdt signs in with that file through google-auth and downloads gcloud only
+when a step runs it. A read or a change goes over the Google REST API with
+the token pdt holds; on a failure it runs the same command through gcloud,
+which waits out an API that was enabled a moment ago and names the problem.
 
 Deploy reconciles: it creates what is missing and updates what changed,
 so it is safe to re-run after a failure. Secrets and the image build
@@ -56,7 +63,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 import datetime
+import hashlib
 import http.client
 import importlib.util
 import json
@@ -89,17 +98,20 @@ os.environ.setdefault("GRPC_ENABLE_FORK_SUPPORT", "0")
 from pdt import config
 from pdt import console
 from pdt import gcloud_sdk
+from pdt import sizes
 from pdt import lifecycle
 from pdt import regions
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_common import (
-    BUILD_TAG, STORE_TAGS, CostEstimate, build_in_cloud, cached_price, convert_from_usd,
-    ensure_image, fail, fetch_json, gather_secrets, ignore_sigterm, image_action, keep_paused, keeps_secret, make_registration,
-    reads_registration, registration_secrets, revoke_registration, run_build, run_main, run_secrets, secret_contents, ssh_build_args, stop_on_sigterm,
-    store_cost_label, store_kept_line, store_name, store_plan_lines, store_suffix, warn_if_locked)
+    BUILD_TAG, DEPLOY_TAG, SECRET_TAG, STORE_TAGS, CostEstimate, build_in_cloud, cached_price,
+    cancel_registration, convert_from_usd, ensure_image, fail, fetch_json, gather_secrets,
+    held_registration, ignore_sigterm, image_action, job_target, keep_paused, keeps_secret,
+    make_registration, only_secrets_changed, reads_registration, registration_secrets,
+    report_job_page, require_start_jobs, run_build, run_main, run_secrets, secret_contents,
+    skip_unchanged, ssh_build_args, stop_on_sigterm, store_cost_label, store_kept_line, store_name,
+    store_plan_lines, store_suffix, target_labels, warn_if_locked)
 from pdt import runs_cli
 from pdt import storage_cli
-from pdt.utils import email_auth
 from pdt.utils.storage import Store
 
 GCLOUD = "gcloud"
@@ -131,29 +143,42 @@ DESTROY_APIS = (
     "storage.googleapis.com",
 )
 STORE_ROLE = "roles/storage.objectUser"
+READ_ROLE = "roles/storage.objectViewer"
+SECRET_ROLES = ("roles/secretmanager.secretAccessor", "roles/secretmanager.secretVersionManager")
+# A label or annotation that Cloud Run or gcloud sets, which a deploy keeps as it is.
+SYSTEM_KEY = re.compile(r"[^/]*(googleapis\.com|knative\.dev)/")
+JOB_READY_SECONDS = 120
+JOB_SA_DISPLAY_NAME = "pdt job runner"
+SA_ID_MAX = 30
+# pdt 0.1.15 and earlier ran every job as this one account. A deploy moves the job to its
+# own account, and deletes this one when no other job runs as it.
+SHARED_RUNNER = "pdt-runner"
 
 CLOUD_BUILD_API = "cloudbuild.googleapis.com"
 BUILDER = "pdt-builder"
 BUILDER_DISPLAY_NAME = "pdt image builder"
+WEB_DISPLAY_NAME = "pdt web app"
 BUILD_BUCKET_PREFIX = "pdt-build"
 BUILD_PUSH_ROLE = "roles/artifactregistry.writer"
 # Cloud Build writes the log to a user-created bucket only with Storage Admin:
 # https://docs.cloud.google.com/build/docs/securing-builds/store-manage-build-logs
 BUILD_BUCKET_ROLE = "roles/storage.admin"
 BUILD_LIFECYCLE = {"rule": [{"action": {"type": "Delete"}, "condition": {"age": 1}}]}
-# The image repository deletes an image that has no tag once it is 30 days old, and keeps the
+# The image repository deletes an image that has no tag once it is 7 days old, and keeps the
 # 2 newest of each image whatever their age. Each deploy tags the image it deploys `latest`.
 CLEANUP_POLICIES = [
     {"name": "pdt-delete-untagged", "action": {"type": "Delete"},
-     "condition": {"tagState": "untagged", "olderThan": "30d"}},
+     "condition": {"tagState": "untagged", "olderThan": "7d"}},
     {"name": "pdt-keep-newest", "action": {"type": "Keep"},
      "mostRecentVersions": {"keepCount": 2}},
 ]
-CLEANUP_LINE = "delete untagged images after 30 days, keep the 2 newest of each image"
+CLEANUP_LINE = "delete untagged images after 7 days, keep the 2 newest of each image"
+# A refusal to let the signed-in account act as a service account.
+ACT_AS = re.compile(r"actAs|act as", re.I)
 # What the deployer needs to submit a build as the builder, keyed by what the
 # refusal names: (marker in the error, role, what to grant it on).
 BUILD_SUBMIT_ROLES = (
-    (re.compile(r"actAs|act as", re.I), "roles/iam.serviceAccountUser", "service account"),
+    (ACT_AS, "roles/iam.serviceAccountUser", "service account"),
     (re.compile(r"cloudbuild\.builds\.create", re.I), "roles/cloudbuild.builds.editor",
      "project"),
 )
@@ -166,9 +191,7 @@ SECRET_API = "https://secretmanager.googleapis.com/v1"
 SERVICE_USAGE_API = "https://serviceusage.googleapis.com/v1"
 STORAGE_API = "https://storage.googleapis.com/storage/v1"
 READ_THREADS = 12
-# Cloud Run job defaults; the deploy below does not override them.
-JOB_VCPU = 1.0
-JOB_MEMORY_GIB = 0.5
+RUN_API = "https://run.googleapis.com/apis"
 ASSUMED_RUN_MINUTES = 5.0
 RECENT_RUNS = 3
 # Measured in October 2026: Cloud Logging showed a line 27 s after the write.
@@ -179,25 +202,42 @@ TAIL_BUFFER = datetime.timedelta(seconds=10)
 
 # A freshly enabled API reports SERVICE_DISABLED for a few minutes, Cloud
 # Scheduler reports ABORTED when a job changed a moment ago, and IAM says a
-# service account created a moment ago does not exist. All three pass, so every
-# gcloud call waits them out.
-TRANSIENT = re.compile(r"SERVICE_DISABLED|ABORTED|Service account \S+ does not exist")
+# service account created a moment ago does not exist. When two deploys change one
+# IAM policy at the same time, Artifact Registry answers ABORTED and Cloud Storage
+# HTTPError 412, and a new read and write succeeds; IAM refuses more service accounts
+# than its per-minute quota allows. All of these pass, so every gcloud call waits them out.
+TRANSIENT = re.compile(r"SERVICE_DISABLED|ABORTED|Service account \S+ does not exist"
+                       r"|HTTPError 412|quota has been reached .* per minute")
+# Cloud Scheduler answers NOT_FOUND, and Cloud Run refuses to act as an account it says "may not
+# exist", for a service account created a moment ago, so a call that uses an account this deploy
+# created waits that out too.
+NEW_ACCOUNT_TRANSIENT = re.compile(f"{TRANSIENT.pattern}|NOT_FOUND"
+                                   r"|denied on service account \S+ \(or it may not exist\)")
 RETRY_WAITS = (10, 20, 40, 60, 60, 60)
+POLICY_RETRY_WAITS = (0.5, 1, 2, 4)
+POLICY_CONFLICTS = (409, 412)
 # gcloud hands out a token that stays valid for 300 s or more
 # (_CREDENTIALS_EXPIRY_WINDOW in googlecloudsdk/core/credentials/store.py).
 TOKEN_REUSE_SECONDS = 240
 ACCESS_TOKEN = ("", 0.0)
+CLOUD_PLATFORM_SCOPE = "https://www.googleapis.com/auth/cloud-platform"
+KEY_CREDENTIALS = None
+TOKEN_LOCK = threading.Lock()
+GCLOUD_READY = False
+# `gcloud ... --set-env-vars` splits on commas unless the value starts with ^<delimiter>^.
+ENV_DELIMITER = "|"
 
 
-def gcloud(*args: str, data: str | None = None, slow: str = "") -> subprocess.CompletedProcess:
+def gcloud(*args: str, data: str | None = None, slow: str = "",
+           transient: re.Pattern = TRANSIENT) -> subprocess.CompletedProcess:
     stdin = {"input": data} if data is not None else {"stdin": subprocess.DEVNULL}
     with console.wait_on(console.value("pdt gcloud " + " ".join(args[:4])), "done",
                          slow, result=False) as wait:
         for seconds in (*RETRY_WAITS, None):
-            proc = subprocess.run([GCLOUD, *args], capture_output=True, text=True, **stdin)
+            proc = subprocess.run([gcloud_path(), *args], capture_output=True, text=True, **stdin)
             if proc.returncode == 0:
                 return proc
-            if seconds is None or not TRANSIENT.search(proc.stderr):
+            if seconds is None or not transient.search(proc.stderr):
                 wait.end = ""
                 return proc
             title = re.search(r"serviceTitle: (.+)", proc.stderr)
@@ -206,8 +246,9 @@ def gcloud(*args: str, data: str | None = None, slow: str = "") -> subprocess.Co
             time.sleep(seconds)
 
 
-def run_quiet(*args: str, data: str | None = None, slow: str = "") -> str:
-    proc = gcloud(*args, data=data, slow=slow)
+def run_quiet(*args: str, data: str | None = None, slow: str = "",
+              transient: re.Pattern = TRANSIENT) -> str:
+    proc = gcloud(*args, data=data, slow=slow, transient=transient)
     if proc.returncode == 0:
         return proc.stdout
     console.say(console.escape(proc.stderr.strip()))
@@ -238,7 +279,7 @@ def read_json_or_none(*args: str):
     if detail:
         console.say(console.escape(detail))
     command = "pdt gcloud " + " ".join(args[:4])
-    fail(f"{console.value(command)} failed while checking resource ownership")
+    fail(f"{console.value(command)} failed")
 
 
 def list_json(*args: str) -> list:
@@ -246,7 +287,25 @@ def list_json(*args: str) -> list:
 
 
 class ApiReadError(Exception):
-    """A Google API read failed in a way that the same read through gcloud may get past."""
+    """A Google API read failed in a way that the same read through gcloud may get past.
+    `status` is the HTTP status of the answer, or 0 when no answer came."""
+
+    def __init__(self, url: str, status: int = 0, message: str = ""):
+        super().__init__(url)
+        self.status = status
+        # Google's own words for the failure (error.message of the answer), or "".
+        self.message = message
+
+
+def error_message(exc: urllib.error.HTTPError) -> str:
+    """error.message of a Google API error answer, cut to one short line, or ""."""
+    try:
+        body = json.loads(exc.read() or b"{}")
+    except (OSError, ValueError, http.client.HTTPException):
+        return ""
+    error = body.get("error") if isinstance(body, dict) else None
+    message = error.get("message") if isinstance(error, dict) else None
+    return " ".join(str(message).split())[:400] if message else ""
 
 
 class NeedsMainThread(Exception):
@@ -308,10 +367,11 @@ class GoogleRedirects(urllib.request.HTTPRedirectHandler):
 API_OPENER = urllib.request.build_opener(GoogleRedirects)
 
 
-def api_json(url: str, data: bytes | None = None):
+def api_json(url: str, data: bytes | None = None, method: str | None = None):
     """The answer of the Google API at `url`, read with the token pdt holds, or None when the API
-    answers 404. Raises ApiReadError on any other failure. It sends one request and prints
-    nothing, so a read in a worker thread is silent; the gcloud fallback waits out a busy API and
+    answers 404. `method` is the HTTP method when it is not GET, or POST with `data`. Raises
+    ApiReadError on any other failure. It sends one request and prints nothing, so a read in a
+    worker thread is silent; the gcloud fallback waits out a busy API and
     names the problem. Inside a submitted read it keeps each answer, so a run again of that read
     sends no request twice."""
     if not google_host(url):
@@ -322,13 +382,14 @@ def api_json(url: str, data: bytes | None = None):
     if answers is not None and (url, data) in answers:
         answer = answers[(url, data)]
     else:
-        request = urllib.request.Request(url, data=data, headers={
+        request = urllib.request.Request(url, data=data, method=method, headers={
             "Authorization": f"Bearer {access_token()}", "Content-Type": "application/json"})
         try:
             with API_OPENER.open(request, timeout=30) as response:
                 answer = json.load(response)
         except urllib.error.HTTPError as exc:
-            answer = None if exc.code == 404 else ApiReadError(url)
+            answer = (None if exc.code == 404
+                      else ApiReadError(url, exc.code, error_message(exc)))
         except (OSError, http.client.HTTPException, ValueError):
             answer = ApiReadError(url)
         if answers is not None:
@@ -346,6 +407,84 @@ def rest_json(url: str, fallback: Callable, data: bytes | None = None):
     except ApiReadError:
         main_thread_only()
         return fallback()
+
+
+def rest_write(url: str, body: dict, fallback: Callable, method: str | None = None):
+    """The answer of the Google API to `body` sent to `url`, or, when the API refuses it or does
+    not find the resource, `fallback()`: the same change through gcloud, which waits out an API
+    that was enabled a moment ago and prints the reason, such as the role the user lacks."""
+    try:
+        answer = api_json(url, json.dumps(body).encode(), method)
+    except ApiReadError:
+        answer = None
+    if answer is None:
+        main_thread_only()
+        return fallback()
+    return answer
+
+
+def change_policy(url: str, member: str, roles: tuple[str, ...], add: bool) -> bool:
+    """Adds `member` to each of `roles` in the IAM policy of the resource at `url`, or with
+    `add` False removes it, and writes the policy only when that changes it. False when the
+    resource does not exist. Two apps that deploy at the same time can change one policy, so a
+    write that meets a newer policy (409, or 412 from Cloud Storage) reads it again and retries.
+    Raises ApiReadError on any other failure."""
+    storage = url.startswith(STORAGE_API)
+    read_url = (f"{url}/iam?optionsRequestedPolicyVersion=3" if storage
+                else f"{url}:getIamPolicy?options.requestedPolicyVersion=3")
+    for seconds in (*POLICY_RETRY_WAITS, None):
+        policy = api_json(read_url)
+        if policy is None:
+            return False
+        bindings = policy.get("bindings") or []
+        changed = False
+        for role in roles:
+            binding = next((item for item in bindings
+                            if item.get("role") == role and not item.get("condition")), None)
+            members = (binding or {}).get("members") or []
+            if add and member not in members:
+                if binding is None:
+                    bindings.append({"role": role, "members": [member]})
+                else:
+                    binding["members"] = [*members, member]
+                changed = True
+            elif not add and member in members:
+                binding["members"] = [item for item in members if item != member]
+                changed = True
+        if not changed:
+            return True
+        policy["bindings"] = [item for item in bindings if item.get("members")]
+        try:
+            if storage:
+                written = api_json(f"{url}/iam", json.dumps(policy).encode(), "PUT")
+            else:
+                written = api_json(f"{url}:setIamPolicy", json.dumps({"policy": policy}).encode())
+        except ApiReadError as exc:
+            if exc.status not in POLICY_CONFLICTS or seconds is None:
+                raise
+            time.sleep(seconds)
+            continue
+        if written is None:
+            raise ApiReadError(url, 404)
+        return True
+
+
+def write_all(changes: list[tuple[Callable, Callable]]) -> None:
+    """Runs the REST call of each (call, fallback) pair at the same time. A call that fails or
+    returns False runs its fallback, the same change through gcloud, in this thread and in list
+    order, so its wait lines and errors print in that order."""
+    if not changes:
+        return
+    access_token()
+    with ThreadPoolExecutor(READ_THREADS) as pool:
+        futures = [pool.submit(call) for call, _ in changes]
+        for future, (_, fallback) in zip(futures, changes):
+            try:
+                done = future.result()
+            except (ApiReadError, NeedsMainThread):
+                done = False
+            if not done:
+                fallback()
 
 
 def rest_list(url: str, key: str, fallback: Callable) -> list:
@@ -381,13 +520,146 @@ def service_account_or_none(project: str, email: str) -> dict | None:
                  if account.get("email") == email), None)
 
 
+def run_url(kind: str, name: str, region: str, project: str) -> str:
+    group = "serving.knative.dev" if kind == "services" else "run.googleapis.com"
+    return (f"https://{region}-run.googleapis.com/apis/{group}/v1/namespaces/{project}"
+            f"/{kind}/{name}")
+
+
 def run_or_none(kind: str, name: str, region: str, project: str) -> dict | None:
     """The Cloud Run job or service (`kind` jobs or services) as `gcloud run describe` shows it."""
-    group = "serving.knative.dev" if kind == "services" else "run.googleapis.com"
-    return rest_json(f"https://{region}-run.googleapis.com/apis/{group}/v1/namespaces/{project}"
-                     f"/{kind}/{name}",
+    return rest_json(run_url(kind, name, region, project),
                      lambda: read_json_or_none("run", kind, "describe", name, "--region", region,
                                                "--project", project))
+
+
+def run_labels(resource: dict | None) -> dict:
+    return ((resource or {}).get("metadata") or {}).get("labels") or {}
+
+
+def run_job_body(current: dict | None, job: str, project: str, image: str, sa: str,
+                 labels: dict[str, str], env_vars: list[tuple[str, str]], sid: str,
+                 size: sizes.Size) -> dict | None:
+    """The Cloud Run job that `gcloud run jobs deploy` makes from `current` (None for a new job)
+    with these flags and the vCPU and memory of `size`, or None when `current` already is that
+    job. As with gcloud, the env vars that hold a value, or those from secret `sid`, stay as
+    they are when the deploy sets none of that kind, and each label and annotation of Cloud Run
+    stays."""
+    body = copy.deepcopy(current) if current else {
+        "apiVersion": "run.googleapis.com/v1", "kind": "Job",
+        "metadata": {"name": job, "namespace": project}}
+    body.pop("status", None)
+    metadata = body.setdefault("metadata", {})
+    metadata.pop("resourceVersion", None)
+    template = body.setdefault("spec", {}).setdefault("template", {})
+    task = template.setdefault("spec", {}).setdefault("template", {}).setdefault("spec", {})
+    if not task.get("containers"):
+        task["containers"] = [{}]
+    container = task["containers"][0]
+    env = container.get("env") or []
+    value_env = [item for item in env if "valueFrom" not in item]
+    secret_env = [item for item in env if "valueFrom" in item]
+    if env_vars:
+        value_env = [{"name": key, "value": value} for key, value in env_vars]
+    if sid:
+        secret_env = [{"name": "PDT_ENV_JSON",
+                       "valueFrom": {"secretKeyRef": {"key": "latest", "name": sid}}}]
+    found_labels = {key: value for key, value in (metadata.get("labels") or {}).items()
+                    if key not in (DEPLOY_TAG, SECRET_TAG)}
+    template_labels = (template.get("metadata") or {}).get("labels") or {}
+    # As Cloud Run writes a size: vCPU in thousandths ("1000m"), memory in MiB ("512Mi"); so a
+    # job already at this size compares equal as text.
+    size_limits = {"cpu": f"{int(size.cpu * 1000)}m", "memory": f"{size.memory_mib}Mi"}
+    limits = (container.get("resources") or {}).get("limits") or {}
+    new_labels = {**{key: value for key, value in found_labels.items() if SYSTEM_KEY.match(key)},
+                  **labels}
+    new_template_labels = {**{key: value for key, value in template_labels.items()
+                              if SYSTEM_KEY.match(key)}, **labels}
+    if (current and container.get("image") == image and task.get("serviceAccountName") == sa
+            and task.get("maxRetries") == 0 and env == value_env + secret_env
+            and found_labels == new_labels and template_labels == new_template_labels
+            and size_limits.items() <= limits.items()):
+        return None
+    container["image"] = image
+    container.setdefault("resources", {})["limits"] = {**limits, **size_limits}
+    container["env"] = value_env + secret_env
+    task["serviceAccountName"] = sa
+    task["maxRetries"] = 0
+    metadata["labels"] = new_labels
+    template.setdefault("metadata", {})["labels"] = new_template_labels
+    return body
+
+
+def wait_for_job(job: str, region: str, project: str, written: dict) -> None:
+    """Waits, as `gcloud run jobs deploy` does, until Cloud Run has checked the job it answered
+    with `written`, and stops the deploy when Cloud Run says that the job cannot run."""
+    generation = (written.get("metadata") or {}).get("generation")
+    deadline = time.monotonic() + JOB_READY_SECONDS
+    resource = written
+    while True:
+        status = resource.get("status") or {}
+        ready = next((condition for condition in status.get("conditions") or []
+                      if condition.get("type") == "Ready"), {})
+        if status.get("observedGeneration") == generation and ready.get("status") != "Unknown":
+            break
+        if time.monotonic() > deadline:
+            fail(f"Cloud Run did not finish checking job {console.value(job)} in "
+                 f"{console.value(JOB_READY_SECONDS)} s; run the deploy again")
+        time.sleep(0.5)
+        resource = run_or_none("jobs", job, region, project) or {}
+    if ready.get("status") == "False":
+        fail(f"Cloud Run cannot run job {console.value(job)}: "
+             f"{console.escape(ready.get('message') or ready.get('reason') or '')}; fix the "
+             "problem and re-run the deploy")
+
+
+def scheduler_matches(found: dict | None, schedule: dict) -> bool:
+    """Whether the Cloud Scheduler job `found` already starts the Cloud Run job as `schedule`
+    says, so the deploy writes nothing to it."""
+    if found is None:
+        return False
+    target = found.get("httpTarget") or {}
+    wanted = schedule["httpTarget"]
+    return (all(found.get(key) == schedule[key] for key in ("description", "schedule", "timeZone"))
+            and target.get("uri") == wanted["uri"]
+            and target.get("httpMethod") == wanted["httpMethod"]
+            and (target.get("oauthToken") or {}).get("serviceAccountEmail")
+            == wanted["oauthToken"]["serviceAccountEmail"])
+
+
+def deployed_labels(kind: str, name: str, region: str, project: str) -> dict:
+    """The labels of the Cloud Run job or service, from one REST read, or {} when it does not
+    exist or the read failed. Runs before ensure_apis, so a disabled API is no error here."""
+    with console.waiting(f"reading: Cloud Run {console.escape(kind[:-1])} {console.value(name)}"):
+        try:
+            return run_labels(api_json(run_url(kind, name, region, project)))
+        except ApiReadError:
+            return {}
+
+
+def record_deploy(kind: str, name: str, region: str, project: str,
+                  target: dict[str, str]) -> None:
+    resource = run_or_none(kind, name, region, project)
+    if resource is None or not write_deploy_labels(kind, name, resource, region, project,
+                                                   target):
+        console.warn(f"Writing label {console.value(DEPLOY_TAG)} on Cloud Run "
+                     f"{console.escape(kind[:-1])} {console.value(name)} failed, so the next "
+                     "deploy deploys every resource again.")
+
+
+def write_deploy_labels(kind: str, name: str, resource: dict, region: str, project: str,
+                        target: dict[str, str]) -> bool:
+    """Replace the Cloud Run job or service `resource`, as read, with `target` as its
+    DEPLOY_TAG and SECRET_TAG, or with neither when `target` is {}. The spec stays the same,
+    so Cloud Run makes no new revision. False when the write failed."""
+    labels = {key: label for key, label in run_labels(resource).items()
+              if key not in (DEPLOY_TAG, SECRET_TAG)} | target
+    body = {**resource, "metadata": {**(resource.get("metadata") or {}), "labels": labels}}
+    try:
+        api_json(run_url(kind, name, region, project), json.dumps(body).encode(), "PUT")
+    except ApiReadError:
+        return False
+    return True
 
 
 def repository_or_none(project: str, region: str, repo: str) -> dict | None:
@@ -437,7 +709,44 @@ def owned_bucket(project: str, bucket: str, described: dict | None) -> dict | No
 
 
 def can_ask() -> bool:
-    return email_auth.can_prompt(None)
+    return config.can_prompt(None)
+
+
+def gcloud_path() -> str:
+    """The Google Cloud CLI, which pdt installs the first time a step needs it."""
+    global GCLOUD, GCLOUD_READY
+    if not GCLOUD_READY:
+        main_thread_only()
+        try:
+            GCLOUD = gcloud_sdk.ensure_gcloud()
+        except gcloud_sdk.GcloudError as e:
+            fail(console.escape(str(e)))
+        GCLOUD_READY = True
+    return GCLOUD
+
+
+def sign_in_with_key_file() -> bool:
+    """Signs in with the key file in GOOGLE_APPLICATION_CREDENTIALS through google-auth, so a
+    deploy downloads no Google Cloud CLI until a step runs gcloud; each gcloud command then uses
+    the same file. False when no key file is set or the key file gives no token."""
+    global KEY_CREDENTIALS
+    import google.auth
+    import google.auth.exceptions
+    import google.auth.transport.requests
+
+    key_file = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
+    if key_file == "" or not Path(key_file).is_file():
+        return False
+    try:
+        credentials, _ = google.auth.load_credentials_from_file(key_file,
+                                                                scopes=[CLOUD_PLATFORM_SCOPE])
+        credentials.refresh(google.auth.transport.requests.Request())
+    except (google.auth.exceptions.GoogleAuthError, OSError, ValueError):
+        return False
+    console.status(f"Signed in to Google Cloud with {console.value(key_file)}.")
+    KEY_CREDENTIALS = credentials
+    os.environ["CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"] = key_file
+    return True
 
 
 def have_credentials() -> bool:
@@ -451,6 +760,13 @@ def have_credentials() -> bool:
 
 def access_token() -> str:
     global ACCESS_TOKEN
+    if KEY_CREDENTIALS is not None:
+        import google.auth.transport.requests
+
+        with TOKEN_LOCK:
+            if not KEY_CREDENTIALS.valid:
+                KEY_CREDENTIALS.refresh(google.auth.transport.requests.Request())
+            return KEY_CREDENTIALS.token
     token, read_at = ACCESS_TOKEN
     if token == "" or time.monotonic() - read_at >= TOKEN_REUSE_SECONDS:
         main_thread_only()
@@ -493,12 +809,12 @@ def ensure_credentials() -> None:
 
 
 def preflight(app: dict, project: str, assume_yes: bool) -> str:
-    global GCLOUD
-    try:
-        GCLOUD = gcloud_sdk.ensure_gcloud()
-    except gcloud_sdk.GcloudError as e:
-        fail(console.escape(str(e)))
-    ensure_credentials()
+    """Signs in, and returns the project. With no Google Cloud CLI installed and a key file in
+    GOOGLE_APPLICATION_CREDENTIALS, pdt signs in with that file and installs the CLI only when a
+    step runs gcloud; a person who signed in with `gcloud auth login` has the CLI installed."""
+    if gcloud_sdk.installed() or not sign_in_with_key_file():
+        gcloud_path()
+        ensure_credentials()
     if project in ("", "my-project"):
         project = choose_project(app, project)
     return project
@@ -600,11 +916,7 @@ def create_project(project: str) -> None:
 
 
 def relogin(assume_yes: bool) -> int:
-    global GCLOUD
-    try:
-        GCLOUD = gcloud_sdk.ensure_gcloud()
-    except gcloud_sdk.GcloudError as e:
-        fail(console.escape(str(e)))
+    gcloud_path()
     console.status("Revoking the cached Google Cloud logins on this computer...")
     subprocess.run([GCLOUD, "auth", "revoke", "--all"], stdin=subprocess.DEVNULL,
                    capture_output=True, text=True)
@@ -676,6 +988,11 @@ def store_url(bucket: str, app_name: str) -> str:
     return f"gs://{bucket}/{app_name}/"
 
 
+def env_flag(pairs: list[tuple[str, str]]) -> str:
+    """One --set-env-vars value whose values may hold commas (a JSON of folder URLs)."""
+    return f"^{ENV_DELIMITER}^" + ENV_DELIMITER.join(f"{key}={value}" for key, value in pairs)
+
+
 def store_condition(bucket: str, app_name: str) -> str:
     expression = f'resource.name.startsWith("projects/_/buckets/{bucket}/objects/{app_name}/")'
     return f"expression={expression},title=pdt-{app_name}"
@@ -684,15 +1001,28 @@ def store_condition(bucket: str, app_name: str) -> str:
 def deployer_store(project: str, app_name: str) -> Store:
     from google.oauth2.credentials import Credentials
 
-    token = run_quiet("auth", "print-access-token").strip()
-    return Store(store_url(store_bucket(project), app_name), Credentials(token))
+    return Store(store_url(store_bucket(project), app_name), Credentials(access_token()))
+
+
+def folder_url(bucket: str, app_name: str) -> str:
+    return f"{STORAGE_API}/b/{bucket}/managedFolders/{urllib.parse.quote(app_name + '/', safe='')}"
+
+
+def store_usage(project: str, app_name: str) -> tuple[int, int]:
+    """Object count and total bytes under the app folder, as Store.usage counts them, from the
+    Cloud Storage object list; 0 and 0 when the bucket does not exist."""
+    objects = rest_list(f"{STORAGE_API}/b/{store_bucket(project)}/o?prefix="
+                        f"{urllib.parse.quote(app_name + '/', safe='')}"
+                        "&fields=items(name,size),nextPageToken", "items", lambda: None)
+    if objects is None:
+        return deployer_store(project, app_name).usage()
+    files = [item for item in objects if not str(item.get("name") or "").endswith("/")]
+    return len(files), sum(int(item.get("size") or 0) for item in files)
 
 
 def folder_policy(bucket: str, app_name: str) -> dict:
     """The IAM policy of the app's managed folder, or {} when pdt cannot read it."""
-    return rest_json(f"{STORAGE_API}/b/{bucket}/managedFolders/"
-                     f"{urllib.parse.quote(app_name + '/', safe='')}/iam"
-                     "?optionsRequestedPolicyVersion=3",
+    return rest_json(f"{folder_url(bucket, app_name)}/iam?optionsRequestedPolicyVersion=3",
                      lambda: describe_json("storage", "managed-folders", "get-iam-policy",
                                            store_url(bucket, app_name))) or {}
 
@@ -705,7 +1035,9 @@ def folder_grant_exists(bucket: str, app_name: str, sa: str) -> bool:
 
 
 def bucket_grant_exists(bucket: str, app_name: str, sa: str) -> bool:
-    policy = describe_json("storage", "buckets", "get-iam-policy", f"gs://{bucket}") or {}
+    policy = rest_json(f"{STORAGE_API}/b/{bucket}/iam?optionsRequestedPolicyVersion=3",
+                       lambda: describe_json("storage", "buckets", "get-iam-policy",
+                                             f"gs://{bucket}")) or {}
     for binding in policy.get("bindings") or []:
         condition = binding.get("condition") or {}
         if (binding.get("role") == STORE_ROLE
@@ -715,14 +1047,48 @@ def bucket_grant_exists(bucket: str, app_name: str, sa: str) -> bool:
     return False
 
 
-def grant_store_access(bucket: str, app_name: str, sa: str) -> None:
-    folder = store_url(bucket, app_name)
+def ensure_folder(folder: str) -> None:
+    """Create the managed folder unless it exists. The deploy of another app at the same time,
+    as in `pdt deploy --all`, can create it between the read and the create."""
+    if describe_json("storage", "managed-folders", "describe", folder) is not None:
+        return
+    proc = gcloud("storage", "managed-folders", "create", folder)
+    if proc.returncode != 0 and "already exists" not in proc.stderr:
+        console.say(console.escape(proc.stderr.strip()))
+        fail(f"{console.value('pdt gcloud storage managed-folders create')} failed; fix the "
+             "problem above and re-run the deploy")
+
+
+def folder_grant(bucket: str, folder: str, sa: str, role: str) -> tuple[Callable, Callable]:
+    """The REST call and the gcloud fallback (for write_all) that give `sa` `role` on the
+    managed folder `folder`. The folder must exist to carry a grant, and another app may not
+    have deployed yet, so each one creates the folder when it is missing."""
+    member = f"serviceAccount:{sa}"
+
+    def call() -> bool:
+        if change_policy(folder_url(bucket, folder), member, (role,), True):
+            return True
+        try:
+            api_json(f"{STORAGE_API}/b/{bucket}/managedFolders",
+                     json.dumps({"name": f"{folder}/"}).encode())
+        except ApiReadError as exc:
+            # 409: another deploy created the folder a moment ago.
+            if exc.status != 409:
+                raise
+        return change_policy(folder_url(bucket, folder), member, (role,), True)
+
+    def fallback() -> None:
+        url = store_url(bucket, folder)
+        ensure_folder(url)
+        run_quiet("storage", "managed-folders", "add-iam-policy-binding", url,
+                  "--member", member, "--role", role)
+    return call, fallback
+
+
+def grant_store_access(bucket: str, app_name: str, sa: str) -> tuple[Callable, Callable]:
     console.step(f"granting {console.value(sa)} write access to "
                  f"{console.value(f'{bucket}/{app_name}/')}")
-    if describe_json("storage", "managed-folders", "describe", folder) is None:
-        run_quiet("storage", "managed-folders", "create", folder)
-    run_quiet("storage", "managed-folders", "add-iam-policy-binding", folder,
-              "--member", f"serviceAccount:{sa}", "--role", STORE_ROLE)
+    return folder_grant(bucket, app_name, sa, STORE_ROLE)
 
 
 def revoke_store_access(bucket: str, app_name: str, sa: str,
@@ -738,6 +1104,148 @@ def revoke_store_access(bucket: str, app_name: str, sa: str,
     if bucket_binding:
         run_quiet("storage", "buckets", "remove-iam-policy-binding", f"gs://{bucket}",
                   *member, "--condition", store_condition(bucket, app_name))
+
+
+def read_grant_exists(bucket: str, other: str, sa: str) -> bool | None:
+    """Whether `sa` holds the read role on the folder of `other`, or None when its policy
+    cannot be read for a reason other than a missing folder."""
+    try:
+        policy = api_json(f"{folder_url(bucket, other)}/iam?optionsRequestedPolicyVersion=3") or {}
+    except ApiReadError:
+        main_thread_only()
+        proc = gcloud("storage", "managed-folders", "get-iam-policy", store_url(bucket, other),
+                      "--format=json")
+        if proc.returncode != 0:
+            if not_found(proc.stderr):
+                return False
+            console.say(console.escape(proc.stderr.strip()))
+            return None
+        policy = json.loads(proc.stdout or "null") or {}
+    return any(binding.get("role") == READ_ROLE
+               and f"serviceAccount:{sa}" in (binding.get("members") or [])
+               for binding in policy.get("bindings") or [])
+
+
+def held_reads(bucket: str, sa: str, own: str) -> tuple[list[str], str]:
+    """The app folders of the bucket, other than the app's own, on which `sa` holds the read
+    role: what a deploy or a destroy must check, whatever the config says now. Also the folder
+    whose policy could not be read, or ""; the list stops there, so it is incomplete. A bucket
+    that does not exist holds none."""
+    folders = rest_list(f"{STORAGE_API}/b/{bucket}/managedFolders", "items",
+                        lambda: list_json("storage", "managed-folders", "list", f"gs://{bucket}/"))
+    names = [str(folder.get("name") or "").rstrip("/") for folder in folders]
+    others = [other for other in names if other and other != own]
+    held = []
+    with ThreadPoolExecutor(READ_THREADS) as pool:
+        reads = [submit(pool, read_grant_exists, bucket, other, sa) for other in others]
+        for other, read in zip(others, reads):
+            found = read()
+            if found is None:
+                return held, other
+            if found:
+                held.append(other)
+    return held, ""
+
+
+def grant_store_read(bucket: str, other: str, sa: str) -> tuple[Callable, Callable]:
+    console.step(f"granting {console.value(sa)} read access to "
+                 f"{console.value(f'{bucket}/{other}/')}")
+    return folder_grant(bucket, other, sa, READ_ROLE)
+
+
+def revoke_store_read(bucket: str, other: str, sa: str) -> tuple[Callable, Callable]:
+    console.step(f"removing {console.value(sa)} read access to "
+                 f"{console.value(f'{bucket}/{other}/')}")
+    member = f"serviceAccount:{sa}"
+    return (lambda: change_policy(folder_url(bucket, other), member, (READ_ROLE,), False),
+            lambda: run_quiet("storage", "managed-folders", "remove-iam-policy-binding",
+                              store_url(bucket, other), "--member", member, "--role", READ_ROLE))
+
+
+# What an app's account holds on each job its `permissions.start` names: the right to run the
+# job as it is deployed. Not roles/run.jobsExecutorWithOverrides, which also changes the env vars
+# of a run, and so could make the job hand over the secrets it holds.
+START_ROLE = "roles/run.invoker"
+
+
+def start_job_path(project: str, region: str, other: str) -> str:
+    return f"projects/{project}/locations/{region}/jobs/pdt-{other}"
+
+
+def start_targets(project: str, region: str, others: list[str]) -> dict[str, dict]:
+    """PDT_START_TARGETS: the Cloud Run job of each app `pdt.utils.jobs.start` may start."""
+    return {other: {"provider": "google-cloud", "job": start_job_path(project, region, other)}
+            for other in others}
+
+
+def held_starts(project: str, region: str, app_name: str, sa: str,
+                required: bool = True) -> tuple[set[str], list[str]]:
+    """The apps of the pdt Cloud Run jobs in `region`, and the other apps whose job `sa`, the
+    account of `app_name`, may start (holds START_ROLE on): what a deploy or a destroy must
+    check, whatever the config says. The role on its own job is the schedule's, never listed.
+    When the app starts no job (`required` false) the reads go through the API only, and a
+    failed read gives no jobs: there is nothing to check, and a grant left from before stays
+    until a deploy reads it, so a deploy runs no gcloud fallback for a setting it does not use."""
+    try:
+        listed = regional_run_list(project, region, "jobs", "managed-by=pdt", required)
+    except ApiReadError:
+        return set(), []
+    jobs = [run_job_identity(item)[0] for item in listed]
+    jobs = [job for job in jobs if job.startswith("pdt-")]
+    deployed = {job.removeprefix("pdt-") for job in jobs}
+    if not sa:
+        return deployed, []
+    member = f"serviceAccount:{sa}"
+    held = []
+
+    def policy(job: str):
+        url = (f"{run_job_iam(project, region, job)}:getIamPolicy"
+               "?options.requestedPolicyVersion=3")
+        if required:
+            return rest_json(url, lambda: describe_json("run", "jobs", "get-iam-policy", job,
+                                                        "--region", region,
+                                                        "--project", project))
+        try:
+            return api_json(url)
+        except ApiReadError:
+            return None
+
+    with ThreadPoolExecutor(READ_THREADS) as pool:
+        reads = [submit(pool, policy, job) for job in jobs]
+        for job, read in zip(jobs, reads):
+            if job != f"pdt-{app_name}" and any(binding.get("role") == START_ROLE
+                   and member in (binding.get("members") or [])
+                   for binding in (read() or {}).get("bindings") or []):
+                held.append(job.removeprefix("pdt-"))
+    return deployed, held
+
+
+def start_plan_lines(sa: str, starts: list[str], stale: list[str]) -> list:
+    return ([console.Markup(f"allow {console.value(sa)} to start Cloud Run job "
+                            f"{console.value(f'pdt-{other}')} ({console.value(START_ROLE)})")
+             for other in starts]
+            + [console.Markup(f"remove {console.value(sa)} access to start Cloud Run job "
+                              f"{console.value(f'pdt-{other}')}") for other in stale])
+
+
+def grant_start(project: str, region: str, other: str, sa: str) -> tuple[Callable, Callable]:
+    job = f"pdt-{other}"
+    console.step(f"allowing {console.value(sa)} to start Cloud Run job {console.value(job)}")
+    member = f"serviceAccount:{sa}"
+    return (lambda: change_policy(run_job_iam(project, region, job), member, (START_ROLE,), True),
+            lambda: run_quiet("run", "jobs", "add-iam-policy-binding", job, "--region", region,
+                              "--project", project, "--member", member, "--role", START_ROLE))
+
+
+def revoke_start(project: str, region: str, other: str, sa: str) -> tuple[Callable, Callable]:
+    job = f"pdt-{other}"
+    console.step(f"removing {console.value(sa)} access to start Cloud Run job "
+                 f"{console.value(job)}")
+    member = f"serviceAccount:{sa}"
+    return (lambda: change_policy(run_job_iam(project, region, job), member, (START_ROLE,), False),
+            lambda: run_quiet("run", "jobs", "remove-iam-policy-binding", job, "--region",
+                              region, "--project", project, "--member", member, "--role",
+                              START_ROLE))
 
 
 def scheduler_description(app_name: str) -> str:
@@ -768,23 +1276,48 @@ def job_logs_url(project: str, region: str, job: str) -> str:
             f"/logs?project={project}")
 
 
-def scheduler_owned(resource: dict | None, app_name: str, project: str,
-                    region: str, service_account: str) -> bool:
+def scheduler_owned(resource: dict | None, app_name: str, project: str, region: str) -> bool:
+    """A scheduler job pdt made: its description says so, or, made before pdt wrote one, it
+    has no description and starts this app's Cloud Run job, whatever account it signs as."""
     if resource is None:
         return False
     if resource.get("description") == scheduler_description(app_name):
         return True
     target = resource.get("httpTarget") or {}
-    token = target.get("oauthToken") or {}
     expected_uri = (f"https://{region}-run.googleapis.com/apis/run.googleapis.com"
                     f"/v1/namespaces/{project}/jobs/pdt-{app_name}:run")
-    return (resource.get("description") in (None, "")
-            and target.get("uri") == expected_uri
-            and token.get("serviceAccountEmail") == service_account)
+    return resource.get("description") in (None, "") and target.get("uri") == expected_uri
 
 
 def service_account_owned(resource: dict | None) -> bool:
-    return resource is not None and resource.get("displayName") == "pdt job runner"
+    return resource is not None and resource.get("displayName") == JOB_SA_DISPLAY_NAME
+
+
+def run_account_owned(resource: dict | None) -> bool:
+    """An account pdt made for apps to run as: pdt-runner, a job's pdt-job-<app>, or a web
+    app's pdt-web-<app>."""
+    return service_account_owned(resource) or (
+        resource is not None
+        and str(resource.get("displayName") or "").startswith(
+            (f"{JOB_SA_DISPLAY_NAME} ", f"{WEB_DISPLAY_NAME} ")))
+
+
+def job_service_account_id(app_name: str) -> str:
+    """pdt-job-<app>; a name past the 30-character limit keeps its first 25 characters and
+    ends with a hash of the whole name, so two long names do not meet."""
+    account = "pdt-job-" + re.sub(r"[^a-z0-9-]", "-", app_name.lower())
+    if len(account) <= SA_ID_MAX:
+        return account
+    return f"{account[:SA_ID_MAX - 5]}-{hashlib.sha256(app_name.encode()).hexdigest()[:4]}"
+
+
+def job_service_account(project: str, app_name: str) -> str:
+    return f"{job_service_account_id(app_name)}@{project}.iam.gserviceaccount.com"
+
+
+def job_service_account_owned(resource: dict | None, app_name: str) -> bool:
+    return (resource is not None
+            and resource.get("displayName") == f"{JOB_SA_DISPLAY_NAME} {app_name}")
 
 
 def builder_owned(resource: dict | None) -> bool:
@@ -809,38 +1342,19 @@ def run_job_identity(run_job: dict) -> tuple[str, str]:
     return value.rstrip("/").rsplit("/", 1)[-1], region
 
 
-def secret_value(project: str, sid: str) -> str | None:
-    def gcloud_read():
-        proc = gcloud("secrets", "versions", "access", "latest",
-                      "--secret", sid, "--project", project, "--format=json")
-        if proc.returncode == 0:
-            return json.loads(proc.stdout or "null")
-        if not_found(proc.stderr):
-            return None
-        console.say(console.escape(proc.stderr.strip()))
-        fail(f"pdt could not read Secret Manager secret {console.value(sid)}. The current login "
-             f"needs {console.value('secretmanager.versions.access')} on it, for example through "
-             f"the role {console.value('roles/secretmanager.secretAccessor')}.")
+def secret_value(project: str, sid: str, required: bool = True) -> str | None:
+    """The latest value of the secret, or None when it has none or could not be read. In a
+    project with `managed_services` a failed read of a `required` value stops the command, so a
+    deploy never drops the AutoIDM cloud registration in the secret."""
+    describe = read_json_or_none if required and reads_registration() else describe_json
     answer = rest_json(f"{SECRET_API}/projects/{project}/secrets/{sid}/versions/latest:access",
-                       gcloud_read)
+                       lambda: describe("secrets", "versions", "access", "latest",
+                                        "--secret", sid, "--project", project))
     if answer is None:
         return None
     # The API answers in standard base64 and gcloud's JSON in URL-safe base64.
     data = answer["payload"]["data"].replace("-", "+").replace("_", "/")
     return base64.b64decode(data).decode()
-
-
-def revoke_app_registration(project: str, sid: str) -> None:
-    """Revoke the AutoIDM cloud registration that the app's secret holds, before destroy deletes
-    the secret. A failed read warns and does not stop the destroy."""
-    try:
-        answer = api_json(f"{SECRET_API}/projects/{project}/secrets/{sid}/versions/latest:access")
-    except ApiReadError:
-        console.warn(f"pdt could not read Secret Manager secret {console.value(sid)}, so AutoIDM "
-                     "keeps its cloud registration")
-        return
-    if answer is not None:
-        revoke_registration(base64.b64decode(answer["payload"]["data"]).decode())
 
 
 def build_image(stage: Path, image: str, region: str) -> None:
@@ -852,7 +1366,7 @@ def build_image(stage: Path, image: str, region: str) -> None:
     if not google_host(registry):
         fail(f"pdt sends the Google Cloud access token only to Google API hosts, not to "
              f"{console.value(registry)}")
-    token = run_quiet("auth", "print-access-token").strip()
+    token = access_token()
     run_build(["docker", "login", "--username", "oauth2accesstoken", "--password-stdin",
                registry], data=token, quiet=True)
     # Cloud Run runs only linux/amd64 images.
@@ -863,9 +1377,18 @@ def build_image(stage: Path, image: str, region: str) -> None:
 
 def pushed_image(image: str, project: str) -> str | None:
     """`image` by the digest the registry holds for its tag, or None when it holds no such tag."""
-    described = read_json_or_none("artifacts", "docker", "images", "describe", image,
-                                  "--project", project)
-    return ((described or {}).get("image_summary") or {}).get("fully_qualified_digest")
+    path, tag = image.rsplit(":", 1)
+    host, image_project, repo, package = path.split("/", 3)
+    try:
+        found = api_json(f"{ARTIFACT_API}/projects/{image_project}/locations/"
+                         f"{host.removesuffix('-docker.pkg.dev')}/repositories/{repo}/packages/"
+                         f"{urllib.parse.quote(package, safe='')}/tags/{tag}")
+    except ApiReadError:
+        described = read_json_or_none("artifacts", "docker", "images", "describe", image,
+                                      "--project", project)
+        return ((described or {}).get("image_summary") or {}).get("fully_qualified_digest")
+    version = (found or {}).get("version")
+    return f"{path}@{version.rsplit('/', 1)[-1]}" if version else None
 
 
 def cloud_build_config(image: str, bucket: str) -> dict:
@@ -904,7 +1427,7 @@ def cloud_build_image(stage: Path, image: str, project: str, region: str,
     build_config = stage / "cloudbuild.json"
     build_config.write_text(json.dumps(cloud_build_config(image, bucket)))
     proc = subprocess.run(
-        [GCLOUD, "builds", "submit", str(stage), "--config", str(build_config),
+        [gcloud_path(), "builds", "submit", str(stage), "--config", str(build_config),
          "--region", region, "--project", project,
          "--service-account", f"projects/{project}/serviceAccounts/{builder}",
          "--gcs-source-staging-dir", f"gs://{bucket}/source"],
@@ -945,41 +1468,87 @@ def refuse_profile_change(app: dict, found: str, command: str) -> None:
              f"{console.value(f'pdt {command} {app['name']}')} again")
 
 
-UNREACHABLE_REGIONS = re.compile(r"Cloud Run regions did not respond: ([^.]+)\.")
+def run_job_iam(project: str, region: str, job: str) -> str:
+    """The Cloud Run Admin API v2 address of a job, which holds its IAM policy."""
+    return f"https://run.googleapis.com/v2/projects/{project}/locations/{region}/jobs/{job}"
 
 
-def all_regions_run_list(kind: str, project: str, region: str) -> tuple[list, bool]:
-    """The Cloud Run jobs or services in regions other than `region`, and whether any other
-    region did not respond.
+def regional_run_list(project: str, region: str, kind: str, selector: str = "",
+                      fallback: bool = True) -> list[dict]:
+    """Every Cloud Run job, execution, or service (`kind`) in `region`, as `gcloud run ... list
+    --format=json` shows them; `selector` is a label selector. With `fallback` false a failed
+    API read raises ApiReadError instead of running gcloud."""
+    group = "serving.knative.dev" if kind == "services" else "run.googleapis.com"
+    url = f"https://{region}-run.googleapis.com/apis/{group}/v1/namespaces/{project}/{kind}"
+    items = []
+    page = ""
+    try:
+        while True:
+            query = urllib.parse.urlencode({key: value for key, value in
+                                            (("labelSelector", selector), ("continue", page))
+                                            if value})
+            answer = api_json(f"{url}?{query}" if query else url) or {}
+            items += answer.get("items") or []
+            page = (answer.get("metadata") or {}).get("continue") or ""
+            if not page:
+                return items
+    except ApiReadError:
+        if not fallback:
+            raise
+        main_thread_only()
+        if kind == "executions":
+            return describe_json("run", "jobs", "executions", "list", "--job",
+                                 selector.removeprefix("run.googleapis.com/job="),
+                                 "--region", region, "--project", project) or []
+        return list_json("run", kind, "list", "--region", region, "--project", project)
 
-    `gcloud run <kind> list --project` exits 0 and writes a warning to stderr when a region
-    does not respond, so the second value is True whenever another region was omitted.
-    """
-    proc = gcloud("run", kind, "list", "--project", project, "--format=json")
-    if proc.returncode != 0:
-        console.say(console.escape(proc.stderr.strip()))
-        command = f"pdt gcloud run {kind} list"
-        fail(f"{console.value(command)} failed; fix the problem above and re-run the deploy")
-    items = other_region_items(json.loads(proc.stdout or "[]"), region)
-    stderr = proc.stderr or ""
-    match = UNREACHABLE_REGIONS.search(stderr)
-    if match:
-        unreachable = {name.strip() for name in match.group(1).split(",") if name.strip()}
-        return items, bool(unreachable - {region})
-    return items, "List results may be incomplete" in stderr
+
+def cloud_run_list(project: str, kind: str) -> tuple[list[dict], list[str], str]:
+    """Every Cloud Run job, job execution, or service (`kind` "jobs", "executions", or
+    "services") in the project, in every region; the regions that did not answer; and the error
+    that stopped the list, or "". The REST call names the regions that did not answer;
+    `gcloud run ... list` only warns."""
+    group = "serving.knative.dev" if kind == "services" else "run.googleapis.com"
+    token = access_token()
+    items = []
+    unreachable = []
+    page = ""
+    while True:
+        query = f"?{urllib.parse.urlencode({'continue': page})}" if page else ""
+        req = urllib.request.Request(f"{RUN_API}/{group}/v1/namespaces/{project}/{kind}{query}",
+                                     headers={"Authorization": f"Bearer {token}"})
+        try:
+            data = fetch_json(req, timeout=60) or {}
+        except Exception as exc:
+            return items, unreachable, f"the list of Cloud Run {kind} failed: {exc}"
+        items.extend(data.get("items") or [])
+        unreachable.extend(data.get("unreachable") or [])
+        page = (data.get("metadata") or {}).get("continue") or ""
+        if not page:
+            return items, unreachable, ""
 
 
-def pdt_services(project: str, region: str) -> tuple[list[str], bool]:
-    """The Cloud Run services pdt made in the project, in every region, and whether any other
-    region did not respond.
+def remaining_deploys(project: str, kind: str, resource: str, region: str
+                      ) -> tuple[list[dict], list[dict], str]:
+    """The Cloud Run jobs and the services in the project, in every region, other than the
+    `kind` ("jobs" or "services") `resource` in `region`, and why the two lists are incomplete,
+    or "" when they are complete.
 
-    The all-regions list can leave out a service that the list of `region` shows, so the
-    services in `region` come from that list.
-    """
-    other_items, incomplete = all_regions_run_list("services", project, region)
-    items = list_json("run", "services", "list", "--region", region, "--project", project) + other_items
-    return [((item.get("metadata") or {}).get("name") or "")
-            for item in items if managed_by_pdt(item)], incomplete
+    The all-regions list can leave out a job or service that the list of `region` shows, so
+    those in `region` come from that list, and no answer from `region` in the all-regions list
+    leaves the two lists complete."""
+    jobs, job_regions, job_error = cloud_run_list(project, "jobs")
+    services, service_regions, service_error = cloud_run_list(project, "services")
+    regions = sorted(set(job_regions + service_regions) - {region})
+    reasons = [f"no answer from {', '.join(regions)}"] if regions else []
+    reasons += [error for error in (job_error, service_error) if error]
+    jobs = regional_run_list(project, region, "jobs") + other_region_items(jobs, region)
+    services = regional_run_list(project, region, "services") + other_region_items(services, region)
+    if kind == "jobs":
+        jobs = [item for item in jobs if run_job_identity(item) != (resource, region)]
+    else:
+        services = [item for item in services if run_job_identity(item) != (resource, region)]
+    return jobs, services, "; ".join(reasons)
 
 
 def other_region_items(items: list, region: str) -> list:
@@ -987,10 +1556,77 @@ def other_region_items(items: list, region: str) -> list:
     return [item for item in items if run_job_identity(item)[1] != region]
 
 
+def run_spec(item: dict) -> dict:
+    """The container spec of a Cloud Run service, or the task spec of a job."""
+    spec = ((item.get("spec") or {}).get("template") or {}).get("spec") or {}
+    if "template" in spec:
+        spec = (spec.get("template") or {}).get("spec") or {}
+    return spec
+
+
+def run_account(item: dict) -> str:
+    """The service account a Cloud Run job or service runs as."""
+    return run_spec(item).get("serviceAccountName") or ""
+
+
+def deploy_uses(items: list[dict]) -> tuple[set[str], set[tuple[str, str]]]:
+    """The accounts that `items` (Cloud Run jobs and services) run as, and the (account, folder)
+    pairs of the storage they use: each one's own folder and each folder it mounts."""
+    accounts = set()
+    pairs = set()
+    for item in items:
+        account = run_account(item)
+        accounts.add(account)
+        pairs.add((account, run_job_identity(item)[0].removeprefix("pdt-")))
+        for volume in run_spec(item).get("volumes") or []:
+            attributes = (volume.get("csi") or {}).get("volumeAttributes") or {}
+            for option in re.split(r"[,;]", str(attributes.get("mountOptions") or "")):
+                if option.startswith("only-dir="):
+                    pairs.add((account, option.removeprefix("only-dir=")))
+    return accounts, pairs
+
+
+def runs_hold(project: str, account: str) -> str:
+    """Why `account` keeps its access: the list of runs of every job in the project, in every
+    region, is incomplete, or a run as `account` has not ended. "" when neither holds. A run
+    keeps the account it started with, whatever its job runs as now."""
+    executions, unanswered, error = cloud_run_list(project, "executions")
+    reasons = ([f"no answer from {', '.join(sorted(set(unanswered)))}"] if unanswered
+               else []) + ([error] if error else [])
+    if reasons:
+        return (f"The list of Cloud Run job runs in the project is incomplete "
+                f"({console.escape('; '.join(reasons))}); keeping {console.value(account)} "
+                "and its access")
+    if any(run_account(execution) == account
+           and not (execution.get("status") or {}).get("completionTime")
+           for execution in executions):
+        return (f"A run as {console.value(account)} has not ended; {console.value(account)} "
+                "keeps its access until the next deploy or destroy after the run ends")
+    return ""
+
+
+def secret_roles(project: str, sid: str, sa: str) -> list[str] | None:
+    """The roles `sa` holds on secret `sid`, or None when the policy cannot be read."""
+    try:
+        policy = api_json(f"{SECRET_API}/projects/{project}/secrets/{sid}:getIamPolicy"
+                          "?options.requestedPolicyVersion=3") or {}
+    except ApiReadError:
+        main_thread_only()
+        proc = gcloud("secrets", "get-iam-policy", sid, "--project", project, "--format=json")
+        if proc.returncode != 0:
+            if not_found(proc.stderr):
+                return []
+            console.say(console.escape(proc.stderr.strip()))
+            return None
+        policy = json.loads(proc.stdout or "null") or {}
+    return [binding.get("role") for binding in policy.get("bindings") or []
+            if f"serviceAccount:{sa}" in (binding.get("members") or [])]
+
+
 # CLEANUP_POLICIES as `gcloud artifacts repositories describe` shows them.
 CLEANUP_POLICIES_SET = {
     "pdt-delete-untagged": {"action": "DELETE",
-                            "condition": {"olderThan": "2592000s", "tagState": "UNTAGGED"}},
+                            "condition": {"olderThan": "604800s", "tagState": "UNTAGGED"}},
     "pdt-keep-newest": {"action": "KEEP", "mostRecentVersions": {"keepCount": 2}},
 }
 
@@ -1031,11 +1667,15 @@ def ensure_builder(project: str, region: str, repo: str, builder: str, bucket: s
         run_quiet("storage", "buckets", "update", f"gs://{bucket}",
                   "--update-labels", "managed-by=pdt")
     member = f"serviceAccount:{builder}"
-    run_quiet("artifacts", "repositories", "add-iam-policy-binding", repo,
-              "--location", region, "--project", project,
-              "--member", member, "--role", BUILD_PUSH_ROLE)
-    run_quiet("storage", "buckets", "add-iam-policy-binding", f"gs://{bucket}",
-              "--member", member, "--role", BUILD_BUCKET_ROLE)
+    write_all([
+        (lambda: change_policy(f"{ARTIFACT_API}/projects/{project}/locations/{region}"
+                               f"/repositories/{repo}", member, (BUILD_PUSH_ROLE,), True),
+         lambda: run_quiet("artifacts", "repositories", "add-iam-policy-binding", repo,
+                           "--location", region, "--project", project,
+                           "--member", member, "--role", BUILD_PUSH_ROLE)),
+        (lambda: change_policy(f"{STORAGE_API}/b/{bucket}", member, (BUILD_BUCKET_ROLE,), True),
+         lambda: run_quiet("storage", "buckets", "add-iam-policy-binding", f"gs://{bucket}",
+                           "--member", member, "--role", BUILD_BUCKET_ROLE))])
 
 
 def billing_list(path: str, key: str, project: str, currency: str = "") -> list:
@@ -1091,9 +1731,13 @@ def per_month(usage_unit: str) -> float:
 
 
 def average_run_seconds(job: str, region: str, project: str) -> float | None:
-    execs = describe_json("run", "jobs", "executions", "list", "--job", job,
-                          "--region", region, "--project", project,
-                          "--limit", str(RECENT_RUNS)) or []
+    """The mean length of the RECENT_RUNS newest runs that ended. `gcloud run jobs executions
+    list` sorts the same way: runs that have not started first, then the newest start."""
+    execs = sorted(regional_run_list(project, region, "executions", f"run.googleapis.com/job={job}"),
+                   key=lambda item: ((item.get("status") or {}).get("startTime") is None,
+                                     (item.get("status") or {}).get("startTime")
+                                     or (item.get("metadata") or {}).get("creationTimestamp", "")),
+                   reverse=True)[:RECENT_RUNS]
     durations = []
     for execution in execs:
         status = execution.get("status") or {}
@@ -1120,7 +1764,7 @@ def billing_detail(exc: Exception) -> str:
     return ""
 
 
-def cost_estimate(project: str, region: str, cron: str, job: str,
+def cost_estimate(project: str, region: str, cron: str, job: str, size: sizes.Size,
                         job_exists: bool, num_secrets: int,
                         assume_yes: bool, billing_confirmed: bool = False,
                         attempt: int = 0, store_usage: tuple[int, int] | None = None,
@@ -1139,12 +1783,20 @@ def cost_estimate(project: str, region: str, cron: str, job: str,
             basis = f"{seconds / 60:.1f} min avg of recent runs"
         ids = {}
         skus = {}
+        services = ["Cloud Run", "Cloud Scheduler", *(["Secret Manager"] if num_secrets else []),
+                    *(["Cloud Storage"] if store_usage is not None else [])]
 
         def price(service: str, description: str, prefer: str = "") -> tuple[float, str]:
             def read() -> list:
                 if not ids:
                     ids.update((s.get("displayName"), s.get("serviceId"))
                                for s in billing_list("services", "services", project))
+                    found = [name for name in services if name in ids]
+                    access_token()
+                    with ThreadPoolExecutor(READ_THREADS) as pool:
+                        skus.update(zip(found, pool.map(
+                            lambda name: billing_list(f"services/{ids[name]}/skus", "skus",
+                                                      project, currency), found)))
                 if service not in skus:
                     skus[service] = billing_list(f"services/{ids[service]}/skus", "skus", project,
                                                  currency)
@@ -1157,12 +1809,13 @@ def cost_estimate(project: str, region: str, cron: str, job: str,
 
         cpu_price, _ = price("Cloud Run", "Jobs CPU")
         mem_price, _ = price("Cloud Run", "Jobs Memory")
-        run_cost = runs * seconds * (JOB_VCPU * cpu_price + JOB_MEMORY_GIB * mem_price)
+        run_cost = runs * seconds * (float(size.cpu) * cpu_price
+                                     + size.memory_mib / 1024 * mem_price)
         sched_price, sched_unit = price("Cloud Scheduler", "Job")
         sched_cost = sched_price * per_month(sched_unit)
         items = [
             (f"Cloud Run job: ~{runs:.0f} runs x {basis} "
-             f"x {JOB_VCPU:g} vCPU / {JOB_MEMORY_GIB:g} GiB", run_cost),
+             f"x {size.describe()}", run_cost),
             ("Cloud Scheduler job", sched_cost),
         ]
         if num_secrets:
@@ -1177,7 +1830,7 @@ def cost_estimate(project: str, region: str, cron: str, job: str,
         detail = billing_detail(exc)
         disabled = "has not been used" in detail or "SERVICE_DISABLED" in detail
         if not disabled and currency != "USD":
-            in_usd = cost_estimate(project, region, cron, job, job_exists, num_secrets,
+            in_usd = cost_estimate(project, region, cron, job, size, job_exists, num_secrets,
                                    assume_yes, billing_confirmed, attempt, store_usage, "USD")
             items, shown, converted = convert_from_usd(in_usd.items, currency)
             return CostEstimate(items, f"{region} list prices{converted}, before free tiers",
@@ -1202,7 +1855,7 @@ def cost_estimate(project: str, region: str, cron: str, job: str,
                   ) as billing_wait:
                 billing_wait.now("not ready yet")
                 time.sleep(wait)
-                return cost_estimate(project, region, cron, job,
+                return cost_estimate(project, region, cron, job, size,
                                      job_exists, num_secrets, assume_yes,
                                      billing_confirmed,
                                      attempt + 1, store_usage, currency, billing_wait)
@@ -1213,8 +1866,40 @@ def cost_estimate(project: str, region: str, cron: str, job: str,
                         "excludes Artifact Registry storage", currency)
 
 
+def secret_grant(project: str, sid: str, sa: str, roles: tuple[str, ...],
+                 add: bool) -> tuple[Callable, Callable]:
+    """The REST call and the gcloud fallback (for write_all) that add `sa` to `roles` on secret
+    `sid`, or with `add` False remove it."""
+    member = f"serviceAccount:{sa}"
+
+    def fallback() -> None:
+        for role in roles:
+            run_quiet("secrets", "add-iam-policy-binding" if add else "remove-iam-policy-binding",
+                      sid, "--project", project, "--member", member, "--role", role)
+    return (lambda: change_policy(f"{SECRET_API}/projects/{project}/secrets/{sid}", member, roles,
+                                  add), fallback)
+
+
+def add_secret_version(project: str, sid: str, payload: str) -> None:
+    rest_write(f"{SECRET_API}/projects/{project}/secrets/{sid}:addVersion",
+               {"payload": {"data": base64.b64encode(payload.encode()).decode()}},
+               lambda: run_quiet("secrets", "versions", "add", sid, "--project", project,
+                                 "--data-file", "-", data=payload))
+
+
 def destroy_old_secret_versions(project: str, sid: str) -> None:
     """The job reads `latest`, and every older version is billed, so none is kept."""
+    try:
+        listed = api_json(f"{SECRET_API}/projects/{project}/secrets/{sid}/versions"
+                          "?pageSize=100") or {}
+        versions = sorted((version for version in listed.get("versions") or []
+                           if version.get("state") != "DESTROYED"),
+                          key=lambda version: version.get("createTime", ""), reverse=True)
+        for version in versions[1:]:
+            api_json(f"{SECRET_API}/{version['name']}:destroy", b"{}")
+        return
+    except ApiReadError:
+        main_thread_only()
     versions = read_json_or_none(
         "secrets", "versions", "list", sid, "--project", project,
         "--filter", "state!=DESTROYED", "--sort-by", "~createTime") or []
@@ -1235,19 +1920,51 @@ def secrets(app: dict, action: str, assume_yes: bool, name: str | None = None) -
 
     def write(values: dict[str, str]) -> None:
         console.step(f"updating secret {console.value(sid)}")
-        run_quiet("secrets", "versions", "add", sid, "--project", project,
-                  "--data-file", "-", data=json.dumps(values, sort_keys=True))
+        add_secret_version(project, sid, json.dumps(values, sort_keys=True))
         destroy_old_secret_versions(project, sid)
 
     return run_secrets(action, app, current, write, assume_yes, name)
 
 
+def deploy_secret(name: str, values: dict[str, str], region: str, project: str,
+                  target: dict[str, str], assume_yes: bool, plan_only: bool) -> int:
+    """The deploy of a job whose env values are its one change: a new version of its secret,
+    which the job reads at the start of each run."""
+    sid = secret_id(name)
+    actions = [console.Markup(f"update secret {console.value(sid)} "
+                              f"({secret_contents(values)}, as one json blob)")]
+    if plan_only:
+        return show_plan(actions)
+    if not confirm(actions, assume_yes):
+        console.warn("Aborted; nothing was changed.")
+        return DECLINED
+    console.step(f"updating secret {console.value(sid)}")
+    add_secret_version(project, sid, json.dumps(values, sort_keys=True))
+    destroy_old_secret_versions(project, sid)
+    record_deploy("jobs", f"pdt-{name}", region, project, target)
+    console.done(f"Deployed {console.value(name)}.")
+    return 0
+
+
 def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
-    cloud = build_in_cloud(app, "Cloud Build", "linux/amd64")
     name = app["name"]
     project, region = project_region(app)
     console.status("Checking your Google Cloud sign-in...")
     project = preflight(app, project, assume_yes)
+    values = gather_secrets(app)
+    job = f"pdt-{name}"
+    report_job_page(f"https://console.cloud.google.com/run/jobs/details/{region}/{job}"
+                    f"?project={project}")
+    repo = os.environ.get("PDT_ARTIFACT_REGISTRY_REPO", "").strip() or "pdt"
+    override = os.environ.get("PDT_CLOUD_RUN_SERVICE_ACCOUNT", "").strip()
+    place = {"project": project, "region": region, "repo": repo, "service_account": override}
+    deployed = deployed_labels("jobs", job, region, project)
+    target = job_target(app, "linux/amd64", values, place, deployed)
+    if skip_unchanged(app, deployed, target, plan_only):
+        return 0
+    if only_secrets_changed(deployed, target) and not reads_registration():
+        return deploy_secret(name, values, region, project, target, assume_yes, plan_only)
+    cloud = build_in_cloud(app, "Cloud Build", "linux/amd64")
     # A plan cannot read the project, or price it, before these APIs are on, so a plan enables
     # them the way --yes does. Enabling an API costs nothing.
     billing_confirmed = ensure_apis(project, assume_yes,
@@ -1255,14 +1972,13 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
 
     cron = config.cron_expression(app["schedule"])
     timezone = app["timezone"]
-    values = gather_secrets(app)
-    job = f"pdt-{name}"
-    repo = os.environ.get("PDT_ARTIFACT_REGISTRY_REPO", "").strip() or "pdt"
+    size = sizes.size(app, "google-cloud")
     image = f"{region}-docker.pkg.dev/{project}/{repo}/{name}:latest"
-    sa = os.environ.get("PDT_CLOUD_RUN_SERVICE_ACCOUNT", "").strip() \
-        or f"pdt-runner@{project}.iam.gserviceaccount.com"
+    sa = override or job_service_account(project, name)
+    runner = f"{SHARED_RUNNER}@{project}.iam.gserviceaccount.com"
     bucket = store_bucket(project)
-    store = deployer_store(project, name) if app["storage"] else None
+    store = app["storage"]
+    needs_bucket = bool(store or app["storage_read"])
 
     builder = builder_email(project)
     builds = build_bucket(project)
@@ -1271,9 +1987,13 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                    f"({console.value(region)})...")
     with console.waiting("reading: resources"), ThreadPoolExecutor(READ_THREADS) as pool:
         repository_read = submit(pool, repository_or_none, project, region, repo)
+        usage_read = submit(pool, store_usage, project, name) if store else None
+        held_read = submit(pool, held_reads, bucket, sa, name) if not override else None
+        starts_read = submit(pool, held_starts, project, region, name, "" if override else sa,
+                             bool(app.get("permissions_start", [])))
         accounts_read = submit(pool, service_accounts, project)
         builds_read = submit(pool, bucket_or_none, builds) if cloud else None
-        bucket_read = submit(pool, bucket_or_none, bucket) if store else None
+        bucket_read = submit(pool, bucket_or_none, bucket)
         other_read = submit(pool, other_profile, app, project, region)
         job_read = submit(pool, run_or_none, "jobs", job, region, project)
         scheduler_read = submit(
@@ -1281,15 +2001,15 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             lambda: read_json_or_none("scheduler", "jobs", "describe", job,
                                       "--location", region, "--project", project))
         secret_read = submit(pool, secret_or_none, project, sid)
-        value_read = None if keeps_secret() else submit(pool, secret_value, project, sid)
+        value_read = (submit(pool, secret_value, project, sid)
+                      if (values or reads_registration()) and not keeps_secret() else None)
         repository = repository_read()
         require_managed(repository, f"Artifact Registry repository {console.value(repo)}")
         repo_exists = repository is not None
         accounts = accounts_read()
         service_account = next((item for item in accounts if item.get("email") == sa), None)
-        default_sa = f"pdt-runner@{project}.iam.gserviceaccount.com"
-        if (service_account is not None and sa == default_sa
-                and not service_account_owned(service_account)):
+        if (service_account is not None and not override
+                and not job_service_account_owned(service_account, name)):
             fail(f"service account {console.value(sa)} exists but is not managed by PDT")
         sa_exists = service_account is not None
         builder_exists = builds_exists = False
@@ -1303,18 +2023,22 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             require_managed(described, f"bucket {console.value(builds)}")
             builds_exists = described is not None
         bucket_exists = False
-        if store:
-            described = owned_bucket(project, bucket, bucket_read())
+        described = bucket_read()
+        if needs_bucket:
+            described = owned_bucket(project, bucket, described)
             require_managed(described, f"bucket {console.value(bucket)}")
             bucket_exists = described is not None
-        usage = (store.usage() if bucket_exists else (0, 0)) if store else None
+        # With storage off, the bucket may still hold grants an earlier deploy made.
+        bucket_present = described is not None
+        usage = (usage_read() if bucket_exists else (0, 0)) if store else None
         refuse_profile_change(app, other_read(), "deploy")
         run_job = job_read()
         require_managed(run_job, f"Cloud Run job {console.value(job)}")
         job_exists = run_job is not None
         deployed = (((run_job or {}).get("metadata") or {}).get("labels") or {}).get(BUILD_TAG)
+        leave_runner = job_exists and run_account(run_job) == runner != sa
         scheduler = scheduler_read()
-        if scheduler is not None and not scheduler_owned(scheduler, name, project, region, sa):
+        if scheduler is not None and not scheduler_owned(scheduler, name, project, region):
             fail(f"Cloud Scheduler job {console.value(job)} exists but is not managed by PDT")
         sched_exists = scheduler is not None
         keep_paused(app, sched_exists, lambda: scheduler.get("state") == "PAUSED")
@@ -1330,6 +2054,70 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                 secret_state = "create"
             else:
                 secret_state = "unchanged" if current == payload else "update"
+        # Every deploy removes what pdt-runner holds for this app and no remaining deploy that
+        # runs as it uses, so a deploy that stopped halfway finishes the clean-up next time.
+        runner_folder = runner_bucket = delete_runner = False
+        runner_secret_roles, runner_job_roles = [], []
+        runner_kept = ""
+        runner_account = next((item for item in accounts if item.get("email") == runner), None)
+        if runner != sa and service_account_owned(runner_account):
+            deploys_read = submit(pool, remaining_deploys, project, "jobs", job, region)
+            runner_roles_read = (submit(pool, secret_roles, project, sid, runner)
+                                 if secret is not None else None)
+            folder_read = (submit(pool, folder_grant_exists, bucket, name, runner)
+                           if bucket_present else None)
+            bucket_grant_read = (submit(pool, bucket_grant_exists, bucket, name, runner)
+                                 if bucket_present else None)
+            job_policy_read = (submit(pool, rest_json, f"{run_job_iam(project, region, job)}"
+                                      ":getIamPolicy?options.requestedPolicyVersion=3",
+                                      lambda: describe_json("run", "jobs", "get-iam-policy", job,
+                                                            "--region", region, "--project",
+                                                            project))
+                               if job_exists else None)
+            other_jobs, other_services, incomplete = deploys_read()
+            same_app = {run_account(item) for item in [*other_jobs, *other_services]
+                        if run_job_identity(item)[0] == job}
+            held = None
+            if not incomplete:
+                held = (runner_roles_read()
+                        if secret is not None and runner not in same_app else [])
+            if incomplete:
+                runner_kept = (f"The list of Cloud Run jobs and services in other regions is "
+                               f"incomplete ({console.escape(incomplete)}); keeping "
+                               f"{console.value(runner)} and its access")
+            elif held is None:
+                runner_kept = (f"Reading who may use secret {console.value(sid)} failed; "
+                               f"keeping {console.value(runner)} and its access")
+            else:
+                used, pairs = deploy_uses([*other_jobs, *other_services])
+                if bucket_present and (runner, name) not in pairs:
+                    runner_folder = folder_read()
+                    runner_bucket = bucket_grant_read()
+                runner_secret_roles = held
+                if job_exists:
+                    policy = job_policy_read() or {}
+                    runner_job_roles = [binding.get("role")
+                                        for binding in policy.get("bindings") or []
+                                        if f"serviceAccount:{runner}" in
+                                        (binding.get("members") or [])]
+                delete_runner = runner not in used and not any(
+                    item.get("email") == grant_email(GRANT_NAME, project)
+                    for item in accounts)
+        runner_cleanup = bool(runner_folder or runner_bucket or runner_secret_roles
+                              or runner_job_roles or delete_runner)
+        held, unread = held_read() if bucket_present and not override else ([], "")
+        if unread:
+            fail(f"reading who may use {console.value(f'{bucket}/{unread}/')} failed; fix the "
+                 "problem above and re-run the deploy")
+        stale_reads = [other for other in held if other not in app["storage_read"]]
+        start_jobs, held_start = starts_read()
+        require_start_jobs(app, [other for other in app.get("permissions_start", [])
+                                 if other not in start_jobs],
+                           f"Cloud Run job in {region}", plan_only)
+        stale_starts = [other for other in held_start if other not in app.get("permissions_start", [])]
+
+    if runner_kept:
+        console.note(runner_kept)
 
     actions = [console.Markup(("use existing" if repo_exists else "create")
                               + f" Artifact Registry repo {console.value(repo)}")]
@@ -1359,15 +2147,39 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                                       f"{console.value(sid)}"))
     actions.append(console.Markup(("use existing" if sa_exists else "create")
                                   + f" service account {console.value(sa)}"))
-    if store:
-        actions += store_plan_lines(f"bucket {console.value(bucket)}", bucket_exists, sa, name)
+    if needs_bucket:
+        lines = store_plan_lines(f"bucket {console.value(bucket)}", bucket_exists, sa, name)
+        actions += lines if store else lines[:1]
+    actions += [console.Markup(f"grant {console.value(sa)} read access to "
+                               f"{console.value(f'{other}/')} in bucket {console.value(bucket)}")
+                for other in app["storage_read"]]
+    actions += [console.Markup(f"remove {console.value(sa)} read access to "
+                               f"{console.value(f'{bucket}/{other}/')}")
+                for other in stale_reads]
+    actions += start_plan_lines(sa, app.get("permissions_start", []), stale_starts)
     actions.append(console.Markup(("update" if job_exists else "create")
-                                  + f" Cloud Run job {console.value(job)}"))
+                                  + f" Cloud Run job {console.value(job)} "
+                                  f"({console.value(size.describe())})"
+                                  + (f", which runs as {console.value(runner)} now, to run as "
+                                     f"{console.value(sa)}" if leave_runner else "")))
     actions.append(console.Markup(("update" if sched_exists else "create")
                                   + f' Cloud Scheduler job {console.value(job)}: '
                                   f'"{console.value(cron)}" ({console.value(timezone)})'
                                   + (" (paused)" if app["pause"] else "")))
-    cost = cost_estimate(project, region, cron, job, job_exists,
+    later = f"after the update, if no run as {console.value(runner)} is in progress"
+    if runner_folder or runner_bucket:
+        actions.append(console.Markup(f"remove {console.value(runner)} write access to "
+                                      f"{console.value(f'{bucket}/{name}/')} ({later})"))
+    if runner_secret_roles:
+        actions.append(console.Markup(f"remove {console.value(runner)} access to secret "
+                                      f"{console.value(sid)} ({later})"))
+    if runner_job_roles:
+        actions.append(console.Markup(f"remove {console.value(runner)} access to Cloud Run job "
+                                      f"{console.value(job)} ({later})"))
+    if delete_runner:
+        actions.append(console.Markup(f"delete service account {console.value(runner)} "
+                                      f"(no other apps use it; {later})"))
+    cost = cost_estimate(project, region, cron, job, size, job_exists,
                          1 if values else 0, assume_yes, billing_confirmed,
                          store_usage=usage, currency=regions.local_currency())
 
@@ -1377,6 +2189,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         console.warn("Aborted; nothing was changed.")
         return DECLINED
 
+    if DEPLOY_TAG in run_labels(run_job) and not write_deploy_labels("jobs", job, run_job,
+                                                                    region, project, {}):
+        fail(f"removing label {console.value(DEPLOY_TAG)} from Cloud Run job "
+             f"{console.value(job)} failed; nothing was changed. Run the deploy again.")
     if not repo_exists:
         console.step(f"creating Artifact Registry repo {console.value(repo)}")
         run_quiet("artifacts", "repositories", "create", repo,
@@ -1403,73 +2219,160 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     fingerprint = ensure_image(app, image, "linux/amd64", "Cloud Build" if cloud else "",
                                deployed, lambda: pushed_image(image, project) == pinned, build)
     if not sa_exists:
-        if not sa.startswith("pdt-runner@"):
+        if override:
             fail(f"CLOUD_RUN_SERVICE_ACCOUNT {console.value(sa)} does not exist in project "
                  f"{console.value(project)}")
         console.step(f"creating service account {console.value(sa)}")
-        run_quiet("iam", "service-accounts", "create", "pdt-runner",
-                  "--project", project, "--display-name", "pdt job runner",
-                  "--description", "Managed by PDT")
-    if store:
-        if not bucket_exists:
-            console.step(f"creating bucket {console.value(bucket)}")
-            run_quiet("storage", "buckets", "create", f"gs://{bucket}",
-                      "--location", region, "--project", project,
-                      "--uniform-bucket-level-access", "--public-access-prevention")
-            run_quiet("storage", "buckets", "update", f"gs://{bucket}", "--update-labels",
-                      ",".join(f"{key}={value}" for key, value in STORE_TAGS.items()))
-        grant_store_access(bucket, name, sa)
+        rest_write(f"{IAM_API}/projects/{project}/serviceAccounts",
+                   {"accountId": job_service_account_id(name),
+                    "serviceAccount": {"displayName": f"{JOB_SA_DISPLAY_NAME} {name}",
+                                       "description": "Managed by PDT"}},
+                   lambda: run_quiet("iam", "service-accounts", "create",
+                                     job_service_account_id(name), "--project", project,
+                                     "--display-name", f"{JOB_SA_DISPLAY_NAME} {name}",
+                                     "--description", "Managed by PDT"))
+    if needs_bucket and not bucket_exists:
+        console.step(f"creating bucket {console.value(bucket)}")
+        run_quiet("storage", "buckets", "create", f"gs://{bucket}",
+                  "--location", region, "--project", project,
+                  "--uniform-bucket-level-access", "--public-access-prevention")
+        run_quiet("storage", "buckets", "update", f"gs://{bucket}", "--update-labels",
+                  ",".join(f"{key}={value}" for key, value in STORE_TAGS.items()))
+    write_all([*((grant_store_access(bucket, name, sa),) if store else ()),
+               *(grant_store_read(bucket, other, sa) for other in app["storage_read"]),
+               *(revoke_store_read(bucket, other, sa) for other in stale_reads),
+               *(grant_start(project, region, other, sa) for other in app.get("permissions_start", [])),
+               *(revoke_start(project, region, other, sa) for other in stale_starts)])
     values = make_registration(values, {"provider": "google-cloud", "project": project,
                                         "region": region})
     payload = json.dumps(values, sort_keys=True)
-    if secret_state:
+    if values:
         if secret_state == "create":
             console.step(f"creating secret {console.value(sid)}")
-            run_quiet("secrets", "create", sid, "--project", project,
-                      "--replication-policy", "automatic",
-                      "--labels", "managed-by=pdt",
-                      "--data-file", "-", data=payload)
+            rest_write(f"{SECRET_API}/projects/{project}/secrets?secretId={sid}",
+                       {"replication": {"automatic": {}}, "labels": {"managed-by": "pdt"}},
+                       lambda: run_quiet("secrets", "create", sid, "--project", project,
+                                         "--replication-policy", "automatic",
+                                         "--labels", "managed-by=pdt"))
+            add_secret_version(project, sid, payload)
         elif secret_state == "update":
             console.step(f"updating secret {console.value(sid)}")
-            run_quiet("secrets", "versions", "add", sid, "--project", project,
-                      "--data-file", "-", data=payload)
+            add_secret_version(project, sid, payload)
             destroy_old_secret_versions(project, sid)
     if values:
-        run_quiet("secrets", "add-iam-policy-binding", sid, "--project", project,
-                  "--member", f"serviceAccount:{sa}",
-                  "--role", "roles/secretmanager.secretAccessor")
-        run_quiet("secrets", "add-iam-policy-binding", sid, "--project", project,
-                  "--member", f"serviceAccount:{sa}",
-                  "--role", "roles/secretmanager.secretVersionManager")
-    console.step(f"deploying Cloud Run job {console.value(job)}")
-    args = ["run", "jobs", "deploy", job, "--image", pinned, "--region", region,
-            "--project", project, "--service-account", sa, "--max-retries", "0",
-            "--labels", f"managed-by=pdt,{BUILD_TAG}={fingerprint}"]
-    if values or kept_secret:
-        args += ["--set-secrets", f"PDT_ENV_JSON={sid}:latest"]
+        write_all([secret_grant(project, sid, sa, SECRET_ROLES, True)])
     env_vars = []
     if values or kept_secret:
-        env_vars.append(f"PDT_ENV_SECRET_RESOURCE=projects/{project}/secrets/{sid}")
+        env_vars.append(("PDT_ENV_SECRET_RESOURCE", f"projects/{project}/secrets/{sid}"))
     if store:
-        env_vars.append(f"PDT_STORAGE_URL={store.url}")
-    if env_vars:
-        args += ["--set-env-vars", ",".join(env_vars)]
-    run_quiet(*args, slow=f"deploying: Cloud Run job {console.value(job)}")
-    run_quiet("run", "jobs", "add-iam-policy-binding", job, "--region", region,
-              "--project", project, "--member", f"serviceAccount:{sa}",
-              "--role", "roles/run.invoker")
-    console.step(f'scheduling {console.value(job)}: "{console.value(cron)}" '
-                 f'({console.value(timezone)})')
+        env_vars.append(("PDT_STORAGE_URL", store_url(bucket, name)))
+    if app["storage_read"]:
+        env_vars.append(("PDT_STORAGE_READ_URLS", json.dumps(
+            {other: store_url(bucket, other) for other in app["storage_read"]}, sort_keys=True)))
+    if app.get("permissions_start", []):
+        env_vars.append(("PDT_START_TARGETS", json.dumps(
+            start_targets(project, region, app.get("permissions_start", [])), sort_keys=True)))
+    labels = {"managed-by": "pdt", BUILD_TAG: fingerprint}
+    body = run_job_body(run_job, job, project, pinned, sa, labels, env_vars,
+                        sid if values or kept_secret else "", size)
+
+    def deploy_through_gcloud() -> None:
+        args = ["run", "jobs", "deploy", job, "--image", pinned, "--region", region,
+                "--project", project, "--service-account", sa, "--max-retries", "0",
+                "--cpu", size.cpu_text(), "--memory", f"{size.memory_mib}Mi",
+                "--labels", ",".join(f"{key}={value}" for key, value in labels.items())]
+        if values or kept_secret:
+            args += ["--set-secrets", f"PDT_ENV_JSON={sid}:latest"]
+        if env_vars:
+            args += ["--set-env-vars", env_flag(env_vars)]
+        proc = gcloud(*args, slow=f"deploying: Cloud Run job {console.value(job)}",
+                      transient=TRANSIENT if sa_exists else NEW_ACCOUNT_TRANSIENT)
+        if proc.returncode != 0:
+            console.say(console.escape(proc.stderr.strip()))
+            if "PERMISSION_DENIED" in proc.stderr and ACT_AS.search(proc.stderr):
+                fail(f"Cloud Run refused to run {console.value(job)} as {console.value(sa)} for "
+                     f"your Google account; add the role "
+                     f"{console.value('roles/iam.serviceAccountUser')} for your account on "
+                     f"service account {console.value(sa)}")
+            fail(f"{console.value('pdt gcloud ' + ' '.join(args[:4]))} failed; fix the problem "
+                 "above and re-run the deploy")
+
+    if body is None:
+        console.done(f"Cloud Run job {console.value(job)} is unchanged; skipped the update.")
+    else:
+        console.step(f"deploying Cloud Run job {console.value(job)}")
+        url = run_url("jobs", job, region, project)
+        with console.waiting(f"deploying: Cloud Run job {console.value(job)}"):
+            written = rest_write(url if job_exists else url.rsplit("/", 1)[0], body,
+                                 deploy_through_gcloud, "PUT" if job_exists else None)
+            if isinstance(written, dict):
+                wait_for_job(job, region, project, written)
     uri = (f"https://{region}-run.googleapis.com/apis/run.googleapis.com"
            f"/v1/namespaces/{project}/jobs/{job}:run")
-    verb = "update" if sched_exists else "create"
-    run_quiet("scheduler", "jobs", verb, "http", job,
-              "--location", region, "--project", project,
-              "--description", scheduler_description(name),
-              "--schedule", cron, "--time-zone", timezone,
-              "--uri", uri, "--http-method", "POST",
-              "--oauth-service-account-email", sa)
-    set_scheduler_paused(project, region, job, app["pause"])
+    schedule = {"description": scheduler_description(name), "schedule": cron,
+                "timeZone": timezone, "httpTarget": {"uri": uri, "httpMethod": "POST",
+                                                     "oauthToken": {"serviceAccountEmail": sa}}}
+    changes = [(lambda: change_policy(run_job_iam(project, region, job), f"serviceAccount:{sa}",
+                                      ("roles/run.invoker",), True),
+                lambda: run_quiet("run", "jobs", "add-iam-policy-binding", job, "--region",
+                                  region, "--project", project, "--member",
+                                  f"serviceAccount:{sa}", "--role", "roles/run.invoker"))]
+    if scheduler_matches(scheduler, schedule):
+        console.done(f"Cloud Scheduler job {console.value(job)} is unchanged; skipped the "
+                     "update.")
+    else:
+        console.step(f'scheduling {console.value(job)}: "{console.value(cron)}" '
+                     f'({console.value(timezone)})')
+        jobs_url = f"{SCHEDULER_API}/projects/{project}/locations/{region}/jobs"
+        changes.append((
+            (lambda: api_json(f"{jobs_url}/{job}?updateMask=description,schedule,timeZone,"
+                              "httpTarget", json.dumps(schedule).encode(), "PATCH"))
+            if sched_exists else
+            (lambda: api_json(jobs_url, json.dumps(
+                {"name": f"projects/{project}/locations/{region}/jobs/{job}",
+                 **schedule}).encode())),
+            lambda: run_quiet("scheduler", "jobs", "update" if sched_exists else "create",
+                              "http", job, "--location", region, "--project", project,
+                              "--description", scheduler_description(name),
+                              "--schedule", cron, "--time-zone", timezone,
+                              "--uri", uri, "--http-method", "POST",
+                              "--oauth-service-account-email", sa,
+                              transient=TRANSIENT if sa_exists else NEW_ACCOUNT_TRANSIENT)))
+    write_all(changes)
+    if ((scheduler or {}).get("state") == "PAUSED") != app["pause"]:
+        set_scheduler_paused(project, region, job, app["pause"])
+    if runner_cleanup:
+        held_by_runs = runs_hold(project, runner)
+        if held_by_runs:
+            console.note(held_by_runs)
+            runner_folder = runner_bucket = delete_runner = False
+            runner_secret_roles, runner_job_roles = [], []
+    if runner_folder or runner_bucket:
+        revoke_store_access(bucket, name, runner, runner_folder, runner_bucket)
+    removals = []
+    if runner_secret_roles:
+        console.step(f"removing {console.value(runner)} access to secret {console.value(sid)}")
+        removals.append(secret_grant(project, sid, runner, tuple(runner_secret_roles), False))
+    if runner_job_roles:
+        console.step(f"removing {console.value(runner)} access to Cloud Run job "
+                     f"{console.value(job)}")
+
+        def remove_job_roles_through_gcloud() -> None:
+            for role in runner_job_roles:
+                run_quiet("run", "jobs", "remove-iam-policy-binding", job, "--region", region,
+                          "--project", project, "--member", f"serviceAccount:{runner}",
+                          "--role", role)
+
+        removals.append((lambda: change_policy(run_job_iam(project, region, job),
+                                               f"serviceAccount:{runner}",
+                                               tuple(runner_job_roles), False),
+                         remove_job_roles_through_gcloud))
+    write_all(removals)
+    if delete_runner:
+        console.step(f"deleting service account {console.value(runner)}")
+        run_quiet("iam", "service-accounts", "delete", runner, "--project", project, "--quiet")
+    record_deploy("jobs", job, region, project,
+                  target_labels(app, "linux/amd64", values, place))
     console.done(f"Deployed {console.value(name)}.")
     return 0
 
@@ -1483,30 +2386,31 @@ def destroy(app: dict, assume_yes: bool) -> int:
     job = f"pdt-{name}"
     repo = os.environ.get("PDT_ARTIFACT_REGISTRY_REPO", "").strip() or "pdt"
     image = f"{region}-docker.pkg.dev/{project}/{repo}/{name}"
-    sa = os.environ.get("PDT_CLOUD_RUN_SERVICE_ACCOUNT", "").strip() \
-        or f"pdt-runner@{project}.iam.gserviceaccount.com"
-    default_sa = f"pdt-runner@{project}.iam.gserviceaccount.com"
+    own = job_service_account(project, name)
+    default_sa = f"{SHARED_RUNNER}@{project}.iam.gserviceaccount.com"
 
     console.status(f"Checking current state in project {console.value(project)} "
                    f"({console.value(region)})...")
     with console.waiting("reading: resources"):
-        scheduler = read_json_or_none(
-            "scheduler", "jobs", "describe", job,
-            "--location", region, "--project", project)
-        delete_scheduler = scheduler_owned(scheduler, name, project, region, sa)
-        if scheduler is not None and not delete_scheduler:
-            console.note(f"Cloud Scheduler job {console.value(job)} is not managed by PDT; keeping it")
-        refuse_profile_change(app, other_profile(app, project, region), "destroy")
         run_job = read_json_or_none(
             "run", "jobs", "describe", job,
             "--region", region, "--project", project)
+        sa = ((run_account(run_job) if run_job else "")
+              or os.environ.get("PDT_CLOUD_RUN_SERVICE_ACCOUNT", "").strip() or own)
+        scheduler = read_json_or_none(
+            "scheduler", "jobs", "describe", job,
+            "--location", region, "--project", project)
+        delete_scheduler = scheduler_owned(scheduler, name, project, region)
+        if scheduler is not None and not delete_scheduler:
+            console.note(f"Cloud Scheduler job {console.value(job)} is not managed by PDT; keeping it")
+        refuse_profile_change(app, other_profile(app, project, region), "destroy")
         delete_job = managed_by_pdt(run_job)
         if run_job is not None and not delete_job:
             console.note(f"Cloud Run job {console.value(job)} is not managed by PDT; keeping it")
         sid = secret_id(name)
         secret = read_json_or_none("secrets", "describe", sid, "--project", project)
-        delete_secret = managed_by_pdt(secret)
-        if secret is not None and not delete_secret:
+        secret_owned = managed_by_pdt(secret)
+        if secret is not None and not secret_owned:
             console.note(f"Secret Manager secret {console.value(sid)} is not managed by PDT; "
                          "keeping it")
         repository = read_json_or_none(
@@ -1528,21 +2432,37 @@ def destroy(app: dict, assume_yes: bool) -> int:
         other_regional_jobs = [
             item for item in regional_jobs if run_job_identity(item)[0] != job
         ]
-        # The all-regions list can leave out a job that the regional list shows, so the jobs
-        # in this region come from the regional list.
-        other_region_jobs, jobs_incomplete = all_regions_run_list("jobs", project, region)
-        other_project_jobs = other_regional_jobs + other_region_jobs
+        other_project_jobs, other_services, incomplete = remaining_deploys(project, "jobs", job,
+                                                                           region)
         other_jobs = [
             run_job_identity(item)[0]
             for item in other_project_jobs
             if managed_by_pdt(item) and run_job_identity(item)[0]
         ]
-        service_account = service_account_or_none(project, sa)
+        services = [item for item in other_services if managed_by_pdt(item)]
+        # The secret, the accounts, and the storage grants are the project's: each stays while
+        # a remaining job or service, of any app in any region, runs as the account it serves.
+        accounts, pairs = deploy_uses([*other_project_jobs, *other_services])
+        same_app = [item for item in [*other_project_jobs, *services]
+                    if managed_by_pdt(item) and run_job_identity(item)[0] == job]
+        delete_secret = secret_owned and not same_app and not incomplete
+        revoke_secret = ([] if delete_secret or not secret_owned or incomplete
+                         or sa in {run_account(item) for item in same_app}
+                         else secret_roles(project, sid, sa))
+        secret_unread = revoke_secret is None
+        # The account the job runs as, its pdt-job-<app> account, and pdt-runner, by email:
+        # each goes when pdt made it and no remaining deploy runs as it.
+        run_accounts = {email: service_account_or_none(project, email)
+                        for email in dict.fromkeys((sa, own, default_sa))}
         bucket = store_bucket(project)
         store = deployer_store(project, name) if app["storage"] else None
-        store_present = store is not None and pdt_bucket(project, bucket) is not None
-        revoke_folder = store_present and folder_grant_exists(bucket, name, sa)
-        revoke_bucket = store_present and bucket_grant_exists(bucket, name, sa)
+        found_bucket = pdt_bucket(project, bucket) if store is not None else read_json_or_none(
+            "storage", "buckets", "describe", f"gs://{bucket}")
+        bucket_present = found_bucket is not None
+        store_present = store is not None and bucket_present
+        keep_grant = incomplete or secret_unread or (sa, name) in pairs
+        revoke_folder = bucket_present and not keep_grant and folder_grant_exists(bucket, name, sa)
+        revoke_bucket = bucket_present and not keep_grant and bucket_grant_exists(bucket, name, sa)
         revoke_grant = revoke_folder or revoke_bucket
         unmanaged_app_resource = ((scheduler is not None and not delete_scheduler)
                                   or (run_job is not None and not delete_job))
@@ -1550,27 +2470,62 @@ def destroy(app: dict, assume_yes: bool) -> int:
                        and not unmanaged_app_resource)
         delete_image = bool(app_images) and not delete_repo
         granted = service_account_or_none(project, grant_email(GRANT_NAME, project)) is not None
-        delete_sa = (sa == default_sa and service_account_owned(service_account)
-                     and not other_project_jobs and not jobs_incomplete
-                     and not unmanaged_app_resource and not granted)
+        delete_accounts = [email for email, found in run_accounts.items()
+                           if run_account_owned(found) and email not in accounts
+                           and not unmanaged_app_resource and not incomplete
+                           and not secret_unread
+                           and not (granted and email == default_sa)]
+        # The read grants go with each account destroy deletes, on every folder, this app's own
+        # too (another app may have run as this account and read it); an account that stays,
+        # such as a shared one or the one a job of this app in another region runs as, keeps them.
+        # An account whose read grants cannot all be read stays, with what it holds.
+        revoke_reads = []
+        unread_reads = []
+        for email in (list(delete_accounts) if bucket_present else []):
+            held, unread = held_reads(bucket, email, "")
+            if unread:
+                unread_reads.append((email, unread))
+                delete_accounts.remove(email)
+            else:
+                revoke_reads += [(email, other) for other in held]
+        # The same for the jobs each such account may start (permissions.start).
+        revoke_starts = [(email, other) for email in delete_accounts
+                         for other in held_starts(project, region, name, email)[1]]
+        if sa in {email for email, _ in unread_reads}:
+            revoke_grant = revoke_folder = revoke_bucket = False
+            revoke_secret = []
         builder = builder_email(project)
         builder_account = service_account_or_none(project, builder)
         builds = build_bucket(project)
         builds_bucket = pdt_bucket(project, builds)
         # A web app is a Cloud Run service; it shares the builder and the build bucket.
-        services, services_incomplete = pdt_services(project, region)
-        if jobs_incomplete or services_incomplete:
-            console.note("Some Cloud Run regions did not respond; keeping shared project resources")
         last_app = (not other_project_jobs and not services
-                    and not jobs_incomplete and not services_incomplete
-                    and not unmanaged_app_resource)
+                    and not unmanaged_app_resource and not incomplete)
         delete_builder = last_app and builder_owned(builder_account) and not granted
         delete_builds = last_app and managed_by_pdt(builds_bucket)
 
+    if incomplete:
+        console.note(f"The list of Cloud Run jobs and services in other regions is incomplete "
+                     f"({console.escape(incomplete)}); keeping what apps share across regions")
+    if revoke_secret is None:
+        console.note(f"Reading who may use secret {console.value(sid)} failed; keeping "
+                     f"{console.value(sa)} and its access")
+    for email, unread in unread_reads:
+        console.note(f"Reading who may use {console.value(f'{bucket}/{unread}/')} failed; "
+                     f"keeping {console.value(email)} and its access")
     actions = []
     if revoke_grant:
         actions.append(console.Markup(f"remove {console.value(sa)} write access to "
                                       f"{console.value(f'{bucket}/{name}/')}"))
+    if revoke_secret:
+        actions.append(console.Markup(f"remove {console.value(sa)} access to secret "
+                                      f"{console.value(sid)}"))
+    for email, other in revoke_reads:
+        actions.append(console.Markup(f"remove {console.value(email)} read access to "
+                                      f"{console.value(f'{bucket}/{other}/')}"))
+    for email, other in revoke_starts:
+        actions.append(console.Markup(f"remove {console.value(email)} access to start Cloud Run "
+                                      f"job {console.value(f'pdt-{other}')}"))
     if delete_scheduler:
         actions.append(console.Markup(f"delete Cloud Scheduler job {console.value(job)}"))
     if delete_job:
@@ -1582,9 +2537,11 @@ def destroy(app: dict, assume_yes: bool) -> int:
     if delete_repo:
         actions.append(console.Markup(f"delete Artifact Registry repository {console.value(repo)} "
                                       "(no other apps use it)"))
-    if delete_sa:
-        actions.append(console.Markup(f"delete service account {console.value(sa)} "
-                                      "(no other apps use it)"))
+    for email in delete_accounts:
+        actions.append(console.Markup(
+            f"delete service account {console.value(email)} (no other apps use it"
+            + (f"; if no run as {console.value(email)} is in progress)" if email == default_sa
+               else ")")))
     if delete_builder:
         actions.append(console.Markup(f"delete service account {console.value(builder)} "
                                       "(no other apps use it)"))
@@ -1600,8 +2557,9 @@ def destroy(app: dict, assume_yes: bool) -> int:
         kept.append(f"Secret Manager secret {console.value(sid)}")
     if repository is not None and not delete_repo:
         kept.append(f"Artifact Registry repository {console.value(repo)}")
-    if service_account is not None and not delete_sa:
-        kept.append(f"service account {console.value(sa)}")
+    for email, found in run_accounts.items():
+        if found is not None and email not in delete_accounts:
+            kept.append(f"service account {console.value(email)}")
     if builder_account is not None and not delete_builder:
         kept.append(f"service account {console.value(builder)}")
     if builds_bucket is not None and not delete_builds:
@@ -1630,14 +2588,33 @@ def destroy(app: dict, assume_yes: bool) -> int:
             for resource in kept:
                 console.bullet(resource)
         return 0
-    if revoke_grant:
+    if revoke_grant and store is not None:
         warn_if_locked(store, name)
     if not confirm(actions, assume_yes):
         console.warn("Aborted; nothing was changed.")
         return DECLINED
 
+    if default_sa in delete_accounts or (sa == default_sa and (revoke_grant or revoke_secret)):
+        held_by_runs = runs_hold(project, default_sa)
+        if held_by_runs:
+            console.note(held_by_runs)
+            delete_accounts = [email for email in delete_accounts if email != default_sa]
+            revoke_reads = [(email, other) for email, other in revoke_reads
+                            if email != default_sa]
+            revoke_starts = [(email, other) for email, other in revoke_starts
+                             if email != default_sa]
+            if sa == default_sa:
+                revoke_grant = revoke_folder = revoke_bucket = False
+                revoke_secret = []
     if revoke_grant:
         revoke_store_access(bucket, name, sa, revoke_folder, revoke_bucket)
+    if revoke_secret:
+        console.step(f"removing {console.value(sa)} access to secret {console.value(sid)}")
+        for role in revoke_secret:
+            run_quiet("secrets", "remove-iam-policy-binding", sid, "--project", project,
+                      "--member", f"serviceAccount:{sa}", "--role", role)
+    write_all([*(revoke_store_read(bucket, other, email) for email, other in revoke_reads),
+               *(revoke_start(project, region, other, email) for email, other in revoke_starts)])
     if delete_scheduler:
         console.step(f"deleting Cloud Scheduler job {console.value(job)}")
         run_quiet("scheduler", "jobs", "delete", job,
@@ -1648,10 +2625,10 @@ def destroy(app: dict, assume_yes: bool) -> int:
                   "--region", region, "--project", project, "--quiet",
                   slow=f"deleting: Cloud Run job {console.value(job)}")
     if delete_secret:
-        if reads_registration():
-            revoke_app_registration(project, sid)
+        registration = held_registration(lambda: secret_value(project, sid, required=False))
         console.step(f"deleting secret {console.value(sid)}")
         run_quiet("secrets", "delete", sid, "--project", project, "--quiet")
+        cancel_registration(name, "google-cloud", registration)
     if delete_image:
         console.step(f"deleting Artifact Registry image {console.value(image)}")
         run_quiet("artifacts", "docker", "images", "delete", image,
@@ -1662,9 +2639,9 @@ def destroy(app: dict, assume_yes: bool) -> int:
         run_quiet("artifacts", "repositories", "delete", repo,
                   "--location", region, "--project", project, "--quiet",
                   slow=f"deleting: Artifact Registry repository {console.value(repo)}")
-    if delete_sa:
-        console.step(f"deleting service account {console.value(sa)}")
-        run_quiet("iam", "service-accounts", "delete", sa,
+    for email in delete_accounts:
+        console.step(f"deleting service account {console.value(email)}")
+        run_quiet("iam", "service-accounts", "delete", email,
                   "--project", project, "--quiet")
     if delete_builder:
         console.step(f"deleting service account {console.value(builder)}")
@@ -1713,8 +2690,8 @@ def execution_run(execution: dict) -> runs_cli.Run:
 
 
 def list_runs(project: str, region: str, job: str) -> list[runs_cli.Run]:
-    executions = describe_json("run", "jobs", "executions", "list", "--job", job,
-                               "--region", region, "--project", project)
+    executions = read_json_or_none("run", "jobs", "executions", "list", "--job", job,
+                                   "--region", region, "--project", project)
     if not executions:
         return []
     found = [execution_run(execution) for execution in executions]
@@ -1838,31 +2815,34 @@ def stream_lines(project: str, run: runs_cli.Run, follow: bool) -> Iterator[runs
         stop.set()
 
 
-def runs(app: dict, rest: list[str], assume_yes: bool) -> int:
+def history(app: dict, assume_yes: bool) -> runs_cli.RunHistory:
     project, region = project_region(app)
     project = preflight(app, project, assume_yes)
     job = f"pdt-{app['name']}"
-    return runs_cli.runs(lambda: list_runs(project, region, job), app["name"], rest,
-                         page=f"https://console.cloud.google.com/run/jobs/details/{region}/{job}"
-                              f"/executions?project={project}")
+    return runs_cli.RunHistory(
+        lambda: list_runs(project, region, job),
+        lambda run, since: read_lines(project, run.id, since),
+        deployed=lambda: run_or_none("jobs", job, region, project) is not None,
+        page=lambda: f"https://console.cloud.google.com/run/jobs/details/{region}/{job}"
+                     f"/executions?project={project}",
+        store="Cloud Logging", delay=runs_cli.LOG_DELAY, hold=HOLD,
+        stream=lambda run, follow: stream_lines(project, run, follow),
+        place=runs_cli.LogPlace(
+            "Cloud Logging", f"project {project}, by execution name", "Execution",
+            lambda runs: [run.id for run in runs],
+            lambda: job_logs_url(project, region, job),
+            lambda execution: "https://console.cloud.google.com/logs/query;query="
+            f"{urllib.parse.quote(execution_filter(execution), safe='')}"
+            f"?project={project}"))
+
+
+def runs(app: dict, rest: list[str], assume_yes: bool) -> int:
+    return runs_cli.runs(history(app, assume_yes), app["name"], rest)
 
 
 def logs(app: dict, rest: list[str], assume_yes: bool,
          new: Callable[[runs_cli.Run], bool] | None = None) -> int:
-    project, region = project_region(app)
-    project = preflight(app, project, assume_yes)
-    job = f"pdt-{app['name']}"
-    return runs_cli.logs(lambda: list_runs(project, region, job),
-                         lambda run, since: read_lines(project, run.id, since), app["name"], rest,
-                         store="Cloud Logging", delay=runs_cli.LOG_DELAY, hold=HOLD,
-                         stream=lambda run, follow: stream_lines(project, run, follow), new=new,
-                         place=runs_cli.LogPlace(
-                             "Cloud Logging", f"project {project}, by execution name", "Execution",
-                             lambda runs: [run.id for run in runs],
-                             lambda: job_logs_url(project, region, job),
-                             lambda execution: "https://console.cloud.google.com/logs/query;query="
-                             f"{urllib.parse.quote(execution_filter(execution), safe='')}"
-                             f"?project={project}"))
+    return runs_cli.logs(history(app, assume_yes), app["name"], rest, new=new)
 
 
 def pause(app: dict, paused: bool, assume_yes: bool) -> int:
@@ -1876,12 +2856,21 @@ def pause(app: dict, paused: bool, assume_yes: bool) -> int:
     return 0
 
 
+def deployed(app: dict, assume_yes: bool) -> int:
+    project, region = project_region(app)
+    project = preflight(app, project, assume_yes)
+    found = read_json_or_none("run", "jobs", "describe", f"pdt-{app['name']}", "--region", region,
+                              "--project", project)
+    console.data(json.dumps(found is not None))
+    return 0
+
+
 MR_ENV_NAMES = ("PDT_RUN_ID", "PDT_APP_ARGS")
 # `gcloud topic escaping`: a value may hold a comma, and PDT_APP_ARGS holds no control character.
-ENV_DELIMITER = "\x1f"
+MR_ENV_DELIMITER = "\x1f"
 
 
-def mr_job_args(run_job: dict, iid: str) -> tuple[str, list[str], list[str]]:
+def mr_job_args(run_job: dict, iid: str) -> tuple[str, list[str], list[str], dict[str, str]]:
     spec = (run_job.get("spec", {}).get("template", {}).get("spec", {})
             .get("template", {}).get("spec", {}))
     container = (spec.get("containers") or [{}])[0]
@@ -1897,7 +2886,8 @@ def mr_job_args(run_job: dict, iid: str) -> tuple[str, list[str], list[str]]:
             values.append(f"{var['name']}={var.get('value', '')}")
     values += [f"{lifecycle.TRIGGER_ENV}={lifecycle.MR_TRIGGER}", f"{lifecycle.MR_IID_ENV}={iid}"]
     values += [f"{name}={os.environ[name]}" for name in MR_ENV_NAMES if os.environ.get(name)]
-    return spec.get("serviceAccountName") or "", values, secrets
+    limits = (container.get("resources") or {}).get("limits") or {}
+    return spec.get("serviceAccountName") or "", values, secrets, limits
 
 
 def mr_run(app: dict, assume_yes: bool, iid: str) -> int:
@@ -1911,7 +2901,7 @@ def mr_run(app: dict, assume_yes: bool, iid: str) -> int:
                                 "--project", project)
     if run_job is None:
         fail(f"{console.value(name)} has no Cloud Run job {console.value(job)}; deploy it first.")
-    account, values, secrets = mr_job_args(run_job, iid)
+    account, values, secrets, limits = mr_job_args(run_job, iid)
     repo = os.environ.get("PDT_ARTIFACT_REGISTRY_REPO", "").strip() or "pdt"
     image = f"{region}-docker.pkg.dev/{project}/{repo}/{name}-mr{iid}:latest"
     cloud = build_in_cloud(app, "Cloud Build", "linux/amd64")
@@ -1932,7 +2922,10 @@ def mr_run(app: dict, assume_yes: bool, iid: str) -> int:
                      lambda: False, build)
         args = ["run", "jobs", "create", mr_job, "--image", image, "--region", region,
                 "--project", project, "--max-retries", "0", "--labels", "managed-by=pdt",
-                "--set-env-vars", f"^{ENV_DELIMITER}^" + ENV_DELIMITER.join(values)]
+                "--set-env-vars", f"^{MR_ENV_DELIMITER}^" + MR_ENV_DELIMITER.join(values)]
+        for key in ("cpu", "memory"):
+            if key in limits:
+                args += [f"--{key}", limits[key]]
         if account:
             args += ["--service-account", account]
         if secrets:
@@ -2049,7 +3042,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command",
                         choices=("deploy", "destroy", "login", "storage", "secrets", "runs", "logs",
-                                 "pause", "unpause", "start", "kill", "mr-run"))
+                                 "pause", "unpause", "start", "deployed", "kill", "mr-run"))
     parser.add_argument("app")
     parser.add_argument("rest", nargs="*")
     parser.add_argument("--yes", action="store_true")
@@ -2075,6 +3068,8 @@ def main() -> int:
         return pause(app, args.command == "pause", args.yes)
     if args.command == "start":
         return start(app, args.yes, "--follow" in args.rest)
+    if args.command == "deployed":
+        return deployed(app, args.yes)
     if args.command == "kill":
         return kill(app, args.yes)
     if args.command == "mr-run":

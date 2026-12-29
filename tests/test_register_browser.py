@@ -25,7 +25,8 @@ def portal(tmp_path, monkeypatch):
 
 
 APPROVED = {"state": "approved", "installation_id": INSTALLATION, "customer_id": CUSTOMER,
-            "email": "admin@example.com", "command_keys": KEYS, "grants": []}
+            "email": "admin@example.com", "command_keys": KEYS, "command_keys_version": 1,
+            "commands_approved": True, "grants": []}
 
 
 def poll_answers(portal, *answers):
@@ -72,8 +73,9 @@ def test_a_denied_or_expired_approval_deletes_the_pending_key(portal, answer):
 
 @pytest.mark.skipif(__import__("os").name == "nt", reason="the mode is POSIX")
 def test_the_folder_is_only_for_its_owner_on_posix(tmp_path):
-    register_cli.restrict_folder(tmp_path)
-    assert tmp_path.stat().st_mode & 0o777 == 0o700
+    folder = tmp_path / "pdt" / "registrations"
+    register_cli.make_folder(folder)
+    assert folder.stat().st_mode & 0o777 == 0o700
 
 
 def test_each_run_sends_a_new_public_key(portal):
@@ -164,7 +166,7 @@ def test_an_answer_with_a_page_that_is_not_https_opens_nothing(portal, capsys):
     portal.routes["/v1/device/start"] = lambda _body: (200, {**CODES, "url": "http://portal.example/connect"})
     assert register_cli.register(None, portal.url) == 1
     assert portal.opened == []
-    assert "not https" in capsys.readouterr().out
+    assert "not an https address" in capsys.readouterr().out
 
 
 PLACE = "aws:123456789012:us-east-2"
@@ -232,7 +234,7 @@ def test_the_grant_wait_asks_once_each_poll_so_a_busy_answer_does_not_stretch_it
     retries = []
     real = register_cli.autoidm.post
     monkeypatch.setattr(register_cli.autoidm, "post",
-                        lambda found, path, body, retry=True: retries.append(retry)
+                        lambda found, path, body, retry=False: retries.append(retry)
                         or real(found, path, body, retry))
     clock = iter(range(0, 10 ** 6, 300))
     monkeypatch.setattr(register_cli.time, "monotonic", lambda: next(clock))
@@ -263,7 +265,8 @@ def test_no_one_at_a_terminal_does_not_wait(portal, monkeypatch):
 
 def test_the_code_flow_also_saves_the_command_keys(portal):
     portal.routes["/v1/register"] = lambda _body: (200, {
-        "installation_id": INSTALLATION, "customer_id": CUSTOMER, "command_keys": KEYS})
+        "installation_id": INSTALLATION, "customer_id": CUSTOMER, "command_keys": KEYS,
+        "command_keys_version": 1})
     assert register_cli.register("KQ7M-2RTX", portal.url) == 0
     assert json.loads(autoidm.files(CUSTOMER)[0].read_text())["command_keys"] == KEYS
 
@@ -275,7 +278,8 @@ def test_a_retry_of_the_same_registration_adds_the_keys(portal):
     key = autoidm.load_key(autoidm.files(CUSTOMER)[1].read_bytes())
     pending = autoidm.folder() / "pending-x.key"
     register_cli.write_key(pending, key)
-    assert register_cli.save_registration({**answer, "command_keys": KEYS}, key, portal.url, pending) == 0
+    assert register_cli.save_registration(
+        {**answer, "command_keys": KEYS, "command_keys_version": 1}, key, portal.url, pending) == 0
     assert json.loads(autoidm.files(CUSTOMER)[0].read_text())["command_keys"] == KEYS
 
 

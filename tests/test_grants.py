@@ -282,16 +282,15 @@ def test_the_root_deploy_skips_the_env_check_for_a_worker(keep, monkeypatch, tmp
     monkeypatch.setattr(deploy.config, "env_file_lines", lambda _start: [])
     monkeypatch.setattr(deploy.config, "load_env", lambda _start: [])
     monkeypatch.setattr(deploy.config, "missing_env", lambda _app: pytest.fail("checked the env"))
-    monkeypatch.setattr(deploy.config, "uses_email", lambda _app: False)
     monkeypatch.setattr(deploy.config, "powershell_scripts", lambda _dir: [])
     monkeypatch.setattr(deploy.config, "found_env_lines", lambda _app: [])
     monkeypatch.setattr(deploy, "choose_schedule", lambda *_a: "")
     monkeypatch.setattr(deploy.regions, "choose_region", lambda *_a: "")
     monkeypatch.setattr(deploy, "leave_old_place", lambda *_a: 0)
     monkeypatch.setattr(deploy.alerts_cli, "offer", lambda *_a: None)
-    monkeypatch.setattr(deploy, "provider_step", lambda *_a: 0)
+    monkeypatch.setattr(deploy, "provider_step", lambda *_a, **_k: 0)
     monkeypatch.setattr(deploy, "deployed_next_steps", lambda *_a, **_k: None)
-    assert deploy._deploy("hr", True, False, False, False) == 0
+    assert deploy._deploy("hr", True, False, False, False, False) == 0
 
 
 def test_a_normal_root_deploy_still_checks_the_env(monkeypatch, tmp_path, capsys):
@@ -304,9 +303,8 @@ def test_a_normal_root_deploy_still_checks_the_env(monkeypatch, tmp_path, capsys
     monkeypatch.setattr(deploy.config, "env_file_lines", lambda _start: [])
     monkeypatch.setattr(deploy.config, "load_env", lambda _start: [])
     monkeypatch.setattr(deploy.config, "missing_env", lambda _app: "TOKEN is not set")
-    monkeypatch.setattr(deploy.config, "uses_email", lambda _app: False)
     monkeypatch.setattr(deploy.config, "powershell_scripts", lambda _dir: [])
-    assert deploy._deploy("hr", True, False, False, False) == 1
+    assert deploy._deploy("hr", True, False, False, False, False) == 1
     assert "TOKEN is not set" in capsys.readouterr().out
 
 

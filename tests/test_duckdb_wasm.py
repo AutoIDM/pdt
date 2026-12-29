@@ -53,6 +53,5 @@ def test_a_bad_checksum_fails_and_leaves_nothing_behind(pinned, monkeypatch):
     monkeypatch.setitem(CONTENT, "duckdb-eh.wasm", b"something else")
     with pytest.raises(duckdb_wasm.DuckdbWasmError, match="checksum mismatch"):
         duckdb_wasm.ensure()
-    assert not (duckdb_wasm.DIR / "duckdb-eh.wasm").exists()
     assert not [path for path in duckdb_wasm.DIR.iterdir() if "wasm" in path.name]
     assert not duckdb_wasm.installed()

@@ -1,5 +1,3 @@
-"""close_stale_drafts.py: what counts as a person touching a Draft PR."""
-
 import importlib.util
 import sys
 from datetime import date
@@ -17,7 +15,7 @@ spec.loader.exec_module(stale)
 
 BOT = "pdt-bot"
 PERSON = "alice"
-TODAY = date(2026, 9, 15)  # a Tuesday
+TODAY = date(2026, 9, 15)
 
 
 def pr(**overrides):
@@ -50,7 +48,6 @@ def test_opening_the_pr_counts():
 
 
 def test_the_token_user_and_bots_do_not_count():
-    """A label or comment from score-prs, or any bot, leaves no trace."""
     commits = [commit("2026-08-04T10:00:00Z")]
     comments = [comment(BOT, "2026-09-14T10:00:05Z"),
                 comment("github-actions[bot]", "2026-09-14T10:00:06Z"),

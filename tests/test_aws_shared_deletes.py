@@ -28,8 +28,6 @@ class Fake:
 
 
 class FakeBatch(Fake):
-    """The shared queue and environment, listed until deleted."""
-
     def __init__(self, raises: dict | None = None):
         super().__init__({}, raises)
         self.definitions = []
@@ -62,8 +60,6 @@ class FakeBatch(Fake):
 
 
 class FakeEc2(Fake):
-    """The default VPC holding pdt's security group; each delete takes the next reply."""
-
     def __init__(self, batch: FakeBatch, deletes=()):
         super().__init__({"describe_vpcs": {"Vpcs": [{"VpcId": "vpc-1"}]}})
         self.batch = batch
@@ -155,44 +151,25 @@ def test_the_security_group_is_deleted_once_the_last_job_releases_it(destroy):
     assert clients["ec2"].group is None
 
 
-def test_a_security_group_a_sibling_destroy_already_removed_counts_as_deleted(destroy):
-    code, notes = destroy(fake_clients(group_deletes=[client_error("InvalidGroup.NotFound")]))
+@pytest.mark.parametrize("raises, note", [
+    ({"group_deletes": [client_error("InvalidGroup.NotFound")]},
+     f"security group {batch_deploy.SECURITY_GROUP} was already gone"),
+    ({"batch_raises": {COMPUTE_ENVIRONMENT.update: batch_missing(COMPUTE_ENVIRONMENT)}},
+     f"Batch compute environment {COMPUTE_ENVIRONMENT.name} was already gone"),
+    ({"batch_raises": {JOB_QUEUE.delete: batch_missing(JOB_QUEUE)}},
+     f"Batch job queue {JOB_QUEUE.name} was already gone"),
+    ({"ecr_raises": {"delete_repository": client_error("RepositoryNotFoundException")}},
+     f"ECR repository {REPOSITORY} was already gone"),
+    ({"ecs_raises": {"delete_cluster": client_error("ClusterNotFoundException")}},
+     f"ECS cluster {LEGACY_CLUSTER} was already gone"),
+    ({"scheduler_raises": {"delete_schedule_group": client_error("ResourceNotFoundException")}},
+     f"schedule group {batch_deploy.SCHEDULE_GROUP} was already gone"),
+])
+def test_a_shared_resource_a_sibling_destroy_already_removed_counts_as_deleted(destroy, raises,
+                                                                               note):
+    code, notes = destroy(fake_clients(**raises))
     assert code == 0
-    assert f"security group {batch_deploy.SECURITY_GROUP} was already gone" in notes
-
-
-def test_a_compute_environment_a_sibling_destroy_already_removed_counts_as_deleted(destroy):
-    code, notes = destroy(fake_clients(
-        batch_raises={COMPUTE_ENVIRONMENT.update: batch_missing(COMPUTE_ENVIRONMENT)}))
-    assert code == 0
-    assert f"Batch compute environment {COMPUTE_ENVIRONMENT.name} was already gone" in notes
-
-
-def test_a_job_queue_a_sibling_destroy_already_removed_counts_as_deleted(destroy):
-    code, notes = destroy(fake_clients(batch_raises={JOB_QUEUE.delete: batch_missing(JOB_QUEUE)}))
-    assert code == 0
-    assert f"Batch job queue {JOB_QUEUE.name} was already gone" in notes
-
-
-def test_a_repository_a_sibling_destroy_already_removed_counts_as_deleted(destroy):
-    code, notes = destroy(fake_clients(
-        ecr_raises={"delete_repository": client_error("RepositoryNotFoundException")}))
-    assert code == 0
-    assert f"ECR repository {REPOSITORY} was already gone" in notes
-
-
-def test_a_legacy_cluster_a_sibling_destroy_already_removed_counts_as_deleted(destroy):
-    code, notes = destroy(fake_clients(
-        ecs_raises={"delete_cluster": client_error("ClusterNotFoundException")}))
-    assert code == 0
-    assert f"ECS cluster {LEGACY_CLUSTER} was already gone" in notes
-
-
-def test_a_schedule_group_a_sibling_destroy_already_removed_counts_as_deleted(destroy):
-    code, notes = destroy(fake_clients(
-        scheduler_raises={"delete_schedule_group": client_error("ResourceNotFoundException")}))
-    assert code == 0
-    assert f"schedule group {batch_deploy.SCHEDULE_GROUP} was already gone" in notes
+    assert note in notes
 
 
 @pytest.mark.parametrize("raises", [

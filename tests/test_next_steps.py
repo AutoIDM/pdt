@@ -58,20 +58,22 @@ def test_a_command_with_no_description_has_no_trailing_space(width, capsys):
 
 
 def test_a_deploy_suggests_pdt_run_deployed_first(width, capsys):
-    deployed_next_steps("my-report")
+    deployed_next_steps("my-report", "aws")
     assert capsys.readouterr().out.splitlines()[1:] == [
         "Next steps:",
         "  pdt run my-report --deployed --follow  start a run now and follow its log",
         "  pdt logs my-report                     read the log of the newest run",
         "  pdt runs my-report                     list the recent runs",
+        "  pdt runs my-report --open              open the runs page",
         "  pdt health my-report                   show whether the last run succeeded",
     ]
 
 
 def test_a_deploy_that_started_the_run_does_not_suggest_starting_one(width, capsys):
-    deployed_next_steps("my-report", started=True)
-    assert [line.split()[1] for line in capsys.readouterr().out.splitlines()[2:]] == [
-        "logs", "runs", "health"]
+    deployed_next_steps("my-report", "windows", started=True)
+    lines = capsys.readouterr().out.splitlines()
+    assert [line.split()[1] for line in lines[2:]] == ["logs", "runs", "runs", "health"]
+    assert lines[4] == "  pdt runs my-report --open  open Task Scheduler"
 
 
 def test_every_provider_gets_the_next_steps_from_the_neutral_deploy():

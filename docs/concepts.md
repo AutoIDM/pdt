@@ -11,7 +11,7 @@ An **app** is a single folder inside the project that pdt validates, builds, run
 An app's **profile** (`app_profile` in the app's `pdt.yml`) tells pdt what shape of workload it is and which services to provision on the target platform:
 
 - **`job` (default):** A **scheduled job** that runs on a schedule (or on demand with `pdt run APP --deployed`) and exits when finished. Jobs run on AWS, Azure, Google Cloud, or Windows Task Scheduler.
-- **`web`:** A **web app** that runs an HTTP server behind a platform sign-in gate. Web apps run on Google Cloud Run behind Identity-Aware Proxy (IAP).
+- **`web`:** A **web app** runs an HTTP server behind the cloud platform's sign-in: [Identity-Aware Proxy](https://cloud.google.com/iap/docs/concepts-overview) on Google Cloud Run, or [built-in authentication](https://learn.microsoft.com/en-us/azure/container-apps/authentication) on Azure Container Apps. Neither pdt nor your image runs sign-in code. See [Web apps](types-of-apps.md#web-apps) and [Who can sign in](settings.md#who-can-sign-in).
 
 As new profiles are added, every profile uses the same project layout, config merging, secret handling, and CLI lifecycle (`pdt validate`, `pdt run`, `pdt deploy`, `pdt logs`, `pdt health`, `pdt pause`, `pdt destroy`). See [Types of apps](types-of-apps.md) for the exact service mapping per profile and cloud.
 
@@ -25,7 +25,7 @@ There is no pdt server, control plane, or vendor-hosted database. Your code stay
 2. **Validate:** `pdt validate` checks YAML keys, scans Python (`os.environ`) and PowerShell (`$env:`) code for required env vars, and verifies email and alert config without touching any cloud.
 3. **Run locally:** `pdt run APP` runs the app on your machine using the same config, `.env` values, and local storage folder (`.pdt/storage/<app>/`). For a job, it runs once and prints logs; for a web app, it serves on `http://127.0.0.1:<port>/` and opens your browser.
 4. **Plan and deploy:** `pdt deploy APP --plan` previews every cloud resource action and a monthly cost estimate without changing anything. `pdt deploy APP` builds the container image (locally with Docker if running, otherwise with the cloud's native builder), uploads secrets, and reconciles the cloud resources—or registers a Windows Scheduled Task when `platform.provider: windows`.
-5. **Operate:** Inspect status and history with `pdt health`, `pdt runs`, `pdt logs`, `pdt storage`, `pdt secrets`, and `pdt gui`, or receive Slack/Teams notifications via `pdt alerts setup`.
+5. **Operate:** Inspect status and history with `pdt health`, `pdt runs`, `pdt logs`, `pdt storage`, `pdt secrets`, and `pdt gui`, or receive Slack, Teams, or email notifications via `pdt alerts setup`.
 
 ## How storage, state, and secrets stay separated
 

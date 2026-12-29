@@ -1,41 +1,13 @@
-"""`pdt register`: connect this computer to AutoIDM, and install what it needs.
+"""`pdt register`: connect this computer to AutoIDM, in a browser or with a one-time code.
 
-With no `--code`, a person approves this computer in a browser: pdt prints the URL and a short
-code, opens the browser, and waits. `pdt register --code CODE` uses a one-time code instead.
-Both follow the rules below. Each run of the browser flow makes a new key, because each run
-gets a new code and each approval makes a new installation: a key that an earlier approval
-claimed, which pdt did not save, would make AutoIDM refuse each later approval. The registration file also holds `command_keys`, the keys that `pdt service` pins to check
-what the portal signs.
+AutoIDM ties a code to the first public key that uses it. So pdt writes the key
+as pending-<hash of the code>.key before it sends the code, and deletes that
+file last: a retry after a crash or a lost answer sends the same key. The browser
+makes a new code each time, so that flow makes a new key each time.
 
-After the registration, pdt installs the service when this computer runs the project's jobs (the
-project has the provider `windows` or no provider, or no project exists) and it is Windows. The
-command already needs an administrator there. It states the access first, and `--yes` accepts it.
-The pdt service runs only on Windows, so on macOS and Linux pdt prints that portal commands cannot
-reach this computer. A computer that only deploys to a cloud gets no service. Then, for each place of the project and each place the person chose in the browser,
-it opens the place's Connect page and waits until AutoIDM finds the grant active. `--yes` prints
-the pages and does not wait. One computer with the service serves one customer, so a
-registration of another customer revokes the new installation and deletes the new key.
-
-The code names the customer, so pdt learns the customer only from the answer.
-It makes the key and writes it as pending-<hash of the code>.key before it
-sends the code, so a retry after a lost answer sends the same public key and
-AutoIDM answers with the same installation. When the answer comes, it writes
-<customer_id>.key, then <customer_id>.json, then the project's pdt.yml, and only
-then deletes the pending key, so a retry after a crash at any point sends the same
-key, and a retry that finds that key and installation already saved finishes pdt.yml.
-Each key file is written whole or not at all, and a pending key pdt cannot read counts as none. A lock on the
-folder keeps two registers on one computer apart. On Windows the folder is
-%ProgramData%\\pdt\\registrations, and before it writes a key, pdt limits the folder,
-and so each file made in it, to SYSTEM (the scheduled task), Administrators, and
-read access for the account that runs the command, so that account's terminals
-without Run as administrator can read the key. The command needs an administrator
-terminal. Each run replaces the access list, so only the last account to run it reads.
-A computer that already holds another registration for the customer keeps it: pdt revokes
-the new installation, deletes the new key, and names the file. Either way, in a project whose pdt.yml has no
-`managed_services`, it adds `managed_services:` with the customer. A registration that
-succeeds also asks one yes/no question for each send key (SEND_QUESTIONS) that the
-customer's `managed_services` does not have, and writes the answer; `--yes` and a run
-with no one to answer take the default of the question. A key that pdt.yml has stays.
+After the registration, pdt installs the pdt service on a Windows computer that
+runs the project's jobs, and opens the Connect page of each cloud place of the
+project. AutoIDM has both only with the portal, which answers `commands_approved`.
 """
 
 from __future__ import annotations
@@ -53,16 +25,17 @@ from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from pdt import __version__, config, console, grants, managed_services, service_access
+from pdt.config import can_prompt
+from pdt.service_access import restrict_folder
 from pdt.utils import autoidm
-from pdt.utils.email_auth import can_prompt
 
-# Owner Administrators, and an access list that inherits nothing and gives the folder and each
-# file and folder made in it full control to SYSTEM and Administrators, and read to {user}, the
-# SID of the account that runs pdt register. SYSTEM (S-1-5-18) already has full control, so it
-# gets no read entry.
+# Full control for SYSTEM (the scheduled task) and Administrators, and read for {user}, the
+# account that runs pdt register, so its terminals without Run as administrator can read the key.
 FOLDER_SDDL = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;{user})"
-SYSTEM_READ = "(A;OICI;FR;;;S-1-5-18)"
-FOLDER_ENV = "PDT_REGISTRATIONS_FOLDER"
+# What %ProgramData% gives a folder in it: every account can read and add files and folders, as an
+# install of PowerShell does, and only an administrator can rename or replace registrations.
+PDT_FOLDER_SDDL = ("O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;GA;;;CO)"
+                   "(A;OICI;0x1200a9;;;BU)(A;CI;DCLCRPCR;;;BU)")
 DEVICE_KEY = "pending-device.key"
 DEFAULT_POLL_SECONDS = 3
 GRANT_POLL_SECONDS = 5
@@ -75,28 +48,29 @@ SEND_QUESTIONS = {
 }
 
 
-def restrict_folder(folder: Path) -> None:
+def make_folder(folder: Path) -> None:
+    """Make `folder` and the pdt folder that holds it. On Windows, lock both, and delete each file
+    in `folder` that an administrator does not own."""
     if os.name != "nt":
+        folder.mkdir(parents=True, exist_ok=True)
         os.chmod(folder, 0o700)
-    service_access.restrict_folder(folder, FOLDER_SDDL)
+        return
+    for path, sddl in ((folder.parent, PDT_FOLDER_SDDL), (folder, FOLDER_SDDL)):
+        path.mkdir(parents=True, exist_ok=True)
+        if path.is_symlink() or path.is_junction():
+            raise RuntimeError(f"{path} is a link to another folder; delete it")
+        restrict_folder(path, sddl)
+        if not autoidm.owned_by_administrators(path):
+            raise RuntimeError(f"an administrator does not own {path}")
+    for path in folder.iterdir():
+        if not autoidm.owned_by_administrators(path):
+            path.unlink()
+            console.warn(f"Deleted {console.value(path)}, because an administrator did not "
+                         "own it.")
 
 
 def write_key(path: Path, key: Ed25519PrivateKey) -> None:
     config.write_text_atomically(path, autoidm.private_pem(key).decode(), newline="\n")
-
-
-def limit_folder(folder: Path, what: str) -> int:
-    try:
-        restrict_folder(folder)
-    except (OSError, RuntimeError, subprocess.CalledProcessError) as e:
-        reason = str(e)
-        if isinstance(e, subprocess.CalledProcessError) and (e.stderr or "").strip():
-            reason = " ".join(e.stderr.split())
-        console.error(f"pdt could not limit {console.value(folder)} to SYSTEM, "
-                      f"Administrators, and your account, so it {console.escape(what)}: "
-                      f"{console.escape(reason)}")
-        return 1
-    return 0
 
 
 def prepare_folder() -> int:
@@ -106,8 +80,17 @@ def prepare_folder() -> int:
                       "which only an administrator can do. Run it in a terminal opened with "
                       "Run as administrator.")
         return 1
-    folder.mkdir(parents=True, exist_ok=True)
-    return limit_folder(folder, "wrote no key")
+    try:
+        make_folder(folder)
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as e:
+        reason = str(e)
+        if isinstance(e, subprocess.CalledProcessError) and (e.stderr or "").strip():
+            reason = " ".join(e.stderr.split())
+        console.error(f"pdt could not limit {console.value(folder)} to SYSTEM, "
+                      f"Administrators, and your account, so it wrote no key: "
+                      f"{console.escape(reason)}")
+        return 1
+    return 0
 
 
 def default_api_url() -> str:
@@ -116,7 +99,12 @@ def default_api_url() -> str:
 
 def register(code: str | None, api_url: str | None, assume_yes: bool = False,
              install_service: bool = True) -> int:
-    api_url = (api_url or default_api_url()).rstrip("/")
+    api_url = (api_url or default_api_url()).strip().rstrip("/")
+    if not autoidm.encrypted(api_url):
+        console.error(f"--api-url {console.value(api_url)} is not an https address. Use one that "
+                      f"starts with {console.value('https://')}, so nobody on the network can "
+                      "read the code.")
+        return 1
     prepared = prepare_folder()
     if prepared != 0:
         return prepared
@@ -142,16 +130,21 @@ def register(code: str | None, api_url: str | None, assume_yes: bool = False,
             autoidm.post(found, "/v1/device/confirm", {"version": 1, "user_code": user_code})
         except autoidm.AutoidmError as e:
             console.warn(f"The portal page may not show success: {console.escape(str(e))}")
+    if "commands_approved" not in answer:
+        return 0
     result = install_here(customer, assume_yes) if install_service else 0
-    pending_status = answer.get("status") == "pending"
-    if pending_status:
-        console.say(f"The installation {console.value(answer['installation_id'])} is pending "
-                    "until a customer administrator approves it on the Locations tab of the "
-                    "portal. It sends run history now.")
-    return connect_places(answer.get("grants") or [], found, assume_yes, pending_status) or result
+    approved = answer["commands_approved"] is True
+    if not approved:
+        console.say(f"The registration {console.value(answer['installation_id'])} receives no "
+                    "commands until a customer administrator approves it on the Registrations "
+                    "tab of the portal. It sends run history now.")
+    return connect_places(answer.get("grants") or [], found, assume_yes, approved) or result
 
 
 def say_backend_error(api_url: str, e: autoidm.AutoidmError) -> None:
+    if not e.code and e.status in (403, 429, 502, 503, 504):
+        console.error(f"{console.escape(str(e))}. Wait 5 minutes, then run this command again.")
+        return
     if e.code or e.status not in (0, 404, 405):
         console.error(console.escape(str(e)))
         return
@@ -320,8 +313,10 @@ def save_registration(answer: dict, key: Ed25519PrivateKey, api_url: str, pendin
     customer = answer["customer_id"]
     info, key_path = autoidm.files(customer)
     saved = {"installation_id": answer["installation_id"], "customer_id": customer,
-             "api_url": api_url, "command_keys": answer.get("command_keys") or [],
-             "command_keys_version": answer.get("command_keys_version") or 1}
+             "api_url": api_url}
+    if answer.get("command_keys"):
+        saved |= {"command_keys": answer["command_keys"],
+                  "command_keys_version": answer["command_keys_version"]}
     if info.is_file():
         found = json.loads(info.read_text(encoding="utf-8"))
         try:
@@ -334,19 +329,18 @@ def save_registration(answer: dict, key: Ed25519PrivateKey, api_url: str, pendin
                           f"{console.value(customer)} as "
                           f"{console.value(found.get('installation_id'))} in "
                           f"{console.value(info)}. pdt kept that registration.")
-            if revoke_new(answer, key, api_url):
-                console.say(f"pdt revoked the new installation "
-                            f"{console.value(answer['installation_id'])}.")
-            pending.unlink(missing_ok=True)
-            try:
-                config.find_project()
-            except config.ConfigError:
-                pass
-            else:
-                save_customer(customer)
+            save_customer(customer)
             console.say("To replace the registration, delete these two files:")
             console.columns([(str(info), "the registration"), (str(key_path), "its key")])
-            console.next_steps([("pdt register", "register this computer again")])
+            if pending.name == DEVICE_KEY:
+                if revoke_new(answer, key, api_url):
+                    console.say("pdt revoked the new installation "
+                                f"{console.value(answer['installation_id'])}.")
+                pending.unlink(missing_ok=True)
+                console.next_steps([("pdt register", "register this computer again")])
+            else:
+                console.next_steps([("pdt register --code CODE",
+                                     "register this computer again with the same code")])
             return 1
         if found != saved:
             config.write_text_atomically(info, json.dumps(saved) + "\n")
@@ -376,15 +370,17 @@ def device_start_body(key: Ed25519PrivateKey) -> dict:
 def wait_for_decision(api_url: str, codes: dict) -> dict | None:
     interval = max(1, int(codes.get("interval") or DEFAULT_POLL_SECONDS))
     deadline = time.monotonic() + float(codes.get("expires_in") or 900)
-    body = json.dumps({"user_code": codes["user_code"], "device_code": codes["device_code"]}).encode()
+    body = json.dumps({"user_code": codes["user_code"],
+                       "device_code": codes["device_code"]}).encode()
+    headers = {"Authorization": f"Bearer {codes['device_code']}"}
     with console.waiting("waiting: approval in the browser"):
         while time.monotonic() < deadline:
             try:
-                answer = autoidm.send(f"{api_url}/v1/device/poll", body, {})
+                answer = autoidm.send_json(f"{api_url}/v1/device/poll", body, headers)
             except autoidm.AutoidmError as e:
                 if e.code == "unknown_code":
                     break
-                if e.status and e.status < 500 and e.status != 429:
+                if e.status and not e.busy:
                     console.error(console.escape(str(e)))
                     return None
                 answer = {"state": "waiting"}
@@ -402,12 +398,16 @@ def wait_for_decision(api_url: str, codes: dict) -> dict | None:
 def approve_in_browser(api_url: str, body: dict) -> tuple[dict | None, str | None]:
     data = json.dumps(body).encode()
     try:
-        codes = autoidm.answered(
-            autoidm.retried(lambda: autoidm.send(f"{api_url}/v1/device/start", data, {})),
-            "/v1/device/start", "user_code", "device_code", "url")
+        codes = autoidm.answered(autoidm.send_json(f"{api_url}/v1/device/start", data),
+                                 "/v1/device/start", "user_code", "device_code", "url")
         autoidm.check_url(codes["url"], "/v1/device/start")
     except autoidm.AutoidmError as e:
-        say_backend_error(api_url, e)
+        if e.code == "not_found":
+            console.error(f"{console.value(api_url)} has no page to sign in on. Ask AutoIDM for a "
+                          "code.")
+            console.next_steps([("pdt register --code CODE", "register with that code")])
+        else:
+            say_backend_error(api_url, e)
         return None, None
     console.say("To connect to AutoIDM, open this page and sign in:")
     console.command(codes["url"])
@@ -498,17 +498,17 @@ def install_here(customer: str, assume_yes: bool) -> int:
     return service.install_for(customer, None, None)
 
 
-def grant_status(found: autoidm.Registration, place: str, retry: bool = True) -> dict:
+def grant_status(found: autoidm.Registration, place: str, retry: bool = False) -> dict:
     return autoidm.post(found, "/v1/grants/status", {"version": 1, "place": place}, retry)
 
 
 def connect_places(chosen: list[str], found: autoidm.Registration, assume_yes: bool,
-                   pending: bool) -> int:
+                   approved: bool) -> int:
     places = sorted({*chosen, *grants.places_of_project()})
     waiting: dict[str, str] = {}
     for place in places:
         try:
-            status = grant_status(found, place)
+            status = grant_status(found, place, retry=True)
         except autoidm.AutoidmError as e:
             console.warn(f"AutoIDM did not answer about {console.value(place)}: "
                          f"{console.escape(str(e))}")
@@ -522,7 +522,7 @@ def connect_places(chosen: list[str], found: autoidm.Registration, assume_yes: b
     console.heading("To let AutoIDM deploy and run jobs in a place, open its Connect page:")
     for place, url in waiting.items():
         console.field(place, url)
-    if assume_yes or pending or not can_prompt(None):
+    if assume_yes or not approved or not can_prompt(None):
         return 0
     for url in waiting.values():
         webbrowser.open(url)
@@ -532,7 +532,7 @@ def connect_places(chosen: list[str], found: autoidm.Registration, assume_yes: b
             time.sleep(GRANT_POLL_SECONDS)
             for place in list(waiting):
                 try:
-                    status = grant_status(found, place, False).get("status")
+                    status = grant_status(found, place).get("status")
                 except autoidm.AutoidmError:
                     continue
                 if status == "active":
@@ -561,11 +561,9 @@ def save_customer(customer: str, assume_yes: bool | None = None) -> None:
     try:
         path = config.find_project() / config.PROJECT_FILE
     except config.ConfigError:
-        console.say(f"pdt found no {console.value(config.PROJECT_FILE)} in "
-                    f"{console.value(Path.cwd())} or a folder above it, so no project sends its "
-                    "run history to AutoIDM yet.")
-        console.next_steps([("pdt register", "run it in a project folder to send the run "
-                                             "history of that project")])
+        console.next_steps([("pdt.yml", f"add {console.value('managed_services:')} with "
+                                        f"{console.value('customer: ' + customer)} to send the "
+                                        "run history of a project to AutoIDM")])
         return
     found = config.load_yaml(path).get(managed_services.KEY)
     update_customer = False

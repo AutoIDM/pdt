@@ -71,8 +71,9 @@ Owner = str
 
 
 def names(resource: Resource, app: str) -> bool:
-    # AWS Batch logs to /pdt/<app>; every other per-app name holds pdt-<app>.
-    return any(marker in text for marker in (f"pdt-{app}", f"/pdt/{app}")
+    # AWS Batch logs to /pdt/<app>, and a Google Cloud job runs as the account pdt-job-<app>;
+    # every other per-app name holds pdt-<app>.
+    return any(marker in text for marker in (f"pdt-{app}", f"/pdt/{app}", f"pdt-job-{app}")
                for text in (resource.id, resource.name))
 
 

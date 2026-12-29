@@ -5,9 +5,10 @@ Batch compute environment `pdt` (managed, Fargate, on demand), one job queue
 `pdt`, the security group `pdt` in the default VPC (no inbound rules, all
 outbound), the ECR repository `pdt`, the schedule group `pdt`, and the store
 bucket. Per app: one job definition `pdt-<app>` (the app's image, arm64,
-JOB_VCPU and JOB_MEMORY, the env secret through containerProperties.secrets,
-an execution role and a job role), one log group `/pdt/<app>`, and one
-schedule `pdt-<app>` whose target is the universal target
+the size of resources:, the env secret through containerProperties.secrets,
+an execution role and a job role; its newest revision carries the tags
+DEPLOY_TAG and SECRET_TAG, see deploy_common), one log group `/pdt/<app>`,
+and one schedule `pdt-<app>` whose target is the universal target
 `arn:aws:scheduler:::aws-sdk:batch:submitJob`. Every resource is tagged
 `managed-by=pdt` and named `pdt-<app>` or `pdt`.
 
@@ -38,13 +39,14 @@ import shutil
 import subprocess
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterator
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from pdt import config, console, lifecycle, regions, runs_cli
+from pdt import config, console, lifecycle, regions, runs_cli, sizes
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_aws import (
     BUILD_BUCKET_PREFIX, COMMON_ACTIONS, MANAGED_TAGS, RETRIES, SCHEDULE_GROUP,
@@ -54,24 +56,32 @@ from pdt.deploy_aws import (
     ensure_log_group, ensure_role, ensure_schedule, ensure_secret,
     deployer_store, ensure_session, ensure_store, find_log_group, has_managed_tag, iam_tags,
     console_note, console_url, log_group_url,
-    delete_if_present, error_code, not_found,
+    already_exists, create_if_absent, delete_if_present, error_code, not_found,
     delete_schedule_group, other_schedules, preflight, resource_exists, retry, secret_statements,
-    ROLE_PROPAGATION_DELAYS, store_cost, store_exists, store_statements, store_url,
-    with_role_propagation_retry,
+    ROLE_PROPAGATION_DELAYS, store_cost, store_exists, store_read_statements, store_statements,
+    store_url, with_conflict_retry, with_role_propagation_retry,
 )
 from pdt.deploy_common import (
-    BUILD_TAG, CostEstimate, build_in_cloud, ensure_image, fail, gather_secrets, image_action,
-    keep_paused, keeps_secret, make_registration, reads_registration, registration_secrets,
-    revoke_registration, run_build, run_secrets, secret_contents,
-    ignore_sigterm, ssh_build_args, stop_on_sigterm, store_kept_line,
-    store_name, store_plan_lines, store_suffix, warn_if_locked,
+    BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, cancel_registration,
+    ensure_image, fail, gather_secrets, held_registration, ignore_sigterm, image_action, job_target,
+    keep_paused, keeps_secret, make_registration, only_secrets_changed,
+    reads_registration, registration_secrets, report_job_page, require_start_jobs,
+    run_build, run_secrets, secret_contents, skip_unchanged, ssh_build_args, stop_on_sigterm,
+    store_kept_line, store_name, store_plan_lines, store_suffix, target_labels, warn_if_locked,
 )
 
 REPOSITORY = "pdt"
+# ECR deletes an image that has no tag 7 days after its push. A deploy moves the tag of the app to
+# the new image. Every app shares the repository, so ECR cannot keep a number of images for each app.
+LIFECYCLE_POLICY = {"rules": [{
+    "rulePriority": 1,
+    "description": "delete untagged images after 7 days",
+    "selection": {"tagStatus": "untagged", "countType": "sinceImagePushed",
+                  "countUnit": "days", "countNumber": 7},
+    "action": {"type": "expire"},
+}]}
 SECURITY_GROUP = "pdt"
 LEGACY_CLUSTER = "pdt"
-JOB_VCPU = "0.25"
-JOB_MEMORY = "512"
 JOB_ARCHITECTURE = "ARM64"
 DOCKER_PLATFORM = "linux/arm64"
 FARGATE_MIN_SECONDS = 60
@@ -80,6 +90,7 @@ SUBMIT_JOB_TARGET = "arn:aws:scheduler:::aws-sdk:batch:submitJob"
 JOB_STATUSES = {"SUCCEEDED": "succeeded", "FAILED": "failed"}
 MR_ENV_NAMES = ("PDT_RUN_ID", "PDT_APP_ARGS")
 BATCH_WAIT_DELAYS = (2, 3, 5, 5, 10, 10, 15, 15, 15, *[30] * 18)
+READ_THREADS = 8
 # Measured in October 2026: CloudWatch Logs showed a line at most 7.0 s after the write.
 HOLD = timedelta(seconds=10)
 BATCH_ACTIONS = [
@@ -97,6 +108,7 @@ BATCH_ACTIONS = [
     "batch:SubmitJob",
     "batch:TagResource",
     "batch:TerminateJob",
+    "batch:UntagResource",
     "batch:UpdateComputeEnvironment",
     "batch:UpdateJobQueue",
     "ec2:CreateSecurityGroup",
@@ -113,9 +125,11 @@ BATCH_ACTIONS = [
     "ecr:DeleteRepository",
     "ecr:DescribeRepositories",
     "ecr:GetAuthorizationToken",
+    "ecr:GetLifecyclePolicy",
     "ecr:InitiateLayerUpload",
     "ecr:ListImages",
     "ecr:PutImage",
+    "ecr:PutLifecyclePolicy",
     "ecr:TagResource",
     "ecr:UploadLayerPart",
     "iam:CreateServiceLinkedRole",
@@ -255,12 +269,22 @@ def ensure_security_group(ec2, vpc_id: str, group: dict | None) -> str:
             fail(f"security group {console.value(SECURITY_GROUP)} in VPC {console.value(vpc_id)} "
                  "exists but is not managed by PDT")
         return group["GroupId"]
-    return ec2.create_security_group(
-        GroupName=SECURITY_GROUP,
-        Description="pdt jobs: no inbound, all outbound",
-        VpcId=vpc_id,
-        TagSpecifications=[{"ResourceType": "security-group", "Tags": iam_tags({"shared": "true"})}],
-    )["GroupId"]
+    try:
+        return ec2.create_security_group(
+            GroupName=SECURITY_GROUP,
+            Description="pdt jobs: no inbound, all outbound",
+            VpcId=vpc_id,
+            TagSpecifications=[{"ResourceType": "security-group",
+                                "Tags": iam_tags({"shared": "true"})}],
+        )["GroupId"]
+    except Exception as exc:
+        if not already_exists(exc):
+            raise
+    group = find_security_group(ec2, vpc_id)
+    if group is None:
+        fail(f"security group {console.value(SECURITY_GROUP)} in VPC {console.value(vpc_id)} "
+             "exists, but AWS does not list it yet. Run the deploy again.")
+    return ensure_security_group(ec2, vpc_id, group)
 
 
 def delete_security_group(ec2, group_id: str) -> bool:
@@ -274,19 +298,43 @@ def delete_security_group(ec2, group_id: str) -> bool:
                  BATCH_WAIT_DELAYS)
 
 
+def ensure_lifecycle_policy(ecr) -> None:
+    try:
+        current = json.loads(
+            ecr.get_lifecycle_policy(repositoryName=REPOSITORY)["lifecyclePolicyText"])
+    except Exception as exc:
+        if not not_found(exc):
+            raise
+        current = None
+    if current != LIFECYCLE_POLICY:
+        ecr.put_lifecycle_policy(repositoryName=REPOSITORY,
+                                 lifecyclePolicyText=json.dumps(LIFECYCLE_POLICY))
+
+
 def ensure_repository(ecr) -> str:
+    uri = repository_uri(ecr)
+    ensure_lifecycle_policy(ecr)
+    return uri
+
+
+def repository_uri(ecr) -> str:
     try:
         repos = ecr.describe_repositories(repositoryNames=[REPOSITORY])["repositories"]
         return repos[0]["repositoryUri"]
     except Exception as exc:
         if not not_found(exc):
             raise
-    repo = ecr.create_repository(
-        repositoryName=REPOSITORY,
-        imageScanningConfiguration={"scanOnPush": True},
-        encryptionConfiguration={"encryptionType": "AES256"},
-        tags=iam_tags({"shared": "true"}),
-    )["repository"]
+    try:
+        repo = ecr.create_repository(
+            repositoryName=REPOSITORY,
+            imageScanningConfiguration={"scanOnPush": True},
+            encryptionConfiguration={"encryptionType": "AES256"},
+            tags=iam_tags({"shared": "true"}),
+        )["repository"]
+    except Exception as exc:
+        if not already_exists(exc):
+            raise
+        repo = ecr.describe_repositories(repositoryNames=[REPOSITORY])["repositories"][0]
     return repo["repositoryUri"]
 
 
@@ -375,7 +423,8 @@ def ensure_compute_environment(batch, subnets: list[str], security_group: str,
                                move: bool) -> str:
     """`move` switches an existing environment to `security_group`, as the plan said."""
     def create():
-        batch.create_compute_environment(
+        create_if_absent(
+            batch.create_compute_environment,
             computeEnvironmentName=COMPUTE_ENVIRONMENT.name,
             type="MANAGED",
             state="ENABLED",
@@ -393,7 +442,8 @@ def ensure_compute_environment(batch, subnets: list[str], security_group: str,
 
 
 def ensure_job_queue(batch, environment_arn: str) -> str:
-    return ensure_shared(batch, JOB_QUEUE, lambda: batch.create_job_queue(
+    return ensure_shared(batch, JOB_QUEUE, lambda: create_if_absent(
+        batch.create_job_queue,
         jobQueueName=JOB_QUEUE.name,
         state="ENABLED",
         priority=1,
@@ -404,31 +454,34 @@ def ensure_job_queue(batch, environment_arn: str) -> str:
 
 def ensure_roles(iam, names: dict[str, str], account: str, region: str,
                  secret_arn: str, store_statements: list[dict]) -> tuple[str, str, str]:
-    execution = ensure_role(
-        iam, names["execution_role"], "ecs-tasks.amazonaws.com", "pdt-execution", [
-            {"Effect": "Allow",
-             "Action": ["ecr:GetAuthorizationToken"], "Resource": "*"},
-            {"Effect": "Allow",
-             "Action": ["ecr:BatchCheckLayerAvailability", "ecr:GetDownloadUrlForLayer",
-                        "ecr:BatchGetImage"],
-             "Resource": f"arn:aws:ecr:{region}:{account}:repository/{REPOSITORY}"},
-            {"Effect": "Allow",
-             "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
-             "Resource": f"arn:aws:logs:{region}:{account}:log-group:{names['log_group']}:*"},
-            {"Effect": "Allow", "Action": ["secretsmanager:GetSecretValue"],
-             "Resource": secret_arn},
-        ])
-    job = ensure_role(iam, names["job_role"], "ecs-tasks.amazonaws.com", "pdt-job",
-                      secret_statements(secret_arn) + store_statements)
-    scheduler = ensure_role(
-        iam, names["scheduler_role"], "scheduler.amazonaws.com", "pdt-scheduler", [
-            {"Effect": "Allow", "Action": ["batch:SubmitJob"],
-             "Resource": submit_job_resources(names, account, region)},
-            {"Effect": "Allow", "Action": ["batch:TagResource"],
-             "Resource": f"arn:aws:batch:{region}:{account}:job/*",
-             "Condition": {"StringEquals": {"aws:RequestTag/managed-by": "pdt"}}},
-        ])
-    return execution, job, scheduler
+    with ThreadPoolExecutor(3) as pool:
+        execution = pool.submit(
+            ensure_role, iam, names["execution_role"], "ecs-tasks.amazonaws.com",
+            "pdt-execution", [
+                {"Effect": "Allow",
+                 "Action": ["ecr:GetAuthorizationToken"], "Resource": "*"},
+                {"Effect": "Allow",
+                 "Action": ["ecr:BatchCheckLayerAvailability", "ecr:GetDownloadUrlForLayer",
+                            "ecr:BatchGetImage"],
+                 "Resource": f"arn:aws:ecr:{region}:{account}:repository/{REPOSITORY}"},
+                {"Effect": "Allow",
+                 "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+                 "Resource": f"arn:aws:logs:{region}:{account}:log-group:{names['log_group']}:*"},
+                {"Effect": "Allow", "Action": ["secretsmanager:GetSecretValue"],
+                 "Resource": secret_arn},
+            ])
+        job = pool.submit(ensure_role, iam, names["job_role"], "ecs-tasks.amazonaws.com",
+                          "pdt-job", secret_statements(secret_arn) + store_statements)
+        scheduler = pool.submit(
+            ensure_role, iam, names["scheduler_role"], "scheduler.amazonaws.com",
+            "pdt-scheduler", [
+                {"Effect": "Allow", "Action": ["batch:SubmitJob"],
+                 "Resource": submit_job_resources(names, account, region)},
+                {"Effect": "Allow", "Action": ["batch:TagResource"],
+                 "Resource": f"arn:aws:batch:{region}:{account}:job/*",
+                 "Condition": {"StringEquals": {"aws:RequestTag/managed-by": "pdt"}}},
+            ])
+        return execution.result(), job.result(), scheduler.result()
 
 
 def submit_job_resources(names: dict[str, str], account: str, region: str) -> list[str]:
@@ -440,7 +493,7 @@ def submit_job_resources(names: dict[str, str], account: str, region: str) -> li
 
 def desired_job_definition(names: dict[str, str], image: str, region: str,
                            execution_role: str, job_role: str, secret_arn: str,
-                           environment: dict[str, str]) -> dict:
+                           environment: dict[str, str], size: sizes.Size) -> dict:
     return {
         "jobDefinitionName": names["job_definition"],
         "type": "container",
@@ -449,8 +502,8 @@ def desired_job_definition(names: dict[str, str], image: str, region: str,
             "image": image,
             "jobRoleArn": job_role,
             "executionRoleArn": execution_role,
-            "resourceRequirements": [{"type": "VCPU", "value": JOB_VCPU},
-                                     {"type": "MEMORY", "value": JOB_MEMORY}],
+            "resourceRequirements": [{"type": "VCPU", "value": size.cpu_text()},
+                                     {"type": "MEMORY", "value": str(size.memory_mib)}],
             "environment": [{"name": name, "value": value}
                             for name, value in environment.items()],
             "secrets": [{"name": "PDT_ENV_JSON", "valueFrom": secret_arn}],
@@ -539,6 +592,36 @@ def shared_present(batch) -> list[SharedResource]:
     return [resource for resource, item in found.items() if item is not None and managed(item)]
 
 
+def start_statements(account: str, region: str, others: list[str]) -> list[dict]:
+    """What the job role may do for `permissions.start`: submit each named job, as its schedule
+    does, and tag the run it submits `managed-by=pdt`, as `pdt run APP --deployed` does."""
+    if not others:
+        return []
+    return [
+        {"Effect": "Allow", "Action": ["batch:SubmitJob"],
+         "Resource": sorted({resource for other in others
+                             for resource in submit_job_resources(resource_names(other),
+                                                                  account, region)})},
+        {"Effect": "Allow", "Action": ["batch:TagResource"],
+         "Resource": f"arn:aws:batch:{region}:{account}:job/*"},
+    ]
+
+
+def start_targets(region: str, others: list[str]) -> dict[str, dict]:
+    """PDT_START_TARGETS: what `pdt.utils.jobs.start` submits for each app it may start."""
+    return {other: {"provider": "aws", "region": region, "queue": JOB_QUEUE.name,
+                    "definition": resource_names(other)["job_definition"],
+                    "name": resource_names(other)["job_definition"], "tags": dict(MANAGED_TAGS)}
+            for other in others}
+
+
+def missing_start_jobs(batch, app: dict) -> list[str]:
+    """The apps under `permissions.start` that have no Batch job definition pdt made."""
+    return [other for other in app.get("permissions_start", [])
+            if not [item for item in active_job_definitions(
+                batch, resource_names(other)["job_definition"]) if managed(item)]]
+
+
 def submit_job_target(names: dict[str, str]) -> dict:
     # A universal target's input names the API parameters in PascalCase,
     # whatever casing the service's own API uses.
@@ -623,16 +706,20 @@ def ensure_build_resources(clients: dict, account: str, region: str, bucket: str
                            project: dict | None) -> None:
     ensure_log_group(clients["logs"], BUILD_LOG_GROUP)
     ensure_store(clients["s3"], bucket, account, region, MANAGED_TAGS)
-    clients["s3"].put_bucket_lifecycle_configuration(Bucket=bucket, LifecycleConfiguration={
-        "Rules": [{"ID": "pdt-expire-build-uploads", "Status": "Enabled",
-                   "Filter": {"Prefix": ""}, "Expiration": {"Days": 1}}]})
+    with_conflict_retry(lambda: clients["s3"].put_bucket_lifecycle_configuration(
+        Bucket=bucket, LifecycleConfiguration={
+            "Rules": [{"ID": "pdt-expire-build-uploads", "Status": "Enabled",
+                       "Filter": {"Prefix": ""}, "Expiration": {"Days": 1}}]}),
+        f"S3 bucket {console.value(bucket)}")
     role = ensure_role(clients["iam"], BUILD_ROLE, "codebuild.amazonaws.com", "pdt-codebuild",
                        build_statements(account, region, bucket))
     codebuild = clients["codebuild"]
     desired = desired_build_project(role)
-    if project is None:
-        with_role_propagation_retry(lambda: codebuild.create_project(**desired))
-    elif not has_managed_tag(project.get("tags", []), "key", "value"):
+    if project is None and with_role_propagation_retry(
+            lambda: create_if_absent(codebuild.create_project, **desired)):
+        return
+    project = project or build_project(codebuild)
+    if not has_managed_tag(project.get("tags", []), "key", "value"):
         fail(f"CodeBuild project {console.value(BUILD_PROJECT)} exists but is not managed by PDT")
     else:
         with_role_propagation_retry(lambda: codebuild.update_project(**desired))
@@ -769,7 +856,7 @@ def delete_build_bucket(s3, name: str, account: str) -> None:
 
 def cost_estimate_for(logs, names: dict[str, str], region: str, cron: str,
                       schedule_exists: bool, usage: tuple[int, int] | None,
-                      local_currency: str) -> CostEstimate:
+                      local_currency: str, size: sizes.Size) -> CostEstimate:
     try:
         runs = config.runs_per_month(cron)
         recent = None
@@ -779,14 +866,13 @@ def cost_estimate_for(logs, names: dict[str, str], region: str, cron: str,
                 recent = recent_stream_seconds(logs, names["log_group"])
         seconds, basis = run_basis(recent)
         seconds = max(seconds, FARGATE_MIN_SECONDS)
-        vcpu = float(JOB_VCPU)
-        gib = int(JOB_MEMORY) / 1024
         vcpu_hour = list_price("AmazonECS", region, "Fargate-ARM-vCPU-Hours:perCPU")
         gib_hour = list_price("AmazonECS", region, "Fargate-ARM-GB-Hours")
-        compute = runs * seconds / 3600 * (vcpu * vcpu_hour + gib * gib_hour)
+        compute = runs * seconds / 3600 * (float(size.cpu) * vcpu_hour
+                                           + size.memory_mib / 1024 * gib_hour)
         secret = list_price("AWSSecretsManager", region, "AWSSecretsManager-Secrets")
         items = [
-            (f"Batch on Fargate (arm64): ~{runs:.0f} runs x {basis} x {vcpu:g} vCPU / {gib:g} GiB",
+            (f"Batch on Fargate (arm64): ~{runs:.0f} runs x {basis} x {size.describe()}",
              compute),
             ("Secrets Manager: 1 secret", secret),
         ]
@@ -827,60 +913,127 @@ def secrets(app: dict, action: str, assume_yes: bool, name: str | None = None) -
     return run_secrets(action, app, current, write, assume_yes, name)
 
 
+def write_deploy_tags(batch, definition: str, name: str, target: dict[str, str]) -> None:
+    try:
+        batch.tag_resource(resourceArn=definition, tags=target)
+    except (BotoCoreError, ClientError):
+        console.warn(f"Writing tag {console.value(DEPLOY_TAG)} on Batch job definition "
+                     f"{console.value(name)} failed, so the next deploy deploys every "
+                     "resource again.")
+
+
+def deploy_secret(app: dict, clients: dict, secrets: dict[str, str], definition: str,
+                  target: dict[str, str], assume_yes: bool, plan_only: bool) -> int:
+    """The deploy of a job whose env values are its one change: a new version of its secret,
+    which Batch reads at the start of each run."""
+    names = resource_names(app["name"])
+    actions = [console.Markup(f"update Secrets Manager secret {console.value(names['secret'])} "
+                              f"({secret_contents(secrets)})")]
+    if plan_only:
+        return show_plan(actions)
+    if not confirm(actions, assume_yes):
+        console.warn("Aborted; nothing was changed.")
+        return DECLINED
+    console.step(f"updating secret {console.value(names['secret'])}")
+    clients["secretsmanager"].put_secret_value(SecretId=names["secret"],
+                                               SecretString=json.dumps(secrets, sort_keys=True))
+    write_deploy_tags(clients["batch"], definition, names["job_definition"], target)
+    console.done(f"Deployed {console.value(app['name'])}.")
+    return 0
+
+
 def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
-    cloud = build_in_cloud(app, "CodeBuild", DOCKER_PLATFORM)
     console.status("Checking your AWS sign-in...")
     session = ensure_session(app)
     expected_account, region = aws_settings(app, session)
     clients = batch_clients(session)
+    names = resource_names(app["name"])
+    secrets = gather_secrets(app)
+    with console.waiting(f"reading: Batch job definition "
+                         f"{console.value(names['job_definition'])}"):
+        revisions = [item for item in active_job_definitions(clients["batch"], names["job_definition"])
+                     if managed(item)]
+    recorded = (revisions[0].get("tags") or {}) if revisions else {}
+    place = {"account": expected_account, "region": region}
+    target = job_target(app, DOCKER_PLATFORM, secrets, place, recorded)
+    page = f"https://{region}.console.aws.amazon.com/batch/home?region={region}#job-definition/detail/"
+    if revisions:
+        report_job_page(console_url(session, page + revisions[0]["jobDefinitionArn"]))
+    if skip_unchanged(app, recorded, target, plan_only):
+        return 0
+    if only_secrets_changed(recorded, target) and not reads_registration():
+        return deploy_secret(app, clients, secrets, revisions[0]["jobDefinitionArn"], target,
+                             assume_yes, plan_only)
+    cloud = build_in_cloud(app, "CodeBuild", DOCKER_PLATFORM)
     account, wait_for_permissions = preflight(
         clients["sts"], clients["iam"], expected_account, region, DEPLOYER_ACTIONS)
-    names = resource_names(app["name"])
     cron = config.cron_expression(app["schedule"])
+    size = sizes.size(app, "aws")
     expression = aws_schedule_expression(cron)
-    secrets = gather_secrets(app)
     image = f"{account}.dkr.ecr.{region}.amazonaws.com/{REPOSITORY}:{names['image_tag']}"
     bucket = store_name(account)
     store = deployer_store(app, session, account) if app["storage"] else None
+    read_apps = app["storage_read"]
+    uploads = build_bucket(account, region)
+    deployed = recorded.get(BUILD_TAG)
+
+    def network() -> tuple[str, list[str], dict | None]:
+        vpc_id, subnets = default_network(clients["ec2"])
+        return vpc_id, subnets, find_security_group(clients["ec2"], vpc_id)
+
+    def store_state() -> tuple[bool, tuple[int, int] | None]:
+        present = store_exists(clients["s3"], bucket, account)
+        if store is None:
+            return present, None
+        return present, store.usage() if present else (0, 0)
 
     console.status(f"Checking current state in account {console.value(account)} "
                    f"({console.value(region)})...")
-    with console.waiting("reading: resources"):
-        store_present = store_exists(clients["s3"], bucket, account) if store else False
-        usage = (store.usage() if store_present else (0, 0)) if store else None
-        vpc_id, subnets = default_network(clients["ec2"])
-        group = find_security_group(clients["ec2"], vpc_id)
-        group_id = group["GroupId"] if group else None
-        # An environment made before pdt owned a group uses the VPC's default group.
-        environment_groups = environment_security_groups(
-            describe(clients["batch"], COMPUTE_ENVIRONMENT))
-        move_environment = bool(environment_groups) and environment_groups != [group_id]
-        schedule_exists = resource_exists(
-            clients["scheduler"], "get_schedule",
-            Name=names["schedule"], GroupName=SCHEDULE_GROUP)
-        keep_paused(app, schedule_exists, lambda: clients["scheduler"].get_schedule(
-            Name=names["schedule"], GroupName=SCHEDULE_GROUP).get("State") == "DISABLED")
-        secret_exists = resource_exists(
-            clients["secretsmanager"], "describe_secret", SecretId=names["secret"])
+    with console.waiting("reading: resources"), ThreadPoolExecutor(READ_THREADS) as pool:
+        reads = {
+            "network": pool.submit(network),
+            "environment": pool.submit(describe, clients["batch"], COMPUTE_ENVIRONMENT),
+            "schedule": pool.submit(resource_exists, clients["scheduler"], "get_schedule",
+                                    Name=names["schedule"], GroupName=SCHEDULE_GROUP),
+            "secret": pool.submit(resource_exists, clients["secretsmanager"], "describe_secret",
+                                  SecretId=names["secret"]),
+        }
+        if store or read_apps:
+            reads["store"] = pool.submit(store_state)
+        if app.get("permissions_start", []):
+            reads["starts"] = pool.submit(missing_start_jobs, clients["batch"], app)
+        if cloud:
+            reads["project"] = pool.submit(build_project, clients["codebuild"])
+            reads["build_role"] = pool.submit(resource_exists, clients["iam"], "get_role",
+                                              RoleName=BUILD_ROLE)
+            reads["uploads"] = pool.submit(store_exists, clients["s3"], uploads, account)
+            reads["build_log"] = pool.submit(find_log_group, clients["logs"], BUILD_LOG_GROUP)
+        found = {key: future.result() for key, future in reads.items()}
+    require_start_jobs(app, found.get("starts") or [], "Batch job definition", plan_only)
+    vpc_id, subnets, group = found["network"]
+    group_id = group["GroupId"] if group else None
+    environment_groups = environment_security_groups(found["environment"])
+    move_environment = bool(environment_groups) and environment_groups != [group_id]
+    schedule_exists = found["schedule"]
+    keep_paused(app, schedule_exists, lambda: clients["scheduler"].get_schedule(
+        Name=names["schedule"], GroupName=SCHEDULE_GROUP).get("State") == "DISABLED")
+    secret_exists = found["secret"]
+    if reads_registration() and not keeps_secret():
         current_secret = None
-        if secret_exists and not keeps_secret():
+        if secret_exists:
             try:
                 current_secret = clients["secretsmanager"].get_secret_value(
                     SecretId=names["secret"]).get("SecretString")
-            except Exception as exc:
+            except ClientError as exc:
                 if not not_found(exc):
                     raise
         secrets.update(registration_secrets(current_secret))
-        uploads = build_bucket(account, region)
-        revisions = [item for item in active_job_definitions(clients["batch"], names["job_definition"])
-                     if managed(item)]
-        recorded = (revisions[0].get("tags") or {}) if revisions else {}
-        deployed = recorded.get(BUILD_TAG)
-        if cloud:
-            project = build_project(clients["codebuild"])
-            build_role_exists = resource_exists(clients["iam"], "get_role", RoleName=BUILD_ROLE)
-            uploads_present = store_exists(clients["s3"], uploads, account)
-            build_log_present = find_log_group(clients["logs"], BUILD_LOG_GROUP) is not None
+    store_present, usage = found["store"] if store or read_apps else (False, None)
+    if cloud:
+        project = found["project"]
+        build_role_exists = found["build_role"]
+        uploads_present = found["uploads"]
+        build_log_present = found["build_log"] is not None
     actions = [
         console.Markup(f"reconcile shared ECR repository {console.value(REPOSITORY)}, Batch "
                        f"compute environment {console.value(COMPUTE_ENVIRONMENT.name)}, and job "
@@ -896,7 +1049,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         console.Markup(f"allow {console.value(names['job_role'])} to update its own secret "
                        f"{console.value(names['secret'])}"),
         console.Markup(f"reconcile Batch job definition {console.value(names['job_definition'])} "
-                       f"({float(JOB_VCPU):g} vCPU, {JOB_MEMORY} MiB, no time limit)"),
+                       f"({console.value(size.describe())}, no time limit)"),
         console.Markup(("update" if schedule_exists else "create")
                        + f" EventBridge schedule {console.value(names['schedule'])}: "
                        f"{console.value(expression)} ({console.value(app['timezone'])})"
@@ -927,11 +1080,19 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         actions.append(console.Markup(
             f"move Batch compute environment {console.value(COMPUTE_ENVIRONMENT.name)} from "
             f"security group {groups} to {console.value(SECURITY_GROUP)}"))
-    if store:
-        actions += store_plan_lines(f"bucket {console.value(bucket)}", store_present,
-                                    names["job_role"], app["name"])
+    if store or read_apps:
+        lines = store_plan_lines(f"bucket {console.value(bucket)}", store_present,
+                                 names["job_role"], app["name"])
+        actions += lines if store else lines[:1]
+    actions += [console.Markup(f"grant {console.value(names['job_role'])} read access to "
+                               f"{console.value(f'{other}/')} in bucket {console.value(bucket)}")
+                for other in read_apps]
+    actions += [console.Markup(f"allow {console.value(names['job_role'])} to start Batch job "
+                               f"{console.value(resource_names(other)['job_definition'])} "
+                               "(batch:SubmitJob)")
+                for other in app.get("permissions_start", [])]
     estimate = cost_estimate_for(clients["logs"], names, region, cron, schedule_exists, usage,
-                                 regions.local_currency())
+                                 regions.local_currency(), size)
     wait_for_permissions()
     if plan_only:
         return show_plan(actions, estimate)
@@ -939,6 +1100,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         console.warn("Aborted; nothing was changed.")
         return DECLINED
 
+    labels = [tag for tag in (DEPLOY_TAG, SECRET_TAG) if tag in recorded]
+    if labels:
+        clients["batch"].untag_resource(resourceArn=revisions[0]["jobDefinitionArn"],
+                                        tagKeys=labels)
     console.step(f"reconciling AWS resources in {console.value(account)} "
                  f"({console.value(region)})")
     repository_uri = ensure_repository(clients["ecr"])
@@ -953,10 +1118,19 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                                json.dumps(secrets, sort_keys=True))
     environment = {"PDT_ENV_SECRET_RESOURCE": secret_arn}
     grants = []
-    if store:
+    if store or read_apps:
         ensure_store(clients["s3"], bucket, account, region)
+    if store:
         environment["PDT_STORAGE_URL"] = store_url(bucket, app["name"])
         grants = store_statements(bucket, app["name"], account)
+    if read_apps:
+        environment["PDT_STORAGE_READ_URLS"] = json.dumps(
+            {other: store_url(bucket, other) for other in read_apps}, sort_keys=True)
+        grants += store_read_statements(bucket, read_apps, account)
+    if app.get("permissions_start", []):
+        environment["PDT_START_TARGETS"] = json.dumps(
+            start_targets(region, app.get("permissions_start", [])), sort_keys=True)
+        grants += start_statements(account, region, app.get("permissions_start", []))
     execution, job_role, scheduler_role = ensure_roles(
         clients["iam"], names, account, region, secret_arn, grants)
     image = f"{repository_uri}:{names['image_tag']}"
@@ -978,10 +1152,13 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         lambda: pushed_digest(clients["ecr"], image) == image_digest, build)
     console.step("reconciling job definition and schedule")
     desired = desired_job_definition(
-        names, image, region, execution, job_role, secret_arn, environment)
-    ensure_job_definition(clients["batch"], desired, image_digest, fingerprint)
+        names, image, region, execution, job_role, secret_arn, environment, size)
+    definition = ensure_job_definition(clients["batch"], desired, image_digest, fingerprint)
     ensure_schedule(clients["scheduler"], names["schedule"], expression,
                     app["timezone"], scheduler_role, submit_job_target(names), app["pause"])
+    write_deploy_tags(clients["batch"], definition, names["job_definition"],
+                      target_labels(app, DOCKER_PLATFORM, secrets, place))
+    report_job_page(console_url(session, page + definition))
     console.done(f"Deployed {console.value(app['name'])}.")
     return 0
 
@@ -1054,6 +1231,13 @@ def note_if_gone(label: str, deleted: bool) -> None:
         console.note(f"{label} was already gone")
 
 
+def delete_app_secret(client, app: str, name: str) -> None:
+    registration = held_registration(
+        lambda: client.get_secret_value(SecretId=name).get("SecretString"))
+    delete_secret(client, name)
+    cancel_registration(app, "aws", registration)
+
+
 def destroy(app: dict, assume_yes: bool) -> int:
     console.status("Checking your AWS sign-in...")
     session = ensure_session(app)
@@ -1081,7 +1265,8 @@ def destroy(app: dict, assume_yes: bool) -> int:
                          lambda: deregister_job_definitions(batch, revisions)))
         if resource_exists(clients["secretsmanager"], "describe_secret", SecretId=names["secret"]):
             plan.append((console.Markup(f"delete secret {console.value(names['secret'])}"),
-                         lambda: delete_app_secret(clients["secretsmanager"], names["secret"])))
+                         lambda: delete_app_secret(clients["secretsmanager"], app["name"],
+                                                   names["secret"])))
         plan += [
             (console.Markup(f"delete tagged log group {console.value(names['log_group'])}"),
              lambda: delete_log_group(clients["logs"], names["log_group"])),
@@ -1147,19 +1332,6 @@ def destroy(app: dict, assume_yes: bool) -> int:
         console.say(store_kept_line(f"bucket {console.value(bucket)}", store.usage()[0],
                                     app["name"]))
     return 0
-
-
-def delete_app_secret(secrets, name: str) -> None:
-    """Revoke the AutoIDM cloud registration the secret holds, then delete the secret. Only a
-    project with `managed_services:` reads the secret first."""
-    if reads_registration():
-        try:
-            revoke_registration(secrets.get_secret_value(SecretId=name).get("SecretString"))
-        except Exception as exc:
-            if not not_found(exc):
-                console.warn(f"pdt could not read secret {console.value(name)}, so AutoIDM "
-                             f"keeps its cloud registration: {console.escape(str(exc))}")
-    delete_secret(secrets, name)
 
 
 def ms_to_utc(milliseconds: int) -> datetime:
@@ -1288,17 +1460,44 @@ def stream_lines(batch, logs, log_group: str, run: runs_cli.Run,
         events.close()
 
 
-def runs(app: dict, session, rest: list[str]) -> int:
+def history(app: dict, session) -> runs_cli.RunHistory:
     names = resource_names(app["name"])
-    batch = session.client("batch", config=RETRIES)
+    batch, logs_client = session.client("batch", config=RETRIES), session.client("logs", config=RETRIES)
     region = session.region_name
-    return runs_cli.runs(lambda: list_runs(batch, names["job_definition"]), app["name"], rest,
-                         page=console_url(session, f"https://{region}.console.aws.amazon.com"
-                                                   f"/batch/home?region={region}#jobs"),
-                         note=" ".join(filter(None, (
-                             console_note(app, session),
-                             f"Choose the job queue {console.value(JOB_QUEUE.name)} to see "
-                             f"the runs of {console.value(names['job_definition'])}."))))
+    return runs_cli.RunHistory(
+        lambda: list_runs(batch, names["job_definition"]),
+        lambda run, since: read_lines(batch, logs_client, names["log_group"], run, since),
+        deployed=lambda: has_schedule(app, session),
+        page=lambda: console_url(session, f"https://{region}.console.aws.amazon.com"
+                                          f"/batch/home?region={region}#jobs"),
+        note=" ".join(filter(None, (
+            console_note(app, session),
+            f"Choose the job queue {console.value(JOB_QUEUE.name)} to see "
+            f"the runs of {console.value(names['job_definition'])}."))),
+        store="CloudWatch Logs", delay=runs_cli.LOG_DELAY, hold=HOLD,
+        stream=lambda run, follow: stream_lines(batch, logs_client, names["log_group"], run, follow),
+        place=runs_cli.LogPlace(
+            "CloudWatch log group", names["log_group"], "Log Stream",
+            lambda runs: log_streams(batch, runs),
+            lambda: console_url(session, log_group_url(region, names["log_group"])),
+            lambda stream: console_url(session, log_group_url(region, names["log_group"], stream)),
+            note=console_note(app, session)))
+
+
+def runs(app: dict, session, rest: list[str]) -> int:
+    return runs_cli.runs(history(app, session), app["name"], rest)
+
+
+def has_schedule(app: dict, session) -> bool:
+    """Whether the app is deployed. Batch lists the runs of a destroyed job for at least 7 days,
+    so its runs do not say."""
+    return resource_exists(session.client("scheduler", config=RETRIES), "get_schedule",
+                           Name=resource_names(app["name"])["schedule"], GroupName=SCHEDULE_GROUP)
+
+
+def deployed(app: dict, session) -> int:
+    console.data(json.dumps(has_schedule(app, session)))
+    return 0
 
 
 def current_schedule(scheduler, name: str, app_name: str) -> dict:
@@ -1441,17 +1640,4 @@ def kill(app: dict, session) -> int:
 
 def logs(app: dict, session, rest: list[str],
          new: Callable[[runs_cli.Run], bool] | None = None) -> int:
-    names = resource_names(app["name"])
-    batch, logs_client = session.client("batch", config=RETRIES), session.client("logs", config=RETRIES)
-    return runs_cli.logs(
-        lambda: list_runs(batch, names["job_definition"]),
-        lambda run, since: read_lines(batch, logs_client, names["log_group"], run, since),
-        app["name"], rest, store="CloudWatch Logs", delay=runs_cli.LOG_DELAY, hold=HOLD,
-        stream=lambda run, follow: stream_lines(batch, logs_client, names["log_group"], run, follow),
-        new=new, place=runs_cli.LogPlace(
-            "CloudWatch log group", names["log_group"], "Log Stream",
-            lambda runs: log_streams(batch, runs),
-            lambda: console_url(session, log_group_url(session.region_name, names["log_group"])),
-            lambda stream: console_url(
-                session, log_group_url(session.region_name, names["log_group"], stream)),
-            note=console_note(app, session)))
+    return runs_cli.logs(history(app, session), app["name"], rest, new=new)

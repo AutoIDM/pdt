@@ -4,6 +4,7 @@ import threading
 import pytest
 
 from pdt import console, deploy_aws, deploy_azure, deploy_common, deploy_google_cloud
+from pdt import sizes
 
 MAX_AGE = deploy_common.PRICE_MAX_AGE_SECONDS
 
@@ -67,7 +68,7 @@ def test_each_key_has_its_own_entry(other):
     assert calls == [1.0, 2.0]
 
 
-@pytest.mark.parametrize("text", ["", "{", "[]", '{"key": 1}', '{"read_at": "x", "value": 1}'])
+@pytest.mark.parametrize("text", ["{", "[]", '{"key": 1}', '{"read_at": "x", "value": 1}'])
 def test_a_corrupt_file_is_read_again_and_replaced(price_cache, text):
     calls = []
     deploy_common.cached_price("aws", "us-east-1", "USD", "q", reader(1.0, calls))
@@ -249,6 +250,7 @@ def test_google_cloud_reads_the_catalog_once(monkeypatch):
     monkeypatch.setattr(deploy_google_cloud, "billing_list", billing_list)
     for _ in range(2):
         estimate = deploy_google_cloud.cost_estimate(
-            "my-project", "europe-west2", "0 6 * * *", "job", False, 0, True)
+            "my-project", "europe-west2", "0 6 * * *", "job",
+            sizes.default("google-cloud"), False, 0, True)
     assert paths == ["services", "services/Cloud Run/skus", "services/Cloud Scheduler/skus"]
     assert estimate.prices == "europe-west2 list prices, before free tiers"

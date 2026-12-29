@@ -1,6 +1,3 @@
-"""Where a cloud deploy builds its image: Docker on this computer, or the provider's cloud builder."""
-
-import json
 import subprocess
 from types import SimpleNamespace
 
@@ -9,18 +6,7 @@ from rich.text import Text
 
 from conftest import add_app
 from pdt import config, deploy_common
-from pdt.deploy_common import BINFMT, build_in_cloud, docker_problem, emulate, ssh_dependency
-
-HEADER = '''# /// script
-# requires-python = ">=3.12"
-# dependencies = [
-#     "pdt-cli==0.1.7",
-#     {dependency}
-# ]
-# ///
-def main():
-    return 0
-'''
+from pdt.deploy_common import BINFMT, build_in_cloud, docker_problem, emulate
 
 SSH_DOCKERFILE = "FROM x\nRUN --mount=type=ssh uv sync --script run.py\n"
 
@@ -30,7 +16,6 @@ def said(capsys) -> str:
 
 
 def docker(monkeypatch, on_path=True, returncode=0, stderr="", hangs=False):
-    """A docker command as `docker_problem` sees it. Returns the commands run."""
     commands = []
     monkeypatch.setattr(deploy_common.shutil, "which",
                         lambda name: "/usr/bin/docker" if on_path and name == "docker" else None)
@@ -45,11 +30,10 @@ def docker(monkeypatch, on_path=True, returncode=0, stderr="", hangs=False):
     return commands
 
 
-def app_for(tmp_path, setting="auto", source="", run_py="def main():\n    return 0\n",
-            dockerfile=None):
+def app_for(tmp_path, setting="auto", source="", dockerfile=None):
     folder = tmp_path / "report"
     folder.mkdir(exist_ok=True)
-    (folder / "run.py").write_text(run_py)
+    (folder / "run.py").write_text("def main():\n    return 0\n")
     if dockerfile is not None:
         (folder / "Dockerfile").write_text(dockerfile)
     return {"name": "report", "dir": folder, "docker_build": setting, "docker_build_from": source}
@@ -138,11 +122,6 @@ def test_local_with_an_emulator_that_cannot_be_added_stops(tmp_path, monkeypatch
     with pytest.raises(SystemExit):
         build_in_cloud(app_for(tmp_path, "local", "pdt.yml"), "CodeBuild", "linux/arm64")
     assert "cannot build the image: it cannot run arm64" in said(capsys)
-
-
-def test_an_own_dockerfile_with_an_ssh_mount_needs_the_agent(tmp_path):
-    app = app_for(tmp_path, dockerfile=SSH_DOCKERFILE)
-    assert ssh_dependency(app) == "the RUN --mount=type=ssh step in report/Dockerfile"
 
 
 @pytest.mark.parametrize("setting, source, hint", [

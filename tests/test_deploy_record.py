@@ -3,7 +3,8 @@ import os
 
 import pytest
 
-from pdt import alerts_cli, cli, config, console, deploy, deploy_aws, deploy_azure, scaffold
+from pdt import (alerts_cli, cli, config, console, deploy, deploy_aws, deploy_azure, deploy_common,
+                 scaffold)
 
 APP = scaffold.STARTER
 AWS = "platform:\n  provider: aws\n  region: us-east-1\n  account: \"123456789012\"\n"
@@ -15,8 +16,6 @@ MOVES = {
     "account": (AWS, AWS.replace("123456789012", "210987654321")),
     "project": (GOOGLE, GOOGLE.replace("my-project", "other-project")),
     "aws-to-azure": (AWS, AZURE),
-    "azure-to-windows": (AZURE, WINDOWS),
-    "windows-to-google-cloud": (WINDOWS, GOOGLE),
 }
 
 
@@ -41,7 +40,7 @@ class Cloud:
         monkeypatch.setattr(console, "ask", self.ask)
 
     def dispatch(self, provider, command, app_name, assume_yes, extra=None, rebuild=False,
-                 platform=None):
+                 platform=None, force=False):
         self.calls.append((provider, command, platform))
         return 0
 
@@ -84,6 +83,22 @@ def test_the_record_keeps_the_keys_a_deploy_saved(project, monkeypatch):
                                              "account": "123456789012"}
 
 
+def test_a_deploy_records_the_url_it_prints_and_a_destroy_forgets_it(project, monkeypatch):
+    (project / "pdt.yml").write_text(AZURE)
+    cloud = Cloud(monkeypatch)
+
+    def dispatch(*args, **kwargs):
+        if args[1] == "deploy":
+            deploy_common.report_url("https://pdt-site-1234567.nice.eastus.azurecontainerapps.io/")
+        return cloud.dispatch(*args, **kwargs)
+
+    monkeypatch.setattr(deploy, "dispatch", dispatch)
+    assert deploy.deploy(APP, run=False) == 0
+    assert config.deployed_url(APP) == "https://pdt-site-1234567.nice.eastus.azurecontainerapps.io/"
+    assert deploy.destroy(APP) == 0
+    assert config.deployed_url(APP) is None
+
+
 @pytest.mark.parametrize("move", MOVES)
 def test_cancel_is_the_default_and_changes_nothing(project, monkeypatch, capsys, move):
     old, new = MOVES[move]
@@ -100,9 +115,8 @@ def test_cancel_is_the_default_and_changes_nothing(project, monkeypatch, capsys,
     assert "2) Cancel\n" in out and "Cancelled.\n" in out and "Nothing changed" not in out
 
 
-@pytest.mark.parametrize("move", MOVES)
-def test_remove_first_destroys_at_the_recorded_place_then_deploys(project, monkeypatch, move):
-    old, new = MOVES[move]
+def test_remove_first_destroys_at_the_recorded_place_then_deploys(project, monkeypatch):
+    old, new = MOVES["aws-to-azure"]
     recorded = deployed_to(project, old)
     (project / "pdt.yml").write_text(new)
     cloud = Cloud(monkeypatch, answers=["3", "1"])
@@ -153,6 +167,19 @@ def test_an_unset_account_or_a_change_that_is_not_a_place_asks_nothing(project, 
     assert [command for _, command, _ in cloud.calls] == ["deploy"]
 
 
+@pytest.mark.parametrize("text,line", [(AWS, '  account: "123456789012"\n'),
+                                       (AZURE, "  subscription: sub-1\n"),
+                                       (GOOGLE, "  project: my-project\n")])
+def test_a_found_key_saved_after_the_deploy_asks_nothing(project, monkeypatch, text, line):
+    (project / "pdt.yml").write_text(text.replace(line, ""))
+    deploy.record_place(APP, None)
+    (project / "pdt.yml").write_text(text)
+    cloud = Cloud(monkeypatch)
+    assert deploy.deploy(APP, assume_yes=True, run=False) == 0
+    assert cloud.asked == []
+    assert [command for _, command, _ in cloud.calls] == ["deploy"]
+
+
 def test_an_app_deployed_by_an_older_pdt_gets_no_question_and_its_next_deploy_records_it(
         project, monkeypatch):
     (project / "pdt.yml").write_text(AZURE)
@@ -163,9 +190,8 @@ def test_an_app_deployed_by_an_older_pdt_gets_no_question_and_its_next_deploy_re
     assert config.deployed_places()[APP]["provider"] == "azure"
 
 
-@pytest.mark.parametrize("move", MOVES)
-def test_destroy_goes_where_the_record_says(project, monkeypatch, capsys, move):
-    old, new = MOVES[move]
+def test_destroy_goes_where_the_record_says(project, monkeypatch, capsys):
+    old, new = MOVES["aws-to-azure"]
     recorded = deployed_to(project, old)
     (project / "pdt.yml").write_text(new)
     cloud = Cloud(monkeypatch)

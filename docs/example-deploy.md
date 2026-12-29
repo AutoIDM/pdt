@@ -19,8 +19,8 @@ Plan:
   use existing resource group pdt
   use existing ACR pdt232959dc77 (Basic)
   keep ACR authentication-as-arm on pdt232959dc77 (required for managed-identity image pulls)
-  create lock pdt-hello-world-example on ACR pdt232959dc77 (keeps it while hello-world-example is deployed)
-  create lock pdt-hello-world-example-in-pdt on Container Apps environment pdt-shared/pdt-eastus2 (keeps it while hello-world-example is deployed)
+  hold lock pdt-hello-world-example on ACR pdt232959dc77 during the deploy
+  hold lock pdt-hello-world-example-in-pdt on Container Apps environment pdt-shared/pdt-eastus2 during the deploy
   use existing managed identity pdt-runner
   use existing Key Vault pdt-232959dc77 (RBAC)
   ensure scoped Key Vault secret permissions for the deployer and managed identity
@@ -47,8 +47,8 @@ Proceed? [y/N] y
  => [internal] load metadata for ghcr.io/astral-sh/uv:python3.13-trixie-slim@sha256    0.0s
  => [internal] load .dockerignore                                                      0.0s
  => => transferring context: 2B                                                        0.0s
- => CACHED [1/8] FROM ghcr.io/astral-sh/uv:python3.13-trixie-slim@sha256:803d2b80b69  0.0s
- => => resolve ghcr.io/astral-sh/uv:python3.13-trixie-slim@sha256:803d2b80b6913e5628  0.0s
+ => CACHED [1/8] FROM ghcr.io/astral-sh/uv:python3.13-trixie-slim@sha256:c6596cb2d83  0.0s
+ => => resolve ghcr.io/astral-sh/uv:python3.13-trixie-slim@sha256:c6596cb2d83b5631ea  0.0s
  => [internal] load build context                                                      0.0s
  => => transferring context: 115.45kB                                                  0.0s
  => [2/8] RUN pip uninstall -y --root-user-action=ignore pip                           0.9s
@@ -82,6 +82,8 @@ d0f0708d3bb8: Pushed
 a9cbac14dfc0: Pushed
 latest: digest: sha256:e7d7d4897901084d6c309368a332d2d1190220ed3fe2d4766beb06878889821f size: 856
 ==> reconciling Container Apps Job pdt-hello-world-example-b4b1561
+==> removing lock pdt-hello-world-example from ACR pdt232959dc77
+==> removing lock pdt-hello-world-example-in-pdt from Container Apps environment pdt-shared/pdt-eastus2
 Deployed hello-world-example.
 [alert] Deployed hello-world-example to Azure
 
@@ -90,6 +92,7 @@ Starting a run of hello-world-example...
 Started hello-world-example: execution pdt-hello-world-example-b4b1561-mgkps9k.
 run 1 of hello-world-example: started 2026-10-21 22:18:17
 watching for log output for hello-world-example; press Ctrl+C to stop, the run keeps going
+22:18:33         pdt: version 0.1.20
 22:18:33         [alert] Run of hello-world-example started
 22:18:34 INFO    Hello, world!  app=hello-world-example
 22:18:34         [alert] Run of hello-world-example completed
@@ -103,6 +106,7 @@ Next steps:
 
 visch@ubuntu:~/pdt-examples$ pdt logs hello-world-example
 run 1 of hello-world-example: started 2026-10-21 22:18:17, 26s, succeeded, exit 0
+22:18:33         pdt: version 0.1.20
 22:18:33         [alert] Run of hello-world-example started
 22:18:34 INFO    Hello, world!  app=hello-world-example
 22:18:34         [alert] Run of hello-world-example completed

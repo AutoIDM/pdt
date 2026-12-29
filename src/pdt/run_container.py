@@ -9,6 +9,7 @@ port is published on 127.0.0.1 only. Ctrl+C stops the container.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import signal
@@ -22,6 +23,9 @@ from pdt import web_app
 
 # How long a stopped server may take to exit before pdt kills it.
 STOP_WAIT = 10
+# How often, in seconds, pdt prints what its threads (the sign-in proxy, the start-up check)
+# said while it waits for a web app's server.
+PRINT_EVERY = 0.25
 
 
 def read_root() -> Path:
@@ -29,8 +33,11 @@ def read_root() -> Path:
     return config.find_project() / ".pdt" / "storage"
 
 
-def run(app: dict, local_url: str, started: Callable[[], object] = lambda: None) -> int:
-    """Build and run the container; `started` runs once the container starts."""
+def run(app: dict, local_url: str, started: Callable[[], object] = lambda: None,
+        published: int = 0, popen: Callable = subprocess.Popen) -> int:
+    """Build and run the container; `started` runs once the container starts. The app's port
+    is published on 127.0.0.1 at `published` (pdt's sign-in stands at web.port then), else at
+    web.port."""
     problem = docker_problem()
     if problem:
         console.error(f"{console.value(app['name'])} is a container, so {console.value('pdt run')} "
@@ -50,9 +57,19 @@ def run(app: dict, local_url: str, started: Callable[[], object] = lambda: None)
     # A name of its own, so a second `pdt run` never removes the first one's container.
     container = f"pdt-{app['name']}-local-{os.getpid()}"
     command = ["docker", "run", "--rm", "--init", "--name", container,
-               "-p", f"127.0.0.1:{port}:{port}",
+               "-p", f"127.0.0.1:{published or port}:{port}",
                "-e", f"{web_app.ENV_PORT}={port}", "-e", f"{web_app.ENV_URL}={local_url}",
                "-e", f"{web_app.ENV_STORAGE_READ_DIR}={web_app.STORAGE_READ_DIR}"]
+    if app["storage_read"]:
+        read_urls = {other: Path(web_app.STORAGE_READ_DIR, other).as_uri() + "/"
+                     for other in app["storage_read"]}
+        command += ["-e", f"PDT_STORAGE_READ_URLS={json.dumps(read_urls, sort_keys=True)}"]
+    if app.get("permissions_start", []):
+        # A run in the container cannot reach this computer's pdt, so `jobs.start` there names
+        # the `pdt run` to start by hand.
+        targets = {other: {"provider": "local", "container": True}
+                   for other in app.get("permissions_start", [])}
+        command += ["-e", f"PDT_START_TARGETS={json.dumps(targets, sort_keys=True)}"]
     for other in app["storage_read"]:
         folder = read_root() / other
         folder.mkdir(parents=True, exist_ok=True)
@@ -64,18 +81,17 @@ def run(app: dict, local_url: str, started: Callable[[], object] = lambda: None)
             command += ["-e", name]
     command.append(image)
     console.step(f"running {console.value(image)}")
-    process = start(command)
+    process = start(command, popen)
     started()
     return serve(app["name"], process, container)
 
 
-def start(command: list[str], **options) -> subprocess.Popen:
+def start(command: list[str], popen: Callable = subprocess.Popen, **options) -> subprocess.Popen:
     """Start a server in its own process group, so that pdt stops the whole group: the server
     and every process it starts."""
     if os.name == "nt":
-        return subprocess.Popen(command, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
-                                **options)
-    return subprocess.Popen(command, start_new_session=True, **options)
+        return popen(command, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP, **options)
+    return popen(command, start_new_session=True, **options)
 
 
 def interrupt(process: subprocess.Popen) -> None:
@@ -96,7 +112,12 @@ def serve(name: str, process: subprocess.Popen, container: str = "") -> int:
     """Wait for a web app's server. Ctrl+C reaches only pdt, because the server has its own
     process group; pdt stops the group, kills it after STOP_WAIT, and stops the container."""
     try:
-        return process.wait()
+        while True:
+            console.drain()
+            try:
+                return process.wait(PRINT_EVERY)
+            except subprocess.TimeoutExpired:
+                pass
     except KeyboardInterrupt:
         try:
             interrupt(process)

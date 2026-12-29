@@ -1,5 +1,3 @@
-"""release_notes.py: grouping by Conventional Commits type and the summary."""
-
 import importlib.util
 import json
 import sys

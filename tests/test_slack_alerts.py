@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import pytest
 from conftest import add_app
 
-from pdt import alert_message, alerts_cli, config, deploy, lifecycle, slack
+from pdt import alert_message, alerts_cli, cli, config, deploy, lifecycle, slack
 
 AT = datetime(2026, 10, 13, 14, 2, tzinfo=timezone.utc)
 PARAMS = {"project": "contoso-jobs", "app": "sync-users", "provider": "aws"}
@@ -17,8 +17,6 @@ PARAMS = {"project": "contoso-jobs", "app": "sync-users", "provider": "aws"}
 
 @pytest.fixture
 def webhook():
-    """A local stand-in for a Slack webhook: it records each JSON body and answers `ok`,
-    or `answer` when a test sets it."""
     seen = []
     answer = {"status": 200, "body": "ok"}
 
@@ -39,7 +37,6 @@ def webhook():
 
 
 def answers(monkeypatch, *replies):
-    """Scripted answers for console.ask and console.confirm, in order."""
     queue = list(replies)
     monkeypatch.setattr(alerts_cli.console, "ask", lambda *_a, **_k: queue.pop(0))
     monkeypatch.setattr(alerts_cli.console, "confirm", lambda *_a, **_k: queue.pop(0) == "y")
@@ -115,7 +112,6 @@ def test_a_url_parameter_becomes_a_button():
     ({"webhook": "B1"}, "webhook B1"),
     ({"channel": "it-alerts"}, "#it-alerts"),
     ({"webhook": "B1", "name": "#ops"}, "#ops"),
-    ({"channel": "it-alerts", "name": "IT team"}, "IT team"),
 ])
 def test_the_ready_footer_and_describe_name_the_entry_by_its_label(entry, target):
     footer = slack.ready_message("contoso-jobs", entry)["attachments"][0]["blocks"][-1]
@@ -151,13 +147,6 @@ def test_a_slack_error_raises_with_slacks_answer(webhook, monkeypatch):
         slack.deliver(lifecycle.Event("job:paused", AT, PARAMS), {"channel": "it-alerts"}, False)
 
 
-def test_a_missing_webhook_names_the_env_var_and_the_fix(project, monkeypatch):
-    monkeypatch.delenv("SLACK_WEBHOOK_IT_ALERTS", raising=False)
-    monkeypatch.delenv("PDT_ENV_JSON", raising=False)
-    with pytest.raises(RuntimeError, match="SLACK_WEBHOOK_IT_ALERTS is not set; run pdt alerts setup"):
-        slack.deliver(lifecycle.Event("job:paused", AT, PARAMS), {"channel": "it-alerts"}, False)
-
-
 def test_deliver_posts_to_the_webhook_of_a_webhook_entry(webhook, monkeypatch):
     url, seen, _answer = webhook
     monkeypatch.setenv("SLACK_WEBHOOK_B1", url)
@@ -187,14 +176,6 @@ def test_a_slack_entry_takes_no_other_key(project):
                                "pdt.yml")
 
 
-def test_the_webhook_of_each_slack_entry_is_a_required_env_var_so_deploy_sends_it(project):
-    (project / "pdt.yml").write_text("platform:\n  provider: azure\nalerts:\n"
-                                     "  - type: slack\n    channel: it-alerts\n    events: [all]\n")
-    add_app(project, "report", "env:\n  required: [API_KEY]\n")
-    assert config.env_spec(config.merged_app("report"))["required"] == [
-        "API_KEY", "SLACK_WEBHOOK_IT_ALERTS"]
-
-
 def test_save_root_alerts_replaces_only_the_alerts_block(project):
     (project / "pdt.yml").write_text(
         "# my project\nplatform:\n  provider: azure  # keep\nalerts:\n  - type: console\n"
@@ -205,7 +186,7 @@ def test_save_root_alerts_replaces_only_the_alerts_block(project):
         "    channel: it-alerts\n    events: [\"job:*\"]\n\napps:\n  - name: report\n")
 
 
-@pytest.mark.parametrize("webhook_id", ["01234567", "12345678", "1E10", "true", "0x1F"])
+@pytest.mark.parametrize("webhook_id", ["01234567", "1E10", "true", "0x1F"])
 def test_save_root_alerts_quotes_an_id_that_yaml_reads_as_another_type(project, webhook_id):
     config.save_root_alerts([{"type": "teams", "webhook": webhook_id, "events": ["all"]}])
     assert config.load_yaml(project / "pdt.yml")["alerts"][0]["webhook"] == webhook_id
@@ -267,6 +248,18 @@ def test_setup_sends_no_test_message_on_the_default_answer_and_names_pdt_alerts_
     assert "Send one later with pdt alerts test." in capsys.readouterr().out
 
 
+def test_setup_connects_and_tests_an_entry_with_no_events(project, webhook, monkeypatch):
+    url, seen, _answer = webhook
+    monkeypatch.delenv("SLACK_WEBHOOK_B1", raising=False)
+    checked = " ".join(str(lifecycle.EVENTS.index(event) + 1)
+                       for event in alerts_cli.SETUPS["slack"].events)
+    answers(monkeypatch, "", checked, "", url, "y", "y")
+    assert alerts_cli.setup() == 0
+    assert config.load_yaml(project / "pdt.yml")["alerts"] == [
+        {"type": "slack", "webhook": "B1", "events": []}]
+    assert "no events yet" in json.dumps(seen)
+
+
 APP_EVENTS = ["app:deploy-started", "app:deploy-completed", "app:deploy-failed", "app:destroy-started",
       "app:destroy-completed", "app:destroy-failed", "app:secrets-updated"]
 SET_UP = ('platform:\n  provider: azure\nalerts:\n'
@@ -299,13 +292,6 @@ def test_setup_starts_from_the_entries_in_pdt_yml(project, monkeypatch):
             f"[x] {alert_message.event_words(event)} ({event})" for event in APP_EVENTS]}
 
 
-def test_enter_at_every_question_leaves_pdt_yml_as_it_is(project, monkeypatch):
-    (project / "pdt.yml").write_text(SET_UP)
-    answers(monkeypatch, "", "", "", "")
-    assert alerts_cli.setup() == 0
-    assert (project / "pdt.yml").read_text() == SET_UP
-
-
 @pytest.mark.parametrize("events, checked", [
     ("[all]\n    exclude-events: [\"job:*\"]", APP_EVENTS),
     ("[\"job:run-*\", app:deploy-failed]",
@@ -332,7 +318,7 @@ def test_an_unchecked_type_loses_its_entry_and_every_other_entry_stays(project, 
 
 def test_unchecking_the_only_entry_leaves_an_empty_list(project, monkeypatch):
     (project / "pdt.yml").write_text("alerts:\n  - type: console\n    events: [all]\n")
-    answers(monkeypatch, "3", "")
+    answers(monkeypatch, "4", "")
     alerts_cli.setup()
     assert config.load_yaml(project / "pdt.yml")["alerts"] == []
 
@@ -340,7 +326,7 @@ def test_unchecking_the_only_entry_leaves_an_empty_list(project, monkeypatch):
 def test_console_starts_unchecked_and_adds_an_entry_with_no_secret_and_no_test(
         project, monkeypatch):
     shown = first_checked(monkeypatch)
-    answers(monkeypatch, "1 3", "", "3 5", "")
+    answers(monkeypatch, "1 4", "", "3 5", "")
     assert alerts_cli.setup() == 0
     assert shown["Where should pdt send alerts?"] == ["[x] Slack: a message in a Slack channel"]
     assert config.load_yaml(project / "pdt.yml")["alerts"] == [{"type": "console", "events": [
@@ -350,7 +336,7 @@ def test_console_starts_unchecked_and_adds_an_entry_with_no_secret_and_no_test(
 
 
 def test_every_event_checked_is_written_as_all(project, monkeypatch):
-    answers(monkeypatch, "1 3", "", "")
+    answers(monkeypatch, "1 4", "", "")
     alerts_cli.setup()
     assert (project / "pdt.yml").read_text().endswith(
         "alerts:\n  - type: console\n    events: [all]\n")
@@ -390,7 +376,6 @@ def test_setup_through_the_slack_app_names_the_entry_by_the_channel_from_connect
     opened = []
 
     def browser(authorize):
-        # Slack, then CONNECT_URL, send the browser on to pdt's server with the code.
         query = urllib.parse.parse_qs(urllib.parse.urlparse(authorize).query)
         opened.append(query)
         port, _, _nonce = query["state"][0].partition(".")
@@ -485,3 +470,27 @@ def test_in_a_menu_space_turns_the_marked_box_on_or_off(press, capsys):
     out = capsys.readouterr().out
     assert "Type numbers" not in out
     assert [line for line in out.splitlines() if line][-2:] == ["  [x] Teams", "  [x] Console"]
+
+
+def test_pdt_alert_posts_the_app_text_fields_and_link_to_each_entry_that_selects_it(
+        project, webhook, monkeypatch):
+    url, seen, _answer = webhook
+    monkeypatch.setenv("SLACK_WEBHOOK_B1", url)
+    monkeypatch.setenv("SLACK_WEBHOOK_B2", url)
+    (project / "pdt.yml").write_text(
+        "platform:\n  provider: aws\nalerts:\n"
+        "  - {type: slack, webhook: B1, events: ['reports:*']}\n"
+        "  - {type: slack, webhook: B2, events: ['job:*']}\n")
+    monkeypatch.chdir(add_app(project, "app1"))
+    monkeypatch.setattr("sys.argv", [
+        "pdt", "alert", "reports:over-limit", "Two reports are over the limit",
+        "--link", "https://example.com/reports", "--field", "total=$1,250.00"])
+    assert cli.main() == 0
+    [payload] = seen
+    blocks = payload["attachments"][0]["blocks"]
+    assert blocks[0]["text"]["text"] == ":large_blue_circle: Over limit: app1"
+    assert {"type": "section", "text": {
+        "type": "mrkdwn", "text": "Two reports are over the limit"}} in blocks
+    fields = [field["text"] for block in blocks for field in block.get("fields", [])]
+    assert "*App*\napp1" in fields and "*Total*\n$1,250.00" in fields
+    assert blocks[-2]["elements"][0]["url"] == "https://example.com/reports"

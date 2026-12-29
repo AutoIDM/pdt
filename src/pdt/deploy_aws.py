@@ -7,13 +7,13 @@
 #     "pyyaml",
 #     "rich",
 #     "python-dotenv",
+#     "cryptography",
+#     "pyjwt",
 #     "backoff",
 #     "fsspec",
 #     "s3fs>=2024",
 #     "duckdb",
 #     "certifi",
-#     "cryptography",
-#     "pyjwt",
 # ]
 # ///
 """Deploy an app to AWS.
@@ -65,7 +65,7 @@ from pdt import config, console, grants, storage_cli
 from pdt.deploy_common import (
     STORE_PREFIX, STORE_TAGS, CostEstimate, cached_price, convert_from_usd, fail, fetch_json,
     keeps_secret, run_main, store_cost_label, store_name)
-from pdt.utils import email_auth
+from pdt.runs_cli import LOG_RETENTION_DAYS
 from pdt.utils.env_secret import private_file
 from pdt.utils.storage import Store
 
@@ -77,6 +77,10 @@ ASSUMED_RUN_MINUTES = 5.0
 RECENT_RUNS = 3
 PRICE_LIST_URL = "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/{offer}/current/{region}/index.json"
 ROLE_PROPAGATION_DELAYS = (1, 2, 4, 8)
+CONFLICT_CODES = {"ConcurrentModification", "ConcurrentModificationException",
+                  "OperationAborted"}
+CONFLICT_DELAYS = (1, 2, 4, 8)
+NEW_BUCKET_DELAYS = (1, 2, 4)
 # preflight alone sends one SimulatePrincipalPolicy per policy statement, and IAM
 # throttles that burst. The default legacy mode waits at most 15 seconds in all.
 RETRIES = Config(retries={"mode": "standard", "total_max_attempts": 8})
@@ -92,6 +96,7 @@ COMMON_ACTIONS = [
     "iam:DeleteRole",
     "iam:DeleteRolePolicy",
     "iam:GetRole",
+    "iam:GetRolePolicy",
     "iam:ListRolePolicies",
     "iam:ListRoleTags",
     "iam:PassRole",
@@ -154,8 +159,8 @@ BUILD_BUCKET_PREFIX = "pdt-build"
 # deployer_policy prints these and preflight simulates them, so both agree.
 POLICY_SCOPES = [
     {"Action": ["iam:CreateRole", "iam:DeleteRole", "iam:DeleteRolePolicy", "iam:GetRole",
-                "iam:ListRolePolicies", "iam:ListRoleTags", "iam:PutRolePolicy",
-                "iam:TagRole", "iam:UpdateAssumeRolePolicy"],
+                "iam:GetRolePolicy", "iam:ListRolePolicies", "iam:ListRoleTags",
+                "iam:PutRolePolicy", "iam:TagRole", "iam:UpdateAssumeRolePolicy"],
      "Resource": [ROLE_ARN]},
     # The job definition hands the execution and job roles to Batch, which runs them
     # as ECS tasks; the schedule hands its role to the scheduler, and the CodeBuild
@@ -205,8 +210,9 @@ POLICY_SCOPES = [
      "Resource": ["arn:aws:codebuild:{region}:{account}:project/pdt"]},
     {"Action": ["ecr:BatchCheckLayerAvailability", "ecr:BatchDeleteImage",
                 "ecr:CompleteLayerUpload", "ecr:CreateRepository", "ecr:DeleteRepository",
-                "ecr:DescribeImages", "ecr:DescribeRepositories", "ecr:InitiateLayerUpload",
-                "ecr:ListImages", "ecr:PutImage", "ecr:TagResource", "ecr:UploadLayerPart"],
+                "ecr:DescribeImages", "ecr:DescribeRepositories", "ecr:GetLifecyclePolicy",
+                "ecr:InitiateLayerUpload", "ecr:ListImages", "ecr:PutImage",
+                "ecr:PutLifecyclePolicy", "ecr:TagResource", "ecr:UploadLayerPart"],
      "Resource": ["arn:aws:ecr:{region}:{account}:repository/pdt"]},
     {"Action": ["batch:CreateComputeEnvironment", "batch:DeleteComputeEnvironment",
                 "batch:UpdateComputeEnvironment"],
@@ -221,7 +227,8 @@ POLICY_SCOPES = [
     {"Action": ["batch:SubmitJob"],
      "Resource": [BATCH_ARNS["job_definition"], BATCH_ARNS["job_definition_revision"],
                   BATCH_ARNS["job_queue"]]},
-    {"Action": ["batch:TagResource"], "Resource": list(BATCH_ARNS.values())},
+    {"Action": ["batch:TagResource", "batch:UntagResource"],
+     "Resource": list(BATCH_ARNS.values())},
     # A Batch job ARN holds the job ID, not its name, so the managed-by tag scopes a job. A job
     # gets the tag in its SubmitJob, and AWS checks TagResource for the tags of a SubmitJob.
     {"Action": ["batch:TagResource"], "Resource": [BATCH_JOB_ARN],
@@ -272,7 +279,7 @@ def not_found(exc: Exception) -> bool:
     if error_code(exc) in {
         "NoSuchEntity", "ResourceNotFoundException", "ResourceNotFound",
         "ClusterNotFoundException", "RepositoryNotFoundException", "ImageNotFoundException",
-        "InvalidGroup.NotFound",
+        "InvalidGroup.NotFound", "LifecyclePolicyNotFoundException",
     }:
         return True
     # ECS and Batch report a missing task definition family or job queue as a
@@ -280,6 +287,38 @@ def not_found(exc: Exception) -> bool:
     message = getattr(exc, "response", {}).get("Error", {}).get("Message", "")
     return error_code(exc) == "ClientException" and (
         "Unable to describe task definition" in message or "does not exist" in message)
+
+
+def already_exists(exc: Exception) -> bool:
+    if error_code(exc) in {
+        "EntityAlreadyExists", "RepositoryAlreadyExistsException", "InvalidGroup.Duplicate",
+        "ResourceAlreadyExistsException", "ConflictException", "BucketAlreadyOwnedByYou",
+    }:
+        return True
+    # Batch reports an existing job queue or compute environment as a generic ClientException.
+    message = getattr(exc, "response", {}).get("Error", {}).get("Message", "")
+    return error_code(exc) == "ClientException" and "already exists" in message.lower()
+
+
+def create_if_absent(call, **kwargs) -> bool:
+    """Run a create call; False when AWS answers that the resource already exists.
+
+    A deploy of another app, in another process, can create a shared resource between our
+    check and our create.
+    """
+    try:
+        call(**kwargs)
+    except Exception as exc:
+        if not already_exists(exc):
+            raise
+        return False
+    return True
+
+
+def with_conflict_retry(operation, name: str, sleep=time.sleep):
+    """Run `operation` again while a deploy of another app changes the same shared resource."""
+    return retry(operation, lambda exc: error_code(exc) in CONFLICT_CODES, name,
+                 "changed by another deploy", "changed", CONFLICT_DELAYS, sleep, result=False)
 
 
 def delete_if_present(call, **kwargs) -> bool:
@@ -418,7 +457,7 @@ def principal_arn(identity_arn: str, account: str) -> str:
 
 
 def can_ask() -> bool:
-    return email_auth.can_prompt(None)
+    return config.can_prompt(None)
 
 
 def ask(prompt: str) -> str:
@@ -946,36 +985,57 @@ def trust_policy(service: str) -> str:
 
 def ensure_role(iam, name: str, service: str, policy_name: str,
                 statements: list[dict]) -> str:
+    """Create or update the role, and write no trust policy or inline policy that the role
+    already holds. boto3 returns both policies as mappings.
+
+    The CodeBuild role is shared, so a deploy of another app can create or change it at the
+    same time: a create it made first, or a change it is making, is no error."""
+    label = f"IAM role {console.value(name)}"
     boundary = os.environ.get(BOUNDARY_ENV)
     try:
         role = iam.get_role(RoleName=name)["Role"]
-        if not has_managed_tag(role.get("Tags", []), "Key", "Value"):
-            fail(f"IAM role {console.value(name)} exists but is not managed by PDT")
-        if boundary:
-            iam.put_role_permissions_boundary(RoleName=name, PermissionsBoundary=boundary)
-        iam.update_assume_role_policy(
-            RoleName=name, PolicyDocument=trust_policy(service))
-        iam.tag_role(RoleName=name, Tags=iam_tags())
     except Exception as exc:
         if not not_found(exc):
             raise
-        role = iam.create_role(
-            RoleName=name,
-            AssumeRolePolicyDocument=trust_policy(service),
-            Description="Managed by PDT",
-            Tags=iam_tags(),
-            **({"PermissionsBoundary": boundary} if boundary else {}),
-        )["Role"]
+        try:
+            role = iam.create_role(
+                RoleName=name,
+                AssumeRolePolicyDocument=trust_policy(service),
+                Description="Managed by PDT",
+                Tags=iam_tags(),
+                **({"PermissionsBoundary": boundary} if boundary else {}),
+            )["Role"]
+            created = True
+        except Exception as create_exc:
+            if not already_exists(create_exc):
+                raise
+            role = iam.get_role(RoleName=name)["Role"]
+            created = False
+    else:
+        created = False
+    if not created:
+        if not has_managed_tag(role.get("Tags", []), "Key", "Value"):
+            fail(f"IAM role {console.value(name)} exists but is not managed by PDT")
+        held = role.get("PermissionsBoundary", {}).get("PermissionsBoundaryArn")
+        if boundary and held != boundary:
+            with_conflict_retry(lambda: iam.put_role_permissions_boundary(
+                RoleName=name, PermissionsBoundary=boundary), label)
+        if role.get("AssumeRolePolicyDocument") != json.loads(trust_policy(service)):
+            with_conflict_retry(lambda: iam.update_assume_role_policy(
+                RoleName=name, PolicyDocument=trust_policy(service)), label)
+    document = {"Version": "2012-10-17", "Statement": statements}
+    current = None
     for existing in iam.list_role_policies(RoleName=name).get("PolicyNames", []):
         if existing != policy_name or not statements:
-            iam.delete_role_policy(RoleName=name, PolicyName=existing)
-    if not statements:
+            with_conflict_retry(lambda existing=existing: iam.delete_role_policy(
+                RoleName=name, PolicyName=existing), label)
+        else:
+            current = iam.get_role_policy(RoleName=name, PolicyName=existing)["PolicyDocument"]
+    if not statements or current == document:
         return role["Arn"]
-    document = json.dumps({
-        "Version": "2012-10-17", "Statement": statements,
-    }, sort_keys=True)
-    iam.put_role_policy(
-        RoleName=name, PolicyName=policy_name, PolicyDocument=document)
+    with_conflict_retry(lambda: iam.put_role_policy(
+        RoleName=name, PolicyName=policy_name,
+        PolicyDocument=json.dumps(document, sort_keys=True)), label)
     return role["Arn"]
 
 
@@ -1003,6 +1063,18 @@ def store_statements(bucket: str, app_name: str, account: str) -> list[dict]:
     ]
 
 
+def store_read_statements(bucket: str, app_names: list[str], account: str) -> list[dict]:
+    owner = {"StringEquals": {"s3:ResourceAccount": account}}
+    return [
+        {"Effect": "Allow", "Action": ["s3:GetObject"],
+         "Resource": [f"arn:aws:s3:::{bucket}/{name}/*" for name in app_names],
+         "Condition": owner},
+        {"Effect": "Allow", "Action": ["s3:ListBucket"],
+         "Resource": f"arn:aws:s3:::{bucket}",
+         "Condition": {**owner, "StringLike": {"s3:prefix": [f"{name}/*" for name in app_names]}}},
+    ]
+
+
 def store_exists(s3, name: str, account: str) -> bool:
     """Another account can create a bucket of pdt's name and tag, so S3 checks the owner."""
     try:
@@ -1017,16 +1089,28 @@ def store_exists(s3, name: str, account: str) -> bool:
         raise
 
 
+def bucket_tags(s3, name: str) -> list[dict]:
+    try:
+        return s3.get_bucket_tagging(Bucket=name).get("TagSet", [])
+    except ClientError as exc:
+        if error_code(exc) == "NoSuchTagSet":
+            return []
+        raise
+
+
 def ensure_store(s3, name: str, account: str, region: str,
                  tags: dict[str, str] = STORE_TAGS) -> None:
-    if store_exists(s3, name, account):
-        tags = s3.get_bucket_tagging(Bucket=name).get("TagSet", [])
-        if not has_managed_tag(tags, "Key", "Value"):
-            fail(f"S3 bucket {console.value(name)} exists but is not managed by PDT")
-        return
+    """Create the shared bucket, or check that pdt manages it. A deploy of another app that
+    created it a moment ago tags it right after, so the check waits a few seconds for the tag."""
     location = {} if region == "us-east-1" else {
         "CreateBucketConfiguration": {"LocationConstraint": region}}
-    s3.create_bucket(Bucket=name, **location)
+    if store_exists(s3, name, account) or not create_if_absent(s3.create_bucket, Bucket=name, **location):
+        for delay in (*NEW_BUCKET_DELAYS, None):
+            if has_managed_tag(bucket_tags(s3, name), "Key", "Value"):
+                return
+            if delay is None:
+                fail(f"S3 bucket {console.value(name)} exists but is not managed by PDT")
+            time.sleep(delay)
     s3.put_public_access_block(Bucket=name, PublicAccessBlockConfiguration={
         "BlockPublicAcls": True, "IgnorePublicAcls": True,
         "BlockPublicPolicy": True, "RestrictPublicBuckets": True,
@@ -1108,9 +1192,11 @@ def ensure_log_group(logs, name: str) -> None:
         tags = logs.list_tags_for_resource(resourceArn=arn).get("tags", {})
         if tags.get("managed-by") != "pdt":
             fail(f"CloudWatch log group {console.value(name)} exists but is not managed by PDT")
+        if group.get("retentionInDays") == LOG_RETENTION_DAYS:
+            return
     else:
-        logs.create_log_group(logGroupName=name, tags=MANAGED_TAGS)
-    logs.put_retention_policy(logGroupName=name, retentionInDays=30)
+        create_if_absent(logs.create_log_group, logGroupName=name, tags=MANAGED_TAGS)
+    logs.put_retention_policy(logGroupName=name, retentionInDays=LOG_RETENTION_DAYS)
 
 
 def ensure_secret(secrets, name: str, payload: str) -> str:
@@ -1129,7 +1215,6 @@ def ensure_secret(secrets, name: str, payload: str) -> str:
             value = None
         if value != payload:
             secrets.put_secret_value(SecretId=name, SecretString=payload)
-        secrets.tag_resource(SecretId=arn, Tags=iam_tags())
         return arn
     except Exception as exc:
         if not not_found(exc):
@@ -1234,7 +1319,16 @@ def ensure_schedule_group(scheduler) -> None:
     except Exception as exc:
         if not not_found(exc):
             raise
-        scheduler.create_schedule_group(Name=SCHEDULE_GROUP, Tags=iam_tags())
+        create_if_absent(scheduler.create_schedule_group, Name=SCHEDULE_GROUP, Tags=iam_tags())
+
+
+def holds(current, wanted) -> bool:
+    """Whether `current`, as AWS describes a resource, holds each value of `wanted`. AWS adds
+    defaults that pdt does not set, so a key that `wanted` does not name does not count."""
+    if isinstance(wanted, dict):
+        return isinstance(current, dict) and all(holds(current.get(key), value)
+                                                 for key, value in wanted.items())
+    return current == wanted
 
 
 def ensure_schedule(scheduler, name: str, expression: str, timezone: str,
@@ -1256,8 +1350,9 @@ def ensure_schedule(scheduler, name: str, expression: str, timezone: str,
         },
     }
     try:
-        scheduler.get_schedule(Name=name, GroupName=SCHEDULE_GROUP)
-        with_role_propagation_retry(lambda: scheduler.update_schedule(**request))
+        current = scheduler.get_schedule(Name=name, GroupName=SCHEDULE_GROUP)
+        if not holds(current, request):
+            with_role_propagation_retry(lambda: scheduler.update_schedule(**request))
     except Exception as exc:
         if not not_found(exc):
             raise
@@ -1471,7 +1566,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=(
         "deploy", "destroy", "login", "storage", "secrets", "runs", "logs",
-        "pause", "unpause", "start", "kill", "mr-run"))
+        "pause", "unpause", "start", "deployed", "kill", "mr-run"))
     parser.add_argument("app")
     parser.add_argument("rest", nargs="*")
     parser.add_argument("--yes", action="store_true")
@@ -1498,6 +1593,8 @@ def main() -> int:
             return batch.pause(app, ensure_session(app), args.command == "pause")
         if args.command == "start":
             return batch.start(app, ensure_session(app), "--follow" in args.rest)
+        if args.command == "deployed":
+            return batch.deployed(app, ensure_session(app))
         if args.command == "kill":
             return batch.kill(app, ensure_session(app))
         if args.command == "mr-run":

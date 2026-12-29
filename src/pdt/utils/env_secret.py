@@ -48,11 +48,14 @@ def current() -> str:
 def update(name: str, new_value: str) -> None:
     store = backend()
     values = store.read()
+    unchanged = values.get(name) == new_value
     values[name] = new_value
-    store.write(values)
+    if not unchanged:
+        store.write(values)
     os.environ[name] = new_value
     os.environ["PDT_ENV_JSON"] = json.dumps(values, sort_keys=True)
-    log("info", "env var stored", name=name, target=store.describe())
+    if not unchanged:
+        log("info", "env var stored", name=name, target=store.describe())
     if isinstance(store, EnvFile):
         set_deployed(name, new_value)
 
@@ -146,11 +149,11 @@ class KeyVault(Backend):
     def write(self, values: dict[str, str]) -> None:
         # The tags mark pdt's ownership.
         client = self.client()
-        tags = client.get_secret(self.name).properties.tags
-        added = client.set_secret(self.name, json.dumps(values, sort_keys=True), tags=tags)
-        for version in client.list_properties_of_secret_versions(self.name):
-            if version.version != added.properties.version and version.enabled:
-                client.update_secret_properties(self.name, version.version, enabled=False)
+        previous = client.get_secret(self.name).properties
+        added = client.set_secret(self.name, json.dumps(values, sort_keys=True),
+                                  tags=previous.tags)
+        if previous.version != added.properties.version and previous.enabled:
+            client.update_secret_properties(self.name, previous.version, enabled=False)
 
 
 class EnvFile(Backend):

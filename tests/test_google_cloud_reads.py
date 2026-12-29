@@ -28,9 +28,6 @@ class CutOff(io.BytesIO):
 
 
 class FakeOpener:
-    """The network of the real api_json: each request gets the next of `answers`, a dict to
-    send as JSON, bytes to send as they are, or an exception to raise."""
-
     def __init__(self, *answers):
         self.answers = list(answers)
         self.requests = []
@@ -106,7 +103,7 @@ def test_a_failed_read_in_a_worker_prints_nothing_and_runs_gcloud_once_asked(mon
 
 def test_a_read_run_again_in_the_main_thread_sends_no_request_twice(monkeypatch):
     sa = "pdt-web-dashboard@p.iam.gserviceaccount.com"
-    grant = {"bindings": [{"role": gweb.READ_ROLE, "members": [f"serviceAccount:{sa}"]}]}
+    grant = {"bindings": [{"role": gc.READ_ROLE, "members": [f"serviceAccount:{sa}"]}]}
     sent = []
 
     def answer(request):
@@ -129,11 +126,11 @@ def test_a_read_run_again_in_the_main_thread_sends_no_request_twice(monkeypatch)
     monkeypatch.setattr(gc, "API_OPENER", Opener())
     monkeypatch.setattr(gc, "ACCESS_TOKEN", ("ya29.token", time.monotonic()))
     asked = []
-    monkeypatch.setattr(gc, "describe_json", lambda *args: asked.append(
-        (args[-1], threading.current_thread())) or {})
+    monkeypatch.setattr(gc, "gcloud", lambda *args: asked.append(
+        (args[3], threading.current_thread())) or subprocess.CompletedProcess(args, 0, "{}", ""))
     with gc.ThreadPoolExecutor(2) as pool:
-        read = gc.submit(pool, gweb.held_reads, "pdt-data-x", sa, "own")
-        assert read() == ["a", "c"]
+        read = gc.submit(pool, gc.held_reads, "pdt-data-x", sa, "own")
+        assert read() == (["a", "c"], "")
     assert sorted(sent) == sorted(set(sent)) and len(sent) == 4
     assert asked == [("gs://pdt-data-x/b/", threading.main_thread())]
 
@@ -215,7 +212,6 @@ def test_an_old_token_is_read_again(monkeypatch):
 
 
 def pages(monkeypatch, answers):
-    """api_json that gives `answers` in turn; an exception in the list is raised."""
     urls = []
 
     def read(url, data=None):
@@ -245,7 +241,7 @@ def test_a_failed_later_page_gives_only_the_gcloud_list(monkeypatch):
     assert listed == [{"name": "a/"}, {"name": "b/"}]
 
 
-def test_the_secret_value_is_the_decoded_payload(monkeypatch):
+def test_the_secret_value_is_the_decoded_payload(project, monkeypatch):
     payload = json.dumps({"TOKEN": "é>?~"})
     urls = pages(monkeypatch, [{"payload": {"data": base64.b64encode(payload.encode()).decode()}},
                                None])
@@ -254,7 +250,7 @@ def test_the_secret_value_is_the_decoded_payload(monkeypatch):
     assert gc.secret_value("p", "pdt-report-env") is None
 
 
-def test_the_secret_value_from_gcloud_is_url_safe_base64(monkeypatch):
+def test_the_secret_value_from_gcloud_is_url_safe_base64(project, monkeypatch):
     payload = json.dumps({"TOKEN": "é>?~"})
     data = base64.urlsafe_b64encode(payload.encode()).decode()
     assert "-" in data or "_" in data
@@ -265,10 +261,10 @@ def test_the_secret_value_from_gcloud_is_url_safe_base64(monkeypatch):
 
 def test_a_held_read_is_a_read_grant_on_another_apps_folder(monkeypatch):
     sa = "pdt-web-dashboard@p.iam.gserviceaccount.com"
-    policies = {"warehouse": [{"role": gweb.READ_ROLE, "members": [f"serviceAccount:{sa}"]}],
-                "dashboard": [{"role": gweb.READ_ROLE, "members": [f"serviceAccount:{sa}"]}],
+    policies = {"warehouse": [{"role": gc.READ_ROLE, "members": [f"serviceAccount:{sa}"]}],
+                "dashboard": [{"role": gc.READ_ROLE, "members": [f"serviceAccount:{sa}"]}],
                 "other": [{"role": gc.STORE_ROLE, "members": [f"serviceAccount:{sa}"]}],
-                "sales": [{"role": gweb.READ_ROLE, "members": ["serviceAccount:x@p"]}]}
+                "sales": [{"role": gc.READ_ROLE, "members": ["serviceAccount:x@p"]}]}
     urls = []
 
     def read(url, data=None):
@@ -282,7 +278,7 @@ def test_a_held_read_is_a_read_grant_on_another_apps_folder(monkeypatch):
         return {"bindings": policies[folder]}
 
     monkeypatch.setattr(gc, "api_json", read)
-    assert gweb.held_reads("pdt-data-x", sa, "dashboard") == ["warehouse"]
+    assert gc.held_reads("pdt-data-x", sa, "dashboard") == (["warehouse"], "")
     assert ("https://storage.googleapis.com/storage/v1/b/pdt-data-x/managedFolders/warehouse%2F/iam"
             "?optionsRequestedPolicyVersion=3") in urls
     assert not any("/managedFolders/dashboard" in url for url in urls)
@@ -290,7 +286,7 @@ def test_a_held_read_is_a_read_grant_on_another_apps_folder(monkeypatch):
 
 def test_a_bucket_that_does_not_exist_holds_no_reads(monkeypatch):
     monkeypatch.setattr(gc, "api_json", lambda url, data=None: None)
-    assert gweb.held_reads("pdt-data-x", "sa@p", "dashboard") == []
+    assert gc.held_reads("pdt-data-x", "sa@p", "dashboard") == ([], "")
 
 
 def test_the_project_number_comes_from_gcloud_when_the_api_fails(monkeypatch):
@@ -334,6 +330,9 @@ def test_the_plan_reads_the_resources_at_the_same_time(project, monkeypatch):
     deadline = time.monotonic() + 10
 
     def read(url, data=None):
+        deploy_label_read = threading.current_thread() is threading.main_thread()
+        if deploy_label_read:
+            return None
         with lock:
             running[0] += 1
             if running[0] == 5:

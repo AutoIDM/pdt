@@ -1,24 +1,14 @@
 """The AutoIDM registrations of this computer, and signed requests to the AutoIDM backend.
 
-A registration is one customer and one installation. `pdt register` writes
-each registration of this computer to `folder()`: <customer_id>.json (the
-installation ID, the customer ID, the API URL, and the command keys) and
-<customer_id>.key (the Ed25519 private key, PEM). `data_folder` is the folder
-that holds them: %ProgramData%\\pdt on Windows, /var/lib/pdt for root on Linux,
-/Library/Application Support/pdt for root on macOS, and the user's own data
-folder for another user. A cloud job and a CI job have no such folder, so each reads
-PDT_INSTALLATION_ID, PDT_INSTALLATION_KEY (the PEM text), PDT_API_URL, and
-PDT_CUSTOMER_ID from its environment, or from the PDT_ENV_JSON secret that
-holds them; when all four are set they win over the files, and a cloud
-registration for another customer is an error, so a job never sends one
-customer's runs under another customer's registration. `post` signs each request with a JWT
-whose `body_sha256` claim holds the SHA-256 of the exact body bytes, and it sends a request again
-after a 429 or a 503, with a growing wait. `clock_offset` corrects each token for a computer with
-a wrong clock: the pdt service sets it at each check-in, and a 401 sets it from the answer's date.
+`pdt register` saves a computer's registrations in `folder()`. A cloud job reads
+its own from SECRET_NAMES, in its environment or in PDT_ENV_JSON. `clock_offset` corrects
+each token on a computer with a wrong clock: the pdt service sets it at each check-in, and a
+401 sets it from the date of the answer.
 """
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import http.client
 import json
@@ -27,13 +17,14 @@ import random
 import secrets
 import ssl
 import sys
+import threading
 import time as time_module
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from base64 import urlsafe_b64encode
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -56,18 +47,17 @@ SECRET_NAMES = (ID_ENV, KEY_ENV, URL_ENV, CUSTOMER_ENV)
 # The hosted runner gives a deploy its command ID and run token, to make the cloud registration.
 RUNNER_ENV = "PDT_RUNNER_REGISTRATION"
 AUDIENCE = "pdt-backend"
-WEBSOCKET_AUDIENCE = "pdt-ws"
 TOKEN_SECONDS = 300
 TIMEOUT_SECONDS = 10
-UPLOAD_TIMEOUT_SECONDS = 15
+UPLOAD_TIMEOUT_SECONDS = 300
 UPLOAD_CHUNK_BYTES = 1024 * 1024
-# The answers of API Gateway when a route passes its throttle or the function has no free slot.
-RETRY_STATUSES = (429, 503)
 RETRY_FIRST_SECONDS = 1.0
 RETRY_MOST_SECONDS = 300.0
 RETRY_LIMIT_SECONDS = 600.0
 CLOCK_SKEW_SECONDS = 60
 clock_offset = 0.0
+# CloudFront refuses a POST to the backend without the SHA-256 of its body in this header.
+BODY_HASH_HEADER = "x-amz-content-sha256"
 
 
 class AutoidmError(RuntimeError):
@@ -79,6 +69,12 @@ class AutoidmError(RuntimeError):
         self.status = status
         self.code = code
 
+    @property
+    def busy(self) -> bool:
+        """True for an answer to send again later: a rate limit, or a server that has no
+        free capacity."""
+        return self.status == 429 or self.status >= 500 or (self.status == 403 and not self.code)
+
 
 @dataclass(frozen=True)
 class Registration:
@@ -86,6 +82,34 @@ class Registration:
     api_url: str
     key: Ed25519PrivateKey
     source: str
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def tls_context() -> ssl.SSLContext:
+    """The roots of this computer, and certifi's. A new Windows computer adds a root to its store
+    only when Windows itself first needs it, so the store can lack the root of AutoIDM's AWS
+    hosts; certifi holds it."""
+    context = ssl.create_default_context()
+    context.load_verify_locations(certifi.where())
+    return context
+
+
+OPENER = urllib.request.build_opener(NoRedirect, urllib.request.HTTPSHandler(context=tls_context()))
+
+
+def encrypted(url: str) -> bool:
+    """True for an https address, and for an http one on this computer."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return False
+    return bool(host) and (parts.scheme == "https" or (
+        parts.scheme == "http" and host in ("127.0.0.1", "::1", "localhost")))
 
 
 def data_folder() -> Path:
@@ -108,6 +132,25 @@ def files(customer: str) -> tuple[Path, Path]:
     return folder() / f"{customer}.json", folder() / f"{customer}.key"
 
 
+def owned_by_administrators(path: Path) -> bool:
+    """Whether SYSTEM or the Administrators group owns `path` on Windows, and it is no link."""
+    if path.is_symlink() or path.is_junction():
+        return False
+    advapi = ctypes.WinDLL("advapi32")
+    owner, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
+    file_object, owner_information = 1, 1
+    error = advapi.GetNamedSecurityInfoW(
+        ctypes.c_wchar_p(str(path)), file_object, owner_information, ctypes.byref(owner), None,
+        None, None, ctypes.byref(descriptor))
+    if error:
+        raise ctypes.WinError(error)
+    try:
+        system, administrators = 22, 26
+        return any(advapi.IsWellKnownSid(owner, kind) for kind in (system, administrators))
+    finally:
+        ctypes.WinDLL("kernel32").LocalFree(descriptor)
+
+
 def load_key(pem: bytes) -> Ed25519PrivateKey:
     key = load_pem_private_key(pem, password=None)
     if not isinstance(key, Ed25519PrivateKey):
@@ -116,7 +159,6 @@ def load_key(pem: bytes) -> Ed25519PrivateKey:
 
 
 def public_key(key: Ed25519PrivateKey) -> str:
-    """The base64url of the 32 raw public key bytes, with no padding."""
     raw = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
     return urlsafe_b64encode(raw).decode().rstrip("=")
 
@@ -126,8 +168,6 @@ def private_pem(key: Ed25519PrivateKey) -> bytes:
 
 
 def environment_values() -> dict[str, str]:
-    """The SECRET_NAMES from the environment, else from PDT_ENV_JSON, or {} when
-    either place lacks one of them."""
     values = {name: os.environ.get(name, "").strip() for name in SECRET_NAMES}
     if all(values.values()):
         return values
@@ -142,17 +182,24 @@ def environment_values() -> dict[str, str]:
 
 
 def registration(customer: str) -> Registration | None:
-    """The cloud registration in the environment, else this computer's registration for
-    `customer`, else None."""
     found = environment_values()
     if found:
         if found[CUSTOMER_ENV] != customer:
             raise AutoidmError(f"the cloud registration {found[ID_ENV]} in the app's secret is "
                                f"for {found[CUSTOMER_ENV]}, and pdt.yml names {customer}; "
                                "deploy the app again to replace it")
-        return Registration(found[ID_ENV], found[URL_ENV].rstrip("/"),
-                            load_key(found[KEY_ENV].encode()), ID_ENV)
+        return cloud_registration(found)
     return machine_registration(customer)
+
+
+def cloud_registration(values: dict[str, str]) -> Registration:
+    """The registration that the SECRET_NAMES of an app's secret hold."""
+    if not encrypted(values[URL_ENV]):
+        raise AutoidmError(f"{URL_ENV} in the app's secret is {values[URL_ENV]!r}, which is "
+                           "not an https address; register the computer that deploys the app "
+                           "at an https address, then deploy the app again")
+    return Registration(values[ID_ENV], values[URL_ENV].rstrip("/"),
+                        load_key(values[KEY_ENV].encode()), ID_ENV)
 
 
 def machine_registration(customer: str) -> Registration | None:
@@ -160,6 +207,11 @@ def machine_registration(customer: str) -> Registration | None:
     if not info.is_file():
         return None
     try:
+        if os.name == "nt":
+            for path in (info.parent.parent, info.parent, info, key):
+                if not owned_by_administrators(path):
+                    raise AutoidmError(f"an administrator does not own {path}, so pdt does not "
+                                       "trust it; run pdt register with a new code")
         saved = json.loads(info.read_text(encoding="utf-8"))
         pem = key.read_bytes()
     except OSError as e:
@@ -169,6 +221,9 @@ def machine_registration(customer: str) -> Registration | None:
     if not (isinstance(saved, dict) and all(isinstance(saved.get(name), str) and saved[name]
                                             for name in ("installation_id", "api_url"))):
         raise AutoidmError(f"{info} does not name an installation_id and an api_url as text")
+    if not encrypted(saved["api_url"]):
+        raise AutoidmError(f"api_url in {info} is {saved['api_url']!r}, which is not an https "
+                           "address")
     return Registration(saved["installation_id"], saved["api_url"].rstrip("/"), load_key(pem),
                         str(info))
 
@@ -178,13 +233,6 @@ def token(found: Registration, data: bytes) -> str:
     return jwt.encode({"iss": found.installation_id, "aud": AUDIENCE, "iat": now,
                        "exp": now + TOKEN_SECONDS, "jti": secrets.token_hex(16),
                        "body_sha256": hashlib.sha256(data).hexdigest()},
-                      found.key, algorithm="EdDSA")
-
-
-def websocket_token(found: Registration) -> str:
-    now = int(time() + clock_offset)
-    return jwt.encode({"iss": found.installation_id, "aud": WEBSOCKET_AUDIENCE, "iat": now,
-                       "exp": now + TOKEN_SECONDS, "jti": secrets.token_hex(16)},
                       found.key, algorithm="EdDSA")
 
 
@@ -200,21 +248,33 @@ def correct_clock(date: str | None) -> None:
         clock_offset = difference
 
 
-def tls_context() -> ssl.SSLContext:
-    """The roots of this computer, and certifi's. A new Windows computer adds a root to its store
-    only when Windows itself first needs it, so the store can lack the root of AutoIDM's AWS
-    hosts; certifi holds it."""
-    context = ssl.create_default_context()
-    context.load_verify_locations(certifi.where())
-    return context
-
-
 def send(url: str, data: bytes | Iterator[bytes], headers: dict[str, str],
          timeout: int = TIMEOUT_SECONDS) -> dict:
+    """The answer to one POST, which ends within `timeout` seconds, however slowly it arrives."""
+    done = []
+
+    def run() -> None:
+        try:
+            done.append(send_now(url, data, headers, timeout))
+        except Exception as e:
+            done.append(e)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if not done:
+        raise AutoidmError(f"AutoIDM did not answer {url} within {timeout} seconds")
+    if isinstance(done[0], Exception):
+        raise done[0]
+    return done[0]
+
+
+def send_now(url: str, data: bytes | Iterator[bytes], headers: dict[str, str],
+             timeout: int) -> dict:
     try:
         request = urllib.request.Request(url, data=data, method="POST",
                                          headers={"Content-Type": "application/json", **headers})
-        with urllib.request.urlopen(request, timeout=timeout, context=tls_context()) as response:
+        with OPENER.open(request, timeout=timeout) as response:
             raw = response.read()
     except urllib.error.HTTPError as e:
         try:
@@ -238,8 +298,25 @@ def send(url: str, data: bytes | Iterator[bytes], headers: dict[str, str],
         raise AutoidmError(f"AutoIDM answered {url} with JSON that does not parse") from None
 
 
+def send_json(url: str, data: bytes, headers: dict[str, str] | None = None) -> dict:
+    return send(url, data, {BODY_HASH_HEADER: hashlib.sha256(data).hexdigest(), **(headers or {})})
+
+
+def retried(call: Callable[[], dict]) -> dict:
+    """`call`, again after a `busy` answer, with a growing random wait."""
+    deadline = time_module.monotonic() + RETRY_LIMIT_SECONDS
+    wait = RETRY_FIRST_SECONDS
+    while True:
+        try:
+            return call()
+        except AutoidmError as e:
+            if not e.busy or time_module.monotonic() > deadline:
+                raise
+        time_module.sleep(random.uniform(wait / 2, wait))
+        wait = min(wait * 2, RETRY_MOST_SECONDS)
+
+
 def answered(answer: dict, what: str, *names: str) -> dict:
-    """`answer`, when each of `names` is a non-empty string in it."""
     missing = [name for name in names if not (isinstance(answer.get(name), str) and answer[name])]
     if missing:
         raise AutoidmError(f"AutoIDM answered {what} without {', '.join(missing)}")
@@ -249,7 +326,7 @@ def answered(answer: dict, what: str, *names: str) -> dict:
 def register(api_url: str, body: dict) -> dict:
     from pdt import managed_services
     data = json.dumps(body).encode()
-    answer = answered(retried(lambda: send(f"{api_url.rstrip('/')}/v1/register", data, {})),
+    answer = answered(send_json(f"{api_url.rstrip('/')}/v1/register", data),
                       "/v1/register", "installation_id", "customer_id")
     if not managed_services.CUSTOMER.fullmatch(answer["customer_id"]):
         raise AutoidmError(f"AutoIDM answered /v1/register with the customer ID "
@@ -263,44 +340,27 @@ def runner_installation(runner: dict, public_key_text: str) -> tuple[dict, str]:
     api_url = runner["api_url"].rstrip("/")
     data = json.dumps({"version": 1, "command_id": runner["command_id"],
                        "public_key": public_key_text}).encode()
-    answer = answered(retried(lambda: send(f"{api_url}/v1/runner/installations", data,
-                                           {"Authorization": f"Bearer {runner['run_token']}"})),
+    answer = answered(retried(lambda: send_json(f"{api_url}/v1/runner/installations", data,
+                                                {"Authorization": f"Bearer {runner['run_token']}"})),
                       "/v1/runner/installations", "installation_id", "customer_id")
     return answer, api_url
 
 
-def retried(call, retry: bool = True) -> dict:
-    """`call`, again after a 429 or a 503, with a growing random wait."""
-    deadline = time_module.monotonic() + RETRY_LIMIT_SECONDS
-    wait = RETRY_FIRST_SECONDS
-    while True:
-        try:
-            return call()
-        except AutoidmError as e:
-            if not retry or e.status not in RETRY_STATUSES or time_module.monotonic() > deadline:
-                raise
-        time_module.sleep(random.uniform(wait / 2, wait))
-        wait = min(wait * 2, RETRY_MOST_SECONDS)
-
-
-def post(found: Registration, path: str, body: dict, retry: bool = True) -> dict:
-    """A signed POST. A new try needs a new token, because a token holds a single-use `jti`."""
+def post(found: Registration, path: str, body: dict, retry: bool = False) -> dict:
+    """A signed POST. A new try needs a new token, because a token works once."""
     data = json.dumps(body).encode()
-    return retried(lambda: send(found.api_url + path, data,
-                                {"Authorization": f"Bearer {token(found, data)}"}), retry)
+
+    def call() -> dict:
+        return send_json(found.api_url + path, data,
+                         {"Authorization": f"Bearer {token(found, data)}"})
+
+    return retried(call) if retry else call()
 
 
 def check_url(url: object, what: str) -> str:
-    """`url` when it is https, or http to this computer (a test or a local server)."""
-    try:
-        target = urllib.parse.urlsplit(str(url))
-        local = target.hostname in ("127.0.0.1", "localhost")
-    except ValueError:
+    if not encrypted(str(url)):
         raise AutoidmError(f"AutoIDM answered {what} with the URL {url!r}, which "
-                           "does not parse") from None
-    if not (target.scheme == "https" or (target.scheme == "http" and local)):
-        raise AutoidmError(f"AutoIDM answered {what} with the URL {url!r}, which "
-                           "is not https")
+                           "is not an https address")
     return str(url)
 
 
@@ -341,11 +401,9 @@ def post_file(place: dict, filename: str, data: bytes | Path, what: str) -> None
         send(url, head + data + tail, headers, UPLOAD_TIMEOUT_SECONDS)
 
 
-def upload(found: Registration, body: dict, data: bytes | Path) -> str:
-    """Ask /v1/uploads for a place for one file (`body` has its kind, project, app, run_id,
-    and filename), send `data` there, and return its key."""
+def upload(found: Registration, body: dict, data: bytes | Path, retry: bool = False) -> str:
     size = data.stat().st_size if isinstance(data, Path) else len(data)
-    place = answered(post(found, "/v1/uploads", {"version": 1, **body, "size": size}),
+    place = answered(post(found, "/v1/uploads", {"version": 1, **body, "size": size}, retry),
                      "/v1/uploads", "url", "key")
     post_file(place, body["filename"], data, "/v1/uploads")
     return place["key"]

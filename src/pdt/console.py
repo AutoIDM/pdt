@@ -38,6 +38,8 @@ from rich.console import Console
 from rich.control import Control
 from rich.markup import escape
 from rich.segment import ControlType
+from rich.status import Status
+from rich.style import Style
 from rich.text import Text
 
 # Each line that a thread other than the main thread printed, in order, for the main
@@ -64,6 +66,10 @@ class MainThreadConsole(Console):
         if main:
             drain()
         super().print(*objects, **options)
+
+    @property
+    def is_terminal(self) -> bool:
+        return super().is_terminal and not _null_device(self.file)
 
     def end_line(self) -> None:
         """End the current line, before any queued line prints."""
@@ -106,14 +112,47 @@ def drain_at_exit() -> None:
 
 atexit.register(drain_at_exit)
 
+
+def _windows_nul(stream: Any) -> bool:
+    """True when `stream` is a character device that is no console, such as NUL. A stream
+    with no file descriptor, a file, and a pipe are none."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    try:
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(stream.fileno()))
+    except (AttributeError, OSError, ValueError):
+        return False
+    kernel32 = ctypes.windll.kernel32
+    return (kernel32.GetFileType(handle) == 2  # FILE_TYPE_CHAR
+            and not kernel32.GetConsoleMode(handle, ctypes.byref(wintypes.DWORD())))
+
+
+def _null_device(stream: Any) -> bool:
+    """True for the Windows null device NUL (`> $null`, `>/dev/null`), which Python's isatty()
+    calls a terminal."""
+    return sys.platform == "win32" and _windows_nul(stream)
+
+
+def isatty(stream: Any) -> bool:
+    """True when `stream` is a terminal that a person can see or type in. Use it in place of
+    the stream's own isatty(), which is also True for the Windows null device."""
+    return stream is not None and stream.isatty() and not _null_device(stream)
+
+
+_color_system = os.environ.get("PDT_COLOR_SYSTEM") or "auto"
 # soft_wrap keeps a long path or command on one logical line: the terminal
 # wraps it at the edge, and rich never re-flows it at a word boundary.
-_console = MainThreadConsole(highlight=False, soft_wrap=True, emoji=False)
+_console = MainThreadConsole(highlight=False, soft_wrap=True, emoji=False,
+                             color_system=_color_system)
 # For a line that goes to stderr, such as a warning or a wait line.
-_errors = MainThreadConsole(stderr=True, highlight=False, soft_wrap=True, emoji=False)
+_errors = MainThreadConsole(stderr=True, highlight=False, soft_wrap=True, emoji=False,
+                            color_system=_color_system)
 
 # The real stdout, for `data`, once `json_output` has moved stdout to stderr.
 _data = None
+
+_copy: Callable[[str], None] | None = None
 
 # Each message `warn_once` or `waiting` has printed in this process.
 _warned: set[str] = set()
@@ -168,7 +207,21 @@ def _wrap(line: Text, hang: int, room: int = 0) -> list[Text]:
     return lines
 
 
+@contextmanager
+def copied(write: Callable[[str], None]) -> Iterator[None]:
+    """Give `write` each line that prints meanwhile too, as plain text."""
+    global _copy
+    _copy = write
+    try:
+        yield
+    finally:
+        _copy = None
+
+
 def _print(message: str | Text, hang: int | None = None, stderr: bool = False) -> None:
+    if _copy is not None:
+        _copy(Text.from_markup(message, emoji=False).plain if isinstance(message, str)
+              else message.plain)
     out = _errors if stderr else _console
     if not out.is_terminal:
         out.print(message)
@@ -243,6 +296,16 @@ def styled(message: str) -> None:
     _print(message)
 
 
+def color_system() -> str | None:
+    """The colour system of the output, such as truecolor, or None when it shows no colour."""
+    return _console.color_system
+
+
+def replay(line: str) -> None:
+    """A line that another pdt process printed, with its colour codes."""
+    _print(Text.from_ansi(line))
+
+
 def status(message: str) -> None:
     """A line about work in progress, such as a fetch or a login."""
     _print(f"[dim]{message}[/]")
@@ -265,26 +328,41 @@ class Wait:
         return line
 
 
+def _spinner(line: Any) -> Status:
+    """A spinner for `line`. A character that the output's encoding has no code for, such as a
+    Braille frame on a cp1252 stream, prints as ?, so a progress line cannot fail a command."""
+    reconfigure = getattr(_console.file, "reconfigure", None)
+    if reconfigure is not None:
+        reconfigure(errors="replace")
+    return _console.status(line)
+
+
 @contextmanager
 def waiting(message: str, once: bool = False) -> Iterator[Wait]:
     """On a terminal that can animate, a spinner line under the output that names the wait and
     counts its seconds. Otherwise, or with JSON output, one plain line on stderr; with `once`, only the first time a process waits
-    for `message`, as for a price read. `message` has the form `<action>: details`. A wait in
+    for `message`, as for a price read. A wait of 1 s or more then ends with a second line that
+    gives its seconds, so a CI log shows how long each phase took. `message` has the form `<action>: details`. A wait in
     a worker thread shows no spinner, since the thread that started it may show one."""
     wait = Wait(message)
-    if _data is not None and not sys.stderr.isatty():
+    if _data is not None and not isatty(sys.stderr):
         yield wait
         return
     if not _console.is_interactive or _data is not None:
-        if not once or message not in _warned:
-            _warned.add(message)
-            _print(f"[dim]{message}[/]", stderr=True)
+        if once and message in _warned:
+            yield wait
+            return
+        _warned.add(message)
+        _print(f"[dim]{message}[/]", stderr=True)
         yield wait
+        seconds = round(monotonic() - wait.start)
+        if seconds >= 1:
+            _print(f"[dim]{wait.message} ({seconds}s)[/]", stderr=True)
         return
     if threading.current_thread() is not threading.main_thread():
         yield wait
         return
-    with _console.status(wait):
+    with _spinner(wait):
         yield wait
 
 
@@ -304,7 +382,7 @@ class WaitOn:
         if not _console.is_interactive or _data is not None:
             _print(f"[dim]{state}: {self.name}[/]", stderr=True)
         elif self.spinner is None:
-            self.spinner = _console.status(self)
+            self.spinner = _spinner(self)
             self.spinner.start()
 
     def __rich__(self) -> Text:
@@ -337,6 +415,11 @@ def wait_on(name: str, end: str, slow: str = "", result: bool = True) -> Iterato
 def field(label: str, value: str) -> None:
     """A label and the value pdt found for it: an account, a URL, a path."""
     _print(f"{escape(label)}: [{VALUE}]{escape(value)}[/]", len(label) + 2)
+
+
+def link(label: str, url: str) -> None:
+    """A label and a URL. The terminal opens the URL on a click, also after the URL wraps."""
+    _print(Text.assemble(f"{label}: ", (url, Style(bold=True, link=url))), len(label) + 2)
 
 
 def choice(number: int, label: str, detail: str = "") -> None:
@@ -571,7 +654,7 @@ def _answer(prompt: Text, password: bool = False) -> str:
             _console.print(prompt, end="")
             return _typed(password)
         answer = _console.input(prompt, password=password)
-        if sys.stdin is not None and not sys.stdin.isatty():
+        if not isatty(sys.stdin):
             _console.end_line()
         return answer
     except (EOFError, KeyboardInterrupt):
@@ -618,8 +701,7 @@ def confirm(question: str = "Proceed?", default: bool = False, choices: str = ""
 def _at_terminal() -> bool:
     """True when the input and the output are a terminal. rich also reports a terminal for
     output in a pipe when FORCE_COLOR or TTY_COMPATIBLE is set, so ask the file too."""
-    return (sys.stdin is not None and sys.stdin.isatty() and _console.is_terminal
-            and _console.file.isatty())
+    return isatty(sys.stdin) and _console.is_terminal and isatty(_console.file)
 
 
 def can_menu() -> bool:

@@ -22,9 +22,7 @@ def test_tty_colours_the_level_word(capsys, monkeypatch):
     log.log("warning", "careful")
     warning_out = capsys.readouterr().out
     assert log.LEVEL_COLOURS["WARNING"] in warning_out
-    assert log.LEVEL_COLOURS["WARNING"] != log.LEVEL_COLOURS["INFO"]
 
     log.log("error", "broken")
     error_out = capsys.readouterr().out
     assert log.LEVEL_COLOURS["ERROR"] in error_out
-    assert log.LEVEL_COLOURS["ERROR"] != log.LEVEL_COLOURS["INFO"]

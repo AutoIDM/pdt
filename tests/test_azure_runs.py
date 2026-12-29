@@ -22,6 +22,15 @@ def execution(name: str, status: str, start: str, end: str | None) -> dict:
     return {"name": name, "properties": props}
 
 
+def with_workspace(query):
+    def az(*args):
+        if args[0] == "monitor":
+            return subprocess.CompletedProcess(args, 0, "workspace-id\n", "")
+        return query(*args)
+
+    return az
+
+
 def fake_az(monkeypatch, execs, marker_rows=()):
     calls = []
 
@@ -31,14 +40,16 @@ def fake_az(monkeypatch, execs, marker_rows=()):
 
     def az(*args):
         calls.append(args)
+        if args[:4] == ("containerapp", "job", "execution", "list"):
+            return subprocess.CompletedProcess(args, 0, json.dumps(execs), "")
         rows = {"tables": [{"rows": [list(row) for row in marker_rows]}]}
         return subprocess.CompletedProcess(args, 0, json.dumps(rows), "")
 
     monkeypatch.setattr(deploy_azure_container_apps, "az_json", az_json)
     monkeypatch.setattr(deploy_azure_container_apps, "arm_get",
                         lambda token, url, az_command: {"name": az_command[-1]})
-    monkeypatch.setattr(deploy_azure_container_apps, "az", az)
-    monkeypatch.setattr(deploy_azure_container_apps, "az_tsv", lambda *args: "workspace-id")
+    monkeypatch.setattr(deploy_azure_container_apps, "az", with_workspace(az))
+    monkeypatch.setattr(deploy_azure_container_apps, "run_quiet", lambda *args: az(*args).stdout)
     return calls
 
 
@@ -95,19 +106,16 @@ def test_list_runs_reads_every_exit_code_in_one_query(monkeypatch):
 def test_read_lines_queries_the_shared_workspace(monkeypatch):
     calls = []
 
-    def az_tsv(*args):
-        calls.append(args)
-        return "workspace-customer-id"
-
     def az(*args):
         calls.append(args)
+        if args[0] == "monitor":
+            return subprocess.CompletedProcess(args, 0, "workspace-customer-id\n", "")
         return subprocess.CompletedProcess(args, 0, json.dumps(
             {"tables": [{"columns": [{"name": "TimeGenerated"}, {"name": "Log_s"},
                                      {"name": "ContainerGroupName_s"}],
                          "rows": [["2026-09-23T10:00:01.1234567Z", "10:00:01 INFO    hello",
                                    "job-a-x1"]]}]}), "")
 
-    monkeypatch.setattr(deploy_azure_container_apps, "az_tsv", az_tsv)
     monkeypatch.setattr(deploy_azure_container_apps, "az", az)
     lines = deploy_azure_container_apps.read_lines(SETTINGS, "pdt-report", "job-a")
     assert lines == [runs_cli.Line(
@@ -176,9 +184,9 @@ def test_read_many_orders_lines_by_the_time_the_container_wrote_them(monkeypatch
 
 
 def test_a_failed_log_analytics_query_warns(monkeypatch, capsys):
-    monkeypatch.setattr(deploy_azure_container_apps, "az_tsv", lambda *args: "workspace-id")
-    monkeypatch.setattr(deploy_azure_container_apps, "az", lambda *args: subprocess.CompletedProcess(
-        args, 1, "", "ERROR: (BadArgumentError) Failed to resolve table or column expression"))
+    monkeypatch.setattr(deploy_azure_container_apps, "az", with_workspace(
+        lambda *args: subprocess.CompletedProcess(
+            args, 1, "", "ERROR: (BadArgumentError) Failed to resolve table or column expression")))
     assert deploy_azure_container_apps.read_lines(SETTINGS, "pdt-report", "job-a") == []
     assert deploy_azure_container_apps.read_lines(SETTINGS, "pdt-report", "job-a") == []
     assert capsys.readouterr().out.count(
@@ -186,13 +194,24 @@ def test_a_failed_log_analytics_query_warns(monkeypatch, capsys):
         "table or column expression") == 1
 
 
+def test_the_run_list_shows_when_someone_deleted_the_log_workspace(monkeypatch, capsys):
+    execs = [execution("job-a", "Succeeded", "2026-09-23T10:00:00Z", "2026-09-23T10:00:12Z"),
+             execution("job-b", "Processing", None, None)]
+    fake_az(monkeypatch, execs)
+    monkeypatch.setattr(deploy_azure_container_apps, "az", lambda *args: subprocess.CompletedProcess(
+        args, 3, "", "ERROR: (ResourceNotFound) The Resource was not found."))
+    (run,) = deploy_azure_container_apps.list_runs(SETTINGS, "pdt-report", required=True)
+    assert (run.id, run.status, run.exit_code) == ("job-a", "succeeded", None)
+    assert "pdt cannot read Log Analytics workspace pdt-logs" in capsys.readouterr().out
+
+
 def test_a_log_analytics_query_this_account_may_not_run_names_the_action_and_the_role(
         monkeypatch, capsys):
-    monkeypatch.setattr(deploy_azure_container_apps, "az_tsv", lambda *args: "workspace-id")
-    monkeypatch.setattr(deploy_azure_container_apps, "az", lambda *args: subprocess.CompletedProcess(
-        args, 1, "", 'ERROR: Forbidden({"error":{"message":"The provided credentials have '
-                     'insufficient access to perform the requested operation",'
-                     '"code":"InsufficientAccessError"}})'))
+    monkeypatch.setattr(deploy_azure_container_apps, "az", with_workspace(
+        lambda *args: subprocess.CompletedProcess(
+            args, 1, "", 'ERROR: Forbidden({"error":{"message":"The provided credentials have '
+                         'insufficient access to perform the requested operation",'
+                         '"code":"InsufficientAccessError"}})')))
     assert deploy_azure_container_apps.read_lines(SETTINGS, "pdt-report", "job-a") == []
     assert ("your Azure account may not query Log Analytics workspace "
             f"{SETTINGS['workspace']}; the role Log Analytics Reader on the workspace "
@@ -200,7 +219,6 @@ def test_a_log_analytics_query_this_account_may_not_run_names_the_action_and_the
         capsys.readouterr().out.split())
 
 
-STREAM_SETTINGS = {**SETTINGS, "subscription": "123456789012"}
 JOB = {"properties": {
     "eventStreamEndpoint": "https://eastus2.azurecontainerapps.dev/subscriptions/123456789012"
                            "/resourceGroups/pdt/containerApps/pdt-report/eventstream",
@@ -224,7 +242,6 @@ class Response:
 
 
 def replica(name="r", **state):
-    """An execution's replica as Azure lists it, its container started unless `state` says not."""
     return {"name": name, "properties": {"containers": [
         {"name": "pdt-report", "started": True, "runningState": "Running", **state}]}}
 
@@ -260,7 +277,7 @@ def test_stream_lines_reads_the_container_log_with_its_own_times(monkeypatch):
             b"2026-10-09T21:15:44.4795506Z stderr F {\"severity\": \"WARNING\", \"message\": \"slow\"}\n"
             b"2026-10-09T21:15:45.0000000Z stdout F \n")
     fake_stream_api(monkeypatch, {"value": [replica("pdt-report-x1-abc")]}, body, calls)
-    lines = list(deploy_azure_container_apps.stream_lines(STREAM_SETTINGS, "pdt-report",
+    lines = list(deploy_azure_container_apps.stream_lines(SETTINGS, "pdt-report",
                                                           RUNNING_RUN, True))
     assert [(line.level, line.message) for line in lines] == [
         ("", "line 1"), ("WARNING", "slow"), ("", "")]
@@ -275,7 +292,7 @@ def test_stream_lines_reads_the_container_log_with_its_own_times(monkeypatch):
 def test_stream_lines_of_an_execution_with_no_container_yet_is_empty(monkeypatch):
     calls = []
     fake_stream_api(monkeypatch, {"value": []}, calls=calls)
-    assert list(deploy_azure_container_apps.stream_lines(STREAM_SETTINGS, "pdt-report",
+    assert list(deploy_azure_container_apps.stream_lines(SETTINGS, "pdt-report",
                                                          RUNNING_RUN, False)) == []
     assert calls == []
 
@@ -288,7 +305,7 @@ def test_stream_lines_of_an_execution_with_no_container_yet_is_empty(monkeypatch
 def test_stream_lines_of_a_container_still_pulling_its_image_is_empty(monkeypatch, listed):
     calls = []
     fake_stream_api(monkeypatch, {"value": [listed]}, calls=calls)
-    assert list(deploy_azure_container_apps.stream_lines(STREAM_SETTINGS, "pdt-report",
+    assert list(deploy_azure_container_apps.stream_lines(SETTINGS, "pdt-report",
                                                          RUNNING_RUN, True)) == []
     assert calls == []
 
@@ -299,23 +316,23 @@ def test_stream_lines_of_a_container_that_ended_reads_its_log(monkeypatch):
     fake_stream_api(monkeypatch, {"value": [replica(runningState="Terminated", started=False)]},
                     body)
     assert [line.message for line in deploy_azure_container_apps.stream_lines(
-        STREAM_SETTINGS, "pdt-report", RUNNING_RUN, False)] == ["pdt: exit 0"]
+        SETTINGS, "pdt-report", RUNNING_RUN, False)] == ["pdt: exit 0"]
 
 
 def test_a_quiet_stream_ends_so_follow_opens_it_again(monkeypatch):
     fake_stream_api(monkeypatch, {"value": [replica()]}, TimeoutError("timed out"))
-    assert list(deploy_azure_container_apps.stream_lines(STREAM_SETTINGS, "pdt-report",
+    assert list(deploy_azure_container_apps.stream_lines(SETTINGS, "pdt-report",
                                                          RUNNING_RUN, True)) == []
 
 
 def test_a_stream_that_azure_refuses_is_a_stream_error(monkeypatch):
     fake_stream_api(monkeypatch, "ERROR: (ResourceNotFound) The Resource was not found.")
     with pytest.raises(runs_cli.StreamError, match="ResourceNotFound"):
-        list(deploy_azure_container_apps.stream_lines(STREAM_SETTINGS, "pdt-report",
+        list(deploy_azure_container_apps.stream_lines(SETTINGS, "pdt-report",
                                                       RUNNING_RUN, True))
     fake_stream_api(monkeypatch, {"value": [replica()]}, ConnectionResetError("reset"))
     with pytest.raises(runs_cli.StreamError, match="reset"):
-        list(deploy_azure_container_apps.stream_lines(STREAM_SETTINGS, "pdt-report",
+        list(deploy_azure_container_apps.stream_lines(SETTINGS, "pdt-report",
                                                       RUNNING_RUN, True))
 
 
@@ -327,7 +344,7 @@ def test_a_stream_that_azure_refuses_is_a_stream_error(monkeypatch):
 def test_a_stream_azure_breaks_off_or_sends_malformed_is_a_stream_error(monkeypatch, body, job):
     fake_stream_api(monkeypatch, {"value": [replica()]}, body, job=job)
     with pytest.raises(runs_cli.StreamError):
-        list(deploy_azure_container_apps.stream_lines(STREAM_SETTINGS, "pdt-report",
+        list(deploy_azure_container_apps.stream_lines(SETTINGS, "pdt-report",
                                                       RUNNING_RUN, True))
 
 
@@ -336,7 +353,7 @@ def test_a_stream_this_account_may_not_open_names_the_action_and_the_role(monkey
                                  "authorization to perform action "
                                  "'Microsoft.App/jobs/getAuthToken/action' over scope '/x'")
     with pytest.raises(runs_cli.StreamError) as raised:
-        list(deploy_azure_container_apps.stream_lines(STREAM_SETTINGS, "pdt-report",
+        list(deploy_azure_container_apps.stream_lines(SETTINGS, "pdt-report",
                                                       RUNNING_RUN, True))
     assert str(raised.value) == (
         "your Azure account may not perform Microsoft.App/jobs/getAuthToken/action on job "
@@ -349,7 +366,7 @@ def test_an_empty_answer_from_az_is_a_stream_error(monkeypatch):
     monkeypatch.setattr(deploy_azure_container_apps, "az",
                         lambda *args: subprocess.CompletedProcess(args, 0, "", ""))
     with pytest.raises(runs_cli.StreamError, match="empty answer"):
-        list(deploy_azure_container_apps.stream_lines(STREAM_SETTINGS, "pdt-report",
+        list(deploy_azure_container_apps.stream_lines(SETTINGS, "pdt-report",
                                                       RUNNING_RUN, True))
 
 
@@ -359,7 +376,7 @@ def test_stream_lines_joins_the_parts_of_a_long_line(monkeypatch):
             b"2026-10-09T21:15:44.2000000Z stdout F second half\n"
             b"2026-10-09T21:15:45.0000000Z stdout F next\n")
     fake_stream_api(monkeypatch, {"value": [replica()]}, body)
-    lines = list(deploy_azure_container_apps.stream_lines(STREAM_SETTINGS, "pdt-report",
+    lines = list(deploy_azure_container_apps.stream_lines(SETTINGS, "pdt-report",
                                                           RUNNING_RUN, True))
     assert [line.message for line in lines] == ["an error", "first half, second half", "next"]
 
@@ -375,7 +392,7 @@ def test_the_log_stream_follows_no_redirect():
 def test_a_recorded_stream_line_and_its_log_analytics_row_are_the_same_line(monkeypatch):
     body = b"2026-10-09T21:15:44.4795058Z stdout F line 0001 burst 0\n"
     fake_stream_api(monkeypatch, {"value": [replica()]}, body)
-    [streamed] = deploy_azure_container_apps.stream_lines(STREAM_SETTINGS, "pdt-report",
+    [streamed] = deploy_azure_container_apps.stream_lines(SETTINGS, "pdt-report",
                                                           RUNNING_RUN, False)
     monkeypatch.setattr(deploy_azure_container_apps, "log_query", lambda settings, query: [
         ["2026-10-09T21:15:44.4795058Z", "line 0001 burst 0", "pdt-report-x1-abc"]])

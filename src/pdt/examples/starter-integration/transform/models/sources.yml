@@ -1,0 +1,4 @@
+sources:
+  - name: tap_example
+    tables:
+      - name: customers

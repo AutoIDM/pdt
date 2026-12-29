@@ -1,4 +1,5 @@
 import sys
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -6,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 from rich.text import Text
 
-from pdt import console, deploy_common, deploy_google_cloud, managed_services, watch
+from pdt import config, console, deploy, deploy_common, deploy_google_cloud, google_oauth, watch
 
 # verify/scripts holds the live verification framework. It ships with the
 # user's project, not with the wheel, so it is not importable as a package.
@@ -15,15 +16,31 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "verify" / "scri
 
 @pytest.fixture(autouse=True)
 def console_on_stdout(monkeypatch):
-    # A --json command moves pdt.console to stderr for the rest of the process.
     monkeypatch.setattr(console._console, "stderr", False)
     monkeypatch.setattr(console, "_warned", set())
+    monkeypatch.setattr(console, "_queued", [])
     monkeypatch.setenv("PDT_CONFIG_YML_WARNED", "")
 
 
 @pytest.fixture(autouse=True)
-def managed_senders(monkeypatch):
-    monkeypatch.setattr(managed_services, "_senders", {})
+def google_knows_every_oauth_client(monkeypatch):
+    """No test asks Google about an OAuth client: every client lists every redirect URI and
+    every secret is right, unless a test says otherwise."""
+    monkeypatch.setattr(google_oauth, "_location",
+                        lambda url: "https://accounts.google.com/v3/signin/identifier?x=1")
+    monkeypatch.setattr(google_oauth, "_token_error", lambda body: google_oauth.SECRET_RIGHT)
+
+
+@pytest.fixture(autouse=True)
+def no_provider_lookup(monkeypatch):
+    monkeypatch.setattr(deploy, "deployed_at_provider", lambda app_name, stderr=None: False)
+
+
+@pytest.fixture(autouse=True)
+def local_logs(tmp_path, monkeypatch):
+    home = tmp_path.parent / f"{tmp_path.name}-state"
+    monkeypatch.setattr(config, "state_home", lambda: home)
+    return home / "pdt" / "logs"
 
 
 @pytest.fixture(autouse=True)
@@ -34,13 +51,12 @@ def price_cache(tmp_path, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def google_reads_through_gcloud(monkeypatch):
-    # Each Google API read fails and takes its gcloud fallback, which a test fakes, so no test
-    # reads the network.
-    def no_api(url, data=None):
+    def no_api(url, data=None, method=None):
         raise deploy_google_cloud.ApiReadError(url)
 
     monkeypatch.setattr(deploy_google_cloud, "api_json", no_api)
-    monkeypatch.setattr(deploy_google_cloud, "ACCESS_TOKEN", ("", 0.0))
+    monkeypatch.setattr(deploy_google_cloud, "ACCESS_TOKEN", ("ya29.test", time.monotonic()))
+    monkeypatch.setattr(deploy_google_cloud, "GCLOUD_READY", True)
 
 
 @pytest.fixture(autouse=True)
@@ -51,7 +67,6 @@ def error_watch_env(monkeypatch):
 
 @pytest.fixture
 def waits(monkeypatch):
-    """The first argument of each `console.waiting` and `console.wait_on` still open."""
     open_waits = []
 
     def watch(real):
@@ -72,7 +87,6 @@ def waits(monkeypatch):
 
 @pytest.fixture
 def press(monkeypatch):
-    """`press("down", "space", "enter")` gives those keys, in order, to the menus of a test."""
     def give(*pressed):
         queue = list(pressed)
 
@@ -96,12 +110,11 @@ def project(tmp_path, monkeypatch):
 
 
 def plain(lines):
-    """Each marked-up line as a terminal shows it, with no styling."""
     return [Text.from_markup(line).plain for line in lines]
 
 
 def fake_azure_reads(monkeypatch, read):
-    from pdt import deploy_azure, deploy_azure_container_apps
+    from pdt import deploy_azure, deploy_azure_container_apps, managed_services
 
     def get(token, url, az_command, missing=(404,)):
         return read(*az_command)
@@ -110,6 +123,14 @@ def fake_azure_reads(monkeypatch, read):
         monkeypatch.setattr(module, "arm_get", get)
         monkeypatch.setattr(module, "arm_list", get)
         monkeypatch.setattr(module, "access_token", lambda resource="": "token")
+    monkeypatch.setattr(deploy_azure_container_apps, "registry_reader",
+                        lambda settings, repository: lambda path: read("acr", "manifest", path))
+    monkeypatch.setattr(deploy_azure_container_apps, "read_held_roles", lambda *args: None)
+    monkeypatch.setattr(deploy_azure_container_apps, "place_values", lambda settings: {})
+    for name in ("target_labels", "job_target"):
+        monkeypatch.setattr(deploy_azure_container_apps, name,
+                            lambda *args: {deploy_common.DEPLOY_TAG: "target"})
+    monkeypatch.setattr(managed_services, "settings", lambda: None)
     monkeypatch.setattr(deploy_azure_container_apps, "price_list",
                         lambda region, currency, secrets, storage: (
                             {"vCPU": 1.0, "memory": 1.0, "registry": 1.0, "Key Vault": 1.0,
@@ -126,12 +147,10 @@ def add_app(root, name, config_text="", run_body="def main():\n    return 0\n"):
 
 
 def built_image(app, image, image_platform, cloud_builder, deployed, current, build):
-    """deploy_common.ensure_image for a deploy test with no app folder: it always builds."""
     build(Path("stage"))
     return "f" * 32
 
 
 def started(run):
-    """A subprocess.Popen for lifecycle.run_job that calls `run` as if it were subprocess.run."""
     return lambda command, **kwargs: SimpleNamespace(
-        wait=lambda: run(command, **kwargs).returncode)
+        wait=lambda timeout=None: run(command, **kwargs).returncode)

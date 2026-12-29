@@ -6,20 +6,40 @@ account, the bucket, and the secret code. This module keeps what only a web
 app needs.
 
 Resources per app, in the configured project and region:
-  Cloud Run service      pdt-<app>      (labels managed-by=pdt, pdt-build=<fingerprint>);
+  Cloud Run service      pdt-<app>      (labels managed-by=pdt, pdt-build=<fingerprint>,
+                                         pdt-deploy and pdt-secret=<target hashes>);
                          IAP on, no unauthenticated caller
   Secret Manager secret  pdt-<app>-env  (as for a job, when the app has env values)
   service account        pdt-web-<app>  the service's identity, for this app only: it may
                          read its own secret, write its own storage folder, and read
                          each storage.read folder, and nothing else
   IAP IAM bindings       roles/iap.httpsResourceAccessor on the service for each
-                         web.auth.allowed_domains entry (domain:) and allowed_groups
-                         entry (group:); they go with the service
-web.resources sets the instance size and scale; RESOURCE_DEFAULTS in web_app.py
-fills in each key it does not set.
+                         web.auth.allowed_domains entry (domain:), allowed_groups
+                         entry (group:), and allowed_users entry (user:); they go
+                         with the service
+  IAP OAuth client       when platform.oauth_client_id (or PDT_GOOGLE_OAUTH_CLIENT_ID)
+                         and PDT_GOOGLE_OAUTH_CLIENT_SECRET are set, the service's IAP
+                         settings sign visitors in with that client instead of the
+                         Google-managed one
+  domain mapping         <web.domain> (label managed-by=pdt), when web.domain is set: Cloud
+                         Run routes the host name to the service, behind the same IAP, and
+                         issues its certificate once DNS points at Google. The deploy prints
+                         the DNS record; Google maps the domain only for an account that has
+                         verified it in Search Console, which the deploy walks through. A
+                         mapping pdt made that web.domain no longer names goes, and destroy
+                         removes them all. Each deploy (also an unchanged one) reports the
+                         domain step by step: its DNS, through Google Public DNS over HTTPS
+                         (the records Google named, a proxy in front of the name, CAA records
+                         that leave out Google's certificate authorities); Google's
+                         certificate, which an interactive deploy offers to wait for; and
+                         the live address, which must send a stranger to Google's sign-in.
+                         Domain mappings are a Preview feature that gcloud reaches only
+                         through its beta component, so pdt calls the API.
+resources: sets the instance size, and web: its scale and timeout; web_app.service fills in
+each key they do not set.
 Shared with the project's jobs: the Artifact Registry repo and the bucket
-pdt-data-<suffix>. A web app never runs as the jobs' pdt-runner, so a flaw in it
-cannot reach a job's secret or write a job's files.
+pdt-data-<suffix>. A web app runs as its own account, as each job does, so a flaw
+in it cannot reach a job's secret or write a job's files.
 
 A web app with `storage.read` gets each named app's folder of the bucket mounted
 read-only at /pdt/storage/<app>/ (a Cloud Storage volume, through Cloud Storage
@@ -31,6 +51,16 @@ The URL is known before the first deploy:
 https://pdt-<app>-<project number>.<region>.run.app. IAP signs each visitor in
 with Google through the Google-managed OAuth client, so nothing is made in the
 Cloud console by hand, and forwards the email in X-Goog-Authenticated-User-Email.
+That client serves only accounts of the project's organization. To let in
+accounts from elsewhere (a group of another company, a personal Gmail account),
+or to deploy to a project with no organization, the deployer makes an OAuth
+client with an External audience in the Cloud console once and puts its id and
+secret in .env. This is the one step of a web app on Google Cloud that a person
+does by hand, because Google has no API that creates such a client. Each deploy
+sets that client on the service's IAP settings. A deploy without it leaves a
+client already on the service in place, as it leaves a user: member someone added
+by hand, and says so. The two values stay with the deployer: the app never gets
+them, and a label holds only a PBKDF2 of the secret.
 
 `pause` stops the service (manual scaling to 0 instances), and `unpause` sets
 automatic scaling again. A deploy keeps a paused app stopped.
@@ -44,8 +74,10 @@ read shows who was turned away.
 
 from __future__ import annotations
 
+import base64
 import datetime
 import hashlib
+import http.client
 import json
 import re
 import os
@@ -55,17 +87,24 @@ import urllib.parse
 import urllib.request
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterator
 
-from pdt import console, deploy_google_cloud as gc, regions, runs_cli
+from dotenv import set_key
+
+from pdt import config, console, deploy_google_cloud as gc, regions, runs_cli
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_common import (
-    BUILD_TAG, STORE_TAGS, CostEstimate, build_in_cloud, cached_price, ensure_image, fail,
-    fetch_json, gather_secrets, image_action, secret_contents, store_kept_line,
-    store_plan_lines, warn_if_locked)
-from pdt import web_app
+    BUILD_TAG, DEPLOY_TAG, SECRET_HASH_ITERATIONS, STORE_TAGS, CostEstimate, build_in_cloud,
+    cached_price, ensure_image, fail, fetch_json, gather_secrets, image_action, report_url,
+    require_start_jobs, secret_contents, skip_unchanged, store_kept_line, store_plan_lines,
+    target_labels, warn_if_locked)
+from pdt import google_oauth, local_signin, web_app
+from pdt.utils.env_secret import private_file
+from pdt.web_app import (
+    MONTH_SECONDS, REQUESTS_A_VISIT, SECONDS_A_VISIT, VISITS_A_WEEKDAY, VISITS_A_WEEKEND_DAY,
+    WEEKDAYS_A_MONTH, WEEKEND_DAYS_A_MONTH)
 
 IAP_API = "iap.googleapis.com"
 # `gcloud run deploy --iap` reads the project through Resource Manager, and asks to turn the API
@@ -75,7 +114,24 @@ APIS = (*(api for api in gc.APIS if api != "cloudscheduler.googleapis.com"),
         "monitoring.googleapis.com")
 DESTROY_APIS = tuple(api for api in gc.DESTROY_APIS if api != "cloudscheduler.googleapis.com")
 IAP_ROLE = "roles/iap.httpsResourceAccessor"
-READ_ROLE = "roles/storage.objectViewer"
+# The role that may change a service's IAP settings, such as its OAuth client.
+IAP_SETTINGS_ROLE = "roles/iap.settingsAdmin"
+# The deployer's own OAuth client for IAP, never given to the app. Its id lives in
+# platform.oauth_client_id (or PDT_GOOGLE_OAUTH_CLIENT_ID in .env) and its secret in .env.
+ENV_OAUTH_CLIENT_ID = web_app.ENV_OAUTH_CLIENT_ID
+ENV_OAUTH_CLIENT_SECRET = web_app.ENV_OAUTH_CLIENT_SECRET
+# Where IAP sends a visitor back after Google's sign-in; the OAuth client must list it.
+OAUTH_REDIRECT = "https://iap.googleapis.com/v1/oauth/clientIds/<client id>:handleRedirect"
+
+
+def oauth_redirect(client_id: str) -> str:
+    """The redirect URI Identity-Aware Proxy needs on the OAuth client: Google makes the client
+    ID only when the client is saved, so the URI is added to the client after that."""
+    return f"https://iap.googleapis.com/v1/oauth/clientIds/{client_id}:handleRedirect"
+# The IAP API reads updateMask from the request, so each path starts at its iapSettings field;
+# a path from accessSettings is refused with HTTP 400 "Request contains an invalid argument".
+OAUTH_FIELDS = ("iapSettings.accessSettings.oauthSettings.clientId,"
+                "iapSettings.accessSettings.oauthSettings.clientSecret")
 # Service annotations that mark a stopped service: manual scaling with 0 instances.
 SCALING_MODE = "run.googleapis.com/scalingMode"
 MANUAL_COUNT = "run.googleapis.com/manualInstanceCount"
@@ -84,9 +140,7 @@ APP_CONTAINER = "app"
 PROBE = "periodSeconds=5,timeoutSeconds=5,failureThreshold=18"
 # A service account ID has 6 to 30 characters.
 SA_ID_MAX = 30
-SA_DISPLAY_NAME = "pdt web app"
-# `gcloud ... --set-env-vars` splits on commas unless the value starts with ^<delimiter>^.
-ENV_DELIMITER = "|"
+SA_DISPLAY_NAME = gc.WEB_DISPLAY_NAME
 SERVICE_USAGE = "https://serviceusage.googleapis.com/v1beta1"
 DIRECTORY = "https://admin.googleapis.com/admin/directory/v1"
 RESOURCE_MANAGER = "https://cloudresourcemanager.googleapis.com/v1"
@@ -139,11 +193,6 @@ def service_url(app_name: str, number: str, region: str) -> str:
     return f"https://{service_name(app_name)}-{number}.{region}.run.app/"
 
 
-def env_flag(pairs: list[tuple[str, str]]) -> str:
-    """One --set-env-vars value whose values may hold commas (a JSON of folder URLs)."""
-    return f"^{ENV_DELIMITER}^" + ENV_DELIMITER.join(f"{key}={value}" for key, value in pairs)
-
-
 def read_urls(app: dict, bucket: str) -> dict[str, str]:
     return {other: gc.store_url(bucket, other) for other in app["storage_read"]}
 
@@ -151,7 +200,8 @@ def read_urls(app: dict, bucket: str) -> dict[str, str]:
 def iap_members(app: dict) -> list[str]:
     auth = app["auth"]
     return ([f"domain:{domain}" for domain in auth.get("allowed_domains") or []]
-            + [f"group:{group}" for group in auth.get("allowed_groups") or []])
+            + [f"group:{group}" for group in auth.get("allowed_groups") or []]
+            + [f"user:{user}" for user in auth.get("allowed_users") or []])
 
 
 def iap_policy_members(project: str, number: str, region: str, service: str) -> list[str]:
@@ -165,52 +215,706 @@ def iap_policy_members(project: str, number: str, region: str, service: str) -> 
 
 
 def iap_changes(current: list[str], wanted: list[str]) -> tuple[list[str], list[str]]:
-    """(members to add, members to remove). pdt removes only the domain: and group: members it
-    could have made; a user: or serviceAccount: someone added by hand stays."""
+    """(members to add, members to remove). pdt removes only the domain:, group:, and user:
+    members it could have made; a serviceAccount: someone added by hand stays."""
     add = [member for member in wanted if member not in current]
     remove = [member for member in current
-              if member not in wanted and member.split(":", 1)[0] in ("domain", "group")]
+              if member not in wanted and member.split(":", 1)[0] in ("domain", "group", "user")]
     return add, remove
 
 
-def read_grant_exists(bucket: str, other: str, sa: str) -> bool:
-    policy = gc.folder_policy(bucket, other)
-    return any(binding.get("role") == READ_ROLE
-               and f"serviceAccount:{sa}" in (binding.get("members") or [])
-               for binding in policy.get("bindings") or [])
+# web.domain is a Cloud Run domain mapping: Google routes the host name to the service, behind
+# the same IAP, and issues its certificate once the host name's DNS record points at Google.
+# Domain mappings are a Preview feature that gcloud reaches only through its beta component, so
+# pdt calls the Cloud Run Admin API itself.
+RUN_V1 = "https://run.googleapis.com/v1"
+LAUNCH_STAGE = "run.googleapis.com/launch-stage"
+SEARCH_CONSOLE = "https://search.google.com/search-console/welcome"
+# Seconds between reads of a new mapping until Google names its DNS records: about a minute.
+MAPPING_WAITS = (2, 3, 5, 5, 10, 10, 15, 15)
 
 
-def held_reads(bucket: str, sa: str, own: str) -> list[str]:
-    """The app folders of the bucket, other than the app's own, on which `sa` holds the read
-    role: what a deploy or a destroy must check, whatever the config says now. A bucket that
-    does not exist holds none."""
-    folders = gc.rest_list(f"{gc.STORAGE_API}/b/{bucket}/managedFolders", "items",
-                           lambda: gc.list_json("storage", "managed-folders", "list",
-                                                f"gs://{bucket}/"))
-    names = [str(folder.get("name") or "").rstrip("/") for folder in folders]
-    others = [other for other in names if other and other != own]
-    with ThreadPoolExecutor(gc.READ_THREADS) as pool:
-        reads = [gc.submit(pool, read_grant_exists, bucket, other, sa) for other in others]
-        return [other for other, read in zip(others, reads) if read()]
+def mappings_url(project: str, region: str, domain: str = "") -> str:
+    base = f"{RUN_V1}/projects/{project}/locations/{region}/domainmappings"
+    return f"{base}/{domain}" if domain else base
 
 
-def grant_store_read(bucket: str, other: str, sa: str) -> None:
-    console.step(f"granting {console.value(sa)} read access to "
-                 f"{console.value(f'{bucket}/{other}/')}")
-    # The other app may not have deployed yet; its folder must exist to carry a grant.
-    folder = gc.store_url(bucket, other)
-    if gc.describe_json("storage", "managed-folders", "describe", folder) is None:
-        gc.run_quiet("storage", "managed-folders", "create", folder)
-    gc.run_quiet("storage", "managed-folders", "add-iam-policy-binding",
-                 folder, "--member", f"serviceAccount:{sa}", "--role", READ_ROLE)
+def domain_api(url: str, what: str, body: dict | None = None, method: str | None = None):
+    """The answer of the Cloud Run Admin API, or None when it answers 404. gcloud has no
+    fallback for domain mappings outside its beta component, so a failure stops the command
+    with Google's reason."""
+    try:
+        return gc.api_json(url, None if body is None else json.dumps(body).encode(), method)
+    except gc.ApiReadError as exc:
+        gc.main_thread_only()
+        reason = exc.message or (f"HTTP {exc.status}" if exc.status else "no answer")
+        fail(f"{what} failed: {console.escape(reason)}")
 
 
-def revoke_store_read(bucket: str, other: str, sa: str) -> None:
-    console.step(f"removing {console.value(sa)} read access to "
-                 f"{console.value(f'{bucket}/{other}/')}")
-    gc.run_quiet("storage", "managed-folders", "remove-iam-policy-binding",
-                 gc.store_url(bucket, other), "--member", f"serviceAccount:{sa}",
-                 "--role", READ_ROLE)
+def domain_mapping(project: str, region: str, domain: str) -> dict | None:
+    return domain_api(mappings_url(project, region, domain),
+                      f"reading domain mapping {console.value(domain)}")
+
+
+def held_mappings(project: str, region: str, service: str) -> list[dict] | None:
+    """The domain mappings pdt made for `service`, or None when the API does not answer (a
+    region where Cloud Run has no domain mappings may refuse the read)."""
+    try:
+        found = gc.api_json(mappings_url(project, region)) or {}
+    except gc.ApiReadError:
+        return None
+    return [item for item in found.get("items") or []
+            if gc.managed_by_pdt(item) and (item.get("spec") or {}).get("routeName") == service]
+
+
+def mapping_name(mapping: dict) -> str:
+    return (mapping.get("metadata") or {}).get("name") or ""
+
+
+def authorized_domains(project: str, region: str) -> list[str]:
+    """The domains the signed-in account has verified with Google (in Search Console)."""
+    domains, page = [], ""
+    while True:
+        answer = domain_api(f"{RUN_V1}/projects/{project}/locations/{region}/authorizeddomains"
+                            f"?pageToken={page}", "reading the domains you verified with Google"
+                            ) or {}
+        domains += [item["id"] for item in answer.get("domains") or [] if item.get("id")]
+        page = answer.get("nextPageToken")
+        if not page:
+            return domains
+
+
+def verified(domain: str, domains: list[str]) -> bool:
+    """Whether `domain` is one of `domains`, or a name under one of them."""
+    return any(domain == item or domain.endswith(f".{item}") for item in domains)
+
+
+def parent_domain(domain: str) -> str:
+    """The domain to verify for `domain`: its last two labels, such as example.com."""
+    return ".".join(domain.split(".")[-2:])
+
+
+def verify_steps(domain: str) -> str:
+    return (f"Google maps {domain} to the app only for a Google account that has verified that it "
+            f"owns {parent_domain(domain)} (or {domain} itself): in {SEARCH_CONSOLE}, signed in "
+            f"as the account that deploys, add the domain property {parent_domain(domain)}, add "
+            "the TXT record it shows at your DNS host, and click Verify; or have an owner of the "
+            "property add that account as an owner")
+
+
+def verify_domain(domain: str, project: str, region: str, interactive: bool) -> None:
+    """Have the deployer verify the domain in Search Console when the account has not: Google
+    has no API that does it. Stops the deploy when no one can be asked or it stays unverified."""
+    if not interactive:
+        fail(f"web.domain: {console.value(domain)} is not verified for the Google account that "
+             f"deploys; {console.escape(verify_steps(domain))}, then deploy again")
+    root = parent_domain(domain)
+    console.heading(f"Verify that you own {console.value(root)} (once per domain)")
+    console.say(f"Google serves the app at {console.value(domain)} only for a Google account that "
+                "has proved it owns the domain. That takes a few minutes in Google Search "
+                "Console. pdt waits here while you do it.")
+    console.link("   Open", SEARCH_CONSOLE)
+    console.bullet("Sign in with the Google account that pdt deploys with.", indent=3)
+    console.bullet(f"Under {console.value('Domain')}, enter {console.value(root)} and click "
+                   f"{console.value('Continue')}.", indent=3)
+    console.bullet("Add the TXT record it shows at your DNS host, then click "
+                   f"{console.value('Verify')}. DNS can take a few minutes to show the record.",
+                   indent=3)
+    try:
+        if console.confirm("Open Search Console in your browser now?", default=True):
+            webbrowser.open(SEARCH_CONSOLE)
+        while True:
+            console.read("Press Enter once Search Console says you own the domain: ")
+            if verified(domain, authorized_domains(project, region)):
+                console.done(f"Google lists {console.value(root)} as yours.")
+                return
+            console.warn(f"Google does not list {console.value(domain)} for this account yet")
+            if not console.confirm("Check again?", default=True):
+                break
+    except EOFError:
+        pass
+    fail(f"web.domain: {console.value(domain)} is not verified for the Google account that "
+         f"deploys; {console.escape(verify_steps(domain))}, then deploy again")
+
+
+def mapping_body(project: str, domain: str, service: str) -> dict:
+    return {"apiVersion": "domains.cloudrun.com/v1", "kind": "DomainMapping",
+            "metadata": {"name": domain, "namespace": project, "labels": {"managed-by": "pdt"},
+                         "annotations": {LAUNCH_STAGE: "BETA"}},
+            "spec": {"routeName": service, "certificateMode": "AUTOMATIC"}}
+
+
+def condition(mapping: dict | None, kind: str) -> dict:
+    return next((item for item in ((mapping or {}).get("status") or {}).get("conditions") or []
+                 if item.get("type") == kind), {})
+
+
+def mapping_ready(mapping: dict | None) -> bool:
+    """Whether the domain serves the app: its DNS points at Google and the certificate is on."""
+    return condition(mapping, "Ready").get("status") == "True"
+
+
+def mapping_records(mapping: dict | None) -> list[dict]:
+    return ((mapping or {}).get("status") or {}).get("resourceRecords") or []
+
+
+def create_mapping(project: str, region: str, domain: str, service: str) -> dict:
+    """Maps `domain` to `service` and waits until Google names the DNS records it needs."""
+    console.step(f"mapping {console.value(domain)} to {console.value(service)}")
+    domain_api(mappings_url(project, region), f"mapping {console.value(domain)}",
+               mapping_body(project, domain, service))
+    mapping = None
+    with console.wait_on(console.value(domain), "", "waiting: Google to name the DNS records of "
+                         f"{console.value(domain)}"):
+        for seconds in (*MAPPING_WAITS, None):
+            mapping = domain_mapping(project, region, domain)
+            ready = condition(mapping, "Ready")
+            if ready.get("status") == "False":
+                # A refused mapping stays as an object that serves nothing; the next deploy
+                # would take it for a working one.
+                domain_api(mappings_url(project, region, domain),
+                           f"removing domain mapping {console.value(domain)}", method="DELETE")
+                fail(f"Google did not map {console.value(domain)}: "
+                     f"{console.escape(ready.get('message') or ready.get('reason') or '')}")
+            if mapping_records(mapping) or seconds is None:
+                return mapping or {}
+            time.sleep(seconds)
+
+
+def delete_mapping(project: str, region: str, domain: str) -> None:
+    console.step(f"removing domain mapping {console.value(domain)}")
+    domain_api(mappings_url(project, region, domain),
+               f"removing domain mapping {console.value(domain)}", method="DELETE")
+
+
+# pdt asks public DNS what a domain points at, through Google Public DNS over HTTPS: that is
+# the view Google's certificate authority gets, not this computer's cache, and it needs no DNS
+# package. It is a plain HTTPS read with no token.
+PUBLIC_DNS = "https://dns.google/resolve"
+DNS_TYPES = {"A": 1, "AAAA": 28, "CNAME": 5, "CAA": 257}
+# The certificate authorities Google may issue a domain mapping's certificate from; a CAA record
+# set that names neither stops the certificate.
+GOOGLE_CAS = ("pki.goog", "letsencrypt.org")
+
+
+def dns_name(value: str) -> str:
+    return value.strip().rstrip(".").lower()
+
+
+def dns_answers(name: str, kind: str) -> list[str] | None:
+    """The values of the `kind` records public DNS holds for `name`, lower case and without a
+    trailing dot: [] when there are none, None when public DNS did not answer. An A or AAAA
+    answer for a name that is a CNAME holds the CNAME too, as `CNAME <target>` first."""
+    request = urllib.request.Request(
+        f"{PUBLIC_DNS}?{urllib.parse.urlencode({'name': name, 'type': kind})}",
+        headers={"Accept": "application/dns-json"})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            answer = json.load(response)
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    # 0 is NOERROR and 3 is NXDOMAIN, a name with no records at all.
+    if not isinstance(answer, dict) or answer.get("Status") not in (0, 3):
+        return None
+    chain = [item for item in answer.get("Answer") or [] if isinstance(item, dict)]
+    aliases = [f"CNAME {dns_name(str(item.get('data') or ''))}" for item in chain
+               if kind != "CNAME" and item.get("type") == DNS_TYPES["CNAME"]
+               and dns_name(str(item.get("name") or "")) == dns_name(name)]
+    return aliases + [dns_name(str(item.get("data") or "")) for item in chain
+                      if item.get("type") == DNS_TYPES[kind]]
+
+
+def caa_issuers(domain: str) -> list[str] | None:
+    """The certificate authorities the CAA records nearest `domain` allow, from the domain up to
+    its parent of two labels; [] when none of them has CAA records (any authority may issue),
+    None when public DNS did not answer."""
+    labels = domain.split(".")
+    for start in range(len(labels) - 1):
+        found = dns_answers(".".join(labels[start:]), "CAA")
+        if found is None:
+            return None
+        if found:
+            # A record reads `0 issue "pki.goog; ..."`. Only issue tags restrict a name that is
+            # not a wildcard, and a set with none restricts nothing (RFC 8659); `issue ";"`
+            # allows no authority.
+            return [dns_name(parts[2].strip('"').split(";")[0]) or "no authority" for parts in
+                    (record.split(None, 2) for record in found)
+                    if len(parts) == 3 and parts[1] == "issue"]
+    return []
+
+
+def dns_problems(domain: str, records: list[dict]) -> list[str] | None:
+    """What keeps public DNS from sending `domain` to Google as `records` ask, and from letting
+    Google issue its certificate: [] when nothing does, None when public DNS did not answer."""
+    problems = []
+    for kind in sorted({str(record.get("type") or "") for record in records} & set(DNS_TYPES)):
+        wanted = sorted({dns_name(str(record.get("rrdata") or "")) for record in records
+                         if record.get("type") == kind})
+        found = dns_answers(domain, kind)
+        if found is None:
+            return None
+        addresses = []
+        if kind == "CNAME" and not found:
+            # One Google Public DNS server may know a new CNAME before another; the A answer
+            # shows it too.
+            addresses = dns_answers(domain, "A") or []
+            found = [item.removeprefix("CNAME ") for item in addresses if item.startswith("CNAME ")]
+            addresses = [item for item in addresses if not item.startswith("CNAME ")]
+        else:
+            found = [item for item in found if not item.startswith("CNAME ")]
+        if sorted(set(found)) == wanted:
+            continue
+        if kind == "CNAME" and found:
+            problems.append(f"{domain} is a CNAME to {found[0]}, not to {wanted[0]}")
+        elif kind == "CNAME":
+            if addresses:
+                problems.append(f"{domain} has A records ({', '.join(addresses)}), not a CNAME to "
+                                f"{wanted[0]}. If your DNS host proxies the name (as "
+                                "Cloudflare's orange cloud does), turn the proxy off")
+            else:
+                problems.append(f"{domain} has no CNAME record yet")
+        else:
+            problems.append(f"{domain} has the {kind} records "
+                            f"{', '.join(found) if found else 'none'}; it needs exactly "
+                            f"{', '.join(wanted)}")
+    issuers = caa_issuers(domain)
+    if issuers and not set(issuers) & set(GOOGLE_CAS):
+        problems.append(f"the CAA records of {domain} allow only {', '.join(issuers)} to issue "
+                        f"its certificate; add a CAA record {' or '.join(GOOGLE_CAS)} as well, "
+                        "such as 0 issue \"pki.goog\"")
+    return problems
+
+
+# How long an interactive deploy waits for Google's certificate, and how often it asks.
+CERTIFICATE_WAIT_SECONDS = 30 * 60
+CERTIFICATE_POLL_SECONDS = 15
+# Where Identity-Aware Proxy sends a visitor with no sign-in.
+GOOGLE_SIGN_IN = "accounts.google.com"
+
+
+@dataclass(frozen=True)
+class Domain:
+    """A custom domain of a deploy, and what showing its state needs."""
+
+    name: str
+    project: str
+    region: str
+    # The app's run.app address, which works while the domain does not yet.
+    service_address: str
+    app_name: str
+    interactive: bool
+
+    @property
+    def url(self) -> str:
+        return f"https://{self.name}/"
+
+    @property
+    def page(self) -> str:
+        """Cloud Run's custom domains page, where Google shows each mapping's DNS and
+        certificate as it checks them."""
+        return f"https://console.cloud.google.com/run/domains?project={self.project}"
+
+    def show_page(self) -> None:
+        console.link("Google's progress", self.page)
+
+    def again(self) -> str:
+        return (f"Run {console.value(f'pdt deploy {self.app_name}')} again to check it; it "
+                "changes nothing while the app is unchanged")
+
+
+def certificate_state(mapping: dict) -> str:
+    """Google's own words for where the domain's certificate stands."""
+    certificate = condition(mapping, "CertificateProvisioned")
+    if certificate.get("status") == "True":
+        return "issued"
+    message = (certificate.get("message") or condition(mapping, "Ready").get("message")
+               or "Google has not started it yet")
+    return f"not issued yet. Google says: {message}"
+
+
+def https_answer(domain: str) -> tuple[str, str]:
+    """How https://<domain>/ answers a visitor with no sign-in: ("sign-in", where) when it sends
+    the visitor to Google's sign-in, ("open", status) when anything else answers, and
+    ("none", why) when nothing does, as before the certificate is on."""
+    connection = http.client.HTTPSConnection(domain, timeout=15)
+    try:
+        connection.request("GET", "/", headers={"User-Agent": "pdt"})
+        response = connection.getresponse()
+        location = response.getheader("Location") or ""
+    except (OSError, http.client.HTTPException) as exc:
+        return "none", str(exc) or type(exc).__name__
+    finally:
+        connection.close()
+    if (300 <= response.status < 400
+            and urllib.parse.urlsplit(location).hostname == GOOGLE_SIGN_IN):
+        return "sign-in", location
+    return "open", f"HTTP {response.status}"
+
+
+def report_live(domain: Domain) -> None:
+    """Visit the domain as a stranger would: it must answer, and send the visitor to sign in."""
+    with console.waiting(f"checking: {console.value(domain.url)}"):
+        kind, detail = https_answer(domain.name)
+    if kind == "sign-in":
+        console.done(f"{console.value(domain.url)} is live: it sends a visitor who is not "
+                     "signed in to Google's sign-in, as Identity-Aware Proxy does.")
+    elif kind == "open":
+        console.warn(f"{console.value(domain.url)} answered {console.escape(detail)} to a visitor "
+                     "who is not signed in, where Identity-Aware Proxy sends them to Google's "
+                     "sign-in; check the service's IAP setting in the Cloud console")
+    else:
+        console.note(f"Google says {console.value(domain.name)} is ready, but "
+                     f"{console.value(domain.url)} does not answer yet "
+                     f"({console.escape(detail)}); it can take a few more minutes. "
+                     f"{domain.again()}")
+
+
+def wait_for_certificate(domain: Domain) -> None:
+    """Ask Google every CERTIFICATE_POLL_SECONDS until the domain serves the app, for up to
+    CERTIFICATE_WAIT_SECONDS. Ctrl+C stops the wait and not the deploy, which is done."""
+    deadline = time.monotonic() + CERTIFICATE_WAIT_SECONDS
+    mapping = None
+    try:
+        with console.waiting(f"waiting: Google's certificate for {console.value(domain.name)} "
+                             "(Ctrl+C stops waiting; the deploy is done)"):
+            while time.monotonic() < deadline:
+                time.sleep(CERTIFICATE_POLL_SECONDS)
+                try:
+                    mapping = gc.api_json(mappings_url(domain.project, domain.region, domain.name))
+                except gc.ApiReadError:
+                    continue
+                if mapping_ready(mapping):
+                    break
+    except KeyboardInterrupt:
+        console.say()
+        console.note(f"Stopped waiting. Google goes on issuing the certificate. {domain.again()}")
+        domain.show_page()
+        return
+    if mapping_ready(mapping):
+        console.done(f"Certificate: issued for {console.value(domain.name)}.")
+        report_live(domain)
+        return
+    console.note(f"Google has not issued the certificate for {console.value(domain.name)} in "
+                 f"{console.value(CERTIFICATE_WAIT_SECONDS // 60)} minutes; it can take up to 24 hours. "
+                 f"{domain.again()}")
+    domain.show_page()
+
+
+def show_domain(domain: Domain, mapping: dict) -> None:
+    """Where the custom domain stands, step by step: Google's DNS records, public DNS, Google's
+    certificate, and the live address. An interactive deploy offers to wait for the
+    certificate."""
+    if mapping_ready(mapping):
+        report_live(domain)
+        return
+    records = mapping_records(mapping)
+    if not records:
+        console.note(f"Google has not named the DNS records for {console.value(domain.name)} "
+                     f"yet. {domain.again()}")
+        return
+    with console.waiting(f"checking: the public DNS of {console.value(domain.name)}"):
+        problems = dns_problems(domain.name, records)
+    wanted = ", ".join(f"{record.get('type')} {record.get('rrdata')}" for record in records)
+    if problems == []:
+        console.done(f"DNS: set up properly. Public DNS sends {console.value(domain.name)} to "
+                     f"Google ({console.value(wanted)}).")
+        console.say(f"Certificate: {console.escape(certificate_state(mapping))}")
+        domain.show_page()
+        console.say(f"Google usually issues it within 15 minutes, and at most in 24 hours. Until "
+                    f"then the app is at {console.value(domain.service_address)}")
+        try:
+            wait = domain.interactive and console.confirm(
+                "Wait here for Google's certificate?", default=True)
+        except EOFError:
+            wait = False
+        if wait:
+            wait_for_certificate(domain)
+        else:
+            console.note(domain.again())
+        return
+    if problems is None:
+        console.note(f"pdt could not ask public DNS ({console.value(PUBLIC_DNS)}) about "
+                     f"{console.value(domain.name)}")
+    for problem in problems or []:
+        console.warn(f"DNS: {console.escape(problem)}")
+    domain.show_page()
+    console.heading(f"Add {'this DNS record' if len(records) == 1 else 'these DNS records'} "
+                    f"for {console.value(domain.name)} at your DNS host:")
+    for record in records:
+        console.bullet(f"{console.value(record.get('type') or '')} record, name "
+                       f"{console.value(record.get('name') or '@')}, value "
+                       f"{console.value(record.get('rrdata') or '')}")
+    console.note(f"Once public DNS has the record, Google issues the certificate for "
+                 f"{console.value(domain.name)}, usually within 15 minutes and at most in 24 "
+                 f"hours. Until then the app is at {console.value(domain.service_address)}. "
+                 f"{domain.again()}")
+
+
+def domain_status(domain: Domain) -> None:
+    """show_domain for a deploy that changed nothing, so deploying again checks the domain."""
+    try:
+        mapping = gc.api_json(mappings_url(domain.project, domain.region, domain.name))
+    except gc.ApiReadError:
+        return
+    if mapping is not None:
+        show_domain(domain, mapping)
+
+
+@dataclass(frozen=True)
+class OAuthClient:
+    """The deployer's own OAuth client for IAP: id from platform.oauth_client_id (or .env),
+    secret from .env."""
+    id: str
+    secret: str = field(repr=False)
+
+    def fingerprint(self) -> str:
+        """What the deploy label holds of the client: its id and a PBKDF2 of its secret, so a
+        new secret deploys again, and a label read by anyone shows no guessable secret."""
+        return self.id + ":" + hashlib.pbkdf2_hmac(
+            "sha256", self.secret.encode(), self.id.encode(), SECRET_HASH_ITERATIONS).hex()[:32]
+
+
+def save_oauth_secret(secret: str) -> Path:
+    """Write PDT_GOOGLE_OAUTH_CLIENT_SECRET to the project's .env (0600) and os.environ."""
+    env_file = config.find_project() / ".env"
+    private_file(env_file)
+    set_key(str(env_file), ENV_OAUTH_CLIENT_SECRET, secret, quote_mode="never")
+    os.environ[ENV_OAUTH_CLIENT_SECRET] = secret
+    console.done(f"Saved {console.value(ENV_OAUTH_CLIENT_SECRET)} to "
+                 f"{console.value(config.shown_path(env_file))}.")
+    return env_file
+
+
+def oauth_client(app: dict | None = None, interactive: bool = False) -> OAuthClient | None:
+    """The client named by platform.oauth_client_id (or PDT_GOOGLE_OAUTH_CLIENT_ID) and
+    PDT_GOOGLE_OAUTH_CLIENT_SECRET, or None when neither is set. One without the other stops
+    the deploy unless interactive supplies the missing secret."""
+    client_id = (web_app.oauth_client_id(app) if app is not None
+                 else os.environ.get(ENV_OAUTH_CLIENT_ID, "").strip())
+    secret = os.environ.get(ENV_OAUTH_CLIENT_SECRET, "").strip()
+    if not client_id and not secret:
+        return None
+    if client_id and not secret:
+        if interactive:
+            console.note(f"OAuth client {console.value(client_id)} is configured, but "
+                         f"{console.value(ENV_OAUTH_CLIENT_SECRET)} is not set in .env.")
+            try:
+                secret = console.secret(
+                    f"Paste {ENV_OAUTH_CLIENT_SECRET} (or press Enter to cancel): ")
+            except EOFError:
+                secret = ""
+            if secret:
+                save_oauth_secret(secret)
+                return OAuthClient(client_id, secret)
+        fail(f"{console.value(ENV_OAUTH_CLIENT_SECRET)} is not set; put the secret for "
+             f"{console.value(client_id)} in .env as {console.value(ENV_OAUTH_CLIENT_SECRET)}, "
+             f"or remove {console.value('platform.oauth_client_id')} and "
+             f"{console.value(ENV_OAUTH_CLIENT_ID)} to use the Google-managed client")
+    if secret and not client_id:
+        fail(f"{console.value('platform.oauth_client_id')} is not set in "
+             f"{console.value(config.PROJECT_FILE)} (and {console.value(ENV_OAUTH_CLIENT_ID)} "
+             f"is not set in .env); set one of them alongside "
+             f"{console.value(ENV_OAUTH_CLIENT_SECRET)}, or remove "
+             f"{console.value(ENV_OAUTH_CLIENT_SECRET)} to use the Google-managed client")
+    return OAuthClient(client_id, secret)
+
+
+def auth_platform_url(project: str, page: str) -> str:
+    """A page of Google Auth Platform in the Cloud console for this project."""
+    return f"https://console.cloud.google.com/auth/{page}?project={project}"
+
+
+CLIENT_ID_END = ".apps.googleusercontent.com"
+
+
+def setup_oauth_client(app: dict, project: str) -> OAuthClient | None:
+    """Guide the deployer through creating an External OAuth client once in the Cloud console,
+    then save oauth_client_id in pdt.yml and PDT_GOOGLE_OAUTH_CLIENT_SECRET in .env.
+
+    Google makes the client ID only when the client is saved, and the redirect URI that
+    Identity-Aware Proxy needs holds that ID, so it is added in a last step. Each URI to paste
+    is on a line of its own, with nothing after it, so it copies whole."""
+    name = app["name"]
+    overview = auth_platform_url(project, "overview")
+    console.heading("Set up your own Google OAuth client (once per Google Cloud project)")
+    console.say("Google has no API that makes this client, so it takes a few minutes in the "
+                "Cloud console. pdt waits here while you do it.")
+    console.say()
+    console.heading("1. Set up Google Auth Platform")
+    console.link("   Open", overview)
+    console.bullet(f"If it shows {console.value('Get started')}, click it and fill in an app "
+                   "name (visitors see it on Google's sign-in page) and a support email, "
+                   f"choose the audience {console.value('External')}, add a contact email, "
+                   f"and click {console.value('Create')}.", indent=3)
+    console.say()
+    console.heading("2. Let accounts from outside the organization sign in")
+    console.link("   Open", auth_platform_url(project, "audience"))
+    console.bullet(f"The user type must be {console.value('External')}. Under "
+                   f"{console.value('Publishing status')}, click {console.value('Publish app')} "
+                   "and confirm. While the app is in testing, only the test users it lists "
+                   "can sign in.", indent=3)
+    console.say()
+    console.heading("3. Create the client")
+    console.link("   Open", auth_platform_url(project, "clients/create"))
+    console.bullet(f"Application type: {console.value('Web application')}", indent=3)
+    console.bullet("Name: anything; visitors do not see it", indent=3)
+    console.bullet("Authorized JavaScript origins: leave empty", indent=3)
+    console.bullet(f"Authorized redirect URIs: click {console.value('Add URI')} and paste this "
+                   f"(it signs you in during {console.value(f'pdt run {name}')}):", indent=3)
+    console.command(local_signin.redirect_uri(web_app.port(app)), indent=5)
+    console.bullet(f"Click {console.value('Create')}.", indent=3)
+    console.say()
+    try:
+        if console.confirm("Open step 1 in your browser now?", default=True):
+            webbrowser.open(overview)
+        console.say()
+        console.heading("4. Copy the client ID and secret from the dialog Google shows")
+        while True:
+            client_id = console.ask("OAuth client ID").strip()
+            if not client_id or client_id.endswith(CLIENT_ID_END):
+                break
+            console.warn(f"a client ID ends in {console.value(CLIENT_ID_END)}; copy the "
+                         f"{console.value('Client ID')}, not the client's name")
+        if not client_id:
+            return None
+        while True:
+            secret = console.secret("OAuth client secret: ")
+            if not secret:
+                return None
+            try:
+                wrong = google_oauth.secret_error(client_id, secret,
+                                                  local_signin.redirect_uri(web_app.port(app)))
+            except google_oauth.Unknown:
+                wrong = ""  # the deploy checks the client again
+            if wrong == "":
+                break
+            console.warn(f"Google refused that client ID and secret ({console.value(wrong)}); "
+                         f"copy the {console.value('Client secret')} of this client again")
+        console.say()
+        console.heading("5. Add the redirect URI for the deployed app")
+        console.link("   Open", auth_platform_url(project, f"clients/{client_id}"))
+        console.bullet(f"(or {console.value('Clients')}, then the client's name)", indent=3)
+        console.bullet(f"Under {console.value('Authorized redirect URIs')}, click "
+                       f"{console.value('Add URI')}, paste this, and click "
+                       f"{console.value('Save')}:", indent=3)
+        console.command(oauth_redirect(client_id), indent=5)
+        wait_for_redirect(client_id, oauth_redirect(client_id))
+    except EOFError:
+        return None
+    save_oauth_secret(secret)
+    config.save_platform_key(app, "oauth_client_id", client_id)
+    app["platform"]["oauth_client_id"] = client_id
+    return OAuthClient(client_id, secret)
+
+
+def wait_for_redirect(client_id: str, uri: str) -> None:
+    """Ask Google, after each Enter, whether the client lists `uri` yet: Google can take a few
+    minutes to use a new redirect URI. EOFError ends it, as any prompt does."""
+    while True:
+        console.read("Press Enter once you have saved it: ")
+        try:
+            error = google_oauth.redirect_error(client_id, uri)
+        except google_oauth.Unknown as e:
+            console.note(f"pdt could not ask Google whether the client lists it: "
+                         f"{console.escape(str(e))}")
+            return
+        if error == "":
+            console.done("Google lists the redirect URI on the client.")
+            return
+        console.warn(f"Google does not list it on the client yet ({console.value(error)}); "
+                     "after Save, Google can take a few minutes to use it")
+        if not console.confirm("Check again?", default=True):
+            console.warn(f"until it does, visitors to the deployed app see Google's "
+                         f"{console.value('redirect_uri_mismatch')} error; it needs no deploy")
+            return
+
+
+def check_client(app: dict, client: OAuthClient) -> None:
+    """Stop the deploy when Google does not know the client or its secret, and warn when the
+    client does not list the redirect URIs (IAP's first, then `pdt run`'s)."""
+    uris = [oauth_redirect(client.id), local_signin.redirect_uri(web_app.port(app))]
+    found, unknown = google_oauth.problems(client.id, client.secret, uris)
+    for problem in found:
+        if problem.kind != "redirect":
+            fail(f"OAuth client: {console.escape(problem.text)}")
+        if problem.uri == uris[0]:
+            console.warn(f"OAuth client: {console.escape(problem.text)}; until then visitors "
+                         f"see Google's {console.value('redirect_uri_mismatch')} error")
+        else:
+            console.note(f"OAuth client: {console.escape(problem.text)}, to sign in during "
+                         f"{console.value('pdt run ' + app['name'])}")
+    if unknown:
+        console.note(f"pdt could not check the OAuth client with Google: "
+                     f"{console.escape(unknown)}")
+
+
+def oauth_client_steps(project: str) -> str:
+    """How a person makes the OAuth client: Google has no API that creates one."""
+    return ("to let in accounts from outside the project's organization, make your own OAuth "
+            f"client once: (1) in {auth_platform_url(project, 'overview')} set up Google Auth "
+            "Platform with the audience External; (2) in "
+            f"{auth_platform_url(project, 'audience')} click Publish app; (3) in "
+            f"{auth_platform_url(project, 'clients/create')} create a Web application client; "
+            "(4) open the client again, add the authorized redirect URI "
+            f"{OAUTH_REDIRECT} with the whole client ID in place of <client id>, and save; "
+            "(5) put the client ID in pdt.yml as platform.oauth_client_id (or in .env as "
+            f"{ENV_OAUTH_CLIENT_ID}) and its secret in .env as {ENV_OAUTH_CLIENT_SECRET}, and "
+            "deploy again. Running `pdt deploy` at a terminal walks you through these steps")
+
+
+def iap_settings_name(project: str, region: str, service: str) -> str:
+    return f"projects/{project}/iap_web/cloud_run-{region}/services/{service}"
+
+
+def current_oauth(project: str, region: str, service: str) -> dict:
+    """The service's IAP oauthSettings: clientId and clientSecretSha256 when it signs visitors
+    in with a client of its own, else neither; empty when the service does not exist yet."""
+    settings = gc.rest_json(
+        f"{IAP}/{iap_settings_name(project, region, service)}:iapSettings",
+        lambda: gc.describe_json("iap", "settings", "get", "--resource-type=cloud-run",
+                                 "--service", service, "--region", region, "--project", project))
+    return ((settings or {}).get("accessSettings") or {}).get("oauthSettings") or {}
+
+
+def oauth_needs_setting(current: dict, client: OAuthClient | None) -> bool:
+    """Whether the deploy sets `client` on the service: it is not there yet, or its secret
+    changed. With no client of your own, the deploy changes nothing, so a client someone set
+    by hand stays."""
+    if client is None:
+        return False
+    if current.get("clientId") != client.id:
+        return True
+    digest = hashlib.sha256(client.secret.encode()).digest()
+    held = current.get("clientSecretSha256") or ""
+    return held not in (digest.hex(), base64.b64encode(digest).decode())
+
+
+def write_oauth(project: str, region: str, service: str, client: OAuthClient) -> None:
+    """Set `client` on the service's IAP settings. The secret goes only in the body of one
+    request to the IAP API, never in a file or a command line, so on a refusal the deploy stops
+    and names the role, with no gcloud retry."""
+    name = iap_settings_name(project, region, service)
+    try:
+        answer = gc.api_json(f"{IAP}/{name}:iapSettings?updateMask={OAUTH_FIELDS}", json.dumps(
+            {"name": name, "accessSettings": {"oauthSettings": {
+                "clientId": client.id, "clientSecret": client.secret}}}).encode(), "PATCH")
+    except gc.ApiReadError as exc:
+        if exc.status in (401, 403):
+            fail(f"setting OAuth client {console.value(client.id)} on "
+                 f"{console.value(service)} was refused; the deployer needs the role "
+                 f"{console.value(IAP_SETTINGS_ROLE)} on project {console.value(project)}. "
+                 "Run the deploy again once it has it")
+        # Google's message never needs the secret; take it out should one ever be echoed.
+        said = exc.message.replace(client.secret, "***") if client.secret else exc.message
+        fail(f"setting OAuth client {console.value(client.id)} on {console.value(service)} failed "
+             f"({console.value(f'HTTP {exc.status}' if exc.status else 'no answer')}"
+             f"{': ' + console.escape(said) if said else ''}); check that "
+             f"{console.value(ENV_OAUTH_CLIENT_ID)} and {console.value(ENV_OAUTH_CLIENT_SECRET)} "
+             f"in .env name a Web application client of project {console.value(project)}, "
+             "then run the deploy again")
+    if answer is None:
+        fail(f"setting OAuth client {console.value(client.id)} on {console.value(service)} "
+             "failed: Identity-Aware Proxy does not find the service yet. Run the deploy again")
 
 
 @dataclass
@@ -278,12 +982,28 @@ def audience_problems(app: dict, org: Organization | None) -> tuple[list[str], l
                 "lets no one in; move the project into an organization"], []
     others = [other for other in app["auth"].get("allowed_domains") or []
               if other.lower() not in org.domains]
+    users = [user for user in app["auth"].get("allowed_users") or []
+             if user.rpartition("@")[2].lower() not in org.domains]
+    # A group is a caution, not a stop: a group of another domain may still hold accounts of
+    # the organization, and those can sign in.
+    groups = [group for group in app["auth"].get("allowed_groups") or []
+              if group.rpartition("@")[2].lower() not in org.domains]
     if org.complete:
-        return [f"{other} is not a domain of the project's organization ({org.primary}), so its "
-                f"accounts cannot sign in" for other in others], []
-    return [], [f"{other} is not the organization's primary domain ({org.primary}), and pdt may not "
-                f"list its other domains; if {other} is not one of them, its accounts cannot sign in"
-                for other in others]
+        return ([f"{other} is not a domain of the project's organization ({org.primary}), so its "
+                 f"accounts cannot sign in" for other in others]
+                + [f"{user} is not an account of the project's organization ({org.primary}), so "
+                   "it cannot sign in" for user in users],
+                [f"{group} is not a group of the project's organization ({org.primary}), so its "
+                 f"members from outside that organization cannot sign in" for group in groups])
+    return [], ([f"{other} is not the organization's primary domain ({org.primary}), and pdt may "
+                 f"not list its other domains; if {other} is not one of them, its accounts cannot "
+                 "sign in" for other in others]
+                + [f"{user} is not in the organization's primary domain ({org.primary}), and pdt "
+                   "may not list its other domains; if its domain is not one of them, it cannot "
+                   "sign in" for user in users]
+                + [f"{group} is not a group of the organization's primary domain ({org.primary}), "
+                   "and pdt may not list its other domains; its members from outside the "
+                   "organization cannot sign in" for group in groups])
 
 
 def ensure_iap_agent(project: str, number: str) -> str:
@@ -314,17 +1034,17 @@ def deploy_args(app: dict, project: str, region: str, sa: str, image: str, url: 
     """The `gcloud run deploy` arguments for the service and its one container."""
     service = service_name(app["name"])
     port = str(web_app.port(app))
-    size = web_app.resources(app)
+    size = web_app.service(app, "google-cloud")
     args = ["run", "deploy", service, "--region", region, "--project", project,
             "--service-account", sa, "--platform", "managed", "--execution-environment", "gen2",
             "--ingress", "all", "--scaling", "0" if app["pause"] else "auto",
-            "--min-instances", str(size["min_instances"]),
-            "--max-instances", str(size["max_instances"]),
-            "--concurrency", str(size["concurrency"]), "--timeout", str(size["timeout"]),
+            "--min-instances", str(size.min_instances),
+            "--max-instances", str(size.max_instances),
+            "--concurrency", str(size.concurrency), "--timeout", str(size.timeout),
             "--labels", f"managed-by=pdt,{BUILD_TAG}={fingerprint}",
             "--no-allow-unauthenticated", "--iap",
-            "--image", image, "--port", port, "--cpu", str(size["cpu"]),
-            "--memory", f"{web_app.memory_mib(size['memory'])}Mi",
+            "--image", image, "--port", port, "--cpu", size.size.cpu_text(),
+            "--memory", f"{size.size.memory_mib}Mi",
             "--startup-probe", f"httpGet.path={web_app.health_path(app)},httpGet.port={port},{PROBE}",
             # Volumes are set whole on every deploy, so a removed storage.read entry goes too.
             "--clear-volumes", "--clear-volume-mounts"]
@@ -337,25 +1057,19 @@ def deploy_args(app: dict, project: str, region: str, sa: str, image: str, url: 
            (web_app.ENV_STORAGE_READ_DIR, web_app.STORAGE_READ_DIR)]
     if app["storage_read"]:
         env.append(("PDT_STORAGE_READ_URLS", json.dumps(read_urls(app, bucket), sort_keys=True)))
+    if app.get("permissions_start", []):
+        env.append(("PDT_START_TARGETS", json.dumps(
+            gc.start_targets(project, region, app.get("permissions_start", [])), sort_keys=True)))
     if sid:
         env.append(("PDT_ENV_SECRET_RESOURCE", f"projects/{project}/secrets/{sid}"))
     if store_url:
         env.append(("PDT_STORAGE_URL", store_url))
-    args += ["--set-env-vars", env_flag(env)]
+    args += ["--set-env-vars", gc.env_flag(env)]
     # With no secret, a binding from an earlier deploy must go, or the app keeps old values.
     args += ["--set-secrets", f"PDT_ENV_JSON={sid}:latest"] if sid else ["--clear-secrets"]
     return args
 
 
-MONTH_SECONDS = 730 * 3600
-WEEKDAYS_A_MONTH = 21.7
-WEEKEND_DAYS_A_MONTH = 8.7
-# A new app has no use to measure yet. These defaults come from the first web app pdt ran:
-# each visit starts an instance (a cold start), serves about 3 requests, and bills about 7 s.
-VISITS_A_WEEKDAY = 20
-VISITS_A_WEEKEND_DAY = 2
-SECONDS_A_VISIT = 7
-REQUESTS_A_VISIT = 3
 # How far back the estimate reads the deployed service's use, and the least of a weekday (or of
 # a weekend) it needs before it trusts the measured numbers.
 HISTORY_DAYS = 14
@@ -490,8 +1204,8 @@ def cost_estimate(app: dict, project: str, region: str, use: Use | None = None,
                                      "reading: prices from the Cloud Billing catalog")
         return amount
 
-    size = web_app.resources(app)
-    vcpu, gib = float(size["cpu"]), web_app.memory_mib(size["memory"]) / 1024
+    service = web_app.service(app, "google-cloud")
+    vcpu, gib = float(service.size.cpu), service.size.memory_mib / 1024
     seconds, requests, source = monthly_use(use)
     for wait in (0, *CATALOG_WAITS):
         time.sleep(wait)
@@ -502,8 +1216,8 @@ def cost_estimate(app: dict, project: str, region: str, use: Use | None = None,
                 request = price("Cloud Run", REQUESTS_SKU, in_currency)
                 stored = price("Artifact Registry", REGISTRY_SKU, in_currency)
                 idle = 0.0
-                if size["min_instances"]:
-                    idle = size["min_instances"] * MONTH_SECONDS * (
+                if service.min_instances:
+                    idle = service.min_instances * MONTH_SECONDS * (
                         vcpu * price("Cloud Run", MIN_CPU_SKU, in_currency)
                         + gib * price("Cloud Run", MIN_MEMORY_SKU, in_currency))
             except Exception as exc:  # the billing catalog is a nicety; the deploy goes on
@@ -511,8 +1225,8 @@ def cost_estimate(app: dict, project: str, region: str, use: Use | None = None,
                 continue
             items = [(f"Cloud Run: {seconds / 60:,.0f} min a month ({source})",
                       seconds * (vcpu * cpu + gib * memory))]
-            if size["min_instances"]:
-                items.append((f"{size['min_instances']} idle instance(s) kept running", idle))
+            if service.min_instances:
+                items.append((f"{service.min_instances} idle instance(s) kept running", idle))
             items.append((f"Requests: {requests:,.0f} a month (2 million free)",
                           max(0.0, requests - FREE_REQUESTS) * request))
             items.append(("Identity-Aware Proxy", 0.0))
@@ -529,24 +1243,80 @@ def cost_estimate(app: dict, project: str, region: str, use: Use | None = None,
 
 
 def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
-    cloud = build_in_cloud(app, "Cloud Build", "linux/amd64")
     name = app["name"]
     project, region = gc.project_region(app)
     console.status("Checking your Google Cloud sign-in...")
     project = gc.preflight(app, project, assume_yes)
-    gate = web_app.gate(app, "google-cloud")
-    apis = (*APIS, *((IAP_API, RESOURCE_MANAGER_API) if gate else ()), *((gc.CLOUD_BUILD_API,) if cloud else ()))
-    gc.ensure_apis(project, assume_yes, apis)
-    if gate:
-        stops, cautions = audience_problems(app, organization(project))
-        if stops:
-            fail("web.auth: " + "; ".join(console.escape(problem) for problem in stops))
-        for caution in cautions:
-            console.warn(f"web.auth: {console.escape(caution)}")
-
     service = service_name(name)
     values = gather_secrets(app)
     repo = repo_name()
+    gate = web_app.gate(app, "google-cloud")
+    interactive = not plan_only and not assume_yes and gc.can_ask()
+    domain = web_app.domain(app)
+    client = oauth_client(app, interactive=interactive) if gate else None
+    if client:
+        check_client(app, client)
+    settings = {"project": project, "region": region, "repo": repo}
+    if client:
+        settings["oauth_client"] = client.fingerprint()
+    target = target_labels(app, "linux/amd64", values, settings)
+    if skip_unchanged(app, gc.deployed_labels("services", service, region, project), target,
+                      plan_only):
+        if domain and not plan_only:
+            domain_status(Domain(domain, project, region,
+                                 service_url(name, project_number(project), region), name,
+                                 interactive))
+        return 0
+    cloud = build_in_cloud(app, "Cloud Build", "linux/amd64")
+    apis = (*APIS, *((IAP_API, RESOURCE_MANAGER_API) if gate else ()), *((gc.CLOUD_BUILD_API,) if cloud else ()))
+    gc.ensure_apis(project, assume_yes, apis)
+    held_oauth = current_oauth(project, region, service) if gate else {}
+    kept = "" if client else held_oauth.get("clientId", "")
+    if kept:
+        console.note(f"{console.value(service)} signs visitors in with OAuth client "
+                     f"{console.value(kept)}, which pdt.yml and .env do not name; pdt leaves it "
+                     f"in place. Put its id in pdt.yml as "
+                     f"{console.value('platform.oauth_client_id')} (or in .env as "
+                     f"{console.value(ENV_OAUTH_CLIENT_ID)}) and its secret in .env as "
+                     f"{console.value(ENV_OAUTH_CLIENT_SECRET)} so each deploy sets it")
+    # With a client of your own, IAP signs in any Google account and IAM alone decides who
+    # enters, so the organization does not matter.
+    if gate and client is None and not kept:
+        if web_app.external_accounts(app):
+            if interactive:
+                client = setup_oauth_client(app, project)
+            if client is None:
+                fail(f"web.auth.external_accounts: {console.escape(oauth_client_steps(project))}")
+            settings["oauth_client"] = client.fingerprint()
+            target = target_labels(app, "linux/amd64", values, settings)
+        else:
+            stops, cautions = audience_problems(app, organization(project))
+            if (stops or cautions) and interactive:
+                for problem in stops + cautions:
+                    console.warn(f"web.auth: {console.escape(problem)}")
+                try:
+                    configure = console.confirm("Set up your own OAuth client now?")
+                except EOFError:
+                    configure = False
+                if configure:
+                    client = setup_oauth_client(app, project)
+                    if client is not None:
+                        settings["oauth_client"] = client.fingerprint()
+                        target = target_labels(app, "linux/amd64", values, settings)
+                if client is None:
+                    if stops:
+                        fail("web.auth: " + "; ".join(console.escape(problem) for problem in stops)
+                             + "; " + console.escape(oauth_client_steps(project)))
+                    console.note(console.escape(oauth_client_steps(project)))
+            else:
+                if stops:
+                    fail("web.auth: " + "; ".join(console.escape(problem) for problem in stops)
+                         + "; " + console.escape(oauth_client_steps(project)))
+                for caution in cautions:
+                    console.warn(f"web.auth: {console.escape(caution)}")
+                if cautions:
+                    console.note(console.escape(oauth_client_steps(project)))
+
     image = f"{region}-docker.pkg.dev/{project}/{repo}/{name}:latest"
     sa = service_account(project, name)
     bucket = gc.store_bucket(project)
@@ -565,7 +1335,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         accounts_read = gc.submit(pool, gc.service_accounts, project)
         builds_read = gc.submit(pool, gc.bucket_or_none, builds) if cloud else None
         bucket_read = gc.submit(pool, gc.bucket_or_none, bucket)
-        held_read = gc.submit(pool, held_reads, bucket, sa, name)
+        held_read = gc.submit(pool, gc.held_reads, bucket, sa, name)
+        starts_read = gc.submit(pool, gc.held_starts, project, region, name, sa,
+                                bool(app.get("permissions_start", [])))
+        usage_read = gc.submit(pool, gc.store_usage, project, name) if store else None
         folder_read = (gc.submit(pool, gc.folder_grant_exists, bucket, name, sa)
                        if not app["storage"] else None)
         other_read = gc.submit(pool, gc.other_profile, app, project, region)
@@ -574,6 +1347,11 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         value_read = gc.submit(pool, gc.secret_value, project, sid) if values else None
         members_read = (gc.submit(pool, iap_policy_members, project, number, region, service)
                         if gate else None)
+        mapping_read = (gc.submit(pool, domain_mapping, project, region, domain)
+                        if domain else None)
+        maps_read = gc.submit(pool, held_mappings, project, region, service)
+        domains_read = (gc.submit(pool, authorized_domains, project, region)
+                        if domain else None)
         repository = repository_read()
         gc.require_managed(repository, f"Artifact Registry repository {console.value(repo)}")
         repo_exists = repository is not None
@@ -596,10 +1374,19 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         gc.require_managed(described, f"bucket {console.value(bucket)}")
         bucket_exists = described is not None
         # Grants an earlier deploy made that the config no longer names.
-        stale_reads = [other for other in (held_read() if bucket_exists else [])
-                       if other not in app["storage_read"]]
+        held, unread = held_read() if bucket_exists else ([], "")
+        if unread:
+            fail(f"reading who may use {console.value(f'{bucket}/{unread}/')} failed; fix the "
+                 "problem above and re-run the deploy")
+        stale_reads = [other for other in held if other not in app["storage_read"]]
+        start_jobs, held_start = starts_read()
+        require_start_jobs(app, [other for other in app.get("permissions_start", [])
+                                 if other not in start_jobs],
+                           f"Cloud Run job in {region}", plan_only)
+        stale_starts = [other for other in held_start
+                        if other not in app.get("permissions_start", [])]
         stale_folder = bucket_exists and not app["storage"] and folder_read()
-        usage = (store.usage() if bucket_exists else (0, 0)) if store else None
+        usage = (usage_read() if bucket_exists else (0, 0)) if store else None
         gc.refuse_profile_change(app, other_read(), "deploy")
         current = service_read()
         gc.require_managed(current, f"Cloud Run service {console.value(service)}")
@@ -615,8 +1402,28 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             else:
                 secret_state = "unchanged" if value_read() == payload else "update"
         members = members_read() if service_exists and gate else []
+        set_oauth = gate and oauth_needs_setting(held_oauth, client)
 
         add_members, remove_members = iap_changes(members, iap_members(app) if gate else [])
+        mapping = mapping_read() if domain else None
+        held_maps = maps_read()
+        new_mapping = bool(domain) and mapping is None
+        owned = True
+        if new_mapping:
+            owned = verified(domain, domains_read())
+
+    if mapping is not None and (not gc.managed_by_pdt(mapping)
+                                or (mapping.get("spec") or {}).get("routeName") != service):
+        route = (mapping.get("spec") or {}).get("routeName") or "another service"
+        fail(f"web.domain: {console.value(domain)} is already mapped to Cloud Run service "
+             f"{console.value(route)} in {console.value(region)}"
+             + ("" if gc.managed_by_pdt(mapping) else ", which pdt did not map")
+             + "; remove that mapping, or choose another domain")
+    if held_maps is None:
+        console.note(f"pdt could not read the domain mappings of {console.value(region)}; it "
+                     "keeps any it made for this app")
+    stale_maps = [mapping_name(item) for item in held_maps or [] if mapping_name(item) != domain]
+    app_url = f"https://{domain}/" if domain else url
 
     actions = [console.Markup(("use existing" if repo_exists else "create")
                               + f" Artifact Registry repo {console.value(repo)}")]
@@ -647,26 +1454,45 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     for other in stale_reads:
         actions.append(console.Markup(f"remove {console.value(sa)} read access to "
                                       f"{console.value(f'{bucket}/{other}/')}"))
+    actions += gc.start_plan_lines(sa, app.get("permissions_start", []), stale_starts)
     if stale_folder:
         actions.append(console.Markup(f"remove {console.value(sa)} write access to "
                                       f"{console.value(f'{bucket}/{name}/')}"))
-    size = web_app.resources(app)
+    size = web_app.service(app, "google-cloud")
     actions.append(console.Markup(
         ("update" if service_exists else "create")
-        + f" Cloud Run service {console.value(service)}: {console.value(str(size['cpu']))} vCPU, "
-        f"{console.value(size['memory'])}, {console.value(str(size['min_instances']))} to "
-        f"{console.value(str(size['max_instances']))} instances, "
-        f"{console.value(str(size['concurrency']))} requests each, "
-        f"{console.value(str(size['timeout']))} s timeout, port "
+        + f" Cloud Run service {console.value(service)}: {console.value(size.size.describe())}, "
+        f"{console.value(str(size.min_instances))} to "
+        f"{console.value(str(size.max_instances))} instances, "
+        f"{console.value(str(size.concurrency))} requests each, "
+        f"{console.value(str(size.timeout))} s timeout, port "
         f"{console.value(str(web_app.port(app)))}, health check on "
         f"{console.value(web_app.health_path(app))}"
         + (" (paused)" if app["pause"] else "")))
     if gate:
         actions.append(console.Markup(f"put {console.value(gate)} in front of {console.value(url)}"))
+        if set_oauth:
+            actions.append(console.Markup(f"sign visitors in with your OAuth client "
+                                          f"{console.value(client.id)}"))
         for member in add_members:
             actions.append(console.Markup(f"allow {console.value(member)} to enter"))
         for member in remove_members:
             actions.append(console.Markup(f"no longer allow {console.value(member)} to enter"))
+    if new_mapping:
+        actions.append(console.Markup(f"serve the app at {console.value(app_url)} too: map "
+                                      f"{console.value(domain)} to {console.value(service)} "
+                                      "(Cloud Run domain mapping, a Preview feature, no extra "
+                                      "cost)"))
+    elif domain:
+        actions.append(console.Markup(f"use existing domain mapping {console.value(domain)}"))
+    for other in stale_maps:
+        actions.append(console.Markup(f"remove domain mapping {console.value(other)}"))
+    if not owned:
+        if plan_only:
+            console.warn(f"web.domain: {console.value(domain)} is not verified for the Google "
+                         f"account that deploys; the deploy asks you to verify it first")
+        else:
+            verify_domain(domain, project, region, interactive)
     use = None
     if service_exists:
         try:
@@ -691,6 +1517,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         console.warn("Aborted; nothing was changed.")
         return DECLINED
 
+    if DEPLOY_TAG in gc.run_labels(current) and not gc.write_deploy_labels(
+            "services", service, current, region, project, {}):
+        fail(f"removing label {console.value(DEPLOY_TAG)} from Cloud Run service "
+             f"{console.value(service)} failed; nothing was changed. Run the deploy again.")
     if not repo_exists:
         console.step(f"creating Artifact Registry repo {console.value(repo)}")
         gc.run_quiet("artifacts", "repositories", "create", repo,
@@ -730,12 +1560,12 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                      "--uniform-bucket-level-access", "--public-access-prevention")
         gc.run_quiet("storage", "buckets", "update", f"gs://{bucket}", "--update-labels",
                      ",".join(f"{key}={value}" for key, value in STORE_TAGS.items()))
-    if store:
-        gc.grant_store_access(bucket, name, sa)
-    for other in app["storage_read"]:
-        grant_store_read(bucket, other, sa)
-    for other in stale_reads:
-        revoke_store_read(bucket, other, sa)
+    gc.write_all([*((gc.grant_store_access(bucket, name, sa),) if store else ()),
+                  *(gc.grant_store_read(bucket, other, sa) for other in app["storage_read"]),
+                  *(gc.revoke_store_read(bucket, other, sa) for other in stale_reads),
+                  *(gc.grant_start(project, region, other, sa)
+                    for other in app.get("permissions_start", [])),
+                  *(gc.revoke_start(project, region, other, sa) for other in stale_starts)])
     if stale_folder:
         gc.revoke_store_access(bucket, name, sa, True, False)
     if secret_state == "create":
@@ -759,9 +1589,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if any(c.get("name") == "storage-sync" for c in containers):
         fail(f"Cloud Run service {console.value(service)} still has the storage sidecar of an "
              f"earlier pdt; run {console.value(f'pdt destroy {name}')}, then deploy again")
-    args = deploy_args(app, project, region, sa, pinned, url, fingerprint,
+    args = deploy_args(app, project, region, sa, pinned, app_url, fingerprint,
                        sid if values else None, store.url if store else None, bucket)
-    gc.run_quiet(*args, slow=f"deploying: Cloud Run service {console.value(service)}")
+    gc.run_quiet(*args, slow=f"deploying: Cloud Run service {console.value(service)}",
+                 transient=gc.TRANSIENT if sa_exists else gc.NEW_ACCOUNT_TRANSIENT)
     described = gc.read_json_or_none("run", "services", "describe", service,
                                      "--region", region, "--project", project) or {}
     # status.url is the older hash URL; status.urls also lists the deterministic one, which the
@@ -775,6 +1606,11 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         gc.run_quiet("run", "services", "add-iam-policy-binding", service, "--region", region,
                      "--project", project, "--member", f"serviceAccount:{agent}",
                      "--role", "roles/run.invoker")
+        # Your client goes on before the members, because IAP lets in an account from outside
+        # the organization only with it.
+        if set_oauth:
+            console.step(f"signing visitors in with OAuth client {console.value(client.id)}")
+            write_oauth(project, region, service, client)
         for member in add_members:
             console.step(f"allowing {console.value(member)} to enter")
             gc.run_quiet("iap", "web", "add-iam-policy-binding", "--resource-type=cloud-run",
@@ -785,7 +1621,15 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             gc.run_quiet("iap", "web", "remove-iam-policy-binding", "--resource-type=cloud-run",
                          "--service", service, "--region", region, "--project", project,
                          "--member", member, "--role", IAP_ROLE)
-    console.done(f"Deployed {console.value(name)}: {console.value(url)}")
+    for other in stale_maps:
+        delete_mapping(project, region, other)
+    if new_mapping:
+        mapping = create_mapping(project, region, domain, service)
+    gc.record_deploy("services", service, region, project, target)
+    console.done(f"Deployed {console.value(name)}: {console.value(app_url)}")
+    if domain:
+        show_domain(Domain(domain, project, region, url, name, interactive), mapping or {})
+    report_url(app_url)
     if app["pause"]:
         console.note(f"{console.value(name)} is paused; {console.value(f'pdt unpause {name}')} "
                      "starts it")
@@ -812,16 +1656,32 @@ def destroy(app: dict, assume_yes: bool) -> int:
         current = gc.read_json_or_none("run", "services", "describe", service,
                                        "--region", region, "--project", project)
         delete_service = gc.managed_by_pdt(current)
-        account = gc.service_account_or_none(project, sa)
-        delete_account = service_account_owned(account, name)
+        maps = held_mappings(project, region, service)
         if current is not None and not delete_service:
             console.note(f"Cloud Run service {console.value(service)} is not managed by PDT; "
                          "keeping it")
+        other_jobs, other_services, incomplete = gc.remaining_deploys(project, "services",
+                                                                      service, region)
+        jobs = [item for item in other_jobs if gc.managed_by_pdt(item)]
+        services = [item for item in other_services if gc.managed_by_pdt(item)]
+        # The secret, the account, and the storage grants are the project's: each stays while
+        # a remaining job or service, of any app in any region, runs as the account it serves.
+        accounts, pairs = gc.deploy_uses([*other_jobs, *other_services])
+        elsewhere = [item for item in [*jobs, *services]
+                     if gc.run_job_identity(item)[0] == service]
         secret = gc.read_json_or_none("secrets", "describe", sid, "--project", project)
-        delete_secret = gc.managed_by_pdt(secret)
-        if secret is not None and not delete_secret:
+        secret_owned = gc.managed_by_pdt(secret)
+        delete_secret = secret_owned and not elsewhere and not incomplete
+        revoke_secret = ([] if delete_secret or not secret_owned or incomplete
+                         or sa in {gc.run_account(item) for item in elsewhere}
+                         else gc.secret_roles(project, sid, sa))
+        secret_unread = revoke_secret is None
+        if secret is not None and not secret_owned:
             console.note(f"Secret Manager secret {console.value(sid)} is not managed by PDT; "
                          "keeping it")
+        account = gc.service_account_or_none(project, sa)
+        delete_account = (service_account_owned(account, name) and sa not in accounts
+                          and not incomplete and not secret_unread)
         repository = gc.read_json_or_none("artifacts", "repositories", "describe", repo,
                                           "--location", region, "--project", project)
         images = []
@@ -833,15 +1693,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
         delete_repo = gc.managed_by_pdt(repository) and not other_images
         delete_image = any(gc.image_name(item) == name for item in images) and not delete_repo
         # The builder and the build bucket go with the last of the project's jobs and web apps.
-        other_region_jobs, jobs_incomplete = gc.all_regions_run_list("jobs", project, region)
-        jobs = (gc.list_json("run", "jobs", "list", "--region", region, "--project", project)
-                + other_region_jobs)
-        services, services_incomplete = gc.pdt_services(project, region)
-        if jobs_incomplete or services_incomplete:
-            console.note("Some Cloud Run regions did not respond; keeping shared project resources")
-        last_app = (not [item for item in jobs if gc.managed_by_pdt(item)]
-                    and not [other for other in services if other != service]
-                    and not jobs_incomplete and not services_incomplete)
+        last_app = not jobs and not services and not incomplete
         builder = gc.builder_email(project)
         builder_account = gc.service_account_or_none(project, builder)
         builds = gc.build_bucket(project)
@@ -851,17 +1703,47 @@ def destroy(app: dict, assume_yes: bool) -> int:
         store = gc.deployer_store(project, name) if app["storage"] else None
         bucket_present = gc.read_json_or_none("storage", "buckets", "describe",
                                               f"gs://{bucket}") is not None
-        revoke_folder = bucket_present and gc.folder_grant_exists(bucket, name, sa)
-        revoke_bucket = bucket_present and gc.bucket_grant_exists(bucket, name, sa)
-        revoke_reads = held_reads(bucket, sa, name) if bucket_present else []
+        keep_grant = incomplete or secret_unread or (sa, name) in pairs
+        revoke_folder = (bucket_present and not keep_grant
+                         and gc.folder_grant_exists(bucket, name, sa))
+        revoke_bucket = (bucket_present and not keep_grant
+                         and gc.bucket_grant_exists(bucket, name, sa))
+        held, unread = (gc.held_reads(bucket, sa, name)
+                        if bucket_present and not incomplete and not secret_unread else ([], ""))
+        # An account whose read grants cannot all be read stays, with what it holds.
+        revoke_reads = [] if unread else [other for other in held if (sa, other) not in pairs]
+        delete_account = delete_account and not unread
+        # The jobs the account may start (permissions.start) go with it.
+        revoke_starts = [] if incomplete else gc.held_starts(project, region, name, sa)[1]
+        if unread:
+            revoke_folder = revoke_bucket = False
+            revoke_secret = []
 
+    if incomplete:
+        console.note(f"The list of Cloud Run jobs and services in other regions is incomplete "
+                     f"({console.escape(incomplete)}); keeping what apps share across regions")
+    if unread:
+        console.note(f"Reading who may use {console.value(f'{bucket}/{unread}/')} failed; "
+                     f"keeping {console.value(sa)} and its access")
+    if revoke_secret is None:
+        console.note(f"Reading who may use secret {console.value(sid)} failed; keeping "
+                     f"{console.value(sa)} and its access")
+    if maps is None:
+        console.note(f"pdt could not read the domain mappings of {console.value(region)}; it "
+                     "keeps any it made for this app")
     actions = []
+    for mapping in maps or []:
+        actions.append(console.Markup(f"delete domain mapping {console.value(mapping_name(mapping))}"))
     if revoke_folder or revoke_bucket:
         actions.append(console.Markup(f"remove {console.value(sa)} write access to "
                                       f"{console.value(f'{bucket}/{name}/')}"))
+    if revoke_secret:
+        actions.append(console.Markup(f"remove {console.value(sa)} access to secret "
+                                      f"{console.value(sid)}"))
     for other in revoke_reads:
         actions.append(console.Markup(f"remove {console.value(sa)} read access to "
                                       f"{console.value(f'{bucket}/{other}/')}"))
+    actions += gc.start_plan_lines(sa, [], revoke_starts)
     if delete_service:
         actions.append(console.Markup(f"delete Cloud Run service {console.value(service)} and "
                                       "its sign-in bindings"))
@@ -880,10 +1762,22 @@ def destroy(app: dict, assume_yes: bool) -> int:
     kept = []
     if current is not None and not delete_service:
         kept.append(f"Cloud Run service {console.value(service)}")
-    if account is not None and not delete_account:
+    for item in elsewhere:
+        kind = "job" if item in jobs else "service"
+        kept.append(f"Cloud Run {kind} {console.value(service)} "
+                    f"({console.value(gc.run_job_identity(item)[1])})")
+    if secret is not None and not delete_secret:
+        kept.append(f"Secret Manager secret {console.value(sid)}")
+    if account is not None and not service_account_owned(account, name):
         kept.append(f"service account {console.value(sa)} (not managed by PDT)")
+    elif account is not None and not delete_account:
+        kept.append(f"service account {console.value(sa)}")
     if repository is not None and not delete_repo:
         kept.append(f"Artifact Registry repository {console.value(repo)} (shared)")
+    if builder_account is not None and not delete_builder:
+        kept.append(f"service account {console.value(builder)}")
+    if builds_bucket is not None and not delete_builds:
+        kept.append(f"bucket {console.value(builds)}")
     if bucket_present and store is not None:
         kept.append(store_kept_line(f"bucket {console.value(bucket)}", store.usage()[0], name))
     if not actions:
@@ -900,10 +1794,17 @@ def destroy(app: dict, assume_yes: bool) -> int:
         console.warn("Aborted; nothing was changed.")
         return DECLINED
 
+    for mapping in maps or []:
+        delete_mapping(project, region, mapping_name(mapping))
     if revoke_folder or revoke_bucket:
         gc.revoke_store_access(bucket, name, sa, revoke_folder, revoke_bucket)
-    for other in revoke_reads:
-        revoke_store_read(bucket, other, sa)
+    gc.write_all([*(gc.revoke_store_read(bucket, other, sa) for other in revoke_reads),
+                  *(gc.revoke_start(project, region, other, sa) for other in revoke_starts)])
+    if revoke_secret:
+        console.step(f"removing {console.value(sa)} access to secret {console.value(sid)}")
+        for role in revoke_secret:
+            gc.run_quiet("secrets", "remove-iam-policy-binding", sid, "--project", project,
+                         "--member", f"serviceAccount:{sa}", "--role", role)
     if delete_service:
         console.step(f"deleting Cloud Run service {console.value(service)}")
         gc.run_quiet("run", "services", "delete", service, "--region", region,
@@ -940,9 +1841,21 @@ def destroy(app: dict, assume_yes: bool) -> int:
     return 0
 
 
-def deployed_runs(project: str, region: str, service: str) -> list[runs_cli.Run]:
+def live_domain_url(project: str, region: str, domain: str) -> str:
+    """https://<domain>/ when `domain` serves the app, else ""."""
+    if not domain:
+        return ""
+    try:
+        mapping = gc.api_json(mappings_url(project, region, domain))
+    except gc.ApiReadError:
+        return ""
+    return f"https://{domain}/" if mapping_ready(mapping) else ""
+
+
+def deployed_runs(project: str, region: str, service: str, domain: str = ""
+                  ) -> list[runs_cli.Run]:
     """The deployed service as one run: started at its last deploy, running while it is
-    ready. [] when nothing is deployed."""
+    ready, at its custom domain once that serves it. [] when nothing is deployed."""
     current = gc.read_json_or_none("run", "services", "describe", service,
                                    "--region", region, "--project", project)
     if current is None:
@@ -960,7 +1873,14 @@ def deployed_runs(project: str, region: str, service: str) -> list[runs_cli.Run]
     annotations = (current.get("metadata") or {}).get("annotations") or {}
     if annotations.get(SCALING_MODE) == "manual" and str(annotations.get(MANUAL_COUNT)) == "0":
         status = "stopped"
-    return [runs_cli.Run(service, datetime.datetime.fromisoformat(when), None, status)]
+    # status.urls holds the hash URL and the deterministic one that deploy prints
+    # (https://SERVICE-NUMBER.REGION.run.app); status.url holds only the hash URL.
+    urls = (current.get("status") or {}).get("urls") or []
+    url = (live_domain_url(project, region, domain)
+           or next((url for url in urls if url.endswith(f".{region}.run.app")),
+                   (current.get("status") or {}).get("url") or ""))
+    return [runs_cli.Run(service, datetime.datetime.fromisoformat(when), None, status,
+                         url=f"{url.rstrip('/')}/" if url else "")]
 
 
 def service_filter(service: str) -> str:
@@ -1006,33 +1926,42 @@ def service_page(project: str, region: str, service: str, tab: str = "") -> str:
             f"?project={project}")
 
 
-def runs(app: dict, rest: list[str], assume_yes: bool) -> int:
+def history(app: dict, assume_yes: bool, domain: str = "") -> runs_cli.RunHistory:
     project, region = gc.project_region(app)
     project = gc.preflight(app, project, assume_yes)
     service = service_name(app["name"])
-    return runs_cli.runs(lambda: deployed_runs(project, region, service), app["name"], rest,
-                         page=service_page(project, region, service),
-                         note="The deployed service; it started at its last deploy.")
+    return runs_cli.RunHistory(
+        lambda: deployed_runs(project, region, service, domain),
+        lambda run, since: read_lines(project, service, since or run.started),
+        page=lambda: service_page(project, region, service),
+        note="The deployed service; it started at its last deploy.",
+        store="Cloud Logging", delay=runs_cli.LOG_DELAY, hold=gc.HOLD,
+        stream=lambda run, follow: stream_lines(project, service, run, follow),
+        place=runs_cli.LogPlace(
+            "Cloud Logging", f"project {project}, by service name", "Service",
+            lambda runs: [run.id for run in runs],
+            lambda: service_page(project, region, service, "logs"),
+            lambda revision: "https://console.cloud.google.com/logs/query;query="
+            f"{urllib.parse.quote(service_filter(service), safe='')}"
+            f"?project={project}"))
+
+
+def runs(app: dict, rest: list[str], assume_yes: bool) -> int:
+    return runs_cli.runs(history(app, assume_yes, web_app.domain(app)), app["name"], rest)
 
 
 def logs(app: dict, rest: list[str], assume_yes: bool,
          new: Callable[[runs_cli.Run], bool] | None = None) -> int:
+    return runs_cli.logs(history(app, assume_yes), app["name"], rest, new=new)
+
+
+def deployed(app: dict, assume_yes: bool) -> int:
     project, region = gc.project_region(app)
     project = gc.preflight(app, project, assume_yes)
-    service = service_name(app["name"])
-    return runs_cli.logs(lambda: deployed_runs(project, region, service),
-                         lambda run, since: read_lines(project, service, since or run.started),
-                         app["name"], rest, store="Cloud Logging", delay=runs_cli.LOG_DELAY,
-                         hold=gc.HOLD,
-                         stream=lambda run, follow: stream_lines(project, service, run, follow),
-                         new=new,
-                         place=runs_cli.LogPlace(
-                             "Cloud Logging", f"project {project}, by service name", "Service",
-                             lambda runs: [run.id for run in runs],
-                             lambda: service_page(project, region, service, "logs"),
-                             lambda revision: "https://console.cloud.google.com/logs/query;query="
-                             f"{urllib.parse.quote(service_filter(service), safe='')}"
-                             f"?project={project}"))
+    found = gc.read_json_or_none("run", "services", "describe", service_name(app["name"]),
+                                 "--region", region, "--project", project)
+    console.data(json.dumps(found is not None))
+    return 0
 
 
 def pause(app: dict, paused: bool, assume_yes: bool) -> int:
@@ -1057,7 +1986,8 @@ def start(app: dict, assume_yes: bool, follow: bool = False) -> int:
     """`pdt run APP --deployed` opens the deployed app in the browser."""
     project, region = gc.project_region(app)
     project = gc.preflight(app, project, assume_yes)
-    url = service_url(app["name"], project_number(project), region)
+    url = (live_domain_url(project, region, web_app.domain(app))
+           or service_url(app["name"], project_number(project), region))
     console.done(f"Opening {console.value(url)}")
     webbrowser.open(url)
     return 0
@@ -1073,6 +2003,8 @@ def command(app: dict, name: str, rest: list[str], assume_yes: bool, plan_only: 
         return pause(app, name == "pause", assume_yes)
     if name == "start":
         return start(app, assume_yes, "--follow" in rest)
+    if name == "deployed":
+        return deployed(app, assume_yes)
     if name == "secrets":
         return gc.secrets(app, rest[0], assume_yes, *rest[1:])
     if name == "deploy":

@@ -38,13 +38,13 @@ from pdt import console
 from pdt.config import data_home, locked, unsaved
 from pdt.download import fetch_verified
 
-VERSION = "594.0.0"
+VERSION = "596.0.2"
 CHECKSUMS = {
-    "linux-x86_64": "1f7233537c26bba94a3ea3f9085a60396745eaf44b21b8454fc6fdd15bb6fcde",
-    "linux-arm": "e58fb86fff3dfd7101e1ff138f06bd4e338c7bf12a7508a7871985e7ea886275",
-    "darwin-x86_64": "f8c788cb2ce0af3bd03f236d67c825afe810908f4cd1ade435eb7b5bfb4173c7",
-    "darwin-arm": "45fbcc5a2caf9ec43847383d2f9fe4720eb8a650349be8d9bd271bdfb6912b55",
-    "windows-x86_64": "17359246fa68be3a6681569988040044f60f07ed784b1e1d7b75893b941762b3",
+    "linux-x86_64": "afa23b16c3c9fafd20eaab4b538d945584d8d5696adcd4a4183f0cc878ca974b",
+    "linux-arm": "30a6304684631dde78e612c28a341bb96428b88a119f988f026e5ed8c4212868",
+    "darwin-x86_64": "0c09479e1eb3b3ca53ec423d8c2e7f03ee92bee34b5a068f82dcce2f4d7c2cc4",
+    "darwin-arm": "eed9504e0197f6cd0c49269ddd6118a2dbc0318dcea1aa7596aa108194034be0",
+    "windows-x86_64": "5be7c23d6554e82eb2544e19760243b1805edfcadbbd878bda958c0a571b1e1c",
 }
 
 SDK_DIR = data_home() / "pdt" / "gcloud"
@@ -83,6 +83,11 @@ def archive_name(key: str) -> str:
 def quiet_notices() -> None:
     os.environ.setdefault("CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK", "true")
     os.environ.setdefault("CLOUDSDK_SURVEY_DISABLE_PROMPTS", "true")
+
+
+def installed() -> bool:
+    """Whether a Google Cloud CLI is on the PATH or in the pdt data folder; installs nothing."""
+    return shutil.which("gcloud") is not None or LOCAL_GCLOUD.is_file()
 
 
 def ensure_gcloud() -> str:

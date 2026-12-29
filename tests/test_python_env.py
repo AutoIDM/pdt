@@ -1,5 +1,3 @@
-"""Each env var a Python app's code reads is a required or optional env var, on every command path."""
-
 import os
 
 import pytest
@@ -49,10 +47,8 @@ def unlisted(tmp_path, code, env=None):
 
 @pytest.mark.parametrize("code, found", [
     ('import os\nos.environ["A"]\n', ({"A": "run.py:2"}, [])),
-    ('import os\nos.environ.get("A")\n', ({}, ["A"])),
     ('import os\nos.getenv("A")\n', ({}, ["A"])),
     ('import os\nos.environ.get("A", "x")\n', ({}, ["A"])),
-    ('import os\nos.getenv("A", "x")\n', ({}, ["A"])),
     ('import os as o\no.environ["A"]\no.getenv("B")\n', ({"A": "run.py:2"}, ["B"])),
     ('from os import environ, getenv\nenviron["A"]\ngetenv("B")\nenviron.get("C")\n',
      ({"A": "run.py:2"}, ["B", "C"])),

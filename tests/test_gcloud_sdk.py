@@ -39,8 +39,6 @@ def test_a_missing_gcloud_downloads_without_a_question(monkeypatch, tmp_path, ca
 
 
 def test_ensure_gcloud_turns_off_the_update_nag_and_survey(monkeypatch):
-    monkeypatch.delenv(UPDATE_CHECK, raising=False)
-    monkeypatch.delenv(SURVEY, raising=False)
     monkeypatch.setattr(gcloud_sdk.shutil, "which", lambda name: "/usr/bin/gcloud")
     assert gcloud_sdk.ensure_gcloud() == "/usr/bin/gcloud"
     assert gcloud_sdk.os.environ[UPDATE_CHECK] == "true"

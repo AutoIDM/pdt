@@ -3,7 +3,9 @@ import http.client
 import json
 import os
 import re
+import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import jwt
@@ -27,6 +29,8 @@ def folder(tmp_path, monkeypatch):
 
 @pytest.fixture
 def backend(folder):
+    """A local backend that records each request with the key files that existed. It answers
+    from `answers` first; then /v1/uploads gets a place at /bucket, and any other path 202."""
     seen = []
     answers = []
 
@@ -37,6 +41,7 @@ def backend(folder):
                          "body": json.loads(raw) if self.path.startswith("/v1/") else None,
                          "content_type": self.headers.get("Content-Type"),
                          "authorization": self.headers.get("Authorization"),
+                         "body_hash": self.headers.get("x-amz-content-sha256"),
                          "keys": sorted(p.name for p in folder.glob("*.key"))})
             if answers:
                 status, body = answers.pop(0)
@@ -87,6 +92,7 @@ def test_a_signed_request_carries_the_contract_claims_and_verifies_with_the_publ
     assert claims["exp"] - claims["iat"] == 300
     assert re.fullmatch(r"[0-9a-f]{32}", claims["jti"])
     assert claims["body_sha256"] == hashlib.sha256(request["raw"]).hexdigest()
+    assert request["body_hash"] == claims["body_sha256"]
     assert request["path"] == "/v1/events"
 
 
@@ -147,11 +153,11 @@ def test_a_cloud_registration_for_another_customer_is_an_error(folder, monkeypat
                  id="nested too deep"),
     ("/v1/uploads", b'{"url": "x"}', "answered /v1/uploads without key"),
     ("/v1/uploads", b'{"url": "x", "key": "k", "fields": []}', "/v1/uploads without fields"),
-    ("/v1/uploads", b'{"url": "x", "key": "k", "fields": {}}', "'x', which is not https"),
+    ("/v1/uploads", b'{"url": "x", "key": "k", "fields": {}}', "'x', which is not an https address"),
     ("/v1/uploads", b'{"url": "http://example.com/b", "key": "k", "fields": {}}',
-     "which is not https"),
+     "which is not an https address"),
     ("/v1/uploads", b'{"url": "https://[broken", "key": "k", "fields": {}}',
-     "which does not parse"),
+     "which is not an https address"),
     ("/v1/events", http.client.IncompleteRead(b'{"key"', 10), "could not be reached"),
 ])
 def test_a_malformed_answer_is_an_autoidm_error(folder, monkeypatch, path, answer, said):
@@ -170,7 +176,7 @@ def test_a_malformed_answer_is_an_autoidm_error(folder, monkeypatch, path, answe
                 raise answer
             return answer
 
-    monkeypatch.setattr(autoidm.urllib.request, "urlopen", lambda request, timeout, context: Answer())
+    monkeypatch.setattr(autoidm.OPENER, "open", lambda request, timeout: Answer())
     with pytest.raises(autoidm.AutoidmError, match=said):
         if path == "/v1/events":
             autoidm.post(found, path, {})
@@ -239,21 +245,7 @@ def test_a_retry_after_a_crash_before_pdt_yml_is_saved_finishes_with_the_same_ke
 
 
 USER_SDDL = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;S-1-5-21-1-2-3-1001)"
-
-
 SYSTEM_SDDL = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
-
-
-@pytest.mark.parametrize(("user", "sddl"), [
-    ("S-1-5-21-1-2-3-1001", USER_SDDL),
-    ("S-1-5-18", SYSTEM_SDDL),
-])
-def test_the_registering_account_gets_read_unless_it_is_system(user, sddl):
-    rule = (register_cli.FOLDER_SDDL.replace("{user}", user)
-            .replace(register_cli.SYSTEM_READ, ""))
-    assert rule == sddl
-    assert f"$sddl = $env:{register_cli.service_access.SDDL_ENV}.Replace('{{user}}', " in (
-        register_cli.service_access.SET_FOLDER_SDDL)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the access list is real on Windows")
@@ -270,27 +262,17 @@ def test_the_registering_account_gets_read_unless_it_is_system(user, sddl):
 ])
 def test_the_folder_gets_system_administrators_and_the_user_and_is_read_back(
         tmp_path, monkeypatch, found, error):
-    calls = []
-
     def run(command, **kwargs):
-        calls.append((command, kwargs["env"][register_cli.FOLDER_ENV]))
-        return register_cli.subprocess.CompletedProcess(command, 0, found, "")
+        return register_cli.service_access.subprocess.CompletedProcess(command, 0, found, "")
 
-    monkeypatch.setattr(register_cli.os, "name", "nt")
-    monkeypatch.setattr(register_cli.subprocess, "run", run)
+    monkeypatch.setattr(register_cli.service_access, "windows_powershell", lambda: "powershell")
+    monkeypatch.setattr(register_cli.service_access.subprocess, "run", run)
+    monkeypatch.setattr(register_cli.service_access.os, "name", "nt")
     if error is None:
-        register_cli.restrict_folder(tmp_path)
+        register_cli.service_access.restrict_folder(tmp_path, register_cli.FOLDER_SDDL)
     else:
         with pytest.raises(RuntimeError, match=error):
-            register_cli.restrict_folder(tmp_path)
-    [(command, folder)] = calls
-    assert command[:4] == ["powershell", "-NoProfile", "-NonInteractive", "-Command"]
-    assert ("$acl.SetSecurityDescriptorSddlForm($sddl); "
-            "$acl.GetSecurityDescriptorSddlForm('Owner, Access'); "
-            "$folder.SetAccessControl($acl); " in command[4])
-    assert "New-Object" not in command[4]
-    assert command[4].startswith("$ErrorActionPreference = 'Stop'; ")
-    assert folder == str(tmp_path)
+            register_cli.service_access.restrict_folder(tmp_path, register_cli.FOLDER_SDDL)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="reads a Windows access list")
@@ -300,7 +282,7 @@ def test_after_register_the_registering_account_can_read_the_key(backend):
     assert register_cli.register("KQ7M-2RTX", url) == 0
     key = autoidm.files(CUSTOMER)[1]
     shown = register_cli.subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+        [register_cli.service_access.windows_powershell(), "-NoProfile", "-NonInteractive", "-Command",
          "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
          f"([IO.FileInfo]'{key}').GetAccessControl().GetAccessRules($true, $true, "
          "[Security.Principal.SecurityIdentifier]) | "
@@ -315,12 +297,54 @@ def test_after_register_the_registering_account_can_read_the_key(backend):
     assert autoidm.registration(CUSTOMER).installation_id == "ins_4f8a1c2e9b"
 
 
+def own(path, account):
+    """Make `account` the owner of a file or folder on Windows."""
+    register_cli.subprocess.run(["icacls", str(path), "/setowner", account], check=True,
+                                stdin=register_cli.subprocess.DEVNULL, capture_output=True)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="reads the owner of a Windows file")
+@pytest.mark.parametrize("target", ["pdt", "registrations", "json", "key"])
+def test_a_registration_that_no_administrator_owns_is_refused(folder, target):
+    registered("https://pdt.example")
+    info, key = autoidm.files(CUSTOMER)
+    paths = {"pdt": folder.parent, "registrations": folder, "json": info, "key": key}
+    for path in paths.values():
+        own(path, "*S-1-5-32-544")
+    assert autoidm.registration(CUSTOMER).api_url == "https://pdt.example"
+    own(paths[target], "*S-1-5-32-545")
+    with pytest.raises(autoidm.AutoidmError, match="an administrator does not own") as error:
+        autoidm.registration(CUSTOMER)
+    assert f"{paths[target]}, so pdt" in str(error.value)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="reads the owner of a Windows file")
+def test_register_replaces_a_registration_that_no_administrator_owns(backend, capsys):
+    url, _seen, answers = backend
+    registered("https://pdt.example", installation_id="ins_0000000000")
+    info, key = autoidm.files(CUSTOMER)
+    for path in (info.parent.parent, info.parent, info, key):
+        own(path, "*S-1-5-32-545")
+    answers.append((200, {"installation_id": "ins_4f8a1c2e9b", "customer_id": CUSTOMER}))
+    assert register_cli.register("KQ7M-2RTX", url) == 0
+    assert autoidm.registration(CUSTOMER).api_url == url
+    assert capsys.readouterr().out.count("Deleted") == 2
+
+
+@pytest.mark.skipif(os.name != "nt", reason="finds the Windows system folder")
+def test_register_starts_powershell_from_the_system_folder(monkeypatch):
+    monkeypatch.setenv("SystemRoot", r"C:\elsewhere")
+    path = register_cli.service_access.windows_powershell().lower()
+    assert path == r"c:\windows\system32\windowspowershell\v1.0\powershell.exe"
+
+
 def test_register_limits_the_folder_before_it_makes_any_key(backend, monkeypatch):
     url, _seen, answers = backend
     answers.append((200, {"installation_id": "ins_4f8a1c2e9b", "customer_id": CUSTOMER}))
     found = []
-    monkeypatch.setattr(register_cli, "restrict_folder",
-                        lambda folder: found.append(sorted(p.name for p in folder.iterdir())))
+    make_folder = register_cli.make_folder
+    monkeypatch.setattr(register_cli, "make_folder", lambda folder: (
+        make_folder(folder), found.append(sorted(p.name for p in folder.iterdir()))))
     assert register_cli.register("KQ7M-2RTX", url) == 0
     assert found == [[]]
 
@@ -333,9 +357,9 @@ def test_a_folder_pdt_cannot_limit_gets_no_key(backend, monkeypatch, capsys, err
     def refused(folder):
         raise error
 
-    monkeypatch.setattr(register_cli, "restrict_folder", refused)
+    monkeypatch.setattr(register_cli, "make_folder", refused)
     assert register_cli.register("KQ7M-2RTX", url) == 1
-    assert seen == [] and list(autoidm.folder().iterdir()) == []
+    assert seen == [] and not autoidm.folder().exists()
     assert "so it wrote no key" in " ".join(capsys.readouterr().out.split())
 
 
@@ -346,7 +370,7 @@ def test_a_folder_pdt_cannot_limit_names_the_powershell_error(backend, monkeypat
         raise register_cli.subprocess.CalledProcessError(
             1, ["powershell"], stderr="Exception calling \"SetAccessControl\":\r\n  Access denied.")
 
-    monkeypatch.setattr(register_cli, "restrict_folder", refused)
+    monkeypatch.setattr(register_cli, "make_folder", refused)
     assert register_cli.register("KQ7M-2RTX", url) == 1
     out = " ".join(capsys.readouterr().out.split())
     assert 'Exception calling "SetAccessControl": Access denied.' in out
@@ -381,12 +405,12 @@ def test_register_writes_a_pending_key_before_the_request_then_the_customer_file
     assert request["path"] == "/v1/register"
     assert [name.startswith("pending-") for name in request["keys"]] == [True]
     assert request["authorization"] is None
+    assert request["body_hash"] == hashlib.sha256(request["raw"]).hexdigest()
     assert request["body"]["code"] == "KQ7M-2RTX"
     assert set(request["body"]) == {"code", "public_key", "hostname", "pdt_version"}
     info, key = autoidm.files(CUSTOMER)
     assert json.loads(info.read_text()) == {
-        "installation_id": "ins_4f8a1c2e9b", "customer_id": CUSTOMER, "api_url": url,
-        "command_keys": [], "command_keys_version": 1}
+        "installation_id": "ins_4f8a1c2e9b", "customer_id": CUSTOMER, "api_url": url}
     assert sorted(p.name for p in info.parent.iterdir()) == [info.name, key.name]
     assert os.name == "nt" or key.stat().st_mode & 0o777 == 0o600
     assert autoidm.registration(CUSTOMER).installation_id == "ins_4f8a1c2e9b"
@@ -410,15 +434,17 @@ def test_a_retry_after_a_failed_register_sends_the_same_public_key(backend):
     (404, "unknown_code", "AutoIDM does not know the code KQ7M-2RTX, or it expired."),
     (409, "code_used", "Another computer already used the code KQ7M-2RTX."),
     (400, "bad_request", "AutoIDM answered HTTP 400: code has the wrong format"),
+    (403, "", "Wait 5 minutes, then run this command again."),
 ])
 def test_register_names_each_refusal_and_writes_no_registration(backend, capsys, status, code,
                                                                 said):
     url, _seen, answers = backend
     answers.append((status, {"error": code, "message": "code has the wrong format"}))
     assert register_cli.register("KQ7M-2RTX", url) == 1
-    assert said in capsys.readouterr().out
+    assert said in " ".join(capsys.readouterr().out.split())
     assert not autoidm.files(CUSTOMER)[0].exists()
-    assert bool(list(autoidm.folder().glob("pending-*.key"))) == (code == "bad_request")
+    # A code AutoIDM will never take again leaves no pending key; any other refusal keeps it.
+    assert bool(list(autoidm.folder().glob("pending-*.key"))) == (code in ("bad_request", ""))
 
 
 def test_register_for_a_customer_this_computer_has_stops_and_names_the_file(backend, capsys):
@@ -669,14 +695,118 @@ def test_save_managed_services_updates_inline_and_missing_customer(tmp_path, mon
     )
 
 
-def test_register_outside_a_project_says_where_it_looked(backend, tmp_path, monkeypatch, capsys):
+def test_register_outside_a_project_says_what_to_add(backend, tmp_path, monkeypatch, capsys):
     url, _seen, answers = backend
     monkeypatch.chdir(tmp_path)
     answers.append((200, {"installation_id": "ins_4f8a1c2e9b", "customer_id": CUSTOMER}))
     assert register_cli.register("KQ7M-2RTX", url) == 0
-    out = " ".join(capsys.readouterr().out.split())
-    assert f"pdt found no pdt.yml in {tmp_path} or a folder above it" in out
-    assert "pdt register run it in a project folder" in out
+    assert f"customer: {CUSTOMER}" in capsys.readouterr().out
+
+
+def test_the_api_url_is_saved_and_gets_the_later_events(backend, tmp_path, monkeypatch):
+    url, seen, answers = backend
+    monkeypatch.chdir(tmp_path)
+    answers.append((200, {"installation_id": "ins_4f8a1c2e9b", "customer_id": CUSTOMER}))
+    args = cli.build_parser().parse_args(["register", "--code", "KQ7M-2RTX", "--api-url", url])
+    assert args.func(args) == 0
+    autoidm.post(autoidm.registration(CUSTOMER), "/v1/events", {})
+    assert [request["path"] for request in seen] == ["/v1/register", "/v1/events"]
+
+
+@pytest.mark.parametrize(("url", "accepted"), [
+    ("https://d111111abcdef8.cloudfront.net", True),
+    ("http://localhost:8787", True),
+    ("http://127.0.0.1:8787", True),
+    ("http://[::1]:8787", True),
+    ("http://pdt.example", False),
+    ("http://localhost.example", False),
+    ("http://localhost@pdt.example", False),
+    ("ftp://localhost", False),
+    ("pdt.example", False),
+    ("https://", False),
+    ("https://[broken", False),
+])
+def test_an_address_is_https_or_on_this_computer(url, accepted):
+    assert autoidm.encrypted(url) is accepted
+
+
+def test_register_refuses_an_address_without_https_before_it_makes_a_key(folder, monkeypatch,
+                                                                         capsys):
+    monkeypatch.setattr(autoidm, "send", lambda *_args: pytest.fail("pdt sent the code"))
+    assert register_cli.register("KQ7M-2RTX", "http://pdt.example") == 1
+    assert "--api-url http://pdt.example is not an https address" in " ".join(
+        capsys.readouterr().out.split())
+    assert not folder.exists()
+
+
+def test_a_saved_address_without_https_is_an_error(folder, monkeypatch):
+    registered("http://pdt.example")
+    with pytest.raises(autoidm.AutoidmError, match="api_url in .* is not an https address"):
+        autoidm.registration(CUSTOMER)
+    monkeypatch.setenv("PDT_ENV_JSON", json.dumps({
+        autoidm.ID_ENV: "ins_0000000000", autoidm.KEY_ENV: pem(Ed25519PrivateKey.generate()).decode(),
+        autoidm.URL_ENV: "http://pdt.example", autoidm.CUSTOMER_ENV: CUSTOMER}))
+    with pytest.raises(autoidm.AutoidmError, match="PDT_API_URL in the app's secret is"):
+        autoidm.registration(CUSTOMER)
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_a_redirect_is_a_failure_and_the_new_address_gets_nothing(folder, status):
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            seen.append(self.path)
+            self.send_response(status)
+            self.send_header("Location", "/elsewhere")
+            self.end_headers()
+
+        def do_GET(self):
+            seen.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    registered(f"http://127.0.0.1:{server.server_port}")
+    try:
+        with pytest.raises(autoidm.AutoidmError, match=f"AutoIDM answered HTTP {status}"):
+            autoidm.post(autoidm.registration(CUSTOMER), "/v1/events", {})
+    finally:
+        server.shutdown()
+    assert seen == ["/v1/events"]
+
+
+@pytest.mark.parametrize("head", [b"", b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n"])
+def test_a_slow_answer_ends_at_the_time_limit(folder, monkeypatch, head):
+    server = socket.create_server(("127.0.0.1", 0))
+    stop = threading.Event()
+
+    def drip():
+        connection, _address = server.accept()
+        with connection:
+            connection.sendall(head)
+            while not stop.wait(0.2):
+                try:
+                    connection.sendall(b"H")
+                except OSError:
+                    return
+
+    threading.Thread(target=drip, daemon=True).start()
+    monkeypatch.setattr(autoidm.send, "__defaults__", (1,))
+    registered(f"http://127.0.0.1:{server.getsockname()[1]}")
+    began = time.monotonic()
+    try:
+        with pytest.raises(autoidm.AutoidmError, match="did not answer .* within 1 seconds"):
+            autoidm.post(autoidm.registration(CUSTOMER), "/v1/events", {})
+    finally:
+        stop.set()
+        server.close()
+    assert time.monotonic() - began < 3
 
 
 def test_pdt_register_defaults_the_api_url_and_pdt_api_url_overrides_it(monkeypatch):
@@ -702,6 +832,7 @@ def test_an_upload_sends_the_presigned_fields_and_the_file_as_multipart(backend)
     assert autoidm.upload(found, body, b"line one\n") == "uploads/x/a.log"
     assert seen[0]["body"] == {"version": 1, **body, "size": 9}
     assert seen[1]["path"] == "/bucket"
+    assert seen[1]["body_hash"] is None
     assert seen[1]["content_type"].startswith("multipart/form-data; boundary=")
     raw = seen[1]["raw"]
     assert b'name="key"\r\n\r\nuploads/x/a.log\r\n' in raw

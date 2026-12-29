@@ -26,16 +26,18 @@ import signal
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from contextlib import nullcontext
 from pathlib import Path
+from time import monotonic
+from typing import Iterator
 
-from pdt import (__version__, alerts_cli, config, console, lifecycle, managed_services, powershell,
-                 pwsh, regions, runs_cli)
-from pdt.config import ConfigError
-from pdt.deploy_common import KEEP_SECRET_ENV, REBUILD_ENV, REGISTER_ACTION, CostEstimate, keeps_secret
-from pdt.utils.email_auth import can_prompt
-from pdt.utils.send_email import auth_env_file, email_problems, prepare_email_auth
+from pdt import (__version__, alerts_cli, config, console, email_legacy, lifecycle, local_runs,
+                 managed_services, powershell, pwsh, regions, runs_cli)
+from pdt.config import ConfigError, can_prompt
+from pdt.deploy_common import (
+    CLOUD_NAME_ENV, FORCE_ENV, JOB_PAGE_ENV, KEEP_SECRET_ENV, REBUILD_ENV, REGISTER_ACTION, URL_ENV,
+    CostEstimate, keeps_secret)
 
 PROVIDERS = {
     "google-cloud": "deploy_google_cloud.py",
@@ -69,8 +71,8 @@ def announce_install(script: Path) -> None:
     tool = SLOW_INSTALLS.get(script.name)
     if tool is None:
         return
-    ready = subprocess.run(["uv", "sync", "--script", str(script), "--offline", "--check"],
-                           capture_output=True).returncode == 0
+    ready = subprocess.run(["uv", "sync", "--script", str(script), "--offline", "--check",
+                            "--inexact"], capture_output=True).returncode == 0
     if not ready:
         console.status(f"Installing {tool}. This happens once and can take several minutes...")
 
@@ -91,12 +93,17 @@ def provider_command(provider: str, command: str, app_name: str, assume_yes: boo
     return args + (extra or [])
 
 
-def provider_env(extra: list[str] | None = None, rebuild: bool = False) -> dict[str, str]:
-    env = dict(os.environ, PDT_PROJECT=str(config.find_project()), PDT_CLI_VERSION=__version__)
+def provider_env(extra: list[str] | None = None, rebuild: bool = False,
+                 force: bool = False) -> dict[str, str]:
+    from pdt import version
+    env = dict(os.environ, PDT_PROJECT=str(config.find_project()),
+               **{version.VERSION_ENV: __version__, version.RELEASE_ENV: version.release()})
     if "--json" in (extra or []):
         env["PDT_JSON_OUTPUT"] = "1"
     if rebuild:
         env[REBUILD_ENV] = "1"
+    if force:
+        env[FORCE_ENV] = "1"
     return env
 
 
@@ -133,9 +140,9 @@ def run_provider(args: list[str], **kwargs) -> subprocess.CompletedProcess:
 
 def dispatch(provider: str, command: str, app_name: str, assume_yes: bool,
              extra: list[str] | None = None, rebuild: bool = False,
-             platform: dict | None = None) -> int:
+             platform: dict | None = None, force: bool = False) -> int:
     args = provider_command(provider, command, app_name, assume_yes, extra)
-    env = provider_env(extra, rebuild)
+    env = provider_env(extra, rebuild, force)
     if platform is not None:
         env[config.DEPLOYED_PLATFORM_ENV] = json.dumps({"app": app_name, "platform": platform})
     return run_provider(args, env=env).returncode
@@ -151,7 +158,7 @@ def dispatch_output(provider: str, command: str, app_name: str,
 
 
 def deploy(app_name: str, assume_yes: bool = False, run: bool | None = None,
-           rebuild: bool = False, plan_only: bool = False) -> int:
+           rebuild: bool = False, plan_only: bool = False, force: bool = False) -> int:
     """Deploy one app; then offer to start a run of it.
 
     `run` None asks a person at a terminal and starts nothing with `--yes` or
@@ -160,15 +167,16 @@ def deploy(app_name: str, assume_yes: bool = False, run: bool | None = None,
     or the run's when pdt followed one.
 
     `plan_only` prints the plan and the cost estimate, asks no question, and saves no
-    config file (`config.plan_only`)."""
+    config file (`config.plan_only`). `force` deploys every resource again, also when the
+    provider finds the app unchanged since its last deploy (`deploy_common.skip_unchanged`)."""
     if not plan_only:
-        return _deploy(app_name, assume_yes, run, rebuild, False)
+        return _deploy(app_name, assume_yes, run, rebuild, False, force)
     with config.plan_only():
-        return _deploy(app_name, True, False, False, True)
+        return _deploy(app_name, True, False, False, True, force)
 
 
 def _deploy(app_name: str, assume_yes: bool, run: bool | None, rebuild: bool,
-            plan_only: bool) -> int:
+            plan_only: bool, force: bool) -> int:
     try:
         app, provider = _load(app_name)
     except ConfigError as e:
@@ -180,8 +188,8 @@ def _deploy(app_name: str, assume_yes: bool, run: bool | None, rebuild: bool,
     missing = "" if keeps_secret() else config.missing_env(app)
     if missing != "":
         problems.append(missing)
-    if config.uses_email(app) and not keeps_secret():
-        problems.extend(email_problems(app["config"], check_oauth=False))
+    if not keeps_secret():
+        problems.extend(email_legacy.app_problems(app))
     lines = [f"runs {console.value('run.py')}"]
     if not (app["dir"] / "run.py").is_file() and (app["dir"] / "Dockerfile").is_file():
         lines = [f"builds and runs {console.value('Dockerfile')}"]
@@ -211,17 +219,36 @@ def _deploy(app_name: str, assume_yes: bool, run: bool | None, rebuild: bool,
     if code != 0:
         return code
     if plan_only:
-        code = dispatch(provider, "deploy", app_name, True, ["--plan"])
+        code = dispatch(provider, "deploy", app_name, True, ["--plan"], force=force)
         if code == 0:
             console.say()
             console.done("Plan only; nothing was deployed. To deploy this plan, run:")
             console.command(f"pdt deploy {app_name} --yes")
         return code
-    if config.uses_email(app) and not keeps_secret():
-        prepare_email_auth(auth_env_file(app["dir"]))
+    if not keeps_secret():
+        try:
+            email_legacy.sign_in(app)
+        except email_legacy.SettingsError as e:
+            console.error(f"{console.value(app_name)}: {console.escape(str(e))}")
+            return 1
     alerts_cli.offer(app_name, assume_yes)
-    with config.project_lock():
-        code = provider_step("deploy", provider, app_name, assume_yes, rebuild)
+    with config.project_lock(), tempfile.TemporaryDirectory() as folder:
+        name_file = Path(folder) / "cloud-name"
+        page_file = Path(folder) / "job-page"
+        url_file = Path(folder) / "url"
+        os.environ[CLOUD_NAME_ENV] = str(name_file)
+        os.environ[JOB_PAGE_ENV] = str(page_file)
+        os.environ[URL_ENV] = str(url_file)
+        try:
+            code = provider_step("deploy", provider, app_name, assume_yes, rebuild, force=force)
+        finally:
+            os.environ.pop(CLOUD_NAME_ENV)
+            os.environ.pop(JOB_PAGE_ENV)
+            os.environ.pop(URL_ENV)
+        cloud_name = name_file.read_text(encoding="utf-8") if name_file.is_file() else ""
+        job_page = page_file.read_text(encoding="utf-8") if page_file.is_file() else ""
+        if code == 0 and url_file.is_file():
+            config.record_url(app_name, url_file.read_text(encoding="utf-8"))
     if code != 0:
         return code
     from pdt.utils import autoidm
@@ -234,7 +261,8 @@ def _deploy(app_name: str, assume_yes: bool, run: bool | None, rebuild: bool,
         web_next_steps(app)
         return 0
     run_code = offer_run(app_name, provider, assume_yes, run)
-    deployed_next_steps(app_name, started=run_code is not None)
+    deployed_next_steps(app_name, provider, started=run_code is not None, cloud_name=cloud_name,
+                        job_page=job_page)
     return run_code or 0
 
 
@@ -350,9 +378,11 @@ def resolved(platform: dict) -> dict:
 
 
 def moved(recorded: dict, platform: dict) -> bool:
+    """A found key that only one side holds is not a move: a deploy with no terminal saves
+    none, and a later command can save it into pdt.yml."""
     old, new = config.place(recorded), config.place(resolved(platform))
-    return any(old.get(key) != value for key, value in new.items()) or any(
-        key not in new for key in old if key not in config.FOUND_KEYS)
+    return any(old.get(key) != new.get(key) for key in {*old, *new}
+               if key not in config.FOUND_KEYS or (key in old and key in new))
 
 
 def say_places(app: dict, recorded: dict) -> None:
@@ -422,7 +452,8 @@ STEP_EVENTS = {
 
 
 def provider_step(command: str, provider: str, app_name: str, assume_yes: bool,
-                  rebuild: bool = False, platform: dict | None = None) -> int:
+                  rebuild: bool = False, platform: dict | None = None,
+                  force: bool = False) -> int:
     """Run `deploy` or `destroy` through the provider script between its STEP_EVENTS, and
     record whether the app is now deployed: a deploy records its place before and after the
     script, deploys to a found key the record keeps, and restores the old record when the
@@ -430,17 +461,23 @@ def provider_step(command: str, provider: str, app_name: str, assume_yes: bool,
     started, completed, failed = STEP_EVENTS[command]
     sender = None
     if command == "deploy":
+        # Before the provider script, so a missing registration warns here once, not again in it.
         sender = managed_services.sender(app_name)
         was_deployed = config.is_deployed(app_name)
         before = config.deployed_platform(app_name)
         written = record_place(app_name, before)
         if written != resolved(config.merged_app(app_name)["platform"]):
             platform = written
+    else:
+        # The provider script tells AutoIDM with the app's own registration when this is None.
+        sender = managed_services.sender(app_name, warn=False)
+        destroyed_from = (platform or config.deployed_platform(app_name)
+                          or resolved(config.merged_app(app_name)["platform"]))
     params = lifecycle.app_params(app_name, provider)
     lifecycle.emit(started, **params)
     try:
         code = dispatch(provider, command, app_name, assume_yes, rebuild=rebuild,
-                        platform=platform)
+                        platform=platform, force=force)
     except KeyboardInterrupt:
         if command == "deploy":
             record_place(app_name, written)
@@ -461,9 +498,11 @@ def provider_step(command: str, provider: str, app_name: str, assume_yes: bool,
         config.mark_deployed(app_name, None)
     lifecycle.emit(completed, **params)
     if sender is not None:
-        managed_services.wait()
-        if sender.refused:
-            console.warn(sender.refusal())
+        if command == "deploy":
+            sender.deployed(params, config.merged_app(app_name),
+                            config.deployed_platform(app_name))
+        else:
+            sender.destroyed(params, destroyed_from)
     return 0
 
 
@@ -504,19 +543,64 @@ def start_run(app_name: str) -> int:
     return offer_run(app_name, provider, False, True) or 0
 
 
-def run_history(provider: str, app_name: str, stderr=None) -> list[runs_cli.Run] | None:
-    """The app's runs from `pdt runs --json`, or None when they could not be read."""
-    code, output = dispatch_output(provider, "runs", app_name, ["--", "--json"], stderr)
-    return runs_cli.parse_runs(output) if code == 0 else None
+def read_health(provider: str, app_name: str,
+                stderr=None) -> tuple[bool, list[runs_cli.Run]] | None:
+    """Whether the app is deployed, and its runs, or None when they could not be read."""
+    code, output = dispatch_output(provider, "runs", app_name, ["--", "--json", "--health"], stderr)
+    return runs_cli.parse_health(output) if code == 0 else None
 
 
-def deployed_next_steps(app_name: str, started: bool = False) -> None:
-    """The same commands after every provider's deploy; no `pdt run` when pdt just started one."""
+def deployed_at_provider(app_name: str, stderr=None) -> bool | None:
+    """Whether the provider has the app at its configured place, from the provider's
+    `deployed` command, or None when the provider could not tell."""
+    try:
+        _app, provider = _load(app_name)
+    except ConfigError:
+        return None
+    code, output = dispatch_output(provider, "deployed", app_name, ["--", "--json"], stderr)
+    return json.loads(output) if code == 0 and output.strip() in ("true", "false") else None
+
+
+def find_deployed(names: list[str]) -> list[str]:
+    """The apps of `names` that are deployed. `.pdt/state` exists only where `pdt deploy` ran,
+    so an app with no record there is looked up at its configured place, HEALTH_PARALLEL apps
+    at once, and a found app gets the record. A new clone or a CI job then works on the apps
+    that another computer deployed, and an app with a record costs no cloud read."""
+    missing = [name for name in names if not config.is_deployed(name)]
+    if len(missing) > 1:
+        # Apps that run beside others have no terminal; each one whose lookup failed runs
+        # again alone, so its provider can ask for a login and print its error.
+        with ThreadPoolExecutor(HEALTH_PARALLEL) as pool:
+            found = dict(zip(missing, pool.map(
+                lambda name: deployed_at_provider(name, subprocess.DEVNULL), missing)))
+    else:
+        found = {}
+    for name in missing:
+        if found.get(name) is None:
+            found[name] = deployed_at_provider(name)
+        if found[name]:
+            record = record_place(name, None)
+            console.done(f"Found {console.value(name)} deployed to "
+                         f"{console.value(describe_place(config.place(record)))}; "
+                         f"recorded it in {console.value(config.STATE_DIR + '/state')}.")
+    return [name for name in names if config.is_deployed(name)]
+
+
+def deployed_next_steps(app_name: str, provider: str, started: bool = False,
+                        cloud_name: str = "", job_page: str = "") -> None:
+    """The same commands after every provider's deploy; no `pdt run` when pdt just started one.
+    `cloud_name` is the provider's line naming the job, when its name is not pdt-<app>.
+    `job_page` is the job's page in the cloud console; the `windows` provider has none."""
     console.say()
+    if cloud_name:
+        console.note(cloud_name)
+    if job_page:
+        console.link("Deployed job", job_page)
     console.next_steps([
         *([] if started else [(f"pdt run {app_name} --deployed --follow", "start a run now and follow its log")]),
         (f"pdt logs {app_name}", "read the log of the newest run"),
         (f"pdt runs {app_name}", "list the recent runs"),
+        (f"pdt runs {app_name} --open", runs_cli.open_runs_text(provider == "windows")),
         (f"pdt health {app_name}", "show whether the last run succeeded"),
     ])
 
@@ -527,6 +611,7 @@ def web_next_steps(app: dict) -> None:
     console.say()
     console.next_steps([
         (f"pdt logs {app['name']} --follow", "read the server's log as it is written"),
+        (f"pdt logs {app['name']} --open", "open the server's log in the cloud console"),
         (f"pdt health {app['name']}", "show whether the app answers"),
     ])
 
@@ -571,8 +656,29 @@ def storage(app_name: str, rest: list[str]) -> int:
     return dispatch(provider, "storage", app_name, False, ["--", *rest])
 
 
+def local_storage(app_name: str, rest: list[str]) -> int:
+    script = Path(__file__).with_name("local_storage.py")
+    return run_provider(["uv", "run", "--project", str(Path.cwd()), "--script", str(script),
+                         app_name, *rest], env=provider_env(rest)).returncode
+
+
+def _no_provider(app_name: str) -> bool:
+    return not config.merged_app(app_name)["platform"].get("provider")
+
+
+def _only_local(app_name: str, rest: list[str]) -> bool:
+    return "--include-local" in rest and _no_provider(app_name)
+
+
+def _not_deployed(app_name: str) -> runs_cli.RunHistory:
+    return runs_cli.RunHistory(lambda: [], lambda run, since: [],
+                               place=local_runs.history(app_name).place)
+
+
 def runs(app_name: str, rest: list[str]) -> int:
     try:
+        if _only_local(app_name, rest):
+            return runs_cli.runs(_not_deployed(app_name), app_name, rest)
         app, provider = _load(app_name)
     except ConfigError as e:
         console.error(console.escape(str(e)))
@@ -583,6 +689,8 @@ def runs(app_name: str, rest: list[str]) -> int:
 
 def logs(app_name: str, rest: list[str]) -> int:
     try:
+        if _only_local(app_name, rest):
+            return runs_cli.logs(_not_deployed(app_name), app_name, rest)
         app, provider = _load(app_name)
     except ConfigError as e:
         console.error(console.escape(str(e)))
@@ -602,7 +710,7 @@ def pause(app_name: str, paused: bool) -> int:
     setting = f"pause: {'true' if paused else 'false'}"
     console.done(f"{console.value(app_name)}: {console.value(setting)} saved in "
                  f"{console.value(path)}")
-    deployed = config.is_deployed(app_name)
+    deployed = bool(find_deployed([app_name]))
     if deployed:
         config.load_env(app["dir"])
         code = dispatch(provider, "pause" if paused else "unpause", app_name, False)
@@ -644,14 +752,15 @@ def kill(app_name: str) -> int:
     return dispatch(provider, "kill", app_name, False)
 
 
-def start(app_name: str, follow: bool = False) -> int:
-    """Start one run of the deployed job now."""
+def start(app_name: str, follow: bool | None = None) -> int:
+    """Start one run of the deployed job now. With `follow` None, follow its log when a person
+    is at the terminal, as a deploy does after its `Start a run now` question."""
     try:
         app, provider = _load(app_name)
     except ConfigError as e:
         console.error(console.escape(str(e)))
         return 1
-    if not config.is_deployed(app_name):
+    if not find_deployed([app_name]):
         console.error(f"{console.value(app_name)} is not deployed; "
                       f"run {console.value(f'pdt deploy {app_name}')} first")
         return 1
@@ -659,7 +768,7 @@ def start(app_name: str, follow: bool = False) -> int:
         # A web app has no run to start: the provider opens its deployed URL.
         return dispatch(provider, "start", app_name, False)
     config.load_env(app["dir"])
-    if follow:
+    if follow or (follow is None and can_prompt(None)):
         return dispatch(provider, "start", app_name, False, ["--", "--follow"])
     code = dispatch(provider, "start", app_name, False)
     if code == 0:
@@ -667,6 +776,7 @@ def start(app_name: str, follow: bool = False) -> int:
         console.next_steps([
             (f"pdt logs {app_name} --follow", "print the log lines as they arrive"),
             (f"pdt runs {app_name}", "list the recent runs"),
+            (f"pdt runs {app_name} --open", runs_cli.open_runs_text(provider == "windows")),
             (f"pdt health {app_name}", "show whether the last run succeeded"),
         ])
     return code
@@ -681,7 +791,8 @@ HEALTH_PARALLEL = 8
 def child_can_ask() -> bool:
     """Whether a provider script started for --json output could ask a question here: it asks
     on this process's stderr (see console.json_output), not on stdout as can_prompt checks."""
-    return os.environ.get("CI", "").strip() == "" and sys.stdin.isatty() and sys.stderr.isatty()
+    return (os.environ.get("CI", "").strip() == "" and console.isatty(sys.stdin)
+            and console.isatty(sys.stderr))
 
 
 def health(app_names: list[str], as_json: bool) -> int:
@@ -691,8 +802,12 @@ def health(app_names: list[str], as_json: bool) -> int:
     order. It has no terminal, so it cannot ask for a login. When a person could answer, each app
     whose read failed runs again alone, as it did before, so its provider can ask."""
     providers, errors, services = {}, {}, set()
+    not_deployed = set()
     for app_name in app_names:
         try:
+            if _no_provider(app_name) and not config.is_deployed(app_name):
+                not_deployed.add(app_name)
+                continue
             app, providers[app_name] = _load(app_name)
             if app["app_profile"] == "web":
                 services.add(app_name)
@@ -704,29 +819,158 @@ def health(app_names: list[str], as_json: bool) -> int:
         # The provider script loads the app's .env itself, so one app's env
         # never leaks into the next app's run.
         with tempfile.TemporaryFile("w+") as stderr:
-            found[app_name] = run_history(providers[app_name], app_name, stderr)
+            found[app_name] = read_health(providers[app_name], app_name, stderr)
             stderr.seek(0)
             lines[app_name] = stderr.read()
 
     message = f"checking: {len(providers)} apps"
-    with nullcontext(console.Wait(message)) if as_json else console.waiting(message) as wait:
+    with (nullcontext(console.Wait(message)) if as_json or not providers
+          else console.waiting(message)) as wait:
         with ThreadPoolExecutor(HEALTH_PARALLEL) as pool:
             futures = [pool.submit(read, app_name) for app_name in providers]
             for done, future in enumerate(as_completed(futures), 1):
                 future.result()
                 wait.now(f"checking: {done} of {len(providers)} apps done")
     can_ask = child_can_ask()
-    app_runs = {}
+    answers = {}
     for app_name in app_names:
         if app_name in errors:
             console.error(console.escape(errors[app_name]))
-            app_runs[app_name] = None
+            answers[app_name] = None
+        elif app_name in not_deployed:
+            answers[app_name] = (False, [])
         elif found[app_name] is None and can_ask:
-            app_runs[app_name] = run_history(providers[app_name], app_name)
+            answers[app_name] = read_health(providers[app_name], app_name)
         else:
             sys.stderr.write(lines[app_name])
-            app_runs[app_name] = found[app_name]
-    return runs_cli.health(app_runs, as_json, services)
+            answers[app_name] = found[app_name]
+        _deployed, runs = answers[app_name] or (None, [])
+        if runs and runs[0].url:
+            config.record_url(app_name, runs[0].url)
+    return runs_cli.health(answers, as_json, services)
+
+
+DEPLOY_PARALLEL = 4
+DEPLOY_STATUS_SECONDS = 60
+
+
+def starts(app_names: list[str]) -> dict[str, list[str]]:
+    """The apps of `app_names` that each app may start (`permissions.start`): a deploy grants
+    that right on the job, so the job deploys first."""
+    found = {}
+    for app_name in app_names:
+        try:
+            wanted = config.merged_app(app_name).get("permissions_start", [])
+        except ConfigError:
+            wanted = []
+        found[app_name] = [other for other in wanted if other in app_names and other != app_name]
+    return found
+
+
+def start_order(app_names: list[str]) -> list[str]:
+    """`app_names` with each job before the apps that may start it, else in the same order.
+    Apps that name each other keep their order."""
+    needs = starts(app_names)
+    ordered: list[str] = []
+    visiting: set[str] = set()
+
+    def place(app_name: str) -> None:
+        if app_name in ordered or app_name in visiting:
+            return
+        visiting.add(app_name)
+        for other in needs[app_name]:
+            place(other)
+        visiting.discard(app_name)
+        ordered.append(app_name)
+
+    for app_name in app_names:
+        place(app_name)
+    return ordered
+
+
+def first_alone(app_names: list[str]) -> str:
+    """The app that `pdt deploy --all` deploys before the others start in parallel: the first
+    that uses storage and may start no other app of the list, so that every resource the apps
+    share, the storage too, exists before two deploys could create it at the same time."""
+    needs = starts(app_names)
+    for app_name in app_names:
+        try:
+            if config.merged_app(app_name)["storage"] and not needs[app_name]:
+                return app_name
+        except ConfigError:
+            continue
+    return app_names[0]
+
+
+def deploy_process(app_name: str, args: list[str], env: dict[str, str]) -> tuple[int, str]:
+    """Deploy one app with `pdt deploy APP` in its own process; its exit code and its lines."""
+    with tempfile.TemporaryFile("w+") as output:
+        code = subprocess.run([sys.executable, "-m", "pdt.cli", "deploy", app_name, *args],
+                              env=env, stdin=subprocess.DEVNULL, stdout=output,
+                              stderr=subprocess.STDOUT).returncode
+        output.seek(0)
+        return code, output.read()
+
+
+def deploy_each(app_names: list[str], assume_yes: bool, rebuild: bool, force: bool,
+                env: dict[str, str]) -> Iterator[tuple[str, int]]:
+    """Deploy the apps in parallel, DEPLOY_PARALLEL at once, and yield each app's name and exit
+    code when its deploy ends.
+
+    Each deploy writes its lines to a file, which prints in one block when the deploy ends, so
+    the lines of two apps never mix. When the caller stops early, no other deploy starts, and
+    the deploys already started finish and print their lines."""
+    args = ["--yes"] * assume_yes + ["--rebuild"] * rebuild + ["--force"] * force
+    env = dict(env, PDT_PROJECT=str(config.find_project()))
+    if console.color_system():
+        env["PDT_COLOR_SYSTEM"] = console.color_system()
+    started: dict[str, float] = {}
+
+    def show(app_name: str, future) -> int:
+        code, lines = future.result()
+        console.heading(f"Deploying {console.value(app_name)} "
+                        f"({console.value(round(monotonic() - started[app_name]))}s)")
+        for line in lines.splitlines():
+            console.replay(line)
+        return code
+
+    console.status(f"Deploying {console.value(len(app_names))} apps, at most "
+                   f"{console.value(DEPLOY_PARALLEL)} at once; the lines of each app print when "
+                   "its deploy ends.")
+    waiting = list(app_names)
+    running = {}
+    # An app that may start a job of the list waits for that job's deploy, which it grants on.
+    needs = starts(app_names)
+
+    def ready() -> str | None:
+        busy = set(waiting) | set(running.values())
+        found = next((app_name for app_name in waiting
+                      if not busy.intersection(needs[app_name])), None)
+        # Apps that name each other would wait for ever; the first goes.
+        return found if found is not None or running else waiting[0]
+
+    with ThreadPoolExecutor(DEPLOY_PARALLEL) as pool:
+        try:
+            while waiting or running:
+                while waiting and len(running) < DEPLOY_PARALLEL:
+                    app_name = ready()
+                    if app_name is None:
+                        break
+                    waiting.remove(app_name)
+                    started[app_name] = monotonic()
+                    running[pool.submit(deploy_process, app_name, args, env)] = app_name
+                done, _ = wait(running, DEPLOY_STATUS_SECONDS, FIRST_COMPLETED)
+                if not done:
+                    console.status("still deploying: " + ", ".join(
+                        f"{console.value(app_name)} "
+                        f"({console.value(round(monotonic() - started[app_name]))}s)"
+                        for app_name in running.values()))
+                for future in sorted(done, key=lambda future: app_names.index(running[future])):
+                    app_name = running.pop(future)
+                    yield app_name, show(app_name, future)
+        finally:
+            for future, app_name in running.items():
+                show(app_name, future)
 
 
 def destroy(app_name: str, assume_yes: bool = False) -> int:

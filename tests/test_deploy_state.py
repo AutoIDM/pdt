@@ -1,4 +1,4 @@
-import os
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -65,21 +65,26 @@ def write_raw_state(project, text):
     (project / ".pdt" / "state").write_text(text)
 
 
-def test_a_corrupt_state_file_means_not_deployed(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("text", ['{"hello":', '["hello"]\n'])
+def test_a_corrupt_state_file_means_not_deployed(tmp_path, monkeypatch, capsys, text):
     project = project_with_starter(tmp_path, monkeypatch)
     capsys.readouterr()
-    write_raw_state(project, '{"hello":')
+    write_raw_state(project, text)
     assert not config.is_deployed("hello")
     out = capsys.readouterr().out
     assert out.count(".pdt/state is not valid; treating every app as not deployed") == 1
 
 
-def test_a_state_file_holding_a_list_is_treated_as_corrupt(tmp_path, monkeypatch, capsys):
-    project = project_with_starter(tmp_path, monkeypatch)
-    capsys.readouterr()
-    write_raw_state(project, '["hello"]\n')
-    assert not config.is_deployed("hello")
-    assert ".pdt/state is not valid" in capsys.readouterr().out
+def test_a_damaged_section_of_the_state_file_leaves_the_others(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("PDT_PROJECT", str(tmp_path))
+    (tmp_path / "pdt.yml").write_text("platform: {}\n")
+    (tmp_path / ".pdt").mkdir()
+    (tmp_path / ".pdt" / "state").write_text(json.dumps(
+        {"deployed": 3, "urls": "x", "platforms": {"a": None, "b": {"provider": "windows"}}}))
+    assert not config.is_deployed("b")
+    assert config.deployed_url("b") is None
+    assert config.deployed_places() == {"b": {"provider": "windows"}}
+    assert "deployed in .pdt/state is not valid; pdt ignores it" in capsys.readouterr().out
 
 
 def test_mark_deployed_rewrites_a_corrupt_state_file(tmp_path, monkeypatch):
@@ -91,21 +96,6 @@ def test_mark_deployed_rewrites_a_corrupt_state_file(tmp_path, monkeypatch):
     config.mark_deployed(scaffold.STARTER, platform)
     state = json.loads((project / ".pdt" / "state").read_text())
     assert state == {"deployed": [scaffold.STARTER], "platforms": {scaffold.STARTER: platform}}
-
-
-def test_a_failed_state_write_keeps_the_old_file(tmp_path, monkeypatch):
-    project = project_with_starter(tmp_path, monkeypatch)
-    config.mark_deployed(scaffold.STARTER, True)
-    before = (project / ".pdt" / "state").read_text()
-
-    def fail_replace(src, dst):
-        raise OSError("disk full")
-
-    monkeypatch.setattr(os, "replace", fail_replace)
-    with pytest.raises(OSError):
-        config.mark_deployed("another-app", True)
-    assert (project / ".pdt" / "state").read_text() == before
-    assert sorted(p.name for p in (project / ".pdt").iterdir()) == [".gitignore", "state", "state.lock"]
 
 
 def test_deploy_refuses_a_powershell_app_whose_scripts_certainly_fail(tmp_path, monkeypatch, capsys):

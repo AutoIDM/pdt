@@ -27,11 +27,11 @@ def test_pdt_run_starts_the_app_through_the_same_command(tmp_path, monkeypatch):
     from pdt import cli
     seen = []
     monkeypatch.setattr(cli.lifecycle, "run_job",
-                        lambda name, provider, command, folder, *rest: seen.append(command) or 0)
+                        lambda name, provider, command, folder, *rest, **_options: seen.append(command) or 0)
     project = tmp_path / "project"
     (project / "hr").mkdir(parents=True)
     (project / "pdt.yml").write_text("platform:\n  provider: windows\n")
-    (project / "hr" / "config.yml").write_text("schedule: daily\n")
+    (project / "hr" / "pdt.yml").write_text("schedule: daily\n")
     (project / "hr" / "run.py").write_text(PREFIX)
     monkeypatch.chdir(project)
     monkeypatch.delenv("PDT_PROJECT", raising=False)

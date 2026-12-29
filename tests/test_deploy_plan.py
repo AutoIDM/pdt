@@ -9,7 +9,6 @@ from pdt import (
     cli, config, deploy, deploy_aws, deploy_azure, deploy_common, deploy_google_cloud, gcloud_sdk,
     pwsh, regions,
 )
-from pdt.utils import email_auth
 
 
 @pytest.fixture
@@ -49,7 +48,7 @@ def test_the_plan_asks_nothing_saves_nothing_and_starts_the_provider_with_plan(
                         lambda provider, platform: ("us-east-1", "a test says so"))
     monkeypatch.delenv(deploy.TIMEZONE_ENV, raising=False)
     monkeypatch.setattr(regions, "local_timezone", lambda: "Europe/Berlin")
-    monkeypatch.setattr(deploy, "dispatch", lambda *args: seen.append(
+    monkeypatch.setattr(deploy, "dispatch", lambda *args, **kwargs: seen.append(
         (args, config.unsaved())) or 0)
     monkeypatch.setattr(deploy.alerts_cli, "offer", lambda *args: pytest.fail("offered alerts"))
     monkeypatch.setattr(deploy, "offer_run", lambda *args: pytest.fail("offered a run"))
@@ -108,7 +107,7 @@ def test_a_google_cloud_plan_shows_the_plan_and_changes_nothing(project, monkeyp
     monkeypatch.setattr(module, "run_quiet", lambda *args, **kwargs: pytest.fail("changed"))
     monkeypatch.setattr(module, "confirm", lambda *args: pytest.fail("asked to proceed"))
     app = {"name": "report", "dir": project, "schedule": "0 6 * * *", "timezone": "UTC",
-           "storage": False, "pause": False,
+           "storage": False, "storage_read": [], "pause": False,
            "platform": {"project": "demo-project", "region": "us-central1"}}
 
     assert module.deploy(app, True, plan_only=True) == 0
@@ -140,9 +139,14 @@ def terminal(monkeypatch):
 
 
 def test_a_plan_asks_nothing(plan_env, terminal):
-    assert email_auth.can_prompt(None)
+    assert config.can_prompt(None)
     with config.plan_only():
-        assert not email_auth.can_prompt(None)
+        assert not config.can_prompt(None)
+
+
+def test_a_build_server_with_a_terminal_asks_nothing(terminal, monkeypatch):
+    monkeypatch.setenv("CI", "true")
+    assert not config.can_prompt(None)
 
 
 class Profiles:
@@ -166,15 +170,6 @@ def test_a_google_cloud_plan_creates_no_project_and_runs_no_login(project, plan_
             module.ensure_credentials()
         with pytest.raises(SystemExit):
             module.choose_project({"name": "report"}, "")
-
-
-def test_a_plan_runs_no_container_to_choose_the_build(project, plan_env, monkeypatch):
-    monkeypatch.setattr(deploy_common, "docker_problem", lambda: "")
-    monkeypatch.setattr(deploy_common, "emulate", lambda image_platform: pytest.fail("ran"))
-    app = {"name": "report", "dir": add_app(project, "report"), "docker_build": "auto",
-           "docker_build_from": ""}
-    with config.plan_only():
-        assert deploy_common.build_in_cloud(app, "Cloud Build", "linux/amd64") is False
 
 
 @pytest.mark.parametrize("setting, otherwise", [

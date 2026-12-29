@@ -5,6 +5,8 @@
 #     "pyyaml",
 #     "rich",
 #     "python-dotenv",
+#     "cryptography",
+#     "pyjwt",
 #     "msal",
 #     "google-auth",
 #     "google-auth-oauthlib",

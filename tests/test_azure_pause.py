@@ -25,7 +25,6 @@ def fake_az(monkeypatch, running_state: str):
         return ""
 
     monkeypatch.setattr(deploy_azure_container_apps, "run_quiet", run_quiet)
-    # find_job looks the job up under its current name first.
     monkeypatch.setattr(deploy_azure_container_apps, "arm_get",
                         lambda token, url, az_command: {"name": az_command[-1]})
     return calls

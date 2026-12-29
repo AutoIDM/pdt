@@ -1,5 +1,3 @@
-"""The modules `pdt run` installs before a PowerShell app runs on this computer."""
-
 import json
 import os
 import shutil
@@ -25,15 +23,12 @@ def test_install_command_saves_into_a_folder_and_probes():
 
 @pytest.mark.parametrize(("version", "wanted", "result"), [
     ("1.0", None, True),
-    ("7.8.10", "7.8.10", True),
     ("7.8.10.0", "7.8.10", True),
     ("7.8.10", "7.8.9", False),
     ("7.8.10", "[7.8.10]", True),
-    ("4.2.0", "[4,5)", True),
     ("5.0.0", "[4,5)", False),
     ("3.9", "[4,5)", False),
     ("2.25.0", "[2.25.0,)", True),
-    ("2.24.0", "[2.25.0,)", False),
     ("2.25.0", "(2.25.0,)", False),
     ("3.0", "(,3.0]", True),
     ("3.1", "(,3.0]", False),

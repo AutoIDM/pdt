@@ -29,6 +29,8 @@ from datetime import date, timedelta
 from pathlib import Path
 
 PROJECT_FILE = "pdt.yml"
+# A cloud image holds the project in /workspace, so this file there keeps the project's name.
+PROJECT_NAME_FILE = ".pdt-project-name"
 APP_FILE = "pdt.yml"
 # The name an app's settings file had before it became pdt.yml. pdt reads it
 # when the app folder has no pdt.yml (see app_file).
@@ -36,7 +38,6 @@ OLD_APP_FILE = "config.yml"
 # The config.yml files this run already warned about, so a child process such as
 # run_powershell.py does not warn again.
 OLD_APP_FILE_WARNED_ENV = "PDT_CONFIG_YML_WARNED"
-PROJECT_NAME_FILE = ".pdt-project-name"
 
 PROVIDERS = ("google-cloud", "azure", "aws", "windows")
 # The words after `pdt secrets <app>` and `pdt storage <app>`. They live here, so tab
@@ -45,7 +46,7 @@ SECRET_ACTIONS = ("diff", "save", "get", "set")
 STORAGE_COMMANDS = ("ls", "get", "query", "unlock", "destroy")
 # The local port `pdt gui` serves on unless --port names another.
 GUI_PORT = 8765
-AUTOIDM_API_URL = "https://app.autoidm.com"
+AUTOIDM_API_URL = "https://pdt.autoidm.com"
 # Every cloud provider runs a job as a container image built from the app
 # folder: AWS on Fargate, Azure on Container Apps Jobs, Google Cloud on
 # Cloud Run Jobs. The windows provider runs the app directly.
@@ -57,20 +58,25 @@ SCHEDULE_SHORTHAND = {
     "monthly": "0 0 1 * *",
     "yearly": "0 0 1 1 *",
 }
-ROOT_KEYS = {"platform", "apps", "docker-build", "alerts", "error-watch", "managed_services"}
+ROOT_KEYS = {"platform", "apps", "docker-build", "alerts", "error-watch", "managed_services",
+             "pdt_migration"}
 APP_KEYS = {"name", "app_profile", "schedule", "timezone", "platform", "config", "env", "storage",
             "enabled", "run_scripts", "continue_on_error", "pause", "docker-build", "alerts",
-            "web", "job"}
-# The keys of a job's `job:` section. Each one also works at the top level of the app.
+            "web", "job", "resources", "permissions"}
+# The keys of a job's `job:` section. `schedule` and `timezone` also work at the top level of
+# the app, where older apps have them.
 JOB_KEYS = {"schedule", "timezone"}
 # `storage:` is `true`, `false`, or a mapping with these keys.
 STORAGE_KEYS = {"enabled", "read"}
+# `permissions:` is a mapping with these keys: `start` lists the jobs of the project this app
+# may start a run of.
+PERMISSIONS_KEYS = {"start"}
 # Where a cloud provider builds the image: with Docker on this computer when
 # `docker info` answers, else with the provider's cloud builder (auto), only
 # with Docker (local), or only in the cloud (cloud).
 DOCKER_BUILDS = ("auto", "local", "cloud")
 PLATFORM_KEYS = {
-    "provider", "region", "project",
+    "provider", "region", "project", "oauth_client_id",
     "account", "profile",
     "subscription", "resource_group", "environment",
     "timezone",
@@ -97,9 +103,11 @@ KEY_HOME = {
     "web": APP_LEVEL,
     "job": APP_LEVEL,
     "auth": "the web: section, as web.auth",
+    "resources": APP_LEVEL,
     "config": APP_LEVEL,
     "env": APP_LEVEL,
     "storage": APP_LEVEL,
+    "permissions": APP_LEVEL,
     "enabled": APP_LEVEL,
     "run_scripts": APP_LEVEL,
     "continue_on_error": APP_LEVEL,
@@ -107,11 +115,13 @@ KEY_HOME = {
     "docker-build": f"the top level of {PROJECT_FILE}, or {APP_LEVEL}",
     "alerts": f"the top level of {PROJECT_FILE}, or {APP_LEVEL}",
     "error-watch": f"the top level of {PROJECT_FILE}",
-    "managed_services": f"the top level of {PROJECT_FILE}",
+    "managed_services": f"the top level of the project's {PROJECT_FILE}",
+    "pdt_migration": f"the top level of the project's {PROJECT_FILE}",
     **{key: "the platform: section" for key in PLATFORM_KEYS},
     "timezone": f"the platform: section, or {APP_LEVEL}",
     **{key: "the env: section" for key in ENV_KEYS},
     **{key: "the storage: section" for key in STORAGE_KEYS},
+    **{key: "the permissions: section" for key in PERMISSIONS_KEYS},
 }
 # Keys that belong nowhere any more. The message says what to do instead.
 RETIRED_KEYS = {
@@ -162,6 +172,12 @@ def data_home() -> Path:
     return Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
 
 
+def state_home() -> Path:
+    if os.name == "nt":
+        return data_home()
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+
+
 def machine_data_home() -> Path:
     """The machine-wide data folder on Windows, %ProgramData%\\pdt, where a scheduled
     task that runs as SYSTEM and the user who deployed it both reach an app's files."""
@@ -189,6 +205,8 @@ def find_project(start: Path | None = None) -> Path:
         if is_project(folder):
             return folder
         if folder.parent == folder:
+            if start is None and running_app_dir() != Path.cwd():
+                return find_project(running_app_dir())
             raise ConfigError(
                 f"this is not a pdt project: no {PROJECT_FILE} here or in any "
                 "parent folder. Run `pdt init` to set one up.")
@@ -280,17 +298,13 @@ def destroyable_apps() -> list[str]:
 
 
 def current_app() -> str | None:
-    """The enabled app whose folder holds the working folder, or None."""
+    """The enabled app whose folder holds the running run.py, else the working folder, or
+    None."""
     try:
-        parts = Path.cwd().resolve().relative_to(find_project()).parts
+        parts = running_app_dir().resolve().relative_to(find_project()).parts
     except ValueError:
         return None
     return parts[0] if parts and parts[0] in find_apps() else None
-
-
-def uses_email(app: dict) -> bool:
-    run_py = app["dir"] / "run.py"
-    return run_py.is_file() and "pdt.utils.send_email" in run_py.read_text()
 
 
 def root_app_entry(root_cfg: dict, name: str) -> dict:
@@ -321,7 +335,7 @@ def mapping(cfg: dict, key: str, where: str) -> dict:
 def auth_section(web: dict, where: str) -> dict:
     if web.get("auth") is not None and not isinstance(web.get("auth"), dict):
         raise ConfigError(f"{where}: web.auth: must be a mapping with provider: and "
-                          "allowed_domains: or allowed_groups:")
+                          "allowed_domains:, allowed_groups:, or allowed_users:")
     return mapping(web, "auth", f"{where}: web")
 
 
@@ -387,6 +401,8 @@ def merged_app(name: str) -> dict:
     if isinstance(storage, dict):
         storage_read = storage.get("read") or []
         storage = storage.get("enabled", True)
+    permissions = own.get("permissions", entry.get("permissions"))
+    starts = permissions.get("start") if isinstance(permissions, dict) else None
     return {
         "name": name,
         "dir": app_dir,
@@ -406,7 +422,12 @@ def merged_app(name: str) -> dict:
         "env": mapping(own, "env", own_where) or mapping(entry, "env", entry_where),
         "storage": storage,
         "storage_read": storage_read,
+        # The jobs of the project this app may start a run of (`permissions.start`).
+        "permissions_start": [name for name in starts if isinstance(name, str)]
+                             if isinstance(starts, list) else [],
         "web": mapping(own, "web", own_where) or mapping(entry, "web", entry_where),
+        "resources": (mapping(own, "resources", own_where)
+                      or mapping(entry, "resources", entry_where)),
         "auth": (auth_section(mapping(own, "web", own_where), own_where)
                  or auth_section(mapping(entry, "web", entry_where), entry_where)),
         "enabled": own.get("enabled", entry.get("enabled", True)),
@@ -441,6 +462,18 @@ def plan_only():
 def unsaved() -> dict | None:
     raw = os.environ.get(PLAN_ENV)
     return None if raw is None else json.loads(raw)
+
+
+def can_prompt(interactive: bool | None) -> bool:
+    if interactive is not None:
+        return interactive
+    if os.environ.get("CLOUD_RUN_JOB", "").strip() != "" or unsaved() is not None:
+        return False
+    # A build server can give the job a terminal, so isatty alone is not enough.
+    if os.environ.get("CI", "").strip() != "":
+        return False
+    from pdt import console
+    return console.isatty(sys.stdin) and console.isatty(sys.stdout)
 
 
 def keep_unsaved(key: str, value, platform: bool = False) -> bool:
@@ -783,6 +816,11 @@ def read_state() -> dict:
         console.warn(f"{console.value(f'{STATE_DIR}/{path.name}')} is not valid; "
                      "treating every app as not deployed")
         return {}
+    for key, kind in (("deployed", list), ("platforms", dict), ("urls", dict)):
+        if not isinstance(state.get(key) or kind(), kind):
+            console.warn_once(f"{console.value(key)} in {console.value(f'{STATE_DIR}/{path.name}')} "
+                              "is not valid; pdt ignores it")
+            del state[key]
     return state
 
 
@@ -812,12 +850,26 @@ def mark_deployed(name: str, platform: dict | None) -> None:
         if platform is None:
             apps.discard(name)
             platforms.pop(name, None)
+            (state.get("urls") or {}).pop(name, None)
         else:
             apps.add(name)
             platforms[name] = platform
         state["deployed"] = sorted(apps)
         state["platforms"] = platforms
         write_state(state)
+
+
+def record_url(name: str, url: str) -> None:
+    """Record the URL of the deployed web app, so `pdt list` shows it with no cloud read."""
+    with state_locked():
+        state = read_state()
+        if (state.get("urls") or {}).get(name) != url:
+            state["urls"] = {**(state.get("urls") or {}), name: url}
+            write_state(state)
+
+
+def deployed_url(name: str) -> str | None:
+    return (read_state().get("urls") or {}).get(name)
 
 
 def deployed_platform(name: str) -> dict | None:
@@ -834,7 +886,8 @@ def place(platform: dict) -> dict[str, str]:
 
 def deployed_places() -> dict[str, dict[str, str]]:
     return {name: place(platform)
-            for name, platform in sorted((read_state().get("platforms") or {}).items())}
+            for name, platform in sorted((read_state().get("platforms") or {}).items())
+            if isinstance(platform, dict)}
 
 
 def is_deployed(name: str) -> bool:
@@ -873,26 +926,6 @@ def cached_apps() -> list[str]:
     except OSError:
         pass
     return apps
-
-
-def aws_account_problem(account: str) -> str:
-    # Deploy reads the account from the credentials and writes it back, so
-    # validate only judges a value the user already set.
-    account = account.strip()
-    if account == "" or (len(account) == 12 and account.isdigit()):
-        return ""
-    return "That is not an AWS account ID. It is 12 digits, for example 123456789012."
-
-
-def azure_environment_problem(environment: str) -> str:
-    environment = environment.strip()
-    if environment == "":
-        return ""
-    group, _, name = environment.partition("/")
-    if group and name and "/" not in name and " " not in environment:
-        return ""
-    return ("That is not a Container Apps environment. Write it as "
-            "<resource-group>/<name>, for example my-group/my-environment.")
 
 
 def cron_expression(schedule) -> str:
@@ -1186,15 +1219,23 @@ def env_spec(app: dict) -> dict:
     list: required, with `read_by` naming the file and line of its first read, or optional
     for a Python read that has a fallback (`os.environ.get`, `os.getenv`)."""
     spec = app["env"]
-    # Each alerts entry's secret (a Slack webhook) is required, so deploy sends it to the job.
+    # Each alerts entry's secrets (a Slack webhook, the values of an email method) are
+    # required, and its optional values are optional, so deploy sends them to the job.
     from pdt import lifecycle
     required = list(spec.get("required") or [])
+    optional = list(spec.get("optional") or [])
     for entry in app.get("alerts") or []:
         for name in lifecycle.TRANSPORTS[entry["type"]].secrets(entry):
             if name not in required:
                 required.append(name)
+        for name in lifecycle.TRANSPORTS[entry["type"]].optional(entry):
+            if name not in optional:
+                optional.append(name)
     if required != list(spec.get("required") or []):
         spec = {**spec, "required": required}
+    if optional != list(spec.get("optional") or []):
+        spec = {**spec, "optional": optional, "alerts_optional": [
+            name for name in optional if name not in (app["env"].get("optional") or [])]}
     if not powershell_scripts(app["dir"]):
         from pdt import python_env
         read_by, optional = python_env.unlisted_env_reads(app["dir"], spec)
@@ -1217,7 +1258,7 @@ def found_env_lines(app: dict) -> list[str]:
     spec = env_spec(app)
     found = [(name, f"required, {_code_line(where)}")
              for name, where in (spec.get("read_by") or {}).items()]
-    listed = set(app["env"].get("optional") or [])
+    listed = {*(app["env"].get("optional") or []), *(spec.get("alerts_optional") or [])}
     optional = [name for name in spec.get("optional") or [] if name not in listed]
     if optional:
         from pdt import python_env
@@ -1362,15 +1403,20 @@ def validate() -> list[str]:
     return [problem for _app, problem in validate_by_app()]
 
 
-def validate_by_app() -> list[tuple[str | None, str]]:
+def validate_by_app(names: list[str] | None = None) -> list[tuple[str | None, str]]:
     """Each problem with the app it belongs to, or None when it belongs to the
-    project or to more than one app."""
+    project or to more than one app. `names` limits the app checks to those apps."""
     problems = []
     try:
         root_cfg = load_yaml(find_project() / PROJECT_FILE)
     except ConfigError as e:
         return [(None, str(e))]
     problems.extend(key_problems(PROJECT_FILE, root_cfg, ROOT_KEYS))
+    if "pdt_migration" in root_cfg:
+        from pdt import migrations
+        problem = migrations.stamp_problem(root_cfg["pdt_migration"])
+        if problem:
+            problems.append(f"{PROJECT_FILE}: {problem}")
     if not isinstance(root_cfg.get("error-watch", True), bool):
         problems.append(f"{PROJECT_FILE}: error-watch must be true or false")
     if "alerts" in root_cfg:
@@ -1379,10 +1425,9 @@ def validate_by_app() -> list[tuple[str | None, str]]:
             lifecycle.parse_alerts(root_cfg["alerts"], PROJECT_FILE)
         except ConfigError as e:
             problems.append(str(e))
-    apps = find_apps()
     if "managed_services" in root_cfg:
         from pdt import managed_services
-        problems.extend(managed_services.problems(root_cfg["managed_services"], apps))
+        problems.extend(managed_services.problems(root_cfg["managed_services"], app_folders()))
     entries = root_cfg.get("apps")
     if entries is not None and not isinstance(entries, list):
         problems.append(f"{PROJECT_FILE}: apps must be a list, one `- name: <app>` per app")
@@ -1394,7 +1439,8 @@ def validate_by_app() -> list[tuple[str | None, str]]:
         if entry["name"] not in app_folders():
             problems.append(f"{PROJECT_FILE}: app {entry['name']!r} has no directory with a run.py or a .ps1 file")
     found = [(None, problem) for problem in problems]
-    found += [(name, problem) for name in apps for problem in validate_app(name)]
+    found += [(name, problem) for name in (find_apps() if names is None else names)
+              for problem in validate_app(name)]
     # Every app re-checks the shared platform: block; report it once.
     owners = {}
     for name, problem in found:
@@ -1445,19 +1491,23 @@ def validate_app(name: str) -> list[str]:
         if str(e) not in problems:
             problems.append(str(e))
         return problems
+    from pdt import providers
+
     provider = app["platform"].get("provider")
     if provider not in PROVIDERS:
         problems.append(
             f"{name}: platform.provider must be one of: {', '.join(PROVIDERS)}. "
             f"Set it under platform: in the project's {PROJECT_FILE}, or in {where}.")
-    if provider == "aws":
-        problem = aws_account_problem(str(app["platform"].get("account") or ""))
-        if problem != "":
-            problems.append(f"{name}: platform.account: {problem}")
-    if provider == "azure":
-        problem = azure_environment_problem(str(app["platform"].get("environment") or ""))
-        if problem != "":
-            problems.append(f"{name}: platform.environment: {problem}")
+    if provider in providers.CLOUDS:
+        problems.extend(f"{name}: {problem}" for problem in
+                        providers.CLOUDS[provider].platform_problems(app["platform"]))
+    from pdt import sizes
+    problems.extend(sizes.problems(app, provider, where if "resources" in own
+                                   else f"{PROJECT_FILE}: apps entry {name!r}"))
+    if provider == "google-cloud":
+        oauth_id = app["platform"].get("oauth_client_id")
+        if oauth_id is not None and (not isinstance(oauth_id, str) or not oauth_id.strip()):
+            problems.append(f"{name}: platform.oauth_client_id must be a non-empty OAuth client ID")
     if app["app_profile"] == "web":
         from pdt import web_app
         problems.extend(web_app.problems(app, provider))
@@ -1467,6 +1517,8 @@ def validate_app(name: str) -> list[str]:
         problems.append(f"{name}: app_profile must be one of: job, web")
     problems.extend(f"{where}: {problem}" for problem in
                     storage_problems(app, own.get("storage", entry.get("storage", True))))
+    problems.extend(f"{where}: {problem}" for problem in
+                    permissions_problems(app, own.get("permissions", entry.get("permissions"))))
     if not isinstance(app["enabled"], bool):
         problems.append(f"{where}: enabled must be true or false")
     if not isinstance(app["continue_on_error"], bool):
@@ -1505,13 +1557,11 @@ def storage_problems(app: dict, storage) -> list[str]:
     if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
         return problems + ["storage.read must be a list of app names"]
     provider = app["platform"].get("provider")
-    if app["app_profile"] == "job" and provider in PROVIDERS and provider != "azure":
-        problems.append("storage.read works with the azure provider only, "
-                        f"and this app uses {provider}; remove the key")
+    if (app["app_profile"] == "job" and provider in PROVIDERS
+            and provider not in ("aws", "azure", "google-cloud")):
+        problems.append("storage.read works with the aws, azure, and google-cloud providers "
+                        f"only, and this app uses {provider}; remove the key")
         provider = None
-    elif app["app_profile"] == "job" and storage.get("enabled", True) is False:
-        problems.append("storage.read needs storage.enabled: true for a job, because the job "
-                        "reads other folders through its own store")
     apps = app_folders()
     for name in dict.fromkeys(names):
         if names.count(name) > 1:
@@ -1535,6 +1585,56 @@ def storage_problems(app: dict, storage) -> list[str]:
             if provider in PROVIDERS and other_provider in PROVIDERS and other_provider != provider:
                 problems.append(f"storage.read names {name!r}, which uses the {other_provider} "
                                 f"provider, so its folder is not in the {STORE_NAMES[provider]} store")
+    return problems
+
+
+# The providers on which an app may start another app's job: each cloud provider.
+START_PROVIDERS = ("aws", "azure", "google-cloud")
+
+
+def permissions_problems(app: dict, permissions) -> list[str]:
+    """The problems of the app's raw `permissions:` value: missing, or a mapping whose `start`
+    lists other jobs of the project on the same cloud provider."""
+    if permissions is None:
+        return []
+    if not isinstance(permissions, dict):
+        return ["permissions must be a map, such as permissions: start: [other-app]"]
+    problems = key_problems("permissions", permissions, PERMISSIONS_KEYS)
+    names = permissions.get("start")
+    if names is None:
+        return problems
+    if not isinstance(names, list) or not all(isinstance(n, str) and n for n in names):
+        return problems + ["permissions.start must be a list of app names"]
+    provider = app["platform"].get("provider")
+    if names and provider in PROVIDERS and provider not in START_PROVIDERS:
+        return problems + [f"permissions.start works with the {', '.join(START_PROVIDERS[:-1])}, "
+                           f"and {START_PROVIDERS[-1]} providers only, and this app uses "
+                           f"{provider}; remove the key"]
+    apps = app_folders()
+    for name in dict.fromkeys(names):
+        if names.count(name) > 1:
+            problems.append(f"permissions.start names {name!r} more than once; keep one")
+        if app_name_problem(name) != "":
+            problems.append(f"permissions.start: {app_name_problem(name)}")
+        elif name == app["name"]:
+            problems.append(f"permissions.start names {name!r}, which is this app; an app "
+                            "cannot start itself, so remove the name")
+        elif name not in apps:
+            problems.append(f"permissions.start names {name!r}, which is not an app of this "
+                            "project")
+        else:
+            try:
+                other = merged_app(name)
+            except ConfigError:
+                continue
+            if other["app_profile"] != "job":
+                problems.append(f"permissions.start names {name!r}, which is a "
+                                f"{other['app_profile']} app; only a job has runs to start")
+            other_provider = other["platform"].get("provider")
+            if provider in PROVIDERS and other_provider in PROVIDERS and other_provider != provider:
+                problems.append(f"permissions.start names {name!r}, which uses the "
+                                f"{other_provider} provider; an app can start only jobs on its "
+                                f"own provider, {provider}")
     return problems
 
 

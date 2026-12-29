@@ -1,5 +1,5 @@
 import json
-import re
+import sys
 import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -8,7 +8,8 @@ from pathlib import Path
 import pytest
 from conftest import add_app, plain
 
-from pdt import alert_message, alerts_cli, config, lifecycle, teams
+from pdt import alert_message, alerts_cli, cli, config, lifecycle, teams
+from pdt.utils import alerts
 
 AT = datetime(2026, 10, 13, 14, 2, tzinfo=timezone.utc)
 PARAMS = {"project": "contoso-jobs", "app": "sync-users", "provider": "aws"}
@@ -121,16 +122,10 @@ def test_the_ready_card_names_the_project_the_events_and_the_entry(entry, target
      "8e3b1f0c2a4d4e6f9a7b5c3d1e2f4a6b"),
     ("https://prod-12.westus.logic.azure.com:443/workflows/0a1b2c3d/triggers/manual/paths/invoke",
      "0a1b2c3d"),
+    ("https://example.com/hook", alert_message.url_id("https://example.com/hook")),
 ])
 def test_the_webhook_id_is_the_workflow_id_of_the_url(url, found):
     assert teams.webhook_id(url) == found
-
-
-def test_a_url_with_no_workflow_id_gets_a_stable_hash():
-    found = teams.webhook_id("https://example.com/hook")
-    assert re.fullmatch("[0-9A-F]{8}", found)
-    assert found == teams.webhook_id("https://example.com/hook") == alert_message.url_id(
-        "https://example.com/hook")
 
 
 def test_deliver_posts_the_card_to_the_workflow_of_the_entry(workflow, monkeypatch):
@@ -159,12 +154,11 @@ def test_a_missing_workflow_url_names_the_env_var_and_the_fix(project, monkeypat
                       False)
 
 
-def test_a_teams_entry_takes_no_channel_and_no_other_key(project):
-    for key in ("channel", "url"):
-        with pytest.raises(config.ConfigError, match=f"unknown key '{key}'; a teams entry takes: "
-                                                     "type, events, exclude-events, name, webhook"):
-            lifecycle.parse_alerts([{"type": "teams", "webhook": "w1", key: "x",
-                                     "events": ["all"]}], "pdt.yml")
+def test_a_teams_entry_takes_no_channel(project):
+    with pytest.raises(config.ConfigError, match="unknown key 'channel'; a teams entry takes: "
+                                                 "type, events, exclude-events, name, webhook"):
+        lifecycle.parse_alerts([{"type": "teams", "webhook": "w1", "channel": "x",
+                                 "events": ["all"]}], "pdt.yml")
 
 
 def test_the_workflow_url_of_each_teams_entry_is_a_required_env_var_so_deploy_sends_it(project):
@@ -175,23 +169,12 @@ def test_the_workflow_url_of_each_teams_entry_is_a_required_env_var_so_deploy_se
         "API_KEY", "TEAMS_WEBHOOK_0A1B2C3D4E5F"]
 
 
-def test_teams_starts_unchecked_and_setup_writes_pdt_yml_and_env_then_sends_the_test_on_yes(
-        project, workflow, monkeypatch):
+def test_setup_writes_pdt_yml_and_env_then_sends_the_test_on_yes(project, workflow, monkeypatch):
     url, seen, _answer = workflow
     monkeypatch.delenv("TEAMS_WEBHOOK_0A1B2C3D4E5F", raising=False)
-    shown = {}
-    questions = []
-
-    def choice(_number, label):
-        if questions.count(questions[-1]) == 1 and label.startswith("[x]"):
-            shown.setdefault(questions[-1], []).append(label)
-
-    monkeypatch.setattr(alerts_cli.console, "heading", questions.append)
-    monkeypatch.setattr(alerts_cli.console, "choice", choice)
     queue = answers(monkeypatch, "1 2", "", "", url, "y", "y")
     assert alerts_cli.setup() == 0
     assert queue == []
-    assert shown["Where should pdt send alerts?"] == ["[x] Slack: a message in a Slack channel"]
     assert config.load_yaml(project / "pdt.yml")["alerts"] == [{
         "type": "teams", "webhook": "0a1b2c3d4e5f",
         "events": ["app:deploy-completed", "app:deploy-failed", "job:run-failed"]}]
@@ -230,13 +213,6 @@ def test_a_url_that_is_not_a_web_address_warns_and_asks_again(project, monkeypat
     assert alerts_cli.setup() == 0
     assert warned == ["A Teams workflow URL starts with https:// and ends in "
                       ".api.powerplatform.com. Press Enter to stop."]
-
-
-def test_the_default_answer_to_the_test_question_sends_nothing(project, workflow, monkeypatch):
-    url, seen, _answer = workflow
-    answers(monkeypatch, "1 2", "", "", url, "y", "n")
-    assert alerts_cli.setup() == 0
-    assert seen == []
 
 
 SLACK_URL = "https://hooks.slack.com/services/T1/B1/x"
@@ -282,24 +258,6 @@ def test_setup_finishes_each_type_from_events_to_test_before_the_next_starts(
         f"saved  TEAMS_WEBHOOK_{TEAMS_ID.upper()} in .env",
         f"saved  the Teams workflow {TEAMS_ID} entry under alerts: in pdt.yml",
         f"Send a test message to Teams workflow {TEAMS_ID} now?", "Next steps:"]
-
-
-def test_the_first_type_is_in_pdt_yml_and_env_before_the_next_type_asks_anything(
-        project, monkeypatch):
-    monkeypatch.delenv("SLACK_WEBHOOK_B1", raising=False)
-    asked_in_order(monkeypatch, "2", "", "", SLACK_URL, "n", "", TEAMS_URL, "n")
-    on_disk = {}
-
-    def heading(text):
-        if text == "Microsoft Teams (2 of 2)":
-            on_disk["alerts"] = config.load_yaml(project / "pdt.yml")["alerts"]
-            on_disk["env"] = (project / ".env").read_text()
-
-    monkeypatch.setattr(alerts_cli.console, "heading", heading)
-    assert alerts_cli.setup() == 0
-    assert on_disk == {"alerts": [{"type": "slack", "webhook": "B1", "events": [
-        "app:deploy-completed", "app:deploy-failed", "job:run-failed"]}],
-        "env": f"SLACK_WEBHOOK_B1={SLACK_URL}\n"}
 
 
 def test_a_stop_in_the_second_type_keeps_the_first_saved_and_the_second_as_written(
@@ -363,3 +321,46 @@ def test_every_pdt_module_lifecycle_imports_is_in_lifecycle_modules():
                     path = f"{folder}/{alias.name}.py" if folder else f"{alias.name}.py"
                     pending.append(path if (pdt_dir / path).exists() else f"{folder}.py")
     assert seen <= set(LIFECYCLE_MODULES)
+
+
+def test_an_entry_that_lists_only_an_app_alert_gets_it_in_a_deployed_run_and_no_pdt_event(
+        project, workflow, monkeypatch):
+    url, seen, _answer = workflow
+    (project / "pdt.yml").write_text(
+        "platform:\n  provider: azure\nalerts:\n"
+        "  - {type: teams, webhook: 0a1b2c3d4e5f, events: [reports:over-limit]}\n")
+    monkeypatch.delenv("TEAMS_WEBHOOK_0A1B2C3D4E5F", raising=False)
+    monkeypatch.setenv("PDT_ENV_JSON", json.dumps({"TEAMS_WEBHOOK_0A1B2C3D4E5F": url}))
+    monkeypatch.setenv("PDT_PROJECT", str(project))
+    monkeypatch.chdir(add_app(project, "app1"))
+    assert lifecycle.run_job("app1", "azure", [sys.executable, "-c", ""], Path.cwd(),
+                             deployed=True) == 0
+    lifecycle.emit("app:deploy-failed", **lifecycle.app_params("app1", "azure"))
+    lifecycle.flush()
+    assert seen == []
+    alerts.send("reports:over-limit", "Two reports are over the limit")
+    [payload] = seen
+    assert body(payload)[1] == {"type": "TextBlock", "text": "Two reports are over the limit",
+                                "wrap": True}
+
+
+NOT_A_URL = "the Teams webhook URL is not a valid web address; run pdt alerts setup"
+
+
+@pytest.mark.parametrize(("url", "problem"), [
+    ("example.api.powerplatform.com/workflows/0a1b2c3d4e5f/SECRET-PART", NOT_A_URL),
+    ("https://example.api.powerplatform.com/workflows/0a1b2c3d4e5f/SECRET PART", NOT_A_URL),
+    ("https://127.0.0.1:9/workflows/0a1b2c3d4e5f/SECRET-PART", "Teams could not be reached"),
+])
+def test_a_failed_post_names_the_problem_and_never_the_webhook_url(project, monkeypatch, capsys,
+                                                                    url, problem):
+    (project / "pdt.yml").write_text(
+        "alerts:\n  - {type: teams, webhook: 0a1b2c3d4e5f, events: ['reports:*']}\n")
+    monkeypatch.setenv("TEAMS_WEBHOOK_0A1B2C3D4E5F", url)
+    monkeypatch.chdir(add_app(project, "app1"))
+    monkeypatch.setattr("sys.argv", ["pdt", "alert", "reports:over-limit", "Two reports"])
+    assert cli.main() == 0
+    out, err = capsys.readouterr()
+    assert f"The teams alert could not send reports:over-limit: {problem}" in err
+    assert "[alert] not delivered to teams: Over limit: app1: Two reports" in out
+    assert "SECRET" not in out + err

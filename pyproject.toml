@@ -1,6 +1,6 @@
 [project]
 name = "pdt-cli"
-version = "0.1.15"
+version = "0.1.20"
 description = "Easily deploy your process to AWS, Azure, Google Cloud, or Windows."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -9,6 +9,9 @@ dependencies = [
     "pyyaml",
     "rich",
     "python-dotenv",
+    "cryptography",
+    "pyjwt",
+    "certifi",
     "msal",
     "google-auth",
     "google-auth-oauthlib",
@@ -16,15 +19,11 @@ dependencies = [
     "rich-argparse>=1.8.0",
     "argcomplete",
     "shellingham",
-    "cryptography",
-    "pyjwt",
-    "websockets>=17.4",
-    "certifi",
     "fsspec",
 ]
 
 [project.urls]
-Homepage = "https://www.autoidm.com/service"
+Homepage = "https://www.autoidm.com/service?utm_source=pypi&utm_medium=referral&utm_campaign=pdt"
 Source = "https://github.com/AutoIDM/pdt"
 Issues = "https://github.com/AutoIDM/pdt/issues"
 
@@ -35,7 +34,6 @@ apps = [
     "boto3",
     "boto3[crt]; sys_platform != 'win32' or platform_machine != 'ARM64'",
     "google-cloud-secret-manager",
-    "fsspec",
     "s3fs>=2024",
     "gcsfs",
     "adlfs",

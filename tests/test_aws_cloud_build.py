@@ -1,5 +1,4 @@
-"""A deploy to AWS builds the image with CodeBuild when Docker on this computer cannot."""
-
+import json
 import zipfile
 from io import BytesIO
 from types import SimpleNamespace
@@ -10,10 +9,10 @@ from botocore.exceptions import ClientError
 
 from conftest import add_app, plain
 from pdt import deploy_aws, deploy_aws_batch as batch_deploy
-from pdt.deploy_aws import deployer_policy
-from pdt.deploy_common import BUILD_TAG, REBUILD_ENV
+from pdt.deploy_aws import deployer_policy, store_read_statements
+from pdt.deploy_common import BUILD_TAG, DEPLOY_TAG, FORCE_ENV, REBUILD_ENV, SECRET_TAG, store_name
 from pdt.deploy_aws_batch import (
-    BUILD_LOG_GROUP, BUILD_PROJECT, BUILD_ROLE, DEPLOYER_ACTIONS, REPOSITORY,
+    BUILD_LOG_GROUP, BUILD_PROJECT, BUILD_ROLE, REPOSITORY,
     build_bucket,
 )
 
@@ -129,8 +128,6 @@ class FakeCodeBuild:
 
 
 class FakeLogs:
-    """One stream whose lines arrive over two reads."""
-
     def __init__(self, groups=()):
         self.batches = [["Step 1/5 : FROM base"], ["ERROR: uv sync failed", "last line"]]
         self.groups = list(groups)
@@ -167,6 +164,17 @@ class FakeEcr:
         return {"imageDetails": [{"imageDigest": self.digest}]}
 
 
+class FakeBatch:
+    def __init__(self):
+        self.calls = []
+
+    def tag_resource(self, resourceArn, tags):
+        self.calls.append(("tag", resourceArn, tags))
+
+    def untag_resource(self, resourceArn, tagKeys):
+        self.calls.append(("untag", resourceArn, tagKeys))
+
+
 class FakeIam:
     def __init__(self, roles=()):
         self.roles = set(roles)
@@ -187,7 +195,6 @@ class FakeIam:
 
 @pytest.fixture
 def deploy(project, monkeypatch):
-    """Run a deploy of `my-app` with the Batch side stubbed; return the fakes it used."""
     app_dir = add_app(project, "my-app")
     (app_dir / "helper.py").write_text("X = 1\n")
     (app_dir / ".env").write_text("TOKEN=secret\n")
@@ -198,11 +205,12 @@ def deploy(project, monkeypatch):
     definitions = []
     for name, value in {
         "ensure_session": lambda app: None,
+        "console_url": lambda session, url: url,
         "aws_settings": lambda app, session: (ACCOUNT, REGION),
         "preflight": lambda *args: (ACCOUNT, lambda: None),
         "gather_secrets": lambda app: {},
         "cost_estimate_for": lambda *args: None,
-        "confirm": lambda actions, assume_yes, estimate: True,
+        "confirm": lambda actions, assume_yes, estimate=None: True,
         "default_network": lambda ec2: ("vpc-1", ["subnet-a"]),
         "find_security_group": lambda ec2, vpc_id: None,
         "describe": lambda batch, resource: None,
@@ -214,7 +222,8 @@ def deploy(project, monkeypatch):
         "ensure_job_queue": lambda *args: "arn:queue",
         "ensure_log_group": lambda logs, name: log_groups.append(name),
         "ensure_secret": lambda *args: "arn:secret",
-        "ensure_roles": lambda *args: ("arn:execution", "arn:job", "arn:scheduler"),
+        "ensure_roles": lambda *args: roles.__setitem__("grants", args[-1]) or (
+            "arn:execution", "arn:job", "arn:scheduler"),
         "ensure_role": lambda iam, name, service, policy, statements: roles.setdefault(
             name, (service, statements)) and f"arn:aws:iam::{ACCOUNT}:role/{name}",
         "ensure_job_definition": lambda *args: definitions.append(args) or "arn:definition",
@@ -227,7 +236,8 @@ def deploy(project, monkeypatch):
     monkeypatch.setattr(batch_deploy.subprocess, "run", lambda command, **kwargs: commands.append(
         command) or SimpleNamespace(returncode=0, stdout="", stderr=""))
 
-    def run(cloud: bool, status="SUCCEEDED", revisions=(), digest="sha256:abc", plan=False):
+    def run(cloud: bool, status="SUCCEEDED", revisions=(), digest="sha256:abc", plan=False,
+            secrets=None, storage_read=()):
         monkeypatch.setattr(batch_deploy, "build_in_cloud",
                             lambda app, builder, image_platform: cloud)
         monkeypatch.setattr(batch_deploy, "active_job_definitions",
@@ -235,11 +245,12 @@ def deploy(project, monkeypatch):
         definitions.clear()
         commands.clear()
         fakes = {"s3": FakeS3(), "codebuild": FakeCodeBuild(status), "logs": FakeLogs(),
-                 "ecr": FakeEcr(digest), "iam": FakeIam(), "ec2": None, "batch": None,
-                 "scheduler": None, "secretsmanager": None, "sts": None,
+                 "ecr": FakeEcr(digest), "iam": FakeIam(), "ec2": None, "batch": FakeBatch(),
+                 "scheduler": None, "secretsmanager": secrets, "sts": None,
                  "definitions": definitions}
         monkeypatch.setattr(batch_deploy, "batch_clients", lambda session: fakes)
-        app = {"name": "my-app", "dir": app_dir, "storage": False, "schedule": "0 6 * * *",
+        app = {"name": "my-app", "dir": app_dir, "storage": False,
+               "storage_read": list(storage_read), "schedule": "0 6 * * *",
                "timezone": "UTC", "pause": False, "platform": {"provider": "aws"}}
         try:
             code = batch_deploy.deploy(app, assume_yes=not plan, plan_only=plan)
@@ -249,11 +260,13 @@ def deploy(project, monkeypatch):
     return run
 
 
-def test_a_cloud_build_never_runs_docker_on_this_computer(deploy):
+def test_a_cloud_build_never_runs_docker_on_this_computer_and_deletes_its_upload(deploy):
     code, fakes, commands, _roles, _logs = deploy(cloud=True)
     assert code == 0
     assert commands == []
-    assert len(fakes["codebuild"].started) == 1
+    [key] = fakes["s3"].uploaded
+    assert ("delete_object", key) in fakes["s3"].calls
+    assert fakes["s3"].buckets[BUCKET] == {}
 
 
 def test_the_build_wait_line_shows_at_the_first_read_and_not_during_the_build_log(
@@ -304,13 +317,6 @@ def test_the_build_gets_the_upload_the_image_and_an_arm_project(deploy):
     assert {"key": "managed-by", "value": "pdt"} in project["tags"]
     commands = yaml.safe_load(started["buildspecOverride"])["phases"]["build"]["commands"]
     assert commands[0] == 'docker build --platform linux/arm64 -t "$IMAGE" .'
-
-
-def test_the_upload_is_deleted_after_the_build(deploy):
-    _code, fakes, _commands, _roles, _logs = deploy(cloud=True)
-    [key] = fakes["s3"].uploaded
-    assert ("delete_object", key) in fakes["s3"].calls
-    assert fakes["s3"].buckets[BUCKET] == {}
 
 
 def test_a_cloud_deploy_creates_the_build_resources_tagged_and_scoped(deploy):
@@ -368,6 +374,20 @@ def test_a_local_build_never_touches_codebuild_or_the_build_bucket(deploy):
     assert BUILD_ROLE not in roles and BUILD_LOG_GROUP not in log_groups
 
 
+def test_a_job_with_no_store_of_its_own_gets_read_access_and_the_folder_urls(deploy):
+    code, fakes, _commands, roles, _logs = deploy(cloud=False, storage_read=["client1"])
+    assert code == 0
+    store = store_name(ACCOUNT)
+    assert store in fakes["s3"].buckets
+    [(_batch, desired, _digest, _fingerprint)] = fakes["definitions"]
+    environment = {item["name"]: item["value"]
+                   for item in desired["containerProperties"]["environment"]}
+    assert "PDT_STORAGE_URL" not in environment
+    assert json.loads(environment["PDT_STORAGE_READ_URLS"]) == {
+        "client1": f"s3://{store}/client1/"}
+    assert roles["grants"] == store_read_statements(store, ["client1"], ACCOUNT)
+
+
 @pytest.mark.parametrize("cloud", [True, False])
 def test_a_plan_shows_the_plan_and_changes_nothing(deploy, monkeypatch, capsys, cloud):
     monkeypatch.setattr(batch_deploy, "confirm", lambda *args: pytest.fail("asked to proceed"))
@@ -400,8 +420,8 @@ def test_the_plan_names_where_the_image_builds_and_each_build_resource(deploy, m
 
 
 def recorded(fingerprint, digest="sha256:abc"):
-    return [{"revision": 1, "tags": {"managed-by": "pdt", "image-digest": digest,
-                                     BUILD_TAG: fingerprint}}]
+    return [{"revision": 1, "jobDefinitionArn": "arn:definition",
+             "tags": {"managed-by": "pdt", "image-digest": digest, BUILD_TAG: fingerprint}}]
 
 
 @pytest.mark.parametrize("cloud", [True, False])
@@ -450,6 +470,7 @@ def test_a_build_whose_image_is_not_in_the_registry_stops_before_the_job_definit
 @pytest.fixture
 def destroy(monkeypatch):
     monkeypatch.setattr(batch_deploy, "ensure_session", lambda app: None)
+    monkeypatch.setattr(batch_deploy, "console_url", lambda session, url: url)
     monkeypatch.setattr(batch_deploy, "aws_settings", lambda app, session: (ACCOUNT, REGION))
     monkeypatch.setattr(batch_deploy, "preflight", lambda *args: (ACCOUNT, lambda: None))
     monkeypatch.setattr(batch_deploy, "confirm", lambda actions, assume_yes: True)
@@ -524,12 +545,123 @@ def test_destroy_leaves_a_project_pdt_did_not_create(destroy):
     assert fakes["codebuild"].project is not None
 
 
-def test_the_deployer_policy_grants_the_build_actions_on_pdt_resources_only():
-    statements = deployer_policy(DEPLOYER_ACTIONS, ACCOUNT, REGION)["Statement"]
-    granted = {action: statement["Resource"] for statement in statements
-               for action in statement["Action"]}
-    assert granted["codebuild:StartBuild"] == [
-        f"arn:aws:codebuild:{REGION}:{ACCOUNT}:project/{BUILD_PROJECT}"]
-    assert granted["s3:PutObject"] == ["arn:aws:s3:::pdt-build-*/*"]
-    assert granted["s3:PutLifecycleConfiguration"] == ["arn:aws:s3:::pdt-build-*"]
-    assert "logs:GetLogEvents" in granted
+ARN = "arn:aws:batch:us-east-1:123456789012:job-definition/pdt-my-app:1"
+
+
+def written_tags(run) -> dict[str, str]:
+    _code, fakes, _commands, _roles, _logs = run(cloud=False)
+    [(action, arn, tags)] = fakes["batch"].calls
+    assert (action, arn) == ("tag", "arn:definition")
+    return tags
+
+
+def labeled(tags: dict[str, str]) -> list[dict]:
+    return [{"revision": 1, "jobDefinitionArn": ARN,
+             "tags": {"managed-by": "pdt", "image-digest": "sha256:abc", **tags}}]
+
+
+class FakeSecrets:
+    def __init__(self):
+        self.puts = []
+
+    def put_secret_value(self, SecretId, SecretString):
+        self.puts.append((SecretId, SecretString))
+
+
+@pytest.fixture(autouse=True)
+def no_force(monkeypatch):
+    monkeypatch.delenv(FORCE_ENV, raising=False)
+    monkeypatch.delenv(REBUILD_ENV, raising=False)
+
+
+@pytest.mark.parametrize("plan", [False, True])
+def test_an_unchanged_app_reads_one_job_definition_and_writes_nothing(deploy, monkeypatch,
+                                                                      capsys, plan):
+    tags = written_tags(deploy)
+    capsys.readouterr()
+    monkeypatch.setattr(batch_deploy, "preflight", lambda *args: pytest.fail("checked grants"))
+    monkeypatch.setattr(batch_deploy, "default_network", lambda ec2: pytest.fail("read more"))
+    code, fakes, commands, _roles, _logs = deploy(cloud=False, revisions=labeled(tags), plan=plan)
+    assert code == 0
+    assert fakes["batch"].calls == [] and fakes["definitions"] == [] and commands == []
+    out = " ".join(plain([capsys.readouterr().out]))
+    if plan:
+        assert "my-app is unchanged since its last deploy, so a deploy would change nothing." in out
+        assert "pdt deploy my-app --plan --force" in out
+    else:
+        assert "my-app is unchanged since its last deploy; nothing was changed." in out
+        assert "pdt deploy my-app --force" in out
+
+
+@pytest.mark.parametrize("env, changed", [(None, True), (FORCE_ENV, False), (REBUILD_ENV, False)])
+def test_a_full_deploy_removes_the_tag_first_and_writes_it_last(deploy, monkeypatch, env,
+                                                                changed):
+    monkeypatch.setattr(batch_deploy, "gather_secrets", lambda app: {"TOKEN": "secret"})
+    tags = written_tags(deploy)
+    order = []
+    monkeypatch.setattr(batch_deploy, "ensure_repository",
+                        lambda ecr: order.append("repository") or "registry/pdt")
+    monkeypatch.setattr(batch_deploy, "ensure_schedule",
+                        lambda *args, **kwargs: order.append("schedule"))
+    if env:
+        monkeypatch.setenv(env, "1")
+    _code, fakes, _commands, _roles, _logs = deploy(
+        cloud=False, revisions=labeled({**tags, DEPLOY_TAG: "0" * 32} if changed else tags))
+    calls = fakes["batch"].calls
+    assert calls[0] == ("untag", ARN, [DEPLOY_TAG, SECRET_TAG])
+    assert calls[-1] == ("tag", "arn:definition", tags)
+    assert order == ["repository", "schedule"]
+
+
+def test_a_deploy_that_fails_after_the_job_definition_leaves_no_tag(deploy, monkeypatch):
+    monkeypatch.setattr(batch_deploy, "ensure_schedule",
+                        lambda *args, **kwargs: batch_deploy.fail("refused"))
+    code, fakes, _commands, _roles, _logs = deploy(cloud=False,
+                                                   revisions=labeled({DEPLOY_TAG: "0" * 32}))
+    assert code == "failed"
+    assert fakes["definitions"] and fakes["batch"].calls == [("untag", ARN, [DEPLOY_TAG])]
+
+
+def test_the_tag_covers_the_account_and_the_region(deploy, monkeypatch):
+    tags = written_tags(deploy)
+    monkeypatch.setattr(batch_deploy, "aws_settings", lambda app, session: ("210987654321",
+                                                                           "us-east-1"))
+    monkeypatch.setattr(batch_deploy, "preflight", lambda *args: ("210987654321", lambda: None))
+    _code, fakes, _commands, _roles, _logs = deploy(cloud=False, revisions=labeled(tags))
+    assert fakes["batch"].calls[-1][2][DEPLOY_TAG] != tags[DEPLOY_TAG]
+
+
+@pytest.mark.parametrize("plan", [False, True])
+def test_a_job_whose_env_values_changed_gets_a_new_secret_version_and_no_other_write(
+        deploy, monkeypatch, capsys, plan):
+    monkeypatch.setattr(batch_deploy, "gather_secrets", lambda app: {"TOKEN": "old"})
+    old = written_tags(deploy)
+    monkeypatch.setattr(batch_deploy, "gather_secrets", lambda app: {"TOKEN": "new"})
+    new = written_tags(deploy)
+    capsys.readouterr()
+    secrets = FakeSecrets()
+    monkeypatch.setattr(batch_deploy, "preflight", lambda *args: pytest.fail("checked grants"))
+    monkeypatch.setattr(batch_deploy, "default_network", lambda ec2: pytest.fail("read more"))
+    code, fakes, commands, _roles, _logs = deploy(cloud=False, revisions=labeled(old), plan=plan,
+                                                  secrets=secrets)
+    assert code == 0
+    assert "secret pdt-my-app-env" in " ".join(plain([capsys.readouterr().out]))
+    assert fakes["definitions"] == [] and commands == []
+    if plan:
+        assert fakes["batch"].calls == [] and secrets.puts == []
+        return
+    assert secrets.puts == [("pdt-my-app-env", '{"TOKEN": "new"}')]
+    assert fakes["batch"].calls == [("tag", ARN, new)]
+
+
+def test_a_secret_write_that_fails_keeps_the_tags_so_the_next_deploy_writes_it_again(
+        deploy, monkeypatch):
+    monkeypatch.setattr(batch_deploy, "gather_secrets", lambda app: {"TOKEN": "old"})
+    old = written_tags(deploy)
+    monkeypatch.setattr(batch_deploy, "gather_secrets", lambda app: {"TOKEN": "new"})
+    secrets = FakeSecrets()
+    monkeypatch.setattr(secrets, "put_secret_value", lambda **kwargs: batch_deploy.fail("refused"))
+    code, fakes, _commands, _roles, _logs = deploy(cloud=False, revisions=labeled(old),
+                                                   secrets=secrets)
+    assert code == "failed"
+    assert fakes["batch"].calls == []

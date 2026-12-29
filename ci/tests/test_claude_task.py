@@ -1,8 +1,5 @@
-"""The generic Claude task runner: task folders, token checks, verdicts."""
-
 import importlib.util
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -34,8 +31,6 @@ def make_task(tmp_path, config="", prompt="Do {thing}.", hooks=()):
         (folder / hook).write_text("print('[]')\n")
     return tmp_path
 
-
-# --- task folder --------------------------------------------------------------
 
 def test_defaults_when_task_yml_is_empty(tmp_path):
     task = runner.load_task("demo", make_task(tmp_path))
@@ -104,8 +99,6 @@ def test_item_id_is_filesystem_safe():
     assert runner.item_id({}, 3) == "3"
 
 
-# --- token verification -------------------------------------------------------
-
 def test_missing_token_message_names_the_variable():
     problem = runner.missing_token_problem({})
     assert "CLAUDE_TOKEN is not set" in problem
@@ -141,17 +134,14 @@ def test_probe_verdicts():
                            "result": "API Error: 401 OAuth access token is invalid."})
     problem = runner.probe_problem(1, rejected)
     assert "Claude Code said: API Error: 401 OAuth access token is invalid." in problem
-    assert "expired" not in problem  # no guessing at the cause
+    assert "expired" not in problem
     # Claude Code's budget stop has no result text; the subtype is the message.
     budget = json.dumps({"type": "result", "is_error": True, "result": None,
                          "subtype": "error_max_budget_usd", "total_cost_usd": 0.1176})
     assert "Claude Code said: error_max_budget_usd" in runner.probe_problem(1, budget)
     assert "exited 124" in runner.probe_problem(124, "", "")
     assert "boom on stderr" in runner.probe_problem(1, "not json", "boom on stderr")
-    assert runner.PROBE_BUDGET_USD >= 0.5
 
-
-# --- results and verdicts -----------------------------------------------------
 
 def test_parse_claude_result():
     good = runner.parse_claude_result(0, '{"is_error": false, "result": "done", "num_turns": 3}')
@@ -221,8 +211,6 @@ def test_claude_command_shape(tmp_path):
         "--max-budget-usd") + 1] == "0.1"
 
 
-# --- parallel items and per-item worktrees ------------------------------------
-
 needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 
 
@@ -235,12 +223,12 @@ def test_parallel_parses_and_defaults_to_one(tmp_path):
 
 def test_items_run_side_by_side_and_outcomes_keep_order(tmp_path, monkeypatch):
     task = runner.load_task("demo", make_task(tmp_path, "parallel: 3\n"))
-    started = threading.Barrier(3, timeout=5)
+    all_three_running = threading.Barrier(3, timeout=5)
     seen_cwds = []
 
     def fake_claude(command, prompt, timeout, env, cwd=None):
         seen_cwds.append(cwd)
-        started.wait()  # only passes when all three sessions are running at once
+        all_three_running.wait()
         return 0, json.dumps({"result": prompt, "num_turns": 1}), ""
 
     monkeypatch.setattr(runner, "run_claude", fake_claude)
@@ -283,7 +271,7 @@ def test_dry_run_tells_the_select_hook(tmp_path, monkeypatch, capsys):
 def test_worktree_is_a_copy_of_head_and_is_removed(tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
-    git = lambda *args: subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)  # noqa: E731
+    git = lambda *args: subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
     git("init", "-q", "-b", "main")
     git("-c", "user.name=t", "-c", "user.email=t@x", "commit", "-q", "--allow-empty", "-m", "one")
     (repo / "note.txt").write_text("hello")

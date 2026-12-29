@@ -107,8 +107,14 @@ def is_system() -> bool:
     return "S-1-5-18" in found.split()
 
 
+def windows_powershell() -> str:
+    folder = ctypes.create_unicode_buffer(260)
+    ctypes.WinDLL("kernel32").GetSystemDirectoryW(folder, len(folder))
+    return str(Path(folder.value) / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+
+
 def run_powershell(script: str, env: dict[str, str]) -> str:
-    proc = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+    proc = subprocess.run([windows_powershell(), "-NoProfile", "-NonInteractive", "-Command", script],
                           env={**os.environ, **env}, stdin=subprocess.DEVNULL, capture_output=True,
                           text=True)
     if proc.returncode != 0:
@@ -119,7 +125,7 @@ def run_powershell(script: str, env: dict[str, str]) -> str:
 def restrict_folder(folder: Path, sddl: str) -> None:
     if os.name != "nt":
         return
-    shown = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+    shown = subprocess.run([windows_powershell(), "-NoProfile", "-NonInteractive", "-Command",
                             SET_FOLDER_SDDL],
                            env={**os.environ, "PDT_REGISTRATIONS_FOLDER": str(folder),
                                 SDDL_ENV: sddl},

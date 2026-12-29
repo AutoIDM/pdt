@@ -17,8 +17,9 @@ import re
 import subprocess
 import sys
 import textwrap
+import threading
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 import rich_argparse
 
@@ -26,11 +27,20 @@ from pdt import completion, config, watch
 from pdt.config import ConfigError
 
 if not completion.COMPLETING:
-    from pdt import (alerts_cli, console, deploy, gui_cli, lifecycle, powershell, pwsh,
-                     register_cli, run_windows_task, scaffold, service, upgrade)
-    from pdt.utils.email_auth import can_prompt
-    from pdt.utils.send_email import auth_env_file, email_problems, prepare_email_auth
+    from pdt import (alerts_cli, console, deploy, email_legacy, gui_cli, help_cli, jobs_cli,
+                     lifecycle, local_runs, migrations, powershell, pwsh, register_cli,
+                     run_windows_task, runs_cli, scaffold, service, storage_cli, upgrade)
+    from pdt.config import can_prompt
+    from pdt.utils import alerts, jobs
 
+# The commands that need no project. `pdt upgrade` runs the migrations itself, after it raises
+# the app pins, and `pdt migrate` is the migrations.
+NO_PROJECT_COMMANDS = {"init", "examples", "upgrade", "completion", "register", "unregister",
+                       "service"}
+OWN_MIGRATIONS = {"upgrade", "migrate"}
+# Commands that work but stay out of `pdt --help`, tab completion, and docs/commands.md. `pdt
+# migrate` is for pdt's own support: every command already migrates the project first.
+HIDDEN_COMMANDS = {"migrate"}
 CLOUD_CLIS = {
     "aws": "deploy_aws.py",
     "az": "deploy_azure.py",
@@ -85,6 +95,7 @@ SINCE_HELP = ("show every run that started at or after this: 12h, 3d, 2w, 2026-0
               "or 2026-09-20T14:00 (default: the 10 newest runs)")
 SPAN_HELP = "with --since, show only the runs that started within this long after it: 12h, 3d, 2w"
 COUNT_HELP = "show at most this many runs (default: 10 without --since, else every run)"
+INCLUDE_LOCAL_HELP = "add the runs of `pdt run` on this computer"
 APP_HELP = ("the app's folder name; leave it off inside an app folder to use that app, "
             "or anywhere else to see the choices")
 
@@ -140,7 +151,8 @@ def cmd_list(args) -> int:
     records = []
     for name in apps:
         record = {"name": name, "profile": None, "schedule": None, "platform": None,
-                  "enabled": config.is_enabled(name), "paused": None, "error": None}
+                  "enabled": config.is_enabled(name), "paused": None, "error": None,
+                  "url": config.deployed_url(name)}
         try:
             app = config.merged_app(name)
             record["profile"] = app["app_profile"]
@@ -163,12 +175,24 @@ def cmd_list(args) -> int:
 
 
 def cmd_validate(args) -> int:
+    if args.all and args.app is not None:
+        console.error("pick an app or --all, not both")
+        return 1
+    if args.app is None and (args.all or config.current_app() is None):
+        names = config.find_apps()
+    else:
+        chosen = choose_app(args.app, "validate", quiet=args.json)
+        if chosen is None:
+            return 1
+        if args.app is None and not args.json:
+            console.command("pdt validate --all", "check every app")
+        names = [chosen]
     if not args.json:
         console.styled(config.project_line())
-    problems = config.validate_by_app()
+    problems = config.validate_by_app(names)
     original_env = os.environ.copy()
     try:
-        for name in config.find_apps():
+        for name in names:
             os.environ.clear()
             os.environ.update(original_env)
             try:
@@ -193,8 +217,11 @@ def cmd_validate(args) -> int:
             missing = config.missing_env(app)
             if missing != "":
                 problems.append((name, f"{name}: {missing}"))
-            if config.uses_email(app):
-                for problem in email_problems(app["config"]):
+            for problem in email_legacy.app_problems(app, signed_in=True):
+                problems.append((name, f"{name}: {problem}"))
+            if app["app_profile"] == "web":
+                from pdt import web_app
+                for problem in web_app.oauth_problems(app):
                     problems.append((name, f"{name}: {problem}"))
     finally:
         os.environ.clear()
@@ -231,7 +258,89 @@ def powershell_problems(name: str, app: dict, quiet: bool = False) -> list[str]:
     return [f"{name}: {problem}" for problem in problems]
 
 
+def check_local_client(client_id: str, secret: str, redirect_uri: str) -> None:
+    """Warn when Google would refuse the sign-in of `pdt run`: the client does not list its
+    redirect URI, or the secret is not the client's."""
+    from pdt import google_oauth
+    found, unknown = google_oauth.problems(client_id, secret, [redirect_uri])
+    for problem in found:
+        console.warn(f"OAuth client: {console.escape(problem.text)}")
+    if unknown:
+        console.note(f"pdt could not check the OAuth client with Google: "
+                     f"{console.escape(unknown)}")
+
+
+def run_web(app: dict, sign_in: bool = True, popen: Callable = subprocess.Popen) -> int:
+    """`pdt run` of a web app: serve it on 127.0.0.1 at web.port, behind Google sign-in when
+    web.auth signs in with Google and the project has its own OAuth client."""
+    from pdt import local_signin
+    from pdt import run_container
+    from pdt import web_app
+    from pdt import web_watch
+    name = app["name"]
+    port = web_app.port(app)
+    local_url = f"http://127.0.0.1:{port}/"
+    container = not (app["dir"] / "run.py").is_file()
+    client_id, client_secret = local_signin.client(app)
+    google = web_app.auth_provider(app) == "google"
+    gate = None
+    if sign_in and google and client_id:
+        app_port = local_signin.free_port()
+        gate = local_signin.Gate(app, port, app_port, client_id, client_secret)
+        try:
+            proxy = local_signin.serve(gate)
+        except OSError as e:
+            console.error(f"{console.value(name)}: pdt cannot listen on "
+                          f"{console.value(f'127.0.0.1:{port}')} for its sign-in: "
+                          f"{console.escape(str(e))}")
+            return 1
+        console.detail(f"serves {console.value(local_url)} behind Google sign-in, as on "
+                       f"Google Cloud; Ctrl+C stops it")
+        threading.Thread(target=check_local_client,
+                         args=(client_id, client_secret, local_signin.redirect_uri(port)),
+                         daemon=True).start()
+    else:
+        app_port = port
+        proxy = None
+        console.detail(f"serves {console.value(local_url)} with no sign-in; Ctrl+C stops it")
+        if google and sign_in:
+            console.detail(f"to sign in here as on Google Cloud, set "
+                           f"{console.value('platform.oauth_client_id')} and "
+                           f"{console.value(web_app.ENV_OAUTH_CLIENT_SECRET)}, and give the "
+                           f"client the redirect URI "
+                           f"{console.value(local_signin.redirect_uri(port))}")
+    app_url = f"http://127.0.0.1:{app_port}/" if gate else ""
+    try:
+        if container:
+            return run_container.run(
+                app, local_url, lambda: web_watch.watch(app, local_url, True, app_url),
+                published=app_port, popen=popen)
+        web_watch.watch(app, local_url, False, app_url)
+        extra = {web_app.ENV_PORT: str(app_port), web_app.ENV_URL: local_url,
+                 web_app.ENV_STORAGE_READ_DIR: str(run_container.read_root())}
+        if gate:
+            extra[web_app.ENV_HOST] = "127.0.0.1"
+        if app["storage_read"]:
+            read_urls = {other: (run_container.read_root() / other).as_uri() + "/"
+                         for other in app["storage_read"]}
+            extra["PDT_STORAGE_READ_URLS"] = json.dumps(read_urls, sort_keys=True)
+        if app.get("permissions_start", []):
+            extra[jobs.START_TARGETS_ENV] = json.dumps(jobs_cli.local_targets(app),
+                                                       sort_keys=True)
+        env = dict(os.environ, **extra)
+        # The OAuth client's secret is pdt's, never the app's, here as on the platform.
+        env.pop(web_app.ENV_OAUTH_CLIENT_SECRET, None)
+        return run_container.serve(name, run_container.start(["uv", "run", "--script", "run.py"],
+                                                             popen, cwd=app["dir"], env=env))
+    finally:
+        if proxy is not None:
+            proxy.shutdown()
+            proxy.server_close()
+
+
 def cmd_run(args) -> int:
+    if args.deployed and os.environ.get(jobs.START_TARGETS_ENV):
+        return jobs_cli.start_from_app(args.app)
     name = choose_app(args.app, "run", deployed_too=args.kill)
     if name is None:
         return 1
@@ -246,13 +355,16 @@ def cmd_run(args) -> int:
     if missing != "":
         console.error(f"{console.value(name)}: {console.escape(missing)}")
         return 1
-    if config.uses_email(app):
-        problems = email_problems(app["config"], check_oauth=False)
-        if problems:
-            for problem in problems:
-                console.error(f"{console.value(name)}: {console.escape(problem)}")
-            return 1
-        prepare_email_auth(auth_env_file(app["dir"]))
+    problems = email_legacy.app_problems(app)
+    for problem in problems:
+        console.error(f"{console.value(name)}: {console.escape(problem)}")
+    if problems:
+        return 1
+    try:
+        email_legacy.sign_in(app)
+    except email_legacy.SettingsError as e:
+        console.error(f"{console.value(name)}: {console.escape(str(e))}")
+        return 1
     console.name(name)
     for line in [*run_lines(app), *sources]:
         console.detail(line)
@@ -264,31 +376,26 @@ def cmd_run(args) -> int:
             return 1
     provider = app["platform"].get("provider", "")
     if app["app_profile"] == "web":
-        from pdt import run_container
-        from pdt import web_app
-        # On this computer the app runs with no sign-in: the browser talks to it directly.
-        local_url = f"http://127.0.0.1:{web_app.port(app)}/"
-        console.detail(f"serves {console.value(local_url)} with no sign-in; Ctrl+C stops it")
-        from pdt import web_watch
-        container = not (app["dir"] / "run.py").is_file()
-        if container:
-            return run_container.run(app, local_url, lambda: web_watch.watch(app, local_url, True))
-        web_watch.watch(app, local_url, False)
-        env = dict(os.environ, **{web_app.ENV_PORT: str(web_app.port(app)), web_app.ENV_URL: local_url,
-                                  web_app.ENV_STORAGE_READ_DIR: str(run_container.read_root())})
-        return run_container.serve(name, run_container.start(["uv", "run", "--script", "run.py"],
-                                                             cwd=app["dir"], env=env))
+        return local_runs.recorded(name, lambda popen: run_web(
+            app, sign_in=not getattr(args, "no_sign_in", False), popen=popen))
+    run_env = dict(os.environ)
+    if app["storage_read"]:
+        project_root = config.find_project()
+        read_urls = {other: (project_root / ".pdt" / "storage" / other).as_uri() + "/"
+                     for other in app["storage_read"]}
+        run_env["PDT_STORAGE_READ_URLS"] = json.dumps(read_urls, sort_keys=True)
+    if app.get("permissions_start", []):
+        run_env[jobs.START_TARGETS_ENV] = json.dumps(jobs_cli.local_targets(app), sort_keys=True)
+    if (app["dir"] / "run.py").is_file():
+        command = run_windows_task.script_command("uv", app["dir"])
+    else:
+        wrapper = Path(__file__).with_name("run_powershell.py")
+        run_env["PDT_PROJECT"] = str(config.find_project())
+        command = ["uv", "run", "--project", str(Path.cwd()), "--script", str(wrapper),
+                   str(app["dir"])]
     with config.run_lock(name):
-        if (app["dir"] / "run.py").is_file():
-            code = lifecycle.run_job(name, provider,
-                                     run_windows_task.script_command("uv", app["dir"]), app["dir"])
-        else:
-            wrapper = Path(__file__).with_name("run_powershell.py")
-            code = lifecycle.run_job(
-                name, provider,
-                ["uv", "run", "--project", str(Path.cwd()), "--script", str(wrapper),
-                 str(app["dir"])],
-                app["dir"], dict(os.environ, PDT_PROJECT=str(config.find_project())))
+        code = local_runs.recorded(name, lambda popen: lifecycle.run_job(
+            name, provider, command, app["dir"], run_env, popen=popen))
     if (code == 0 and name == scaffold.STARTER
             and not config.is_deployed(name)):
         console.say()
@@ -321,27 +428,34 @@ def cmd_deploy(args) -> int:
         if args.app is not None:
             console.error("pick an app or --all, not both")
             return 1
-        return deploy_all(args.yes, args.skip_failures, args.run, args.rebuild)
+        return deploy_all(args.yes, args.skip_failures, args.run, args.rebuild, args.force)
     name = choose_app(args.app, "deploy")
     if name is None:
         return 1
     return deploy.deploy(name, assume_yes=args.yes, run=args.run or None, rebuild=args.rebuild,
-                         plan_only=args.plan)
+                         plan_only=args.plan, force=args.force)
 
 
 ALL_WORDS = {"deploy": ("Deploying", "deployed"), "destroy": ("Destroying", "destroyed")}
 
 
 def deploy_all(assume_yes: bool, skip_failures: bool, run: bool = False,
-               rebuild: bool = False) -> int:
+               rebuild: bool = False, force: bool = False) -> int:
     names = config.find_apps()
     if not names:
         say_no_apps()
         return 1
+    # A job deploys before an app that may start it, since that deploy grants the right on it.
+    names = deploy.start_order(names)
+    parallel = None
+    if len(names) > 1 and (assume_yes or not can_prompt(None)):
+        first = deploy.first_alone(names)
+        names = [first, *[name for name in names if name != first]]
+        parallel = lambda rest, env: deploy.deploy_each(rest, assume_yes, rebuild, force, env)
     return each_app("deploy", names,
                     lambda name: deploy.deploy(name, assume_yes=assume_yes, run=False,
-                                               rebuild=rebuild),
-                    assume_yes, skip_failures, run)
+                                               rebuild=rebuild, force=force),
+                    assume_yes, skip_failures, run, parallel)
 
 
 def destroy_all(assume_yes: bool, skip_failures: bool) -> int:
@@ -349,7 +463,7 @@ def destroy_all(assume_yes: bool, skip_failures: bool) -> int:
     if not names:
         say_no_apps()
         return 1
-    deployed = [name for name in names if config.is_deployed(name)]
+    deployed = deploy.find_deployed(names)
     if len(deployed) < len(names):
         console.say("Not deployed, so nothing to destroy: " + ", ".join(
             console.value(name) for name in names if name not in deployed))
@@ -366,19 +480,33 @@ def destroy_all(assume_yes: bool, skip_failures: bool) -> int:
 
 
 def each_app(command: str, names: list[str], act: Callable[[str], int],
-             assume_yes: bool, skip_failures: bool, run: bool = False) -> int:
+             assume_yes: bool, skip_failures: bool, run: bool = False,
+             parallel: Callable[[list[str], dict], Iterator[tuple[str, int]]] | None = None
+             ) -> int:
+    """Act on each app in turn. With `parallel`, act on the first app alone, then hand the
+    other apps and the original environment to `parallel`, which yields each app's name and
+    exit code when it ends."""
     gerund, past = ALL_WORDS[command]
     ask = not skip_failures and can_prompt(None)
     failed: list[str] = []
     deployed: list[str] = []
     failed_runs: list[str] = []
     original_env = os.environ.copy()
-    try:
-        for index, name in enumerate(names, 1):
+
+    def one_by_one(batch: list[str]) -> Iterator[tuple[str, int]]:
+        for index, name in enumerate(batch, 1):
             os.environ.clear()
             os.environ.update(original_env)
             console.heading(f"{gerund} {console.value(name)} ({index} of {len(names)})")
-            code = act(name)
+            yield name, act(name)
+
+    def first_alone_then_parallel() -> Iterator[tuple[str, int]]:
+        yield from one_by_one(names[:1])
+        yield from parallel(names[1:], original_env)
+
+    results = one_by_one(names) if parallel is None else first_alone_then_parallel()
+    try:
+        for index, (name, code) in enumerate(results, 1):
             if code == 0:
                 deployed.append(name)
                 continue
@@ -389,6 +517,7 @@ def each_app(command: str, names: list[str], act: Callable[[str], int],
             if index < len(names) and not skip_failures and not (
                     ask and console.confirm(
                         f"Skip the failing app {name} and {command} the rest?")):
+                results.close()
                 console.say(f"Fix the problem above and run pdt {command} --all again, "
                             "or add --skip-failures to go on past it.")
                 return code
@@ -398,6 +527,7 @@ def each_app(command: str, names: list[str], act: Callable[[str], int],
                 console.done(f"Disabled {console.value(name)} in "
                              f"{console.value(path.relative_to(config.find_project()))}. "
                              "Set enabled: true there to bring it back.")
+        deployed = [name for name in names if name in deployed]
         for index, name in enumerate(deployed if run else [], 1):
             os.environ.clear()
             os.environ.update(original_env)
@@ -408,7 +538,8 @@ def each_app(command: str, names: list[str], act: Callable[[str], int],
         os.environ.clear()
         os.environ.update(original_env)
     if failed:
-        console.warn(f"Not {past}: {', '.join(console.value(name) for name in failed)}")
+        console.warn(f"Not {past}: "
+                     f"{', '.join(console.value(name) for name in names if name in failed)}")
     if failed_runs:
         console.warn(f"Runs that failed: {', '.join(console.value(name) for name in failed_runs)}")
     return 1 if failed or failed_runs else 0
@@ -492,20 +623,18 @@ def cmd_storage(args) -> int:
     as_json = "--json" in args.rest
     if as_json:
         console.to_stderr()
-        if not config.find_apps():
-            say_no_apps(as_json=True)
-            return 0
+    if os.environ.get("PDT_STORAGE_READ_URLS") or os.environ.get("PDT_STORAGE_URL"):
+        return storage_cli.read_app(args.app, args.rest)
+    if as_json and not config.find_apps():
+        say_no_apps(as_json=True)
+        return 0
     use_app_folder(args)
     name = choose_app(args.app, "storage", quiet=as_json)
     if name is None:
         return 1
+    if "--local" in args.rest:
+        return deploy.local_storage(name, [arg for arg in args.rest if arg != "--local"])
     return deploy.storage(name, args.rest)
-
-
-def window_options(args) -> list[str]:
-    return [part for option, value in (("--since", args.since), ("--span", args.span),
-                                       ("--count", args.count)) if value is not None
-            for part in (option, str(value))]
 
 
 def cmd_runs(args) -> int:
@@ -515,8 +644,9 @@ def cmd_runs(args) -> int:
     name = choose_app(args.app, "runs", quiet=args.json)
     if name is None:
         return 1
-    return deploy.runs(name, [*window_options(args), *(["--json"] if args.json else []),
-                              *(["--open"] if args.open else [])])
+    return deploy.runs(name, [*runs_cli.window_options(args), *(["--json"] if args.json else []),
+                              *(["--open"] if args.open else []),
+                              *(["--include-local"] if args.include_local else [])])
 
 
 def cmd_logs(args) -> int:
@@ -529,12 +659,14 @@ def cmd_logs(args) -> int:
         return 1
     flags = [flag for flag, on in (("--failed", args.failed), ("--errors", args.errors),
                                    ("--head", args.head), ("--full", args.full),
-                                   ("--follow", args.follow), ("--list", args.list),
-                                   ("--open", args.open), ("--json", args.json)) if on]
+                                   ("--follow", args.follow is True),
+                                   ("--no-follow", args.follow is False), ("--list", args.list),
+                                   ("--open", args.open), ("--json", args.json),
+                                   ("--include-local", args.include_local)) if on]
     lines = [] if args.lines is None else ["--lines", str(args.lines)]
     number = [] if args.number is None and args.open else [str(1 if args.number is None else args.number)]
     run_id = [part for wanted in args.id or [] for part in ("--id", wanted)]
-    return deploy.logs(name, [*number, *run_id, *window_options(args), *lines, *flags])
+    return deploy.logs(name, [*number, *run_id, *runs_cli.window_options(args), *lines, *flags])
 
 
 def cmd_health(args) -> int:
@@ -579,12 +711,47 @@ def cmd_service(args) -> int:
     return actions[args.action]()
 
 
+def cmd_alert(args) -> int:
+    fields = {}
+    for field in args.field or []:
+        key, equals, value = field.partition("=")
+        if not equals or not key:
+            console.error(f"--field {console.escape(field)}: use NAME=VALUE, for example "
+                          "--field total=1250")
+            return 1
+        fields[key] = value
+    options: dict[str, dict] = {}
+    for option in args.option or []:
+        key, equals, value = option.partition("=")
+        kind, _, name = key.partition(".")
+        if not (equals and kind and name):
+            console.error(f"--option {console.escape(option)}: use TYPE.NAME=VALUE, for example "
+                          "--option email.subject=Urgent")
+            return 1
+        section = options.setdefault(kind, {})
+        if name in section:
+            earlier = section[name]
+            section[name] = [*(earlier if isinstance(earlier, list) else [earlier]), value]
+        else:
+            section[name] = value
+    try:
+        alerts.send(args.name, args.text, link=args.link, options=options, **fields)
+    except ValueError as e:
+        console.error(console.escape(str(e)))
+        return 1
+    return 0
+
+
 def cmd_gui(args) -> int:
     return gui_cli.main(args.port, args.background, args.no_browser, args.stop)
 
 
 def cmd_upgrade(_args) -> int:
     return upgrade.main()
+
+
+def cmd_help(_args) -> int:
+    return help_cli.main()
 
 
 def cmd_completion(args) -> int:
@@ -628,7 +795,7 @@ class Parser(argparse.ArgumentParser):
         if typo is not None:
             choices = [choice for action in self._actions for choice in action.choices or []]
             message += "." + did_you_mean(typo.group(1), choices, f"{self.prog} {{}}")
-        if not sys.stderr.isatty():
+        if not console.isatty(sys.stderr):
             super().error(message)
         self.print_usage(sys.stderr)
         message = re.sub(r"`[^`]*`", lambda quoted: quoted[0].replace(" ", "\0"), message)
@@ -651,10 +818,10 @@ class HelpFormatter(rich_argparse.RawDescriptionRichHelpFormatter):
 
 
 COMMAND_GROUPS = {
-    "Get started": ["init", "examples", "new", "upgrade", "completion"],
+    "Get started": ["init", "examples", "new", "upgrade", "completion", "help"],
     "Run and validate": ["list", "validate", "run"],
     "Deploy": ["deploy", "destroy", "login", "pause", "unpause"],
-    "Check a deployed app": ["health", "runs", "logs", "alerts", "gui"],
+    "Check a deployed app": ["health", "runs", "logs", "alerts", "alert", "gui"],
     "Manage app data": ["secrets", "storage"],
     "Manage your apps from the pdt portal": ["register", "unregister", "service"],
     "Cloud CLIs": ["aws", "az", "gcloud"],
@@ -665,7 +832,7 @@ def build_parser() -> argparse.ArgumentParser:
     summary, _, note = __doc__.strip().partition("\n\n")
     parser = Parser(
         prog="pdt", description=summary,
-        epilog=f"{note}\n\n{watch.COMMUNITY} {watch.SUPPORT_URL}",
+        epilog=f"{note}\n\n{watch.SUPPORT} {watch.SUPPORT_URL}",
         usage="pdt [-h] [--version] <command> ...",
         formatter_class=HelpFormatter)
     parser.add_argument("--version", action="version")
@@ -703,6 +870,12 @@ def build_parser() -> argparse.ArgumentParser:
     output.add_argument("--json", action="store_true", help="print JSON for a script or an agent")
     p.set_defaults(func=cmd_list)
     p = add_parser("validate", help="check config and env")
+    app = p.add_argument("app", nargs="?",
+                         help="one app's folder name; leave it off inside an app folder to "
+                              "check that app, or anywhere else to check every app")
+    app.completer = completion.apps
+    p.add_argument("--all", action="store_true",
+                   help="check every enabled app, even inside an app folder")
     p.add_argument("--json", action="store_true", help="print JSON for a script or an agent")
     p.set_defaults(func=cmd_validate)
     p = add_parser("run", help="run an app locally")
@@ -710,9 +883,12 @@ def build_parser() -> argparse.ArgumentParser:
     app.completer = completion.apps
     p.add_argument("--deployed", action="store_true",
                    help="start the deployed job now, instead of running the app on this machine")
-    p.add_argument("--follow", action="store_true",
-                   help="print the run's log until it ends and exit with the run's result; "
-                        "a run on this machine always does")
+    p.add_argument("--follow", action=argparse.BooleanOptionalAction,
+                   help="with --deployed, print the run's log until it ends and exit with the "
+                        "run's result; on when a person is at the terminal, and --no-follow "
+                        "turns it off; a run on this machine always does")
+    p.add_argument("--no-sign-in", action="store_true",
+                   help="serve a web app with no Google sign-in in front of it")
     p.add_argument("--kill", action="store_true",
                    help="stop each run of the deployed job that runs now, with its child processes")
     p.set_defaults(func=cmd_run)
@@ -720,14 +896,19 @@ def build_parser() -> argparse.ArgumentParser:
     app = p.add_argument("app", nargs="?", help=APP_HELP)
     app.completer = completion.apps
     p.add_argument("-y", "--yes", action="store_true", help="skip the confirmation prompt")
-    p.add_argument("--all", action="store_true", help="deploy every enabled app, in order")
+    p.add_argument("--all", action="store_true",
+                   help="deploy every enabled app; with --yes or no terminal, several at once")
     p.add_argument("--skip-failures", action="store_true",
                    help="with --all, go on past an app that fails to deploy instead of asking")
     p.add_argument("--run", action="store_true",
                    help="after the deploy, start a run and follow its log without asking; "
                         "with --all, run each app that deployed")
     p.add_argument("--rebuild", action="store_true",
-                   help="build and push the image even when the app did not change")
+                   help="build and push the image and deploy every resource again, "
+                        "even when the app did not change")
+    p.add_argument("--force", action="store_true",
+                   help="deploy every resource again, even when the app did not change "
+                        "since its last deploy; builds the image only when it changed")
     p.add_argument("--plan", action="store_true",
                    help="show the plan and the monthly cost estimate, then stop; "
                         "deploys nothing and saves no config file")
@@ -776,7 +957,8 @@ def build_parser() -> argparse.ArgumentParser:
                           help="ls [PATH] [--recursive] [--json], get PATH [DEST] (a file or a "
                                "folder), get --run N [DEST] (the output folder of run N of pdt "
                                "runs), query SQL, unlock [--yes], destroy [--yes], or --open "
-                               "(after get: open what get saved)")
+                               "(after get: open what get saved); with --local, the files of "
+                               "`pdt run` on this computer")
     rest.completer = completion.storage_args
     p.set_defaults(func=cmd_storage)
     p = add_parser("runs", help="list a deployed app's recent runs")
@@ -786,6 +968,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--span", help=SPAN_HELP)
     p.add_argument("--count", type=int, help=COUNT_HELP)
     p.add_argument("--open", action="store_true", help="open the runs page")
+    p.add_argument("--include-local", action="store_true", help=INCLUDE_LOCAL_HELP)
     p.add_argument("--json", action="store_true", help="print JSON for a script or an agent")
     p.set_defaults(func=cmd_runs)
     p = add_parser("logs", help="read the log of one of a deployed app's runs")
@@ -807,14 +990,17 @@ def build_parser() -> argparse.ArgumentParser:
                    help="print the first lines, not the last")
     p.add_argument("--full", action="store_true",
                    help="print every line, not only the last 20")
-    p.add_argument("--follow", action="store_true",
-                   help="keep printing new lines until the run ends and its log is complete")
+    p.add_argument("--follow", action=argparse.BooleanOptionalAction,
+                   help="keep printing new lines until the run ends and its log is complete; "
+                        "on for a running run when a person is at the terminal, and "
+                        "--no-follow turns it off")
     p.add_argument("--list", action="store_true",
                    help="list each run log")
     p.add_argument("--open", action="store_true", help="open the logs page, or run N's log")
+    p.add_argument("--include-local", action="store_true", help=INCLUDE_LOCAL_HELP)
     p.add_argument("--json", action="store_true", help="print JSON for a script or an agent")
     p.set_defaults(func=cmd_logs)
-    p = add_parser("health", help="show whether each deployed app's last run succeeded")
+    p = add_parser("health", help="show whether each app is deployed and its last run succeeded")
     app = p.add_argument("app", nargs="?",
                          help="one app's folder name; leave it off inside an app folder to "
                               "check that app, or anywhere else to check every app")
@@ -823,7 +1009,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="check every enabled app, even inside an app folder")
     p.add_argument("--json", action="store_true", help="print JSON for a script or an agent")
     p.set_defaults(func=cmd_health)
-    p = add_parser("alerts", help="choose where pdt posts deploys and runs, such as Slack or Microsoft Teams")
+    p = add_parser("alerts", help="choose where pdt posts deploys and runs, such as Slack, Microsoft Teams, or email")
     actions = p.add_subparsers(dest="action", metavar="<action>", required=True, prog="pdt alerts")
     actions.add_parser(
         "setup", help="choose the alert types and events, connect each one, and offer a test "
@@ -833,7 +1019,7 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=HelpFormatter)
     p.set_defaults(func=cmd_alerts)
     p = add_parser("register",
-                   help="connect this computer to the pdt portal")
+                   help="connect this computer to AutoIDM managed services")
     p.add_argument("--code",
                    help="the one-time enrollment code from AutoIDM, such as KQ7M-2RTX; leave it "
                         "off to sign in through a browser")
@@ -875,6 +1061,16 @@ def build_parser() -> argparse.ArgumentParser:
                                            "the registration stays")
     q.add_argument("-y", "--yes", action="store_true", help="skip the confirmation prompt")
     p.set_defaults(func=cmd_service)
+    p = add_parser("alert", help="send an alert of your app's own to the alerts that select it")
+    p.add_argument("name", help="the event name, <group>:<name>, for example reports:over-limit")
+    p.add_argument("text", help="the summary line of the message")
+    p.add_argument("--link", help="a URL that the message shows as an Open button")
+    p.add_argument("--field", action="append", metavar="NAME=VALUE",
+                   help="a labelled line in the message; repeat it for more lines")
+    p.add_argument("--option", action="append", metavar="TYPE.NAME=VALUE",
+                   help="a setting for one alerts type, for example email.subject=Urgent; "
+                        "repeat it for more settings, or for more values of one setting")
+    p.set_defaults(func=cmd_alert)
     p = add_parser("gui", help="open the project's dashboard in your web browser")
     p.add_argument("--port", type=int, default=config.GUI_PORT,
                    help=f"the local port to serve on (default: {config.GUI_PORT})")
@@ -888,6 +1084,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_gui)
     add_parser("upgrade", help="move pdt, and the pdt version each app pins, to the newest "
                                "release").set_defaults(func=cmd_upgrade)
+    add_parser("migrate", help=argparse.SUPPRESS,
+               description="Run every migration again. You do not need this: every pdt command "
+                           "already moves the project's settings to those this pdt reads. It "
+                           "is for an old setting that a branch made before a migration brought "
+                           "back.").set_defaults(func=cmd_migrate)
+    add_parser("help", help="get help from AutoIDM").set_defaults(func=cmd_help)
     p = add_parser("completion", help="turn on tab completion in your shell")
     p.add_argument("shell", nargs="?", choices=completion.SHELLS,
                    help="which shell; pdt works it out when left off")
@@ -909,7 +1111,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def run() -> int:
     parser = build_parser()
-    completion.configure(parser)
+    completion.configure(parser, HIDDEN_COMMANDS)
     try:
         if len(sys.argv) > 1 and sys.argv[1] in CLOUD_CLIS:
             # Before argparse, so the cloud CLI parses its own flags. --project keeps
@@ -930,6 +1132,11 @@ def run() -> int:
             return 0
         if getattr(args, "json", False):
             console.to_stderr()
+        # Every command reads the settings in the shape of this pdt, so the project moves to it
+        # first. `pdt deploy --plan` changes no file, so it stops instead when a move is due.
+        if args.command not in NO_PROJECT_COMMANDS | OWN_MIGRATIONS:
+            migrate_project(plan=getattr(args, "plan", False))
+            local_runs.clean_up()
         return args.func(args)
     except ConfigError as e:
         console.error(console.escape(str(e)))
@@ -943,8 +1150,29 @@ def run() -> int:
         lifecycle.flush()
 
 
+def migrate_project(plan: bool = False) -> None:
+    """Move the project's settings to those this pdt reads (pdt.migrations)."""
+    try:
+        project = config.find_project()
+    except ConfigError:
+        return  # the command says there is no project
+    migrations.run(project, plan=plan)
+
+
+def cmd_migrate(args) -> int:
+    """Run every migration, not only those newer than the project: each leaves a file without
+    its old shape as it is, so this moves only what a branch made before a migration brought
+    back."""
+    finished = migrations.run(config.find_project(), everything=True)
+    if len(finished) < len(migrations.MIGRATIONS):
+        return 1
+    console.done("This project has the settings this pdt reads.")
+    return 0
+
+
 def main() -> int:
-    return watch.watched(run, {name for names in COMMAND_GROUPS.values() for name in names})
+    return watch.watched(run, {name for names in COMMAND_GROUPS.values() for name in names}
+                         | HIDDEN_COMMANDS)
 
 
 if __name__ == "__main__":

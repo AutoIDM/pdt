@@ -55,6 +55,8 @@ def test_azure_kill_stops_each_running_execution(monkeypatch):
     calls = []
     monkeypatch.setattr(deploy_azure_container_apps, "list_runs", lambda _settings, job: [
         run("pdt-hr-a", "running"), run("pdt-hr-b", "succeeded")])
+    monkeypatch.setattr(deploy_azure_container_apps, "find_job",
+                        lambda _settings, name: (f"pdt-{name}", {}))
     monkeypatch.setattr(deploy_azure_container_apps, "run_quiet",
                         lambda *args, **_kwargs: calls.append(args) or "")
     assert deploy_azure_container_apps.kill({"name": "hr"}, {"resource_group": "pdt"}) == 0

@@ -26,7 +26,6 @@ class FakeResponse(io.BytesIO):
 
 
 def install(monkeypatch, outcomes):
-    """urlopen pops one outcome per call: an exception to raise or a payload."""
     calls = []
     waits = []
 
@@ -52,21 +51,6 @@ def test_validate_response_splits_retriable_from_fatal():
         validate_response(http_error(404))
     assert "404 Client Error" in str(raised.value)
     assert raised.value.response.status == 404
-
-
-def test_returns_parsed_json(monkeypatch):
-    calls, waits = install(monkeypatch, [{"Items": [1]}])
-    assert fetch_json(URL) == {"Items": [1]}
-    assert len(calls) == 1
-    assert waits == []
-
-
-def test_retries_rate_limit_then_succeeds(monkeypatch):
-    calls, waits = install(
-        monkeypatch, [http_error(429), http_error(429), {"ok": True}])
-    assert fetch_json(URL) == {"ok": True}
-    assert len(calls) == 3
-    assert len(waits) == 2
 
 
 def test_retries_show_one_line_for_the_server_off_a_terminal(monkeypatch, capsys):

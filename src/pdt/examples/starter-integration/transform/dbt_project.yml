@@ -1,0 +1,8 @@
+name: starter
+version: '1.0'
+config-version: 2
+profile: duckdb
+flags:
+  send_anonymous_usage_stats: false
+models:
+  +materialized: table # tap-duckdb skips a view.

@@ -3,6 +3,7 @@ import io
 import json
 import subprocess
 import sys
+import threading
 import types
 import urllib.error
 import urllib.response
@@ -76,11 +77,13 @@ def opener(monkeypatch, status: dict[str, int] | None = None):
 
 def read(secret: bool = True) -> dict:
     locks = azure.shared_locks(SETTINGS, azure.lock_owner("report"))
-    return azure.read_state(SETTINGS, JOB, LEGACY, SID, secret, locks, STORE, Deployer(), "USD")
+    return azure.read_state(SETTINGS, "report", secret, "vault-token" if secret else "", locks,
+                            STORE, Deployer(), "USD",
+                            (JOB, LEGACY, azure.job_resource_or_none(SETTINGS, JOB)))
 
 
 def test_every_read_finds_what_exists(monkeypatch):
-    requests, _ = opener(monkeypatch)
+    requests, tokens = opener(monkeypatch)
     state = read()
     for key in ("group", "registry", "environment", "identity", "shared_group", "workspace"):
         assert state[key] == MANAGED
@@ -90,6 +93,9 @@ def test_every_read_finds_what_exists(monkeypatch):
     assert state["secret"] == (MANAGED, {"value": "{}"}, [MANAGED])
     assert state["store"] == ((MANAGED, MANAGED, FOUND[f"/containers/{STORE['container']}"]), (2, 2048))
     assert f"/jobs/{LEGACY}" not in [end for end, _ in requests]
+    assert tokens == []
+    for end, header in requests:
+        assert header == ("Bearer vault-token" if end.startswith("/secrets/") else "Bearer arm-token")
 
 
 @pytest.mark.parametrize("end, missing", [
@@ -163,12 +169,13 @@ def test_a_read_error_prints_what_run_quiet_prints_for_the_same_az_command(monke
     assert capsys.readouterr().out.endswith(from_az)
 
 
-def test_every_read_uses_the_token_preflight_read_and_one_vault_token(monkeypatch):
-    requests, tokens = opener(monkeypatch)
-    read()
-    assert tokens == [deploy_azure.VAULT_RESOURCE]
-    for end, header in requests:
-        assert header == ("Bearer vault-token" if end.startswith("/secrets/") else "Bearer arm-token")
+def test_a_latest_secret_version_with_the_app_tags_owns_the_secret_without_a_versions_read(
+        monkeypatch):
+    latest = {"value": "{}", **MANAGED}
+    monkeypatch.setitem(FOUND, f"/secrets/{SID}", latest)
+    requests, _ = opener(monkeypatch)
+    assert read()["secret"] == (MANAGED, latest, [latest])
+    assert f"/secrets/{SID}/versions" not in [end for end, _ in requests]
 
 
 def test_an_app_with_no_secret_reads_no_secret_and_asks_for_no_vault_token(monkeypatch):
@@ -221,6 +228,21 @@ def test_destroy_of_the_last_app_in_a_group_the_grant_made_plans_each_delete(mon
     assert not any(deploy_azure.GRANT_NAME in line or "resource group pdt " in line
                    for line in plan)
     assert any(line.startswith("delete Container Apps environment") for line in plan)
+def test_destroy_of_a_job_still_deployed_as_a_web_app_stops(monkeypatch):
+    monkeypatch.setitem(FOUND, "/resourceGroups/pdt/resources", {"value": [
+        {"type": "Microsoft.App/containerApps", "tags": {"managed-by": "pdt", "pdt-app": "report"}}]})
+    opener(monkeypatch)
+    with pytest.raises(SystemExit):
+        destroy(monkeypatch, confirmed=True)
+
+
+def test_destroy_asks_for_the_vault_token_on_the_main_thread(monkeypatch):
+    opener(monkeypatch)
+    threads = []
+    monkeypatch.setattr(azure, "access_token", lambda resource="": threads.append(
+        threading.current_thread() is threading.main_thread()) or "vault-token")
+    destroy(monkeypatch, confirmed=False)
+    assert threads and all(threads)
 
 
 def test_destroy_reads_with_a_new_token_when_another_app_takes_the_group_after_the_question(

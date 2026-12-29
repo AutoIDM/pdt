@@ -1,4 +1,4 @@
-"""Point a person at the pdt community after a pdt command fails at a terminal.
+"""Point a person at the AutoIDM help page after a pdt command fails at a terminal.
 
 It sends nothing anywhere.
 """
@@ -12,8 +12,8 @@ from typing import Callable
 
 from pdt import config
 
-SUPPORT_URL = "https://autoidm.com/discord"
-COMMUNITY = "Get help and share ideas in the pdt community on Discord:"
+SUPPORT_URL = "https://www.autoidm.com/help"
+SUPPORT = "Get help with pdt:"
 OFF_ENV = "PDT_ERROR_WATCH"
 SETTING = "error-watch"
 AGENT_ENVS = ("CLAUDECODE", "CURSOR_AGENT", "CODEX_SANDBOX", "GEMINI_CLI")
@@ -46,8 +46,9 @@ def off() -> bool:
 
 
 def can_offer() -> bool:
-    from pdt.utils.email_auth import can_prompt
-    return (can_prompt(None) and sys.stderr.isatty()
+    from pdt import console
+    from pdt.config import can_prompt
+    return (can_prompt(None) and console.isatty(sys.stderr)
             and not any(len(token) > 2 and "--json".startswith(token) for token in sys.argv)
             and not any(name in os.environ for name in AGENT_ENVS))
 
