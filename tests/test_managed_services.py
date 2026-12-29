@@ -227,6 +227,22 @@ def test_a_refused_registration_keeps_the_exit_code_of_a_failed_run(project, bac
     assert "AutoIDM refused the registration" in capsys.readouterr().out
 
 
+def test_a_failed_run_alerts_before_autoidm_hears_of_its_end(project, backend, warned,
+                                                             monkeypatch):
+    url, _seen, _answers = backend
+    project_with(project, ALL_ON)
+    registered(url)
+    order = []
+    emit, flush, run_ended = lifecycle.emit, lifecycle.flush, managed_services.Sender.run_ended
+    monkeypatch.setattr(lifecycle, "emit", lambda name, **params: (
+        order.append(name), emit(name, **params))[1])
+    monkeypatch.setattr(lifecycle, "flush", lambda: (order.append("delivered"), flush())[1])
+    monkeypatch.setattr(managed_services.Sender, "run_ended", lambda *args: (
+        order.append("AutoIDM"), run_ended(*args))[1])
+    assert run(project, 3) == 3
+    assert order == ["job:run-started", "job:run-failed", "delivered", "AutoIDM"]
+
+
 def test_a_server_error_is_a_warning_and_the_run_goes_on(project, backend, warned, capsys):
     url, seen, answers = backend
     project_with(project, ALL_ON)

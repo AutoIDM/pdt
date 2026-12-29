@@ -490,6 +490,11 @@ def run_job(app: str, provider: str, command: list[str], cwd: Path,
         else:
             name = JOB_RUN_COMPLETED if code == 0 else JOB_RUN_FAILED
             details = {"exit_code": code}
+        # A success waits for AutoIDM, whose refusal turns it into a failure.
+        failed = name == JOB_RUN_FAILED
+        if failed:
+            emit(name, **params, **details, state=state)
+            flush()
         if sender is not None and monitored("the end of this run", lambda: sender.run_ended(
                 name, {**params, **details, "state": state}, time.monotonic() - began,
                 log and log.path, output), False):
@@ -497,8 +502,9 @@ def run_job(app: str, provider: str, command: list[str], cwd: Path,
             if code == 0:
                 code = managed_services.UNAUTHORIZED_EXIT
                 name, details = JOB_RUN_FAILED, {"exit_code": code, "reason": "unauthorized"}
-        emit(name, **params, **details, state=state)
-        flush()
+        if not failed:
+            emit(name, **params, **details, state=state)
+            flush()
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)
