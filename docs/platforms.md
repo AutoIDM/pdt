@@ -68,6 +68,12 @@ platform:
 
 `project` is optional. When it is missing or wrong, the deploy lists your projects and asks you to choose one, then writes your answer here.
 
+### Google Cloud trust boundary for portal deploys
+
+Jobs that you deploy from the pdt portal to one Google Cloud project all run as the service account `pdt-runner`, so the code of one job can read the secrets and stored files of the others. A job that you deploy with `pdt deploy` on a computer runs as its own account, `pdt-job-<app>`. If two jobs must not read each other's data, deploy them from a computer, or use a separate Google Cloud project for each.
+
+A project that you connect to the portal also lets AutoIDM manage every Cloud Run job, Cloud Scheduler job, and Artifact Registry repository in it, because [Google Cloud can't limit those roles to pdt's own resources](https://docs.cloud.google.com/iam/docs/conditions-resource-attributes). To keep other resources out of reach, connect a project that holds only pdt apps.
+
 ## Bringing your own Dockerfile
 
 Every cloud provider runs an app as a container (see [Types of apps](types-of-apps.md)). The deploy builds an image for each app from a generated Dockerfile. It installs the script-header dependencies of `run.py` with `uv sync --script`, then copies the app folder and `pdt.yml` into `/workspace`, and runs `run.py` as the entrypoint. The install uses only the script header, so a deploy after a code or config change reuses the installed dependencies.
