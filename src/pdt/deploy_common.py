@@ -917,7 +917,7 @@ def job_target(app: dict, image_platform: str, values: dict[str, str], settings:
     return registered
 
 
-def make_registration(values: dict[str, str], platform: dict) -> dict[str, str]:
+def make_registration(app: str, values: dict[str, str], platform: dict) -> dict[str, str]:
     """`values` with a new AutoIDM cloud registration in place of the empty values of
     registration_secrets, or without them, after a warning, when AutoIDM makes none."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -947,7 +947,8 @@ def make_registration(values: dict[str, str], platform: dict) -> dict[str, str]:
     try:
         answer = autoidm.answered(autoidm.post(machine, "/v1/installations", {
             "version": 1, "public_key": autoidm.public_key(key), "place": place,
-            "hostname": None}), "/v1/installations", "installation_id")
+            "project": managed_services.backend_name(config.project_name()),
+            "app": managed_services.backend_name(app), "hostname": None}), "/v1/installations", "installation_id")
     except autoidm.AutoidmError as e:
         console.warn(f"AutoIDM did not make a cloud registration for {console.value(place)}: "
                      f"{console.escape(str(e))}. The job sends nothing to AutoIDM until a "
@@ -988,14 +989,19 @@ def cancel_registration(app: str, provider: str, kept: dict[str, str]) -> None:
     if not kept.get(autoidm.ID_ENV):
         return
     try:
-        found = autoidm.cloud_registration(kept)
+        found = autoidm.cloud_registration({name: str(value) for name, value in kept.items()})
         settings = managed_services.settings()
         if managed_services.sends(settings, "send_run_history", app) and (
                 managed_services.in_ci() or managed_services.find_registration(
                     settings["customer"], machine=True, warn=False) is None):
-            autoidm.post(found, "/v1/events", managed_services.event_body(
-                managed_services.APP_DESTROYED, managed_services.now(),
-                lifecycle.app_params(app, provider)))
+            try:
+                autoidm.post(found, "/v1/events", managed_services.event_body(
+                    managed_services.APP_DESTROYED, managed_services.now(),
+                    lifecycle.app_params(app, provider)))
+            except autoidm.AutoidmError as e:
+                console.warn("AutoIDM did not get the "
+                             f"{console.value(managed_services.APP_DESTROYED)} event: "
+                             f"{console.escape(str(e))}")
         autoidm.post(found, "/v1/unregister", {"version": 1})
     except (autoidm.AutoidmError, ValueError, KeyError) as e:
         console.warn(f"pdt did not cancel the AutoIDM cloud registration "

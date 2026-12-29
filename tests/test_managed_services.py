@@ -399,6 +399,8 @@ def test_the_output_goes_through_a_pipe_only_when_a_sender_sends_logs(
     ("My Jobs", "My-Jobs-"),
     ("Lønn", "L-nn-"),
     ("..", "..-"),
+    ("-jobs", "jobs-"),
+    ("日本", ""),
     ("a" * 129, "a" * 119 + "-"),
 ])
 def test_a_name_autoidm_does_not_take_becomes_one_it_does(name, sent):

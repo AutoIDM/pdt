@@ -32,7 +32,7 @@ WARNED_ENV = "PDT_MANAGED_SERVICES_WARNED"
 APP_DEPLOYED = "app:deployed"
 APP_DESTROYED = "app:destroy-completed"
 # The project, app, run, and file names that AutoIDM takes.
-BACKEND_NAME = re.compile(r"(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}")
+BACKEND_NAME = re.compile(r"(?!\.{1,2}$)(?!-)[A-Za-z0-9._-]{1,128}")
 
 
 def backend_name(name: str) -> str:
@@ -40,7 +40,7 @@ def backend_name(name: str) -> str:
     if BACKEND_NAME.fullmatch(name):
         return name
     readable = re.sub(r"[^A-Za-z0-9._-]+", "-", name)[:119]
-    return f"{readable}-{hashlib.sha256(name.encode()).hexdigest()[:8]}"
+    return f"{readable}-{hashlib.sha256(name.encode()).hexdigest()[:8]}".lstrip("-")
 
 
 def event_body(name: str, at: str, params: dict) -> dict:

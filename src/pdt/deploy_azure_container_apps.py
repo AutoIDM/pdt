@@ -1565,9 +1565,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
 
     fingerprint = ensure_image(app, image, "linux/amd64", "ACR Tasks" if cloud else "",
                                deployed, current, build)
-    values = make_registration(values, {"provider": "azure",
-                                        "subscription": settings["subscription"],
-                                        "region": settings["region"]})
+    values = make_registration(name, values, {
+        "provider": "azure", "subscription": settings["subscription"],
+        "region": settings["region"]})
     payload = json.dumps(values, sort_keys=True)
     secret_uri = ensure_secret(settings, sid, values, payload, current_secret, name)
     if legacy_job:

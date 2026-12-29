@@ -2218,8 +2218,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                *(revoke_store_read(bucket, other, sa) for other in stale_reads),
                *(grant_start(project, region, other, sa) for other in app.get("permissions_start", [])),
                *(revoke_start(project, region, other, sa) for other in stale_starts)])
-    values = make_registration(values, {"provider": "google-cloud", "project": project,
-                                        "region": region})
+    values = make_registration(name, values, {
+        "provider": "google-cloud", "project": project, "region": region})
     payload = json.dumps(values, sort_keys=True)
     if values:
         if secret_state == "create":

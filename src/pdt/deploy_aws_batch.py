@@ -1086,8 +1086,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         clients["batch"], subnets, security_group, move_environment)
     ensure_job_queue(clients["batch"], environment_arn)
     ensure_log_group(clients["logs"], names["log_group"])
-    secrets = make_registration(secrets, {"provider": "aws", "account": account,
-                                          "region": region})
+    secrets = make_registration(app["name"], secrets, {
+        "provider": "aws", "account": account, "region": region})
     secret_arn = ensure_secret(clients["secretsmanager"], names["secret"],
                                json.dumps(secrets, sort_keys=True))
     environment = {"PDT_ENV_SECRET_RESOURCE": secret_arn}
