@@ -401,6 +401,16 @@ def test_register_for_a_customer_this_computer_has_stops_and_names_the_file(back
     assert autoidm.files(CUSTOMER)[1].read_bytes() == before
 
 
+@pytest.mark.parametrize("status", ["pending", "active"])
+def test_register_says_when_the_computer_waits_for_approval(backend, capsys, status):
+    url, _seen, answers = backend
+    answers.append((200, {"installation_id": "ins_4f8a1c2e9b", "customer_id": CUSTOMER,
+                          "status": status}))
+    assert register_cli.register("KQ7M-2RTX", url) == 0
+    out = " ".join(capsys.readouterr().out.split())
+    assert ("waiting for approval" in out) == (status == "pending")
+
+
 def test_register_for_a_second_customer_keeps_the_first(backend):
     url, _seen, answers = backend
     registered(url)

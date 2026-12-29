@@ -936,6 +936,11 @@ def make_registration(values: dict[str, str], platform: dict) -> dict[str, str]:
             "version": 1, "public_key": autoidm.public_key(key), "place": place,
             "hostname": None}), "/v1/installations", "installation_id")
     except autoidm.AutoidmError as e:
+        if e.code == "installation_pending":
+            console.warn("this computer is waiting for approval, so the job sends nothing to "
+                         "AutoIDM. When the computer is approved, run "
+                         f"{console.value('pdt deploy APP')} again.")
+            return rest
         console.warn(f"AutoIDM did not make a cloud registration for {console.value(place)}: "
                      f"{console.escape(str(e))}. The job sends nothing to AutoIDM until a "
                      "deploy makes one.")

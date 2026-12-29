@@ -129,6 +129,10 @@ def register(code: str, api_url: str) -> int:
                      f"{console.value(answer['installation_id'])}.")
         console.field("Saved in", str(info))
         save_customer(customer)
+        if answer.get("status") == "pending":
+            console.note("this computer is waiting for approval. Runs on this computer can "
+                         "already report to AutoIDM. A cloud job can report only after the "
+                         f"computer is approved and you run {console.value('pdt deploy APP')}.")
         pending.unlink()
     return 0
 
