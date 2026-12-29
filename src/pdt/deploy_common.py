@@ -963,6 +963,48 @@ def make_registration(values: dict[str, str], platform: dict) -> dict[str, str]:
             autoidm.CUSTOMER_ENV: customer}
 
 
+def held_registration(read: Callable[[], str | None]) -> dict[str, str]:
+    """The AutoIDM cloud registration in the secret that a destroy deletes next, which `read`
+    returns. A failed read is a warning, so the destroy goes on."""
+    try:
+        if not reads_registration():
+            return {}
+        current = read()
+        problem = "" if current else "it has no value that this sign-in can read"
+    except Exception as e:
+        problem = str(e)
+    if problem:
+        console.warn("pdt could not read the app's secret, so it does not cancel the AutoIDM "
+                     f"cloud registration in it: {console.escape(problem)}")
+        return {}
+    return split_registration(current)[0]
+
+
+def cancel_registration(app: str, provider: str, kept: dict[str, str]) -> None:
+    """Cancel the AutoIDM cloud registration `kept` of a destroyed app. Call this after the job
+    and its secret are gone, so no job loses its registration and no later deploy keeps it."""
+    from pdt import lifecycle, managed_services
+    from pdt.utils import autoidm
+    if not kept.get(autoidm.ID_ENV):
+        return
+    try:
+        found = autoidm.cloud_registration(kept)
+        settings = managed_services.settings()
+        if managed_services.sends(settings, "send_run_history", app) and (
+                managed_services.in_ci() or managed_services.find_registration(
+                    settings["customer"], machine=True, warn=False) is None):
+            autoidm.post(found, "/v1/events", managed_services.event_body(
+                managed_services.APP_DESTROYED, managed_services.now(),
+                lifecycle.app_params(app, provider)))
+        autoidm.post(found, "/v1/unregister", {"version": 1})
+    except (autoidm.AutoidmError, ValueError, KeyError) as e:
+        console.warn(f"pdt did not cancel the AutoIDM cloud registration "
+                     f"{console.value(kept[autoidm.ID_ENV])}: {console.escape(str(e))}. "
+                     "Ask AutoIDM to cancel it.")
+        return
+    console.step(f"cancelled AutoIDM cloud registration {console.value(kept[autoidm.ID_ENV])}")
+
+
 MASK_BOTH_ENDS_FROM = 12
 
 

@@ -2,11 +2,15 @@ import io
 import json
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
-from test_autoidm import backend, folder, registered  # noqa: F401
+from test_autoidm import backend, folder, pem, registered  # noqa: F401
+from test_aws_shared_deletes import fake_clients
+from test_azure_shared_locks import APP, LAST_APP, fake_destroy
+from test_google_cloud_build import destroy_app, destroy_fake
 
 from conftest import add_app
-from pdt import config, deploy_common, managed_services
+from pdt import config, deploy, deploy_common, managed_services
 from pdt.utils import autoidm
 
 CUSTOMER = "cus_7a1c09e4b2"
@@ -237,3 +241,162 @@ def test_an_unchanged_job_is_skipped_unless_this_computer_can_add_a_registration
     target = deploy_common.job_target(config.merged_app("report"), "linux/amd64", values, {},
                                       deployed)
     assert (target == deployed) == skipped
+
+
+def deployed_secret(url):
+    key = Ed25519PrivateKey.generate()
+    return json.dumps({"A": "1", **REGISTRATION, autoidm.URL_ENV: url,
+                       autoidm.KEY_ENV: pem(key).decode()})
+
+
+def destroy_on_aws(project, monkeypatch, secret, happened):
+    from pdt import deploy_aws_batch
+    clients = fake_clients()
+    clients["batch"].definitions = [{"jobDefinitionName": "pdt-report", "revision": 1,
+                                     "jobDefinitionArn": "arn:1", "tags": {"managed-by": "pdt"}}]
+
+    class Secrets:
+        def describe_secret(self, SecretId):
+            return {"Tags": [{"Key": "managed-by", "Value": "pdt"}]}
+
+        def get_secret_value(self, SecretId):
+            return {"SecretString": secret()}
+
+        def delete_secret(self, **kwargs):
+            happened.append("secret deleted")
+
+    clients["secretsmanager"] = Secrets()
+    monkeypatch.setattr(deploy_aws_batch, "deregister_job_definitions",
+                        lambda *args: happened.append("job deleted"))
+    monkeypatch.setattr(deploy_aws_batch, "ensure_session", lambda app: None)
+    monkeypatch.setattr(deploy_aws_batch, "aws_settings",
+                        lambda app, session: ("123456789012", "us-east-1"))
+    monkeypatch.setattr(deploy_aws_batch, "preflight",
+                        lambda *args: ("123456789012", lambda: None))
+    monkeypatch.setattr(deploy_aws_batch, "batch_clients", lambda session: clients)
+    return deploy_aws_batch.destroy({"name": "report", "storage": False}, True)
+
+
+def destroy_on_google_cloud(project, monkeypatch, secret, happened):
+    from pdt import deploy_google_cloud
+    fake = destroy_fake()
+    fake.found[("run", "jobs", "describe")] = {"metadata": {"labels": {"managed-by": "pdt"}}}
+    fake.found[("secrets", "describe")] = {"labels": {"managed-by": "pdt"}}
+    app = destroy_app(project, monkeypatch, fake)
+    managed(project)
+    monkeypatch.setattr(deploy_google_cloud, "secret_value",
+                        lambda project, sid, required=True: secret())
+    run_quiet = deploy_google_cloud.run_quiet
+
+    def write(*args, **kwargs):
+        if args[:3] == ("run", "jobs", "delete"):
+            happened.append("job deleted")
+        if args[:2] == ("secrets", "delete"):
+            happened.append("secret deleted")
+        return run_quiet(*args, **kwargs)
+
+    monkeypatch.setattr(deploy_google_cloud, "run_quiet", write)
+    return deploy_google_cloud.destroy(app, True)
+
+
+def destroy_on_azure(project, monkeypatch, secret, happened, locked_by=None):
+    from pdt import deploy_azure_container_apps
+    settings = managed_services.settings
+    fake_destroy(monkeypatch, LAST_APP, locked_by or {})
+    monkeypatch.setattr(managed_services, "settings", settings)
+    monkeypatch.setattr(deploy_azure_container_apps, "secret_owned", lambda *args: True)
+    monkeypatch.setattr(deploy_azure_container_apps, "secret_reads",
+                        lambda *args: ({}, {"value": secret()}, []))
+    monkeypatch.setattr(deploy_azure_container_apps, "purge_secret",
+                        lambda *args: happened.append("secret deleted"))
+    group = deploy_azure_container_apps.destroy_group
+
+    def destroy_group(*args):
+        gone = group(*args)
+        if gone:
+            happened.extend(["job deleted", "secret deleted"])
+        return gone
+
+    def run_quiet(*args, **kwargs):
+        if args[:3] == ("containerapp", "job", "delete"):
+            happened.append("job deleted")
+        return ""
+
+    monkeypatch.setattr(deploy_azure_container_apps, "destroy_group", destroy_group)
+    monkeypatch.setattr(deploy_azure_container_apps, "run_quiet", run_quiet)
+    return deploy_azure_container_apps.destroy(APP, True)
+
+
+def destroy_in_a_locked_azure_group(project, monkeypatch, secret, happened):
+    return destroy_on_azure(project, monkeypatch, secret, happened,
+                            {("group", "delete"): "pdt-other"})
+
+
+DESTROYS = [destroy_on_aws, destroy_on_google_cloud, destroy_on_azure,
+            destroy_in_a_locked_azure_group]
+
+
+@pytest.mark.parametrize("destroy", DESTROYS)
+def test_a_destroy_cancels_the_registration_after_the_job_and_its_secret_are_gone(
+        project, backend, warned, monkeypatch, destroy):
+    url, seen, _answers = backend
+    managed(project)
+    happened = []
+    post = autoidm.post
+
+    def recorded(found, path, body):
+        assert found.installation_id == "ins_0000000007"
+        happened.append(path)
+        return post(found, path, body)
+
+    monkeypatch.setattr(autoidm, "post", recorded)
+    assert destroy(project, monkeypatch, lambda: deployed_secret(url), happened) == 0
+    assert happened == ["job deleted", "secret deleted", "/v1/events", "/v1/unregister"]
+    event = seen[0]["body"]["event"]
+    assert (event["name"], event["params"]["app"]) == ("app:destroy-completed", "report")
+    assert seen[1]["body"] == {"version": 1}
+
+
+@pytest.mark.parametrize("destroy", DESTROYS)
+def test_a_destroy_goes_on_when_pdt_cannot_read_the_registration(
+        project, backend, warned, monkeypatch, capsys, destroy):
+    _url, seen, _answers = backend
+    managed(project)
+    happened = []
+
+    def denied():
+        raise RuntimeError("access denied")
+
+    assert destroy(project, monkeypatch, denied, happened) == 0
+    assert happened == ["job deleted", "secret deleted"]
+    assert seen == []
+    assert "could not read the app's secret" in " ".join(capsys.readouterr().out.split())
+
+
+def test_a_failed_cancel_is_a_warning(project, backend, warned, capsys):
+    url, seen, answers = backend
+    managed(project)
+    registered(url)
+    kept = deploy_common.split_registration(deployed_secret(url))[0]
+    answers.append((503, {"error": "unavailable", "message": "try later"}))
+    deploy_common.cancel_registration("report", "aws", kept)
+    # A registered computer reports the destroy itself.
+    assert [request["path"] for request in seen] == ["/v1/unregister"]
+    out = " ".join(capsys.readouterr().out.split())
+    assert ("pdt did not cancel the AutoIDM cloud registration ins_0000000007: AutoIDM answered "
+            "HTTP 503: try later") in out
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_a_registered_computer_reports_a_destroy_that_succeeded(project, backend, warned,
+                                                                monkeypatch, code):
+    url, seen, _answers = backend
+    add_app(project, "report")
+    managed(project)
+    registered(url)
+    monkeypatch.setattr(deploy, "dispatch", lambda *args, **kwargs: code)
+    monkeypatch.setattr(config, "deployed_platform", lambda name: AWS)
+    assert deploy.provider_step("destroy", "aws", "report", True) == code
+    events = [request["body"]["event"] for request in seen]
+    assert [(event["name"], event["params"]["place"]) for event in events] == (
+        [("app:destroy-completed", "aws:123456789012:us-east-2")] if code == 0 else [])

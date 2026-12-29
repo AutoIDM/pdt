@@ -62,8 +62,8 @@ from pdt.deploy_aws import (
     with_role_propagation_retry,
 )
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, ensure_image, fail,
-    gather_secrets, image_action, job_target, make_registration, only_secrets_changed,
+    BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, cancel_registration,
+    ensure_image, fail, gather_secrets, held_registration, image_action, job_target, make_registration, only_secrets_changed,
     reads_registration, registration_secrets, report_job_page, require_start_jobs,
     run_build, run_secrets, secret_contents, skip_unchanged, ssh_build_args, store_kept_line, store_name,
     store_plan_lines, store_suffix, target_labels, warn_if_locked,
@@ -1205,6 +1205,13 @@ def note_if_gone(label: str, deleted: bool) -> None:
         console.note(f"{label} was already gone")
 
 
+def delete_app_secret(client, app: str, name: str) -> None:
+    registration = held_registration(
+        lambda: client.get_secret_value(SecretId=name).get("SecretString"))
+    delete_secret(client, name)
+    cancel_registration(app, "aws", registration)
+
+
 def destroy(app: dict, assume_yes: bool) -> int:
     console.status("Checking your AWS sign-in...")
     session = ensure_session(app)
@@ -1232,7 +1239,8 @@ def destroy(app: dict, assume_yes: bool) -> int:
                          lambda: deregister_job_definitions(batch, revisions)))
         if resource_exists(clients["secretsmanager"], "describe_secret", SecretId=names["secret"]):
             plan.append((console.Markup(f"delete secret {console.value(names['secret'])}"),
-                         lambda: delete_secret(clients["secretsmanager"], names["secret"])))
+                         lambda: delete_app_secret(clients["secretsmanager"], app["name"],
+                                                   names["secret"])))
         plan += [
             (console.Markup(f"delete tagged log group {console.value(names['log_group'])}"),
              lambda: delete_log_group(clients["logs"], names["log_group"])),

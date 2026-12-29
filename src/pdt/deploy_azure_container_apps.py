@@ -83,9 +83,9 @@ from pdt.deploy_azure import (
     store_url, store_usage, workspace_keys, workspace_resource,
 )
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, convert_from_usd,
-    ensure_image, fail, gather_secrets, image_action, job_target, make_registration,
-    only_secrets_changed, reads_registration, registration_secrets, report_cloud_name,
+    BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, cancel_registration,
+    convert_from_usd, ensure_image, fail, gather_secrets, held_registration, image_action,
+    job_target, make_registration, only_secrets_changed, reads_registration, registration_secrets, report_cloud_name,
     report_job_page, require_start_jobs, run_build, run_secrets, secret_contents, skip_unchanged,
     ssh_build_args,
     store_cost_label, store_kept_line, target_labels, warn_if_locked)
@@ -1772,6 +1772,11 @@ def destroy(app: dict, assume_yes: bool) -> int:
             grant = console.Markup(f"revoke {console.value(job)}'s write access to "
                                    f"{console.value(f'{name}/')} in {store_description(store)}")
             warn_if_locked(deployer, name)
+
+    def secret_read() -> str | None:
+        current = secret_reads(settings, access_token(VAULT_RESOURCE), name, True)[1]
+        return current.get("value") if current else None
+
     held = held_read.result()
     unlock = [console.Markup(f"remove lock {console.value(lock.name)} from {lock.label}")
               for lock in held]
@@ -1804,6 +1809,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
         if not confirm(actions, assume_yes):
             console.warn("Aborted; nothing was changed.")
             return DECLINED
+        registration = held_registration(secret_read) if owned_secret else {}
         for lock in held:
             lock.remove()
         if grant:
@@ -1818,7 +1824,9 @@ def destroy(app: dict, assume_yes: bool) -> int:
             remove_app(settings, name, job, sid, managed_job, owned_secret, principal_id,
                        has_image(settings, name, registry_resource(settings)))
             list_remaining(rg)
+            cancel_registration(name, "azure", registration)
         else:
+            cancel_registration(name, "azure", registration)
             release_environment(settings, release)
         if deployer:
             console.say(kept_line(store, deployer, name))
@@ -1844,6 +1852,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
     if not confirm(actions, assume_yes):
         console.warn("Aborted; nothing was changed.")
         return DECLINED
+    registration = held_registration(secret_read) if owned_secret else {}
     for lock in held:
         lock.remove()
     if grant:
@@ -1851,6 +1860,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
     for scope in revoke_starts:
         revoke_role(scope, principal_id, START_ROLE)
     remove_app(settings, name, job, sid, managed_job, owned_secret, principal_id, image_exists)
+    cancel_registration(name, "azure", registration)
     report_shared_kept(rg, others)
     if deployer:
         console.say(kept_line(store, deployer, name))

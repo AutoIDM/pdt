@@ -105,9 +105,9 @@ from pdt import regions
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, SECRET_TAG, STORE_TAGS, CostEstimate, build_in_cloud, cached_price,
-    convert_from_usd, ensure_image, fail, fetch_json, gather_secrets, image_action, job_target,
-    make_registration, reads_registration, registration_secrets, require_start_jobs,
-    only_secrets_changed, report_job_page, run_build, run_main, run_secrets, secret_contents,
+    cancel_registration, convert_from_usd, ensure_image, fail, fetch_json, gather_secrets,
+    held_registration, image_action, job_target, make_registration, reads_registration,
+    registration_secrets, require_start_jobs, only_secrets_changed, report_job_page, run_build, run_main, run_secrets, secret_contents,
     skip_unchanged, ssh_build_args, store_cost_label, store_kept_line, store_name,
     store_plan_lines, store_suffix, target_labels, warn_if_locked)
 from pdt import runs_cli
@@ -1324,11 +1324,11 @@ def run_job_identity(run_job: dict) -> tuple[str, str]:
     return value.rstrip("/").rsplit("/", 1)[-1], region
 
 
-def secret_value(project: str, sid: str) -> str | None:
+def secret_value(project: str, sid: str, required: bool = True) -> str | None:
     """The latest value of the secret, or None when it has none or could not be read. In a
-    project with `managed_services` a failed read stops the command, so a deploy never drops
-    the AutoIDM cloud registration in the secret."""
-    describe = read_json_or_none if reads_registration() else describe_json
+    project with `managed_services` a failed read of a `required` value stops the command, so a
+    deploy never drops the AutoIDM cloud registration in the secret."""
+    describe = read_json_or_none if required and reads_registration() else describe_json
     answer = rest_json(f"{SECRET_API}/projects/{project}/secrets/{sid}/versions/latest:access",
                        lambda: describe("secrets", "versions", "access", "latest",
                                         "--secret", sid, "--project", project))
@@ -2597,8 +2597,10 @@ def destroy(app: dict, assume_yes: bool) -> int:
                   "--region", region, "--project", project, "--quiet",
                   slow=f"deleting: Cloud Run job {console.value(job)}")
     if delete_secret:
+        registration = held_registration(lambda: secret_value(project, sid, required=False))
         console.step(f"deleting secret {console.value(sid)}")
         run_quiet("secrets", "delete", sid, "--project", project, "--quiet")
+        cancel_registration(name, "google-cloud", registration)
     if delete_image:
         console.step(f"deleting Artifact Registry image {console.value(image)}")
         run_quiet("artifacts", "docker", "images", "delete", image,

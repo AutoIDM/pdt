@@ -147,13 +147,18 @@ def registration(customer: str) -> Registration | None:
             raise AutoidmError(f"the cloud registration {found[ID_ENV]} in the app's secret is "
                                f"for {found[CUSTOMER_ENV]}, and pdt.yml names {customer}; "
                                "deploy the app again to replace it")
-        if not encrypted(found[URL_ENV]):
-            raise AutoidmError(f"{URL_ENV} in the app's secret is {found[URL_ENV]!r}, which is "
-                               "not an https address; register the computer that deploys the app "
-                               "at an https address, then deploy the app again")
-        return Registration(found[ID_ENV], found[URL_ENV].rstrip("/"),
-                            load_key(found[KEY_ENV].encode()), ID_ENV)
+        return cloud_registration(found)
     return machine_registration(customer)
+
+
+def cloud_registration(values: dict[str, str]) -> Registration:
+    """The registration that the SECRET_NAMES of an app's secret hold."""
+    if not encrypted(values[URL_ENV]):
+        raise AutoidmError(f"{URL_ENV} in the app's secret is {values[URL_ENV]!r}, which is "
+                           "not an https address; register the computer that deploys the app "
+                           "at an https address, then deploy the app again")
+    return Registration(values[ID_ENV], values[URL_ENV].rstrip("/"),
+                        load_key(values[KEY_ENV].encode()), ID_ENV)
 
 
 def machine_registration(customer: str) -> Registration | None:

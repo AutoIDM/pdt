@@ -428,7 +428,6 @@ def provider_step(command: str, provider: str, app_name: str, assume_yes: bool,
     script, deploys to a found key the record keeps, and restores the old record when the
     user declines; a destroy that succeeds forgets the app."""
     started, completed, failed = STEP_EVENTS[command]
-    sender = None
     if command == "deploy":
         # Before the provider script, so a missing registration warns here once, not again in it.
         sender = managed_services.sender(app_name)
@@ -437,6 +436,11 @@ def provider_step(command: str, provider: str, app_name: str, assume_yes: bool,
         written = record_place(app_name, before)
         if written != resolved(config.merged_app(app_name)["platform"]):
             platform = written
+    else:
+        # The provider script tells AutoIDM with the app's own registration when this is None.
+        sender = managed_services.sender(app_name, warn=False)
+        destroyed_from = (platform or config.deployed_platform(app_name)
+                          or resolved(config.merged_app(app_name)["platform"]))
     params = lifecycle.app_params(app_name, provider)
     lifecycle.emit(started, **params)
     try:
@@ -462,9 +466,11 @@ def provider_step(command: str, provider: str, app_name: str, assume_yes: bool,
         config.mark_deployed(app_name, None)
     lifecycle.emit(completed, **params)
     if sender is not None:
-        sender.deployed(params, config.merged_app(app_name), config.deployed_platform(app_name))
-        if sender.refused:
-            console.warn(sender.refusal())
+        if command == "deploy":
+            sender.deployed(params, config.merged_app(app_name),
+                            config.deployed_platform(app_name))
+        else:
+            sender.destroyed(params, destroyed_from)
     return 0
 
 

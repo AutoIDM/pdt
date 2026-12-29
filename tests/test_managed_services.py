@@ -202,33 +202,27 @@ def test_an_unexpected_error_in_monitoring_is_a_warning_and_keeps_the_exit_code(
     assert "TypeError: an error no handler expects" in " ".join((out + err).split())
 
 
-def test_a_refused_registration_completes_the_work_then_exits_with_its_own_code(
-        project, backend, warned, capsys):
+@pytest.mark.parametrize("code", [0, 3])
+def test_a_refused_registration_is_one_warning_and_keeps_the_result(
+        project, backend, warned, capsys, code):
     url, seen, answers = backend
     project_with(project, ALL_ON)
     registered(url)
     answers.append((401, {"error": "unauthorized"}))
-    assert run(project) == managed_services.UNAUTHORIZED_EXIT
+    assert run(project, code) == code
     assert list((project / "report" / ".pdt" / "runs" / storage.RUN_ID / "output").iterdir())
     assert paths(seen) == ["/v1/events"]
     out = " ".join(capsys.readouterr().out.split())
     info = autoidm.files(CUSTOMER)[0]
-    assert f"AutoIDM refused the registration ins_4f8a1c2e9b in {info}" in out
-    assert "Run of report failed (unauthorized, exit code 77)" in out
+    assert out.count("AutoIDM refused the registration") == 1
+    assert (f"AutoIDM refused the registration ins_4f8a1c2e9b in {info}, so it isn't receiving "
+            "this app's runs on this computer.") in out
+    assert ("Run of report failed" in out) == (code != 0)
 
 
-def test_a_refused_registration_keeps_the_exit_code_of_a_failed_run(project, backend, warned,
-                                                                     capsys):
-    url, _seen, answers = backend
-    project_with(project, ALL_ON)
-    registered(url)
-    answers.append((401, {"error": "unauthorized"}))
-    assert run(project, 3) == 3
-    assert "AutoIDM refused the registration" in capsys.readouterr().out
-
-
-def test_a_failed_run_alerts_before_autoidm_hears_of_its_end(project, backend, warned,
-                                                             monkeypatch):
+@pytest.mark.parametrize(("code", "event"), [(0, "job:run-completed"), (3, "job:run-failed")])
+def test_a_run_alerts_before_autoidm_hears_of_its_end(project, backend, warned, monkeypatch,
+                                                      code, event):
     url, _seen, _answers = backend
     project_with(project, ALL_ON)
     registered(url)
@@ -239,8 +233,8 @@ def test_a_failed_run_alerts_before_autoidm_hears_of_its_end(project, backend, w
     monkeypatch.setattr(lifecycle, "flush", lambda: (order.append("delivered"), flush())[1])
     monkeypatch.setattr(managed_services.Sender, "run_ended", lambda *args: (
         order.append("AutoIDM"), run_ended(*args))[1])
-    assert run(project, 3) == 3
-    assert order == ["job:run-started", "job:run-failed", "delivered", "AutoIDM"]
+    assert run(project, code) == code
+    assert order == ["job:run-started", event, "delivered", "AutoIDM"]
 
 
 def test_a_server_error_is_a_warning_and_the_run_goes_on(project, backend, warned, capsys):
@@ -299,11 +293,12 @@ def test_a_cloud_job_sends_with_the_registration_in_its_secret(project, backend,
         autoidm.KEY_ENV: pem(Ed25519PrivateKey.generate()).decode()}))
     answers.append((401, {"error": "unauthorized"}))
     assert lifecycle.run_job("report", "aws", [sys.executable, "-c", WORK, "0"],
-                             project / "report", deployed=True) == 77
+                             project / "report", deployed=True) == 0
     assert seen[0]["body"]["event"]["params"]["deployed"] is True
     out = " ".join(capsys.readouterr().out.split())
     assert ("AutoIDM refused the cloud registration ins_0000000007 of report "
-            "(PDT_INSTALLATION_ID in the app's secret)") in out
+            "(PDT_INSTALLATION_ID in the app's secret), so it isn't receiving this app's runs"
+            ) in out
     assert "run pdt deploy report --force on a computer that is registered" in out
 
 
