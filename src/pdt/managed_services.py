@@ -272,11 +272,11 @@ def find_registration(customer: str, machine: bool = False):
                  else autoidm.registration(customer))
     except (autoidm.AutoidmError, ValueError, KeyError) as e:
         warn_once(f"pdt cannot use the AutoIDM registration for {console.value(customer)}: "
-                  f"{console.escape(str(e))}. pdt sends nothing to AutoIDM.")
+                  f"{console.escape(str(e))}. This computer sends nothing to AutoIDM.")
         return None
     if found is None:
         warn_once(f"This computer is not registered to AutoIDM for {console.value(customer)}, "
-                  f"so pdt sends nothing to AutoIDM. To register it, run "
+                  f"so it sends nothing to AutoIDM. To register it, run "
                   f"{console.value('pdt register --code CODE')} with the code from AutoIDM.")
     return found
 

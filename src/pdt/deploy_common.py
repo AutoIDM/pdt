@@ -888,7 +888,7 @@ def registration_secrets(current: str | None) -> dict[str, str]:
         same_address = machine is None or machine.api_url == kept.get(autoidm.URL_ENV)
         if same_customer and same_address and (machine is None or not os.environ.get(FORCE_ENV)):
             return kept
-        if not (same_customer and same_address):
+        if machine is not None and not (same_customer and same_address):
             console.note(f"the app's secret holds the AutoIDM cloud registration "
                          f"{console.value(kept[autoidm.ID_ENV])} of another "
                          f"{'AutoIDM address' if same_customer else 'customer'}, so this deploy "
@@ -924,11 +924,24 @@ def make_registration(values: dict[str, str], platform: dict) -> dict[str, str]:
 
     from pdt import managed_services
     from pdt.utils import autoidm
-    if values.get(autoidm.ID_ENV) != "":
+    found = managed_services.settings()
+    if found is None:
+        return values
+    customer = found["customer"]
+    if autoidm.ID_ENV not in values:
+        console.warn("This app has no AutoIDM cloud registration, so its runs send nothing to "
+                     "AutoIDM. To add one, deploy the app once from a computer that is registered "
+                     f"to AutoIDM for {console.value(customer)}.")
+        return values
+    if values[autoidm.ID_ENV] != "":
+        if not managed_services.in_ci() and managed_services.find_registration(
+                customer, machine=True) is None:
+            console.note("the app keeps its own AutoIDM cloud registration "
+                         f"{console.value(values[autoidm.ID_ENV])}, so its runs still send to "
+                         "AutoIDM")
         return values
     rest = {name: value for name, value in values.items() if name not in autoidm.SECRET_NAMES}
     place = managed_services.place(platform)
-    customer = managed_services.settings()["customer"]
     machine = autoidm.machine_registration(customer)
     key = Ed25519PrivateKey.generate()
     try:

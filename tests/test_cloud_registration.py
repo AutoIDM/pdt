@@ -71,13 +71,19 @@ def test_set_keeps_the_registration_and_refuses_its_names(project, monkeypatch, 
     assert len(written) == 1
 
 
-def test_a_deploy_keeps_the_registration_the_secret_holds(project, folder, warned, monkeypatch):
+@pytest.mark.parametrize("ci", ["true", ""])
+def test_a_deploy_keeps_the_registration_the_secret_holds(project, folder, warned, monkeypatch,
+                                                          capsys, ci):
     managed(project)
-    monkeypatch.setenv("CI", "true")
+    monkeypatch.setenv("CI", ci)
     current = json.dumps({"A": "1", **REGISTRATION})
     assert deploy_common.registration_secrets(current) == REGISTRATION
     assert deploy_common.make_registration({"A": "1", **REGISTRATION}, AWS) == {
         "A": "1", **REGISTRATION}
+    out = " ".join(capsys.readouterr().out.split())
+    assert ("This computer is not registered to AutoIDM" in out) == (ci == "")
+    assert ("its runs still send to AutoIDM" in out) == (ci == "")
+    assert "its runs send nothing" not in out
 
 
 def test_a_deploy_replaces_a_registration_of_another_customer(project, backend, warned, capsys):
@@ -95,12 +101,14 @@ def test_a_deploy_replaces_a_registration_of_another_customer(project, backend, 
 
 
 def test_in_ci_a_registration_of_another_customer_is_dropped(project, folder, warned,
-                                                              monkeypatch):
+                                                              monkeypatch, capsys):
     managed(project)
     monkeypatch.setenv("CI", "true")
     other = {**REGISTRATION, autoidm.CUSTOMER_ENV: "cus_0000000002"}
     assert deploy_common.registration_secrets(json.dumps({"A": "1", **other})) == {}
     assert deploy_common.make_registration({"A": "1"}, AWS) == {"A": "1"}
+    out = " ".join(capsys.readouterr().out.split())
+    assert "replaces it" not in out and "its runs send nothing to AutoIDM" in out
 
 
 def test_an_installation_answer_without_an_id_is_a_warning(project, backend, warned, capsys):
@@ -115,13 +123,17 @@ def test_an_installation_answer_without_an_id_is_a_warning(project, backend, war
 
 
 def test_a_deploy_without_managed_services_or_in_ci_adds_nothing(project, backend, warned,
-                                                                  monkeypatch):
+                                                                  monkeypatch, capsys):
     url, seen, _answers = backend
     registered(url)
     assert deploy_common.registration_secrets(None) == {}
+    assert deploy_common.make_registration({"A": "1"}, AWS) == {"A": "1"}
+    assert capsys.readouterr().out == ""
     managed(project)
     monkeypatch.setenv("CI", "true")
     assert deploy_common.registration_secrets(None) == {}
+    assert deploy_common.make_registration({"A": "1"}, AWS) == {"A": "1"}
+    assert f"registered to AutoIDM for {CUSTOMER}" in " ".join(capsys.readouterr().out.split())
     assert seen == []
 
 
@@ -130,7 +142,9 @@ def test_an_unregistered_deploying_computer_warns_once_and_adds_nothing(project,
     managed(project)
     assert deploy_common.registration_secrets(None) == {}
     assert deploy_common.make_registration({"A": "1"}, AWS) == {"A": "1"}
-    assert "not registered to AutoIDM" in capsys.readouterr().out
+    out = " ".join(capsys.readouterr().out.split())
+    assert out.count("This computer is not registered to AutoIDM") == 1
+    assert out.count("its runs send nothing to AutoIDM") == 1
 
 
 def test_a_deploy_makes_a_cloud_registration_signed_by_this_computer(project, backend, warned,
