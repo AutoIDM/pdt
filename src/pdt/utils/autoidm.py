@@ -59,6 +59,25 @@ class Registration:
     source: str
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
+def encrypted(url: str) -> bool:
+    """True for an https address, and for an http one on this computer."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+    except ValueError:
+        return False
+    return bool(host) and (parts.scheme == "https" or (
+        parts.scheme == "http" and host in ("127.0.0.1", "::1", "localhost")))
+
+
 def folder() -> Path:
     override = os.environ.get(DIR_ENV, "").strip()
     base = (Path(override) if override else
@@ -107,6 +126,10 @@ def registration(customer: str) -> Registration | None:
             raise AutoidmError(f"the cloud registration {found[ID_ENV]} in the app's secret is "
                                f"for {found[CUSTOMER_ENV]}, and pdt.yml names {customer}; "
                                "deploy the app again to replace it")
+        if not encrypted(found[URL_ENV]):
+            raise AutoidmError(f"{URL_ENV} in the app's secret is {found[URL_ENV]!r}, which is "
+                               "not an https address; register the computer that deploys the app "
+                               "at an https address, then deploy the app again")
         return Registration(found[ID_ENV], found[URL_ENV].rstrip("/"),
                             load_key(found[KEY_ENV].encode()), ID_ENV)
     return machine_registration(customer)
@@ -126,6 +149,9 @@ def machine_registration(customer: str) -> Registration | None:
     if not (isinstance(saved, dict) and all(isinstance(saved.get(name), str) and saved[name]
                                             for name in ("installation_id", "api_url"))):
         raise AutoidmError(f"{info} does not name an installation_id and an api_url as text")
+    if not encrypted(saved["api_url"]):
+        raise AutoidmError(f"api_url in {info} is {saved['api_url']!r}, which is not an https "
+                           "address")
     return Registration(saved["installation_id"], saved["api_url"].rstrip("/"), load_key(pem),
                         str(info))
 
@@ -143,7 +169,7 @@ def send(url: str, data: bytes, headers: dict[str, str],
     try:
         request = urllib.request.Request(url, data=data, method="POST",
                                          headers={"Content-Type": "application/json", **headers})
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with OPENER.open(request, timeout=timeout) as response:
             raw = response.read()
     except urllib.error.HTTPError as e:
         try:
@@ -198,15 +224,9 @@ def upload(found: Registration, body: dict, data: bytes) -> str:
     if not (isinstance(fields, dict)
             and all(isinstance(value, str) for item in fields.items() for value in item)):
         raise AutoidmError("AutoIDM answered /v1/uploads without fields of text")
-    try:
-        target = urllib.parse.urlsplit(place["url"])
-        local = target.hostname in ("127.0.0.1", "localhost")
-    except ValueError:
+    if not encrypted(place["url"]):
         raise AutoidmError(f"AutoIDM answered /v1/uploads with the URL {place['url']!r}, which "
-                           "does not parse") from None
-    if not (target.scheme == "https" or (target.scheme == "http" and local)):
-        raise AutoidmError(f"AutoIDM answered /v1/uploads with the URL {place['url']!r}, which "
-                           "is not https")
+                           "is not an https address")
     boundary = uuid.uuid4().hex
     try:
         parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'

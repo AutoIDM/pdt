@@ -151,11 +151,11 @@ def test_a_cloud_registration_for_another_customer_is_an_error(folder, monkeypat
                  id="nested too deep"),
     ("/v1/uploads", b'{"url": "x"}', "answered /v1/uploads without key"),
     ("/v1/uploads", b'{"url": "x", "key": "k", "fields": []}', "/v1/uploads without fields"),
-    ("/v1/uploads", b'{"url": "x", "key": "k", "fields": {}}', "'x', which is not https"),
+    ("/v1/uploads", b'{"url": "x", "key": "k", "fields": {}}', "'x', which is not an https address"),
     ("/v1/uploads", b'{"url": "http://example.com/b", "key": "k", "fields": {}}',
-     "which is not https"),
+     "which is not an https address"),
     ("/v1/uploads", b'{"url": "https://[broken", "key": "k", "fields": {}}',
-     "which does not parse"),
+     "which is not an https address"),
     ("/v1/events", http.client.IncompleteRead(b'{"key"', 10), "could not be reached"),
 ])
 def test_a_malformed_answer_is_an_autoidm_error(folder, monkeypatch, path, answer, said):
@@ -174,7 +174,7 @@ def test_a_malformed_answer_is_an_autoidm_error(folder, monkeypatch, path, answe
                 raise answer
             return answer
 
-    monkeypatch.setattr(autoidm.urllib.request, "urlopen", lambda request, timeout: Answer())
+    monkeypatch.setattr(autoidm.OPENER, "open", lambda request, timeout: Answer())
     with pytest.raises(autoidm.AutoidmError, match=said):
         if path == "/v1/events":
             autoidm.post(found, path, {})
@@ -457,6 +457,74 @@ def test_the_api_url_is_saved_and_gets_the_later_events(backend, tmp_path, monke
     assert args.func(args) == 0
     autoidm.post(autoidm.registration(CUSTOMER), "/v1/events", {})
     assert [request["path"] for request in seen] == ["/v1/register", "/v1/events"]
+
+
+@pytest.mark.parametrize(("url", "accepted"), [
+    ("https://d111111abcdef8.cloudfront.net", True),
+    ("http://localhost:8787", True),
+    ("http://127.0.0.1:8787", True),
+    ("http://[::1]:8787", True),
+    ("http://pdt.example", False),
+    ("http://localhost.example", False),
+    ("http://localhost@pdt.example", False),
+    ("ftp://localhost", False),
+    ("pdt.example", False),
+    ("https://", False),
+    ("https://[broken", False),
+])
+def test_an_address_is_https_or_on_this_computer(url, accepted):
+    assert autoidm.encrypted(url) is accepted
+
+
+def test_register_refuses_an_address_without_https_before_it_makes_a_key(folder, monkeypatch,
+                                                                         capsys):
+    monkeypatch.setattr(autoidm, "send", lambda *_args: pytest.fail("pdt sent the code"))
+    assert register_cli.register("KQ7M-2RTX", "http://pdt.example") == 1
+    assert "--api-url http://pdt.example is not an https address" in " ".join(
+        capsys.readouterr().out.split())
+    assert not folder.exists()
+
+
+def test_a_saved_address_without_https_is_an_error(folder, monkeypatch):
+    registered("http://pdt.example")
+    with pytest.raises(autoidm.AutoidmError, match="api_url in .* is not an https address"):
+        autoidm.registration(CUSTOMER)
+    monkeypatch.setenv("PDT_ENV_JSON", json.dumps({
+        autoidm.ID_ENV: "ins_0000000000", autoidm.KEY_ENV: pem(Ed25519PrivateKey.generate()).decode(),
+        autoidm.URL_ENV: "http://pdt.example", autoidm.CUSTOMER_ENV: CUSTOMER}))
+    with pytest.raises(autoidm.AutoidmError, match="PDT_API_URL in the app's secret is"):
+        autoidm.registration(CUSTOMER)
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_a_redirect_is_a_failure_and_the_new_address_gets_nothing(folder, status):
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            seen.append(self.path)
+            self.send_response(status)
+            self.send_header("Location", "/elsewhere")
+            self.end_headers()
+
+        def do_GET(self):
+            seen.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    registered(f"http://127.0.0.1:{server.server_port}")
+    try:
+        with pytest.raises(autoidm.AutoidmError, match=f"AutoIDM answered HTTP {status}"):
+            autoidm.post(autoidm.registration(CUSTOMER), "/v1/events", {})
+    finally:
+        server.shutdown()
+    assert seen == ["/v1/events"]
 
 
 def test_pdt_register_uses_pdt_autoidm_com_without_an_api_url():

@@ -66,7 +66,12 @@ def register(code: str, api_url: str) -> int:
                       "Run as administrator.")
         return 1
     code = code.strip().upper()
-    api_url = api_url.rstrip("/")
+    api_url = api_url.strip().rstrip("/")
+    if not autoidm.encrypted(api_url):
+        console.error(f"--api-url {console.value(api_url)} is not an https address. Use one that "
+                      f"starts with {console.value('https://')}, so nobody on the network can "
+                      "read the code.")
+        return 1
     folder.mkdir(parents=True, exist_ok=True)
     try:
         restrict_folder(folder)
