@@ -872,7 +872,8 @@ def reads_registration() -> bool:
 def registration_secrets(current: str | None) -> dict[str, str]:
     """The AutoIDM cloud registration that belongs in the app's secret: the one the deployed
     secret (`current`) holds, or empty values that make_registration fills after the plan, or {}
-    when this computer cannot make one."""
+    when this computer cannot make one. `pdt deploy --force` always makes a new one, so it
+    replaces one that AutoIDM revoked."""
     from pdt import managed_services
     from pdt.utils import autoidm
     found = managed_services.settings()
@@ -883,14 +884,15 @@ def registration_secrets(current: str | None) -> dict[str, str]:
                else managed_services.find_registration(customer, machine=True))
     kept, _rest = split_registration(current)
     if kept.get(autoidm.ID_ENV):
-        other_customer = kept.get(autoidm.CUSTOMER_ENV) != customer
-        if not other_customer and (machine is None
-                                   or machine.api_url == kept.get(autoidm.URL_ENV)):
+        same_customer = kept.get(autoidm.CUSTOMER_ENV) == customer
+        same_address = machine is None or machine.api_url == kept.get(autoidm.URL_ENV)
+        if same_customer and same_address and (machine is None or not os.environ.get(FORCE_ENV)):
             return kept
-        console.note(f"the app's secret holds the AutoIDM cloud registration "
-                     f"{console.value(kept[autoidm.ID_ENV])} of another "
-                     f"{'customer' if other_customer else 'AutoIDM address'}, so this deploy "
-                     f"replaces it with one for {console.value(customer)}")
+        if not (same_customer and same_address):
+            console.note(f"the app's secret holds the AutoIDM cloud registration "
+                         f"{console.value(kept[autoidm.ID_ENV])} of another "
+                         f"{'AutoIDM address' if same_customer else 'customer'}, so this deploy "
+                         f"replaces it with one for {console.value(customer)}")
     return {} if machine is None else dict.fromkeys(autoidm.SECRET_NAMES, "")
 
 

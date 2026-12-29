@@ -288,6 +288,7 @@ def test_a_cloud_job_sends_with_the_registration_in_its_secret(project, backend,
     out = " ".join(capsys.readouterr().out.split())
     assert ("AutoIDM refused the cloud registration ins_0000000007 of report "
             "(PDT_INSTALLATION_ID in the app's secret)") in out
+    assert "run pdt deploy report --force on a computer that is registered" in out
 
 
 def test_a_deploy_sends_app_deployed_with_the_schedule_and_the_place(project, backend, warned,

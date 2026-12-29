@@ -39,6 +39,7 @@ def backend(folder):
                          "body": json.loads(raw) if self.path.startswith("/v1/") else None,
                          "content_type": self.headers.get("Content-Type"),
                          "authorization": self.headers.get("Authorization"),
+                         "body_hash": self.headers.get("x-amz-content-sha256"),
                          "keys": sorted(p.name for p in folder.glob("*.key"))})
             if answers:
                 status, body = answers.pop(0)
@@ -89,6 +90,7 @@ def test_a_signed_request_carries_the_contract_claims_and_verifies_with_the_publ
     assert claims["exp"] - claims["iat"] == 300
     assert re.fullmatch(r"[0-9a-f]{32}", claims["jti"])
     assert claims["body_sha256"] == hashlib.sha256(request["raw"]).hexdigest()
+    assert request["body_hash"] == claims["body_sha256"]
     assert request["path"] == "/v1/events"
 
 
@@ -345,6 +347,7 @@ def test_register_writes_a_pending_key_before_the_request_then_the_customer_file
     assert request["path"] == "/v1/register"
     assert [name.startswith("pending-") for name in request["keys"]] == [True]
     assert request["authorization"] is None
+    assert request["body_hash"] == hashlib.sha256(request["raw"]).hexdigest()
     assert request["body"]["code"] == "KQ7M-2RTX"
     assert set(request["body"]) == {"code", "public_key", "hostname", "pdt_version"}
     info, key = autoidm.files(CUSTOMER)
@@ -373,16 +376,17 @@ def test_a_retry_after_a_failed_register_sends_the_same_public_key(backend):
     (404, "unknown_code", "AutoIDM does not know the code KQ7M-2RTX, or it expired."),
     (409, "code_used", "Another computer already used the code KQ7M-2RTX."),
     (400, "bad_request", "AutoIDM answered HTTP 400: code has the wrong format"),
+    (403, "", "Wait 5 minutes, then run this command again."),
 ])
 def test_register_names_each_refusal_and_writes_no_registration(backend, capsys, status, code,
                                                                 said):
     url, _seen, answers = backend
     answers.append((status, {"error": code, "message": "code has the wrong format"}))
     assert register_cli.register("KQ7M-2RTX", url) == 1
-    assert said in capsys.readouterr().out
+    assert said in " ".join(capsys.readouterr().out.split())
     assert not autoidm.files(CUSTOMER)[0].exists()
     # A code AutoIDM will never take again leaves no pending key; any other refusal keeps it.
-    assert bool(list(autoidm.folder().glob("pending-*.key"))) == (code == "bad_request")
+    assert bool(list(autoidm.folder().glob("pending-*.key"))) == (code in ("bad_request", ""))
 
 
 def test_register_for_a_customer_this_computer_has_stops_and_names_the_file(backend, capsys):
@@ -473,6 +477,7 @@ def test_an_upload_sends_the_presigned_fields_and_the_file_as_multipart(backend)
     assert autoidm.upload(found, body, b"line one\n") == "uploads/x/a.log"
     assert seen[0]["body"] == {"version": 1, **body, "size": 9}
     assert seen[1]["path"] == "/bucket"
+    assert seen[1]["body_hash"] is None
     assert seen[1]["content_type"].startswith("multipart/form-data; boundary=")
     raw = seen[1]["raw"]
     assert b'name="key"\r\n\r\nuploads/x/a.log\r\n' in raw

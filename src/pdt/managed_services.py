@@ -253,7 +253,9 @@ class Sender:
             return (f"AutoIDM refused the cloud registration "
                     f"{console.value(found.installation_id)} of {console.value(self.app)} "
                     f"({console.value(autoidm.ID_ENV)} in the app's secret), so it got nothing "
-                    "from this run. Ask AutoIDM whether it was revoked.")
+                    f"from this run. To make a new one, run "
+                    f"{console.value(f'pdt deploy {self.app} --force')} on a computer that is "
+                    "registered to AutoIDM.")
         key = Path(found.source).with_suffix(".key")
         return (f"AutoIDM refused the registration {console.value(found.installation_id)} in "
                 f"{console.value(found.source)}, so it got nothing from this run. Ask AutoIDM "

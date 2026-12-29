@@ -37,6 +37,8 @@ AUDIENCE = "pdt-backend"
 TOKEN_SECONDS = 300
 TIMEOUT_SECONDS = 10
 UPLOAD_TIMEOUT_SECONDS = 300
+# CloudFront refuses a POST to the backend without the SHA-256 of its body in this header.
+BODY_HASH_HEADER = "x-amz-content-sha256"
 
 
 class AutoidmError(RuntimeError):
@@ -172,7 +174,9 @@ def answered(answer: dict, what: str, *names: str) -> dict:
 
 def register(api_url: str, body: dict) -> dict:
     from pdt import managed_services
-    answer = answered(send(f"{api_url.rstrip('/')}/v1/register", json.dumps(body).encode(), {}),
+    data = json.dumps(body).encode()
+    answer = answered(send(f"{api_url.rstrip('/')}/v1/register", data,
+                           {BODY_HASH_HEADER: hashlib.sha256(data).hexdigest()}),
                       "/v1/register", "installation_id", "customer_id")
     if not managed_services.CUSTOMER.fullmatch(answer["customer_id"]):
         raise AutoidmError(f"AutoIDM answered /v1/register with the customer ID "
@@ -182,7 +186,9 @@ def register(api_url: str, body: dict) -> dict:
 
 def post(found: Registration, path: str, body: dict) -> dict:
     data = json.dumps(body).encode()
-    return send(found.api_url + path, data, {"Authorization": f"Bearer {token(found, data)}"})
+    return send(found.api_url + path, data, {
+        "Authorization": f"Bearer {token(found, data)}",
+        BODY_HASH_HEADER: hashlib.sha256(data).hexdigest()})
 
 
 def upload(found: Registration, body: dict, data: bytes) -> str:

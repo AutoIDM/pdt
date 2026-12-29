@@ -181,6 +181,16 @@ def test_the_place_names_the_provider_the_account_and_the_region(platform, place
     assert managed_services.place(platform) == place
 
 
+def test_a_forced_deploy_replaces_the_registration_only_on_a_registered_computer(
+        project, folder, warned, monkeypatch):
+    managed(project)
+    monkeypatch.setenv(deploy_common.FORCE_ENV, "1")
+    current = json.dumps(REGISTRATION)
+    assert deploy_common.registration_secrets(current) == REGISTRATION
+    registered("https://api.example")
+    assert deploy_common.registration_secrets(current) == dict.fromkeys(autoidm.SECRET_NAMES, "")
+
+
 def test_a_deploy_replaces_a_registration_at_another_address(project, folder, warned, capsys):
     managed(project)
     registered("https://pdt.example")

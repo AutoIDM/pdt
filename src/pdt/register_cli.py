@@ -96,6 +96,9 @@ def register(code: str, api_url: str) -> int:
             elif e.code == "code_used":
                 console.error(f"Another computer already used the code {console.value(code)}. "
                               "Ask AutoIDM for a new code.")
+            elif not e.code and e.status in (403, 429, 502, 503, 504):
+                console.error(f"{console.escape(str(e))}. Wait 5 minutes, then run this command "
+                              "again.")
             else:
                 console.error(console.escape(str(e)))
             return 1
