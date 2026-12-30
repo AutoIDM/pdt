@@ -7,10 +7,11 @@ from pathlib import Path
 import pytest
 
 from conftest import add_app, plain
+from pdt import deploy as deploy_module
 from pdt import deploy_google_cloud as google
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, FORCE_ENV, LIFECYCLE_MODULES, REBUILD_ENV, CostEstimate,
-    store_suffix, target_labels)
+    BUILD_TAG, DEPLOY_TAG, FORCE_ENV, LIFECYCLE_MODULES, MAX_COST_ENV, OVER_COST, OWNER_TAG,
+    REBUILD_ENV, CostEstimate, encode_owner, store_suffix, target_labels)
 
 IMAGE = "us-central1-docker.pkg.dev/my-project/pdt/report:latest"
 BUILDER = "pdt-builder@my-project.iam.gserviceaccount.com"
@@ -113,7 +114,8 @@ def deploy_app(project, monkeypatch, fake, cloud):
     monkeypatch.setattr(subprocess, "run", fake)
     monkeypatch.setattr(google, "build_in_cloud", lambda app, builder, platform: cloud)
     monkeypatch.setattr(google, "preflight", lambda app, project, assume_yes: "my-project")
-    monkeypatch.setattr(google, "confirm", lambda actions, assume_yes, cost=None: True)
+    monkeypatch.setattr(google, "confirm",
+                        lambda actions, assume_yes, cost=None, before_price=False: True)
     monkeypatch.setattr(google, "cost_estimate", lambda *args, **kwargs: CostEstimate([], "", ""))
     monkeypatch.setattr(google, "gather_secrets", lambda app: {})
     monkeypatch.setattr(google.regions, "local_currency", lambda: "USD")
@@ -387,7 +389,8 @@ def test_a_job_whose_env_values_changed_gets_a_new_secret_version_and_no_other_w
     app = deploy_app(project, monkeypatch, fake, cloud=False)
     values = {"TOKEN": "new"}
     monkeypatch.setattr(google, "gather_secrets", lambda app: values)
-    monkeypatch.setattr(google, "confirm", lambda actions, assume_yes, cost=None: True)
+    monkeypatch.setattr(google, "confirm",
+                        lambda actions, assume_yes, cost=None, before_price=False: True)
     monkeypatch.setattr(google, "build_in_cloud", lambda *args: pytest.fail("checked Docker"))
     deployed = {"managed-by": "pdt", **target_of(app, {"TOKEN": "old"})}
     puts = label_api(monkeypatch, fake, deployed)
@@ -446,7 +449,8 @@ def destroy_fake(builder=True, bucket=True, other_jobs=()):
 
 def destroy_app(project, monkeypatch, fake, unreachable=()):
     app = deploy_app(project, monkeypatch, fake, cloud=False)
-    monkeypatch.setattr(google, "confirm", lambda actions, assume_yes, cost=None: True)
+    monkeypatch.setattr(google, "confirm",
+                        lambda actions, assume_yes, cost=None, before_price=False: True)
     monkeypatch.setattr(google, "cloud_run_list", lambda project, kind: (
         fake.found.get(("run", kind, "list"), []), list(unreachable), ""))
     list_json = google.list_json
@@ -1098,3 +1102,66 @@ def test_destroy_keeps_a_bucket_pdt_does_not_manage(project, monkeypatch):
     fake.found[("storage", "buckets", "describe", f"gs://{BUILDS}")] = {"labels": {}}
     google.destroy(destroy_app(project, monkeypatch, fake), True)
     assert fake.ran("storage", "rm") == []
+
+
+def owned(app, owner="jane.doe+it@example.com"):
+    return app | {"owner": owner, "platform": app["platform"] | {"provider": "google-cloud"}}
+
+
+def test_the_owner_label_is_written_last_and_a_new_owner_builds_no_image(project, monkeypatch):
+    fake = FakeGcloud()
+    app = owned(deploy_app(project, monkeypatch, fake, cloud=False))
+    monkeypatch.setattr(google, "build_image", lambda *args: None)
+    old = {"managed-by": "pdt", OWNER_TAG: "old", **target_of(app | {"owner": "old@example.com"})}
+    puts = label_api(monkeypatch, fake, old)
+    assert google.deploy(app, True) == 0
+    [(removed, _), (_updated, _), (written, _)] = puts
+    assert OWNER_TAG not in removed
+    assert written[OWNER_TAG] == encode_owner(app["owner"])
+
+
+def test_a_deploy_of_the_secret_alone_keeps_the_owner_label(project, monkeypatch):
+    fake = FakeGcloud()
+    app = owned(deploy_app(project, monkeypatch, fake, cloud=False))
+    monkeypatch.setattr(google, "gather_secrets", lambda app: {"TOKEN": "new"})
+    puts = label_api(monkeypatch, fake, {
+        "managed-by": "pdt", OWNER_TAG: encode_owner(app["owner"]),
+        **target_of(app, {"TOKEN": "old"})})
+    assert google.deploy(app, True) == 0
+    [(written, _)] = puts
+    assert written[OWNER_TAG] == encode_owner(app["owner"])
+
+
+@pytest.mark.parametrize("plan_only", [False, True])
+@pytest.mark.parametrize("secret_only", [False, True])
+def test_the_cost_limit_stops_a_job_before_any_change(project, monkeypatch, capsys, plan_only,
+                                                      secret_only):
+    fake = FakeGcloud()
+    app = deploy_app(project, monkeypatch, fake, cloud=False)
+    monkeypatch.setattr(google, "confirm", deploy_module.confirm)
+    monkeypatch.setattr(google, "cost_estimate",
+                        lambda *args, **kwargs: CostEstimate([("Cloud Run", 5.5)], "list prices"))
+    monkeypatch.setattr(google, "build_image", lambda *args: pytest.fail("built"))
+    monkeypatch.setattr(google, "gather_secrets", lambda app: {"TOKEN": "new"})
+    held = target_of(app, {"TOKEN": "old"}) if secret_only else {}
+    puts = label_api(monkeypatch, fake, {"managed-by": "pdt", **held})
+    monkeypatch.setenv(MAX_COST_ENV, "5")
+    if plan_only:
+        assert google.deploy(app, True, True) == OVER_COST
+    else:
+        with pytest.raises(SystemExit) as stopped:
+            google.deploy(app, True)
+        assert stopped.value.code == OVER_COST
+    assert puts == []
+    assert not any({"create", "add", "update", "deploy"} & set(call) for call in fake.calls)
+    assert "$USD5.50 a month is above --max-monthly-cost 5" in " ".join(
+        capsys.readouterr().out.split())
+
+
+def test_an_api_the_prices_need_is_enabled_under_a_cost_limit(monkeypatch):
+    calls = []
+    monkeypatch.setenv(MAX_COST_ENV, "5")
+    monkeypatch.setattr(google, "rest_list", lambda *args: [])
+    monkeypatch.setattr(google, "run_quiet", lambda *args, **kwargs: calls.append(args) or "")
+    assert google.ensure_apis("p", True, ("run.googleapis.com",)) is False
+    assert calls == [("services", "enable", "run.googleapis.com", "--project", "p")]

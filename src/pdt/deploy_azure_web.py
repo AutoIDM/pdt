@@ -100,7 +100,7 @@ from pdt.deploy_azure_container_apps import (
 )
 from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, FORCE_ENV, CostEstimate, build_in_cloud, convert_from_usd, ensure_image, fail, gather_secrets,
-    image_action, report_cloud_name, report_url, run_secrets, skip_unchanged, store_cost_label, target_labels,
+    fail_unpriced, image_action, owner_action, owner_tags, report_cloud_name, report_url, run_secrets, skip_unchanged, store_cost_label, target_labels,
     require_start_jobs, warn_if_locked)
 
 APP_CONTAINER = "app"
@@ -811,8 +811,7 @@ def web_cost(app: dict, settings: dict, price_read: Future, usage: tuple[int, in
                 items.append((f"Requests: {requests:,.0f} a month (2 million free)",
                               (requests - FREE_REQUESTS) / 1_000_000 * extra["requests"]))
     except Exception as exc:
-        fail(f"could not calculate the required monthly cost estimate: "
-             f"{console.escape(str(exc))}")
+        fail_unpriced(console.escape(str(exc)))
     items += [(web_app.GATES["azure", "microsoft"], 0.0),
               ("Container Registry (Basic, shared)", unit["registry"] * 30.44)]
     items.append((f"Key Vault: {num_secrets + 1} secret(s), read at each start", 0.0))
@@ -1044,6 +1043,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             actions.append(console.Markup(f"let the members of {console.value(group_name)} enter"))
         for user_name in app["auth"].get("allowed_users") or []:
             actions.append(console.Markup(f"let {console.value(user_name)} enter"))
+    owner = owner_tags(app)
+    actions += owner_action(app, f"Container App {console.value(resource_name)}", owner)
     cost = web_cost(app, settings, state["price_read"], usage, 1 if values else 0)
     if plan_only:
         return show_plan(actions, cost)
@@ -1190,7 +1191,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if signin:
         signin_tags = {SIGNIN_END_TAG: signin["endDateTime"][:10],
                        SIGNIN_RENEW_TAG: renew_day(signin)}
-    if not write_tags(settings, resource_name, job_tags(name, fingerprint) | target | signin_tags):
+    if not write_tags(settings, resource_name,
+                      job_tags(name, fingerprint) | target | signin_tags | owner):
         console.warn(f"Writing tag {console.value(DEPLOY_TAG)} on Container App "
                      f"{console.value(resource_name)} failed, so the next deploy deploys every "
                      "resource again.")

@@ -58,7 +58,7 @@ SCHEDULE_SHORTHAND = {
 ROOT_KEYS = {"platform", "apps", "docker-build", "alerts", "error-watch", "pdt_migration"}
 APP_KEYS = {"name", "app_profile", "schedule", "timezone", "platform", "config", "env", "storage",
             "enabled", "run_scripts", "continue_on_error", "pause", "docker-build", "alerts",
-            "web", "job", "resources", "permissions"}
+            "web", "job", "resources", "permissions", "owner"}
 # The keys of a job's `job:` section. `schedule` and `timezone` also work at the top level of
 # the app, where older apps have them.
 JOB_KEYS = {"schedule", "timezone"}
@@ -104,6 +104,7 @@ KEY_HOME = {
     "env": APP_LEVEL,
     "storage": APP_LEVEL,
     "permissions": APP_LEVEL,
+    "owner": APP_LEVEL,
     "enabled": APP_LEVEL,
     "run_scripts": APP_LEVEL,
     "continue_on_error": APP_LEVEL,
@@ -415,6 +416,7 @@ def merged_app(name: str) -> dict:
                       or mapping(entry, "resources", entry_where)),
         "auth": (auth_section(mapping(own, "web", own_where), own_where)
                  or auth_section(mapping(entry, "web", entry_where), entry_where)),
+        "owner": own.get("owner", entry.get("owner")),
         "enabled": own.get("enabled", entry.get("enabled", True)),
         "run_scripts": own.get("run_scripts", entry.get("run_scripts")),
         "continue_on_error": own.get("continue_on_error", entry.get("continue_on_error", False)),
@@ -1340,6 +1342,10 @@ def validate_app(name: str) -> list[str]:
                     storage_problems(app, own.get("storage", entry.get("storage", True))))
     problems.extend(f"{where}: {problem}" for problem in
                     permissions_problems(app, own.get("permissions", entry.get("permissions"))))
+    if "owner" in own or "owner" in entry:
+        problem = owner_problem(app["owner"])
+        if problem != "":
+            problems.append(f"{where}: {problem}")
     if not isinstance(app["enabled"], bool):
         problems.append(f"{where}: enabled must be true or false")
     if not isinstance(app["continue_on_error"], bool):
@@ -1354,6 +1360,21 @@ def validate_app(name: str) -> list[str]:
         problems.append(f"{app['docker_build_from']}: docker-build must be "
                         f"{', '.join(DOCKER_BUILDS[:-1])}, or {DOCKER_BUILDS[-1]}")
     return problems
+
+
+# An email address of ASCII characters: the clouds that hold it take no others.
+EMAIL_ADDRESS = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}"
+                           r"@(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+"
+                           r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?")
+EMAIL_MAX = 254
+
+
+def owner_problem(owner) -> str:
+    if (isinstance(owner, str) and len(owner) <= EMAIL_MAX
+            and EMAIL_ADDRESS.fullmatch(owner)):
+        return ""
+    return ("owner must be one email address, such as jane@example.com: the person who answers "
+            "for this app")
 
 
 STORE_NAMES = {"aws": "AWS", "azure": "Azure", "google-cloud": "Google Cloud", "windows": "Windows"}

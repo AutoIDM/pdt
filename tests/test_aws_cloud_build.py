@@ -8,9 +8,12 @@ import yaml
 from botocore.exceptions import ClientError
 
 from conftest import add_app, plain
+from pdt import deploy as deploy_module
 from pdt import deploy_aws_batch as batch_deploy
 from pdt.deploy_aws import store_read_statements
-from pdt.deploy_common import BUILD_TAG, DEPLOY_TAG, FORCE_ENV, REBUILD_ENV, SECRET_TAG, store_name
+from pdt.deploy_common import (
+    BUILD_TAG, DEPLOY_TAG, FORCE_ENV, MAX_COST_ENV, OVER_COST, OWNER_TAG, REBUILD_ENV, SECRET_TAG,
+    CostEstimate, store_name)
 from pdt.deploy_aws_batch import (
     BUILD_LOG_GROUP, BUILD_PROJECT, BUILD_ROLE, REPOSITORY,
     build_bucket,
@@ -227,7 +230,7 @@ def deploy(project, monkeypatch):
         command) or SimpleNamespace(returncode=0, stdout="", stderr=""))
 
     def run(cloud: bool, status="SUCCEEDED", revisions=(), digest="sha256:abc", plan=False,
-            secrets=None, storage_read=()):
+            secrets=None, storage_read=(), owner=None):
         monkeypatch.setattr(batch_deploy, "build_in_cloud",
                             lambda app, builder, image_platform: cloud)
         monkeypatch.setattr(batch_deploy, "active_job_definitions",
@@ -241,11 +244,11 @@ def deploy(project, monkeypatch):
         monkeypatch.setattr(batch_deploy, "batch_clients", lambda session: fakes)
         app = {"name": "my-app", "dir": app_dir, "storage": False,
                "storage_read": list(storage_read), "schedule": "0 6 * * *",
-               "timezone": "UTC", "pause": False, "platform": {"provider": "aws"}}
+               "timezone": "UTC", "pause": False, "platform": {"provider": "aws"}, "owner": owner}
         try:
             code = batch_deploy.deploy(app, assume_yes=not plan, plan_only=plan)
-        except SystemExit:
-            code = "failed"
+        except SystemExit as stopped:
+            code = "failed" if stopped.code == 1 else stopped.code
         return code, fakes, commands, roles, log_groups
     return run
 
@@ -639,3 +642,47 @@ def test_a_secret_write_that_fails_keeps_the_tags_so_the_next_deploy_writes_it_a
                                                    secrets=secrets)
     assert code == "failed"
     assert fakes["batch"].calls == []
+
+
+def test_the_owner_tag_is_written_last_as_it_is_and_removed_with_the_owner(deploy):
+    _code, fakes, *_rest = deploy(cloud=False, owner="jane.doe+it@example.com")
+    [(_action, _arn, tags)] = fakes["batch"].calls
+    assert tags[OWNER_TAG] == "jane.doe+it@example.com"
+    _code, fakes, *_rest = deploy(cloud=False, revisions=labeled(tags))
+    removed, written = fakes["batch"].calls
+    assert removed == ("untag", ARN, [DEPLOY_TAG, OWNER_TAG])
+    assert OWNER_TAG not in written[2]
+
+
+@pytest.mark.parametrize("plan", [False, True])
+@pytest.mark.parametrize("secret_only", [False, True])
+def test_the_cost_limit_stops_a_deploy_before_any_change(deploy, monkeypatch, capsys, plan,
+                                                         secret_only):
+    monkeypatch.setattr(batch_deploy, "gather_secrets", lambda app: {"TOKEN": "old"})
+    revisions = labeled(written_tags(deploy)) if secret_only else ()
+    monkeypatch.setattr(batch_deploy, "gather_secrets", lambda app: {"TOKEN": "new"})
+    monkeypatch.setattr(batch_deploy, "confirm", deploy_module.confirm)
+    monkeypatch.setattr(batch_deploy, "cost_estimate_for",
+                        lambda *args: CostEstimate([("Batch", 5.5)], "list prices"))
+    monkeypatch.setenv(MAX_COST_ENV, "5")
+    code, fakes, commands, _roles, _logs = deploy(cloud=False, revisions=revisions, plan=plan)
+    assert code == OVER_COST
+    assert commands == [] and fakes["definitions"] == [] and fakes["batch"].calls == []
+    assert "is above --max-monthly-cost 5" in " ".join(capsys.readouterr().out.split())
+
+
+@pytest.mark.parametrize("limit, code", [(None, 1), ("5", OVER_COST)])
+def test_prices_that_cannot_be_read_stop_with_the_cost_exit_code_only_under_a_limit(
+        monkeypatch, limit, code):
+    monkeypatch.delenv(MAX_COST_ENV, raising=False)
+    if limit:
+        monkeypatch.setenv(MAX_COST_ENV, limit)
+
+    def unread(*args):
+        raise OSError("no answer")
+
+    monkeypatch.setattr(batch_deploy, "list_price", unread)
+    with pytest.raises(SystemExit) as stopped:
+        batch_deploy.cost_estimate_for(None, {}, "us-east-1", "0 0 * * *", False, None, "USD",
+                                       None)
+    assert stopped.value.code == code

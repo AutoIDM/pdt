@@ -387,7 +387,7 @@ def test_health_with_an_app_and_all_is_refused(project, monkeypatch, capsys):
 def fake_deploys(monkeypatch, codes, seconds=0.0):
     calls = []
 
-    def fake_deploy(name, assume_yes=False, run=None, rebuild=False, force=False):
+    def fake_deploy(name, assume_yes=False, run=None, rebuild=False, force=False, max_cost=None):
         assert run is False
         calls.append((name, assume_yes))
         return codes.get(name, 0)
@@ -862,7 +862,7 @@ def test_health_and_list_json_give_a_web_app_its_url_and_a_job_none(project, mon
 
 PARSER_COMMANDS = cli.build_parser().commands
 JSON_COMMANDS = [name for name, command in PARSER_COMMANDS.items()
-                 if "--json" in command._option_string_actions]
+                 if "--json" in command._option_string_actions and name != "deploy"]
 
 
 def no_apps(project, monkeypatch):
@@ -991,7 +991,7 @@ def test_list_json_has_the_fields_the_table_shows(project, monkeypatch, capsys):
     records = {record["name"]: record for record in json.loads(capsys.readouterr().out)}
     assert records["hello-world"] == {"name": "hello-world", "profile": "job", "schedule": "daily",
                                       "platform": "azure", "enabled": True, "paused": False,
-                                      "error": None, "url": None}
+                                      "error": None, "url": None, "owner": None}
     assert records["not-ready"]["enabled"] is False
     assert records["broken"]["platform"] is None
     assert records["broken"]["error"]

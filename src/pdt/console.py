@@ -481,6 +481,11 @@ def name(text: str) -> None:
     _print(f"  [bold]{escape(text)}[/]")
 
 
+def plain(text: str) -> str:
+    """`text` without its markup: a Markup as a person reads it, any other text as it is."""
+    return Text.from_markup(text, emoji=False).plain if isinstance(text, Markup) else str(text)
+
+
 class Markup(str):
     """Text that is already rich markup, such as a plan line. deploy.confirm escapes
     every plan line that is not one."""

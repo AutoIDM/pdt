@@ -8,7 +8,7 @@ Before creating or changing any cloud resources, preview the exact resource plan
 pdt deploy my-report --plan
 ```
 
-`pdt deploy APP --plan` asks no questions, creates or changes no cloud resources (except enabling free required Google Cloud APIs needed to read and price the project), and does not modify `pdt.yml` or `.pdt/state`.
+`pdt deploy APP --plan` asks no questions, creates or changes no cloud resources (except enabling free required Google Cloud APIs needed to read and price the project), and does not modify `pdt.yml` or `.pdt/state`. Add `--json` to get the plan [as JSON](commands.md#the-json-of-a-deploy).
 
 ## Deploy
 
@@ -23,6 +23,25 @@ pdt builds the image again only when something in it changed: the app folder, th
 On AWS, Azure, and Google Cloud, deploy skips unchanged apps. When only the `.env` values of a job changed, deploy updates only its secret. Add `--force` to deploy an app anyway, for example after someone changed a resource in the cloud console.
 
 The cost estimate shows prices in the currency of your computer's regional setting, or in US dollars when pdt cannot read it. pdt takes the price in that currency from the cloud when the cloud lists one. Otherwise it converts from US dollars at the cloud's own exchange rate, or at the European Central Bank's daily reference rate, and the estimate names the rate it used.
+
+### Setting a cost limit (`--max-monthly-cost`)
+
+```
+pdt deploy my-report --yes --max-monthly-cost 25
+```
+
+With `--max-monthly-cost N`, pdt compares the estimate with `N` after it reads the prices and before it changes anything. This matters most with `--yes`, where no person reads the estimate. `N` is in the currency the estimate shows, which can differ between computers. The limit covers what the estimate covers: it does not cap the bill, and the estimate names what it leaves out. With `--all`, pdt checks each app alone, not their sum.
+
+| Scenario | What happens | What to do |
+| --- | --- | --- |
+| The estimate is `N` or less | The deploy goes on. | Nothing. |
+| The estimate is above `N` | pdt prints both amounts and exits `11`. Nothing is deployed. | Lower the app's cost (its schedule, `resources`, or `web.min_instances`), or raise `N`. |
+| pdt could not read the prices | pdt exits `11`. Nothing is deployed. | Run the command again. |
+| The app is unchanged since its last deploy | pdt exits `0` with no estimate, because it changes nothing. | Add `--force` to check the estimate again. |
+| Only the `.env` values of a job changed | pdt runs the full deploy instead of the update of the secret alone, which has no estimate. | Nothing. |
+| `pdt.yml` moves the app to another place | pdt exits `1`, because a move removes the app from the old place before the new place has a price. | Deploy the move without the limit. |
+
+On Google Cloud, a deploy can enable the free APIs that the prices and the project need before it compares, as `--plan` does.
 
 For a **scheduled job**, after each deploy pdt asks `Start a run now and show its log? [y/N]`. Typing `y` starts one run (as `pdt run my-report --deployed` does) and prints the run's log lines as they arrive (as `pdt logs my-report --follow` does). The deploy then exits with the run's result: `0` when the run succeeded, `1` when it failed. Because a run can have side effects—such as sending email—the default is no. With `--yes`, or with no terminal (a build server), pdt does not ask and starts no run. Add `--run` to start the run and follow its log with no question.
 

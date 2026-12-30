@@ -62,8 +62,9 @@ from pdt.deploy_aws import (
     with_role_propagation_retry,
 )
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, ensure_image, fail,
-    gather_secrets, image_action, only_secrets_changed, report_job_page, require_start_jobs,
+    BUILD_TAG, DEPLOY_TAG, LAST_TAGS, CostEstimate, build_in_cloud, ensure_image, fail,
+    fail_unpriced, gather_secrets, image_action, only_secrets_changed, owner_action, owner_tags,
+    report_job_page, require_start_jobs,
     run_build, run_secrets, secret_contents, skip_unchanged, ssh_build_args, store_kept_line, store_name,
     store_plan_lines, store_suffix, target_labels, warn_if_locked,
 )
@@ -856,8 +857,7 @@ def cost_estimate_for(logs, names: dict[str, str], region: str, cron: str,
         if usage is not None:
             items.append(store_cost(usage, region))
     except Exception as exc:
-        fail(f"could not calculate the required monthly cost estimate: "
-             f"{console.escape(str(exc))}")
+        fail_unpriced(console.escape(str(exc)))
     return cost_estimate(
         region, items,
         "excludes EventBridge Scheduler free tier, ECR storage, and CloudWatch Logs usage",
@@ -1055,6 +1055,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                                f"{console.value(resource_names(other)['job_definition'])} "
                                "(batch:SubmitJob)")
                 for other in app.get("permissions_start", [])]
+    owner = owner_tags(app)
+    actions += owner_action(app, f"Batch job definition {console.value(names['job_definition'])}",
+                            owner)
     estimate = cost_estimate_for(clients["logs"], names, region, cron, schedule_exists, usage,
                                  regions.local_currency(), size)
     wait_for_permissions()
@@ -1064,7 +1067,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         console.warn("Aborted; nothing was changed.")
         return DECLINED
 
-    labels = [tag for tag in (DEPLOY_TAG, SECRET_TAG) if tag in recorded]
+    labels = [tag for tag in LAST_TAGS if tag in recorded]
     if labels:
         clients["batch"].untag_resource(resourceArn=revisions[0]["jobDefinitionArn"],
                                         tagKeys=labels)
@@ -1117,7 +1120,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     definition = ensure_job_definition(clients["batch"], desired, image_digest, fingerprint)
     ensure_schedule(clients["scheduler"], names["schedule"], expression,
                     app["timezone"], scheduler_role, submit_job_target(names), app["pause"])
-    write_deploy_tags(clients["batch"], definition, names["job_definition"], target)
+    write_deploy_tags(clients["batch"], definition, names["job_definition"],
+                      target | owner)
     report_job_page(console_url(session, page + definition))
     console.done(f"Deployed {console.value(app['name'])}.")
     return 0

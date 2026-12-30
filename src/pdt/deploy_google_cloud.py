@@ -102,10 +102,11 @@ from pdt import lifecycle
 from pdt import regions
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, SECRET_TAG, STORE_TAGS, CostEstimate, build_in_cloud, cached_price,
+    BUILD_TAG, DEPLOY_TAG, LAST_TAGS, STORE_TAGS, CostEstimate, build_in_cloud, cached_price,
     convert_from_usd, ensure_image, fail, fetch_json, gather_secrets, image_action,
     require_start_jobs,
-    only_secrets_changed, report_job_page, run_build, run_main, run_secrets, secret_contents,
+    fail_unpriced, only_secrets_changed, owner_action, owner_tags, report_job_page, run_build,
+    run_main, run_secrets, secret_contents,
     skip_unchanged, ssh_build_args, store_cost_label, store_kept_line, store_name,
     store_plan_lines, store_suffix, target_labels, warn_if_locked)
 from pdt import runs_cli
@@ -563,7 +564,7 @@ def run_job_body(current: dict | None, job: str, project: str, image: str, sa: s
         secret_env = [{"name": "PDT_ENV_JSON",
                        "valueFrom": {"secretKeyRef": {"key": "latest", "name": sid}}}]
     found_labels = {key: value for key, value in (metadata.get("labels") or {}).items()
-                    if key not in (DEPLOY_TAG, SECRET_TAG)}
+                    if key not in LAST_TAGS}
     template_labels = (template.get("metadata") or {}).get("labels") or {}
     # As Cloud Run writes a size: vCPU in thousandths ("1000m"), memory in MiB ("512Mi"); so a
     # job already at this size compares equal as text.
@@ -648,10 +649,10 @@ def record_deploy(kind: str, name: str, region: str, project: str,
 def write_deploy_labels(kind: str, name: str, resource: dict, region: str, project: str,
                         target: dict[str, str]) -> bool:
     """Replace the Cloud Run job or service `resource`, as read, with `target` as its
-    DEPLOY_TAG and SECRET_TAG, or with neither when `target` is {}. The spec stays the same,
+    LAST_TAGS, or with none of them when `target` is {}. The spec stays the same,
     so Cloud Run makes no new revision. False when the write failed."""
     labels = {key: label for key, label in run_labels(resource).items()
-              if key not in (DEPLOY_TAG, SECRET_TAG)} | target
+              if key not in LAST_TAGS} | target
     body = {**resource, "metadata": {**(resource.get("metadata") or {}), "labels": labels}}
     try:
         api_json(run_url(kind, name, region, project), json.dumps(body).encode(), "PUT")
@@ -923,7 +924,7 @@ def ensure_apis(project: str, assume_yes: bool,
         return False
     actions = [console.Markup(f"enable {console.value(api)} in project {console.value(project)}")
                for api in missing]
-    if not confirm(actions, assume_yes):
+    if not confirm(actions, assume_yes, before_price=True):
         console.warn("Aborted; nothing was changed.")
         raise SystemExit(DECLINED)
     console.step("enabling required Google Cloud APIs")
@@ -1815,7 +1816,7 @@ def cost_estimate(project: str, region: str, cron: str, job: str, size: sizes.Si
             actions = [console.Markup(f"enable the Cloud Billing API in project "
                                       f"{console.value(project)} to calculate the required "
                                       "cost estimate")]
-            if not confirm(actions, assume_yes):
+            if not confirm(actions, assume_yes, before_price=True):
                 console.warn("Aborted; nothing was changed.")
                 raise SystemExit(DECLINED)
             console.step("enabling the Cloud Billing API")
@@ -1835,8 +1836,7 @@ def cost_estimate(project: str, region: str, cron: str, job: str, size: sizes.Si
                                      job_exists, num_secrets, assume_yes,
                                      billing_confirmed,
                                      attempt + 1, store_usage, currency, billing_wait)
-        fail(f"could not calculate the required monthly cost estimate: "
-             f"{console.escape(detail or str(exc))}")
+        fail_unpriced(console.escape(detail or str(exc)))
     converted = "" if currency == "USD" else ", converted from USD by Google Cloud"
     return CostEstimate(items, f"{region} list prices{converted}, before free tiers",
                         "excludes Artifact Registry storage", currency)
@@ -1939,7 +1939,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if skip_unchanged(app, deployed, target, plan_only):
         return 0
     if only_secrets_changed(deployed, target):
-        return deploy_secret(name, values, region, project, target, assume_yes, plan_only)
+        return deploy_secret(name, values, region, project, target | owner_tags(app),
+                             assume_yes, plan_only)
     cloud = build_in_cloud(app, "Cloud Build", "linux/amd64")
     # A plan cannot read the project, or price it, before these APIs are on, so a plan enables
     # them the way --yes does. Enabling an API costs nothing.
@@ -2145,6 +2146,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if delete_runner:
         actions.append(console.Markup(f"delete service account {console.value(runner)} "
                                       f"(no other apps use it; {later})"))
+    owner = owner_tags(app)
+    actions += owner_action(app, f"Cloud Run job {console.value(job)}", owner)
     cost = cost_estimate(project, region, cron, job, size, job_exists,
                          1 if values else 0, assume_yes, billing_confirmed,
                          store_usage=usage, currency=regions.local_currency())
@@ -2334,7 +2337,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if delete_runner:
         console.step(f"deleting service account {console.value(runner)}")
         run_quiet("iam", "service-accounts", "delete", runner, "--project", project, "--quiet")
-    record_deploy("jobs", job, region, project, target)
+    record_deploy("jobs", job, region, project, target | owner)
     console.done(f"Deployed {console.value(name)}.")
     return 0
 

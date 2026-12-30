@@ -11,7 +11,7 @@ Follow this loop whenever creating, modifying, or deploying an app:
 3. **Scaffold instead of copying folders by hand:** Run `pdt examples`, then `pdt new APP --from EXAMPLE` (or `pdt new APP --from-scripts` to generate `requirements.psd1` and `run.py` for an existing PowerShell app).
 4. **Validate before running:** Run `pdt validate --json` to catch YAML key mistakes, missing env vars, PowerShell module problems, and email config issues with zero cloud calls.
 5. **Test locally first:** Run `pdt run APP` to verify behavior on the local machine with local storage (`.pdt/storage/APP/`).
-6. **Always preview deploys before applying:** Run `pdt deploy APP --plan` and present the resource plan and monthly cost estimate to the human before deploying. Only pass `pdt deploy APP --yes` (or `--yes --run` for a job) after explicit user approval.
+6. **Always preview deploys before applying:** Run `pdt deploy APP --plan` and present the resource plan and monthly cost estimate to the human before deploying. Only pass `pdt deploy APP --yes` (or `--yes --run` for a job) after explicit user approval. Add `--json` to read the plan as data, and `--max-monthly-cost N` with the amount the user agreed to, so the deploy stops with exit code `11` when the estimate is above it.
 7. **Verify after deploy:** Check `pdt health --json`, `pdt runs APP --json`, and `pdt logs APP --failed --json` (or `pdt logs APP --json`).
 
 ## Machine-readable output (`--json`) and exit codes
@@ -20,14 +20,16 @@ Pass `--json` to keep stdout strictly valid JSON (all prompts, status lines, and
 
 | Command | JSON shape on stdout |
 | --- | --- |
-| `pdt list --json` | `[{"name", "profile", "schedule", "platform", "enabled", "paused", "error", "url"}]` (`url` is `null` for a job) |
+| `pdt list --json` | `[{"name", "profile", "schedule", "platform", "enabled", "paused", "error", "url", "owner"}]` (`url` is `null` for a job; `owner` is the email address of the person who answers for the app, or `null`) |
 | `pdt validate [APP] [--all] --json` | `{"ok": bool, "problems": [{"app": str \| null, "message": str}]}` |
+| `pdt deploy APP --plan --json` | `{"app", "provider", "place": {...}, "actions": [str], "unchanged": bool, "cost": {"amount", "currency", "prices", "excludes", "items": [{"label", "amount"}]} \| null}` |
+| `pdt deploy APP --yes --json` | `{"app", "ok": bool, "url", "unchanged": bool, "cost"}` (`ok` is `false` and the exit code is not `0` when the deploy failed) |
 | `pdt health [APP] [--all] --json` | `[{"app", "deployed", "status", "last_run", "succeeded", "runs", "url"}]` (exits `1` when any checked app failed or pdt could not read it; `deployed` is `null` when pdt could not read the app; `status` is `null` for an app that is not deployed; `url` is `null` for a job) |
 | `pdt runs APP [--include-local] [--count N] [--since ...] [--span ...] --json` | List of run records (newest first; `[]` if project has no enabled apps). With `--include-local`, each record has `"local": bool` |
 | `pdt logs APP [N] [--include-local] [--failed] [--id ID] [--errors] [--full] --json` | Log payload for the selected run (or object keyed by run ID when `--id` is repeated) |
 | `pdt storage APP ls [PATH] [--recursive] [--local] --json` | `[{"name", "files", "size", "type"}]` |
 
-Exit codes: `0` success, `1` operational/validation/health error, `2` CLI usage error, `130` interrupted.
+Exit codes: `0` success, `1` operational/validation/health error, `2` CLI usage error, `10` declined deploy or destroy, `11` deploy stopped by `--max-monthly-cost`, `130` interrupted.
 
 ## Key rules and common pitfalls
 

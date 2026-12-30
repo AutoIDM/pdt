@@ -178,6 +178,7 @@ Put these keys at the top level of the app's `pdt.yml`, or in its entry in the `
 | `permissions` | A block of [`permissions:` keys](#permissions-keys). | Empty. | Lets the app start runs of other jobs of the project. |
 | `web` | A block of [`web:` keys](#web-keys). | Empty. | Sets the port, the health check, the sign-in, the request timeout, and the instance limits of a web app. Only a web app takes it. |
 | `resources` | A block of [`resources:` keys](#resources-keys). | The provider's default size. | Sets the vCPU and memory of the app's container: each run of a job, or each instance of a web app. The `windows` provider refuses it. |
+| `owner` | One email address. | Not set. | Names the person who answers for the app. See [`owner:`](#owner). |
 | `enabled` | `true` or `false`. | `true` | With `false`, every command except `pdt list` acts as if the app is not there. `pdt destroy` still accepts the app while it is deployed. A deployed schedule keeps running. Run `pdt pause` or `pdt destroy` first. |
 | `pause` | `true` or `false`. | `false` | With `true`, the deployed schedule starts no runs. You can still start a run with `pdt run APP --deployed`. A paused web app is stopped. `pdt pause` and `pdt unpause` write this key. |
 | `docker-build` | `auto`, `local`, or `cloud`. | The top-level `pdt.yml` value, then `auto`. | Sets where a deploy builds the image. `auto` uses Docker on this computer when Docker answers, else the cloud. `local` uses only Docker. `cloud` uses only the cloud. `pdt validate` reports this key for the `windows` provider. |
@@ -208,6 +209,19 @@ env:
 ```
 
 A cron value that starts with `*` must be in quotes, for example `"*/15 * * * *"`. pdt also accepts `@daily` and the other shorthand names with `@`.
+
+### `owner:`
+
+`owner: jane@example.com` in an app's `pdt.yml` names the person who answers for the app. `pdt validate` and `pdt list --json` show it, and a deploy writes it on the app's job or web app in the cloud as `pdt-owner`, so an administrator who looks at the cloud account finds whom to ask. It gives nobody access to anything. A deploy that finds a new owner updates the tag and does not build the image again.
+
+| Provider | Where the owner is | How it is written |
+| --- | --- | --- |
+| `aws` | Tag `pdt-owner` on the Batch job definition | The address as it is. |
+| `azure` | Tag `pdt-owner` on the Container Apps Job or Container App | The address as it is. |
+| `google-cloud` | Label `pdt-owner` on the Cloud Run job or service | A label takes only `a-z`, `0-9`, `_`, and `-`, so pdt writes `.` as `_p`, `@` as `_t`, `+` as `_s`, `_` as `_u`, and any other character as `_` and its two-digit hexadecimal ASCII code (`J` is `_4a`). `jane.doe@example.com` becomes `jane_pdoe_texample_pcom`. |
+| `windows` | The description of the scheduled task | The address as it is. |
+
+When the cloud cannot hold the address, the deploy prints a warning and goes on without it: on Google Cloud when the written form is longer than 63 characters, and on AWS when the address holds a character other than letters, digits, and `_ . : / = + - @`.
 
 ### `job:` keys
 

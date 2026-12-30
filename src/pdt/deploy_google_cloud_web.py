@@ -98,7 +98,7 @@ from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, SECRET_HASH_ITERATIONS, STORE_TAGS, CostEstimate, build_in_cloud,
     cached_price, ensure_image, fail, fetch_json, gather_secrets, image_action, report_url,
-    require_start_jobs, secret_contents, skip_unchanged, store_kept_line, store_plan_lines,
+    owner_action, owner_tags, require_start_jobs, secret_contents, skip_unchanged, store_kept_line, store_plan_lines,
     target_labels, warn_if_locked)
 from pdt import google_oauth, local_signin, web_app
 from pdt.utils.env_secret import private_file
@@ -1509,6 +1509,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             stored = registry_bytes(project, region, repo)
         except Exception:  # the repository's size is a nicety; the estimate shows 0
             pass
+    owner = owner_tags(app)
+    actions += owner_action(app, f"Cloud Run service {console.value(service)}", owner)
     cost = cost_estimate(app, project, region, use, stored)
 
     if plan_only:
@@ -1625,7 +1627,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         delete_mapping(project, region, other)
     if new_mapping:
         mapping = create_mapping(project, region, domain, service)
-    gc.record_deploy("services", service, region, project, target)
+    gc.record_deploy("services", service, region, project, target | owner)
     console.done(f"Deployed {console.value(name)}: {console.value(app_url)}")
     if domain:
         show_domain(Domain(domain, project, region, url, name, interactive), mapping or {})

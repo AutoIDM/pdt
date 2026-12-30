@@ -10,9 +10,10 @@ import pytest
 from rich.text import Text
 
 from conftest import add_app, built_image
-from pdt import config, deploy_google_cloud as gc, deploy_google_cloud_web as gweb
+from pdt import config, deploy, deploy_google_cloud as gc, deploy_google_cloud_web as gweb
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, FORCE_ENV, REBUILD_ENV, SECRET_TAG, target_labels)
+    BUILD_TAG, DEPLOY_TAG, FORCE_ENV, MAX_COST_ENV, OVER_COST, OWNER_TAG, REBUILD_ENV, SECRET_TAG,
+    CostEstimate, encode_owner, target_labels)
 
 PROJECT = "my-project"
 REGION = "us-central1"
@@ -1516,3 +1517,30 @@ def test_deploying_an_unchanged_app_again_checks_its_dns(google, monkeypatch, ca
     out = " ".join(capsys.readouterr().out.split())
     assert "dashboard is unchanged since its last deploy" in out
     assert f"DNS: {DOMAIN} has no CNAME record yet" in out
+
+
+def test_a_web_deploy_writes_the_owner_label(google, monkeypatch):
+    fake = fake_cloud(monkeypatch, FakeCloud())
+    app = web_app(google, WEB_APP + "owner: jane@example.com\n")
+    puts = label_api(monkeypatch, fake, {"managed-by": "pdt", OWNER_TAG: "old"})
+    assert gweb.deploy(app, True) == 0
+    [(written, _before)] = puts
+    assert written[OWNER_TAG] == encode_owner("jane@example.com")
+
+
+@pytest.mark.parametrize("cost, message", [
+    (CostEstimate([("Cloud Run", 5.5)], "list prices"), "$USD5.50 a month is above"),
+    (None, "there is no cost estimate")])
+def test_the_cost_limit_stops_a_web_app_before_any_change(google, monkeypatch, capsys, cost,
+                                                          message):
+    fake = fake_cloud(monkeypatch, FakeCloud())
+    monkeypatch.setattr(gweb, "confirm", deploy.confirm)
+    monkeypatch.setattr(gweb, "cost_estimate", lambda *args: cost)
+    monkeypatch.setenv(MAX_COST_ENV, "5")
+    app = web_app(google)
+    assert gweb.deploy(app, True, plan_only=True) == OVER_COST
+    with pytest.raises(SystemExit) as stopped:
+        gweb.deploy(app, True)
+    assert stopped.value.code == OVER_COST
+    assert not any({"create", "deploy", "build", "add"} & set(call) for call in fake.calls)
+    assert message in " ".join(capsys.readouterr().out.split())

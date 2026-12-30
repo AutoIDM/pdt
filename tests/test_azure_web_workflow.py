@@ -9,8 +9,9 @@ from concurrent.futures import Future
 import pytest
 
 from conftest import add_app, plain
-from pdt import config, deploy_azure, deploy_azure_web as web_az
+from pdt import config, deploy, deploy_azure, deploy_azure_web as web_az
 from pdt.deploy_azure_container_apps import Release
+from pdt.deploy_common import MAX_COST_ENV, OVER_COST, OWNER_TAG, CostEstimate
 
 SETTINGS = {
     "subscription": "sub-1", "resource_group": "pdt", "region": "eastus", "suffix": "abc1234def",
@@ -645,3 +646,25 @@ def test_an_azure_web_app_has_at_most_300_instances(project, instances, valid):
     add_app(project, "site", WEB_APP + f"  max_instances: {instances}\n")
     problems = config.validate_app("site")
     assert (problems == []) is valid
+
+
+def test_a_web_deploy_writes_the_owner_tag(cloud):
+    assert web_az.deploy(site(WEB_APP + "owner: jane@example.com\n"), True) == 0
+    assert [event for event in cloud.events if event[0] == "tags"][-1][1][
+        OWNER_TAG] == "jane@example.com"
+    assert "name jane@example.com as the owner" in " ".join(plain(cloud.plan))
+
+
+@pytest.mark.parametrize("plan_only", [False, True])
+def test_the_cost_limit_stops_a_web_app_before_any_change(cloud, monkeypatch, plan_only):
+    monkeypatch.setattr(web_az, "confirm", deploy.confirm)
+    monkeypatch.setattr(web_az, "web_cost",
+                        lambda *args: CostEstimate([("Container App", 5.5)], "list prices"))
+    monkeypatch.setenv(MAX_COST_ENV, "5")
+    if plan_only:
+        assert web_az.deploy(site(), True, True) == OVER_COST
+    else:
+        with pytest.raises(SystemExit) as stopped:
+            web_az.deploy(site(), True)
+        assert stopped.value.code == OVER_COST
+    assert {event[0] for event in cloud.events} <= {"read_state", "read_roles"}

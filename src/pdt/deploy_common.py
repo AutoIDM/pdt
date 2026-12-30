@@ -161,11 +161,20 @@ BUILD_TAG = "pdt-build"
 REBUILD_ENV = "PDT_REBUILD"
 DEPLOY_TAG = "pdt-deploy"
 SECRET_TAG = "pdt-secret"
+OWNER_TAG = "pdt-owner"
+# What a deploy writes on the app's main resource as its last step, and removes at its first write.
+LAST_TAGS = (DEPLOY_TAG, SECRET_TAG, OWNER_TAG)
 FORCE_ENV = "PDT_FORCE"
 CLOUD_NAME_ENV = "PDT_CLOUD_NAME_FILE"
 JOB_PAGE_ENV = "PDT_JOB_PAGE_FILE"
 URL_ENV = "PDT_URL_FILE"
-DEPLOY_ONLY_KEYS = ("schedule", "timezone", "pause", "enabled", "job", "resources", "pdt_migration")
+REPORT_ENV = "PDT_DEPLOY_REPORT_FILE"
+MAX_COST_ENV = "PDT_MAX_MONTHLY_COST"
+# The exit code of a deploy that --max-monthly-cost stopped: the estimate is above the limit, or
+# there is no estimate. Next to deploy.DECLINED, and like it nothing was changed.
+OVER_COST = 11
+DEPLOY_ONLY_KEYS = ("schedule", "timezone", "pause", "enabled", "job", "resources", "pdt_migration",
+                    "owner")
 SECRET_HASH_ITERATIONS = 200_000
 STORE_PREFIX = "pdt-data"
 STORE_TAGS = {"managed-by": "pdt", "pdt-lifecycle": "retain"}
@@ -360,6 +369,97 @@ def target_labels(app: dict, image_platform: str, secrets: dict[str, str],
     return labels
 
 
+# A Google Cloud label value holds only a-z, 0-9, "_" and "-", and at most 63 characters. "_" is
+# the escape sign: one of these letters (none is a hex digit) for the common characters, or two
+# hex digits for any other, so decode_owner gives back exactly the address.
+LABEL_MAX = 63
+OWNER_ESCAPES = {".": "_p", "@": "_t", "+": "_s", "_": "_u"}
+
+
+def encode_owner(owner: str) -> str:
+    """An ASCII email address as a Google Cloud label value: jane.doe@example.com gives
+    jane_pdoe_texample_pcom. It can be longer than LABEL_MAX."""
+    return "".join(char if re.fullmatch(r"[a-z0-9-]", char)
+                   else OWNER_ESCAPES.get(char) or f"_{ord(char):02x}" for char in owner)
+
+
+def decode_owner(label: str) -> str:
+    """The email address that encode_owner wrote as `label`; ValueError for another text."""
+    if not re.fullmatch(r"(?:[a-z0-9-]|_[ptsu]|_[0-7][0-9a-f])*", label):
+        raise ValueError(f"{label!r} is not an owner that pdt wrote")
+    signs = {code: char for char, code in OWNER_ESCAPES.items()}
+    return re.sub(r"_(?:[ptsu]|[0-9a-f]{2})",
+                  lambda found: signs.get(found[0]) or chr(int(found[0][1:], 16)), label)
+
+
+def owner_tags(app: dict) -> dict[str, str]:
+    """The OWNER_TAG of the app's main cloud resource, or {} when the app names no owner or its
+    cloud cannot hold the address, which a warning says. AWS and Azure hold it as it is; Google
+    Cloud holds encode_owner of it."""
+    owner = app.get("owner")
+    if not owner:
+        return {}
+    provider = app["platform"].get("provider")
+    held, reason = owner, ""
+    if provider == "google-cloud":
+        held = encode_owner(owner)
+        if len(held) > LABEL_MAX:
+            reason = "the address is too long for a Google Cloud label"
+    elif provider == "aws" and not re.fullmatch(r"[A-Za-z0-9 _.:/=+@-]*", owner):
+        reason = "an AWS tag takes only letters, digits, and _ . : / = + - @"
+    if reason:
+        console.warn(f"owner {console.value(owner)} is not written in the cloud: {reason}. The "
+                     "deploy goes on without it.")
+        return {}
+    return {OWNER_TAG: held}
+
+
+def owner_action(app: dict, resource: str, tags: dict[str, str]) -> list[console.Markup]:
+    """The plan line for `tags`, from owner_tags; none when it is empty."""
+    if not tags:
+        return []
+    kind = "label" if app["platform"].get("provider") == "google-cloud" else "tag"
+    return [console.Markup(f"name {console.value(app['owner'])} as the owner on {resource} "
+                           f"({kind} {console.value(OWNER_TAG)})")]
+
+
+def report_plan(actions: list[str], cost: "CostEstimate | None", unchanged: bool = False) -> None:
+    """Hand the plan to `pdt deploy --json`. A later plan of the same deploy replaces it. `found`
+    holds the place values that a plan found and did not save (config.PLAN_ENV)."""
+    path = os.environ.get(REPORT_ENV)
+    if path:
+        Path(path).write_text(json.dumps({
+            "actions": [console.plain(action) for action in actions], "unchanged": unchanged,
+            "cost": cost.as_dict() if cost else None,
+            "found": (config.unsaved() or {}).get("platform", {})}), encoding="utf-8")
+
+
+def over_cost(cost: "CostEstimate | None") -> int:
+    """OVER_COST, with the error printed, when --max-monthly-cost (MAX_COST_ENV) is set and the
+    estimate is above it or missing; else 0. The amounts are those the estimate shows, to the
+    cent."""
+    limit = os.environ.get(MAX_COST_ENV)
+    if not limit:
+        return 0
+    flag = console.value(f"--max-monthly-cost {limit}")
+    if cost is None:
+        console.error(f"there is no cost estimate, so pdt cannot tell whether the app stays "
+                      f"within {flag}; nothing was deployed")
+        return OVER_COST
+    if cost.total() <= float(limit):
+        return 0
+    amount = f"{console.currency_prefix(cost.currency)}{cost.total():.2f}"
+    console.error(f"the estimate of {console.value(amount)} a month is above {flag}; nothing was "
+                  "deployed")
+    return OVER_COST
+
+
+def fail_unpriced(reason: str) -> None:
+    """Stop a deploy whose prices could not be read."""
+    console.error(f"could not calculate the required monthly cost estimate: {reason}")
+    raise SystemExit(OVER_COST if os.environ.get(MAX_COST_ENV) else 1)
+
+
 def forced() -> bool:
     return bool(os.environ.get(FORCE_ENV) or os.environ.get(REBUILD_ENV))
 
@@ -393,6 +493,7 @@ def skip_unchanged(app: dict, deployed: dict, target: dict[str, str], plan_only:
     """
     if forced() or any(deployed.get(tag) != target.get(tag) for tag in (DEPLOY_TAG, SECRET_TAG)):
         return False
+    report_plan([], None, unchanged=True)
     name = app["name"]
     if plan_only:
         console.done(f"{console.value(name)} is unchanged since its last deploy, so a deploy "
@@ -407,8 +508,10 @@ def skip_unchanged(app: dict, deployed: dict, target: dict[str, str], plan_only:
 
 def only_secrets_changed(deployed: dict, target: dict[str, str]) -> bool:
     """Whether the env values are the one difference between the resource's labels `deployed`
-    and `target`, with no `--force` and no `--rebuild`."""
-    return (not forced() and deployed.get(DEPLOY_TAG) == target[DEPLOY_TAG]
+    and `target`, with no `--force` and no `--rebuild`. Never with `--max-monthly-cost`: the
+    deploy of the secret alone has no estimate to compare, so the full deploy runs."""
+    return (not forced() and not os.environ.get(MAX_COST_ENV)
+            and deployed.get(DEPLOY_TAG) == target[DEPLOY_TAG]
             and SECRET_TAG in deployed and SECRET_TAG in target
             and deployed[SECRET_TAG] != target[SECRET_TAG])
 
@@ -464,6 +567,16 @@ class CostEstimate:
     prices: str
     excludes: str = ""
     currency: str = "USD"
+
+    def total(self) -> float:
+        """The total as `show` prints it, to the cent."""
+        return round(sum(amount for _, amount in self.items), 2)
+
+    def as_dict(self) -> dict:
+        return {"amount": self.total(), "currency": self.currency, "prices": self.prices,
+                "excludes": self.excludes,
+                "items": [{"label": label, "amount": round(amount, 2)}
+                          for label, amount in self.items]}
 
     def show(self) -> None:
         console.cost(self.items, self.prices, self.excludes, self.currency)

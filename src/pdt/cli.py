@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import json
+import math
 import os
 import re
 import subprocess
@@ -148,13 +149,14 @@ def cmd_list(args) -> int:
     for name in apps:
         record = {"name": name, "profile": None, "schedule": None, "platform": None,
                   "enabled": config.is_enabled(name), "paused": None, "error": None,
-                  "url": config.deployed_url(name)}
+                  "url": config.deployed_url(name), "owner": None}
         try:
             app = config.merged_app(name)
             record["profile"] = app["app_profile"]
             record["schedule"] = app["schedule"]
             record["platform"] = app["platform"].get("provider")
             record["paused"] = app["pause"]
+            record["owner"] = app["owner"]
         except ConfigError as e:
             record["error"] = str(e)
         records.append(record)
@@ -210,6 +212,8 @@ def cmd_validate(args) -> int:
                     found = []
                 for line in [*found, *sources]:
                     console.detail(line)
+                if app["owner"]:
+                    console.detail(f"owner {console.value(app['owner'])}")
             missing = config.missing_env(app)
             if missing != "":
                 problems.append((name, f"{name}: {missing}"))
@@ -409,6 +413,17 @@ def run_lines(app: dict) -> list[str]:
                                    powershell.entry_rule(files, app["run_scripts"]))
 
 
+def monthly_cost(text: str) -> float:
+    try:
+        amount = float(text)
+    except ValueError:
+        amount = math.nan
+    if not 0 <= amount < math.inf:
+        raise argparse.ArgumentTypeError(f"{text!r} is not an amount of money; write a number "
+                                         "such as 25 or 12.50")
+    return amount
+
+
 def cmd_deploy(args) -> int:
     if args.skip_failures and not args.all:
         console.error("--skip-failures only works with --all")
@@ -417,23 +432,30 @@ def cmd_deploy(args) -> int:
         console.error("--plan shows one app's plan and deploys nothing; "
                       "leave out --all, --yes, --run, and --rebuild")
         return 1
+    if args.json and (args.all or args.run or not (args.plan or args.yes)):
+        console.error("--json works for one app, with --plan or with --yes, and starts no run; "
+                      "leave out --all and --run")
+        return 1
     if args.all:
         if args.app is not None:
             console.error("pick an app or --all, not both")
             return 1
-        return deploy_all(args.yes, args.skip_failures, args.run, args.rebuild, args.force)
-    name = choose_app(args.app, "deploy")
+        return deploy_all(args.yes, args.skip_failures, args.run, args.rebuild, args.force,
+                          args.max_monthly_cost)
+    name = choose_app(args.app, "deploy", quiet=args.json)
     if name is None:
         return 1
     return deploy.deploy(name, assume_yes=args.yes, run=args.run or None, rebuild=args.rebuild,
-                         plan_only=args.plan, force=args.force)
+                         plan_only=args.plan, force=args.force,
+                         max_cost=args.max_monthly_cost, as_json=args.json)
 
 
 ALL_WORDS = {"deploy": ("Deploying", "deployed"), "destroy": ("Destroying", "destroyed")}
 
 
 def deploy_all(assume_yes: bool, skip_failures: bool, run: bool = False,
-               rebuild: bool = False, force: bool = False) -> int:
+               rebuild: bool = False, force: bool = False,
+               max_cost: float | None = None) -> int:
     names = config.find_apps()
     if not names:
         say_no_apps()
@@ -444,10 +466,12 @@ def deploy_all(assume_yes: bool, skip_failures: bool, run: bool = False,
     if len(names) > 1 and (assume_yes or not can_prompt(None)):
         first = deploy.first_alone(names)
         names = [first, *[name for name in names if name != first]]
-        parallel = lambda rest, env: deploy.deploy_each(rest, assume_yes, rebuild, force, env)
+        parallel = lambda rest, env: deploy.deploy_each(rest, assume_yes, rebuild, force, env,
+                                                         max_cost)
     return each_app("deploy", names,
                     lambda name: deploy.deploy(name, assume_yes=assume_yes, run=False,
-                                               rebuild=rebuild, force=force),
+                                               rebuild=rebuild, force=force,
+                                               max_cost=max_cost),
                     assume_yes, skip_failures, run, parallel)
 
 
@@ -482,6 +506,7 @@ def each_app(command: str, names: list[str], act: Callable[[str], int],
     gerund, past = ALL_WORDS[command]
     ask = not skip_failures and can_prompt(None)
     failed: list[str] = []
+    codes: set[int] = set()
     deployed: list[str] = []
     failed_runs: list[str] = []
     original_env = os.environ.copy()
@@ -504,6 +529,7 @@ def each_app(command: str, names: list[str], act: Callable[[str], int],
                 deployed.append(name)
                 continue
             failed.append(name)
+            codes.add(code)
             if code == deploy.DECLINED:
                 continue
             console.error(f"{console.value(name)} did not {command}.")
@@ -535,6 +561,8 @@ def each_app(command: str, names: list[str], act: Callable[[str], int],
                      f"{', '.join(console.value(name) for name in names if name in failed)}")
     if failed_runs:
         console.warn(f"Runs that failed: {', '.join(console.value(name) for name in failed_runs)}")
+    if codes == {deploy.OVER_COST} and not failed_runs:
+        return deploy.OVER_COST
     return 1 if failed or failed_runs else 0
 
 
@@ -884,6 +912,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--plan", action="store_true",
                    help="show the plan and the monthly cost estimate, then stop; "
                         "deploys nothing and saves no config file")
+    p.add_argument("--max-monthly-cost", type=monthly_cost, metavar="N",
+                   help="stop with exit code 11, before anything changes, when the monthly cost "
+                        "estimate is above N in the currency the estimate shows, or when there "
+                        "is no estimate; with --all, checks each app alone")
+    p.add_argument("--json", action="store_true",
+                   help="with --plan or --yes, print JSON for a script or an agent")
     p.set_defaults(func=cmd_deploy)
     p = add_parser("login", help="sign in again to an app's platform")
     app = p.add_argument("app", nargs="?", help=APP_HELP)

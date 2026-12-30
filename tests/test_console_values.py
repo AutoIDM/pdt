@@ -18,7 +18,7 @@ ALLOWED = {
                "len(names)", "len(deployed)", "line", "choices", "gerund", "command", "past"},
     "deploy.py": {"tool", "line", "state", "action", "cloud_name"},
     "deploy_common.py": {"what", "where", "key", "message", "description", "count", "provider", "len(values)",
-                         "problem", "suffix",
+                         "problem", "suffix", "flag", "kind", "resource", "reason",
                          "details['tries']", "BACKOFF_MAX_TRIES", "details['wait']"},
     "deploy_aws.py": {"delay", "len(options)"},
     "deploy_aws_batch.py": {"what", "resource.label", "label", "DOCKER_PLATFORM",

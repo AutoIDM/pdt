@@ -414,7 +414,7 @@ def test_a_missing_api_is_enabled(monkeypatch):
                                       if api != "run.googleapis.com"]}])
     calls = []
     monkeypatch.setattr(gc, "run_quiet", lambda *args, **kwargs: calls.append(args) or "")
-    monkeypatch.setattr(gc, "confirm", lambda actions, assume_yes: True)
+    monkeypatch.setattr(gc, "confirm", lambda actions, assume_yes, before_price: before_price)
     assert gc.ensure_apis("p", True) is False
     assert calls == [("services", "enable", "run.googleapis.com", "--project", "p")]
 

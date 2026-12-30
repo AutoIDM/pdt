@@ -83,8 +83,9 @@ from pdt.deploy_azure import (
     store_url, store_usage, workspace_keys, workspace_resource,
 )
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, convert_from_usd,
-    ensure_image, fail, gather_secrets, image_action, only_secrets_changed, report_cloud_name,
+    BUILD_TAG, DEPLOY_TAG, LAST_TAGS, CostEstimate, build_in_cloud, convert_from_usd,
+    ensure_image, fail, fail_unpriced, gather_secrets, image_action, only_secrets_changed,
+    owner_action, owner_tags, report_cloud_name,
     report_job_page, require_start_jobs, run_build, run_secrets, secret_contents, skip_unchanged,
     ssh_build_args,
     store_cost_label, store_kept_line, target_labels, warn_if_locked)
@@ -921,8 +922,7 @@ def cost_estimate_for(region: str, cron: str, run_seconds: float | None, num_sec
         items = priced_items(config.runs_per_month(cron), *run_basis(run_seconds), num_secrets,
                              usage, unit, size)
     except Exception as exc:
-        fail(f"could not calculate the required monthly cost estimate: "
-             f"{console.escape(str(exc))}")
+        fail_unpriced(console.escape(str(exc)))
     return cost_estimate(
         region, items, "excludes ACR storage and Log Analytics ingestion", shown,
         converted)
@@ -1171,7 +1171,7 @@ def find_job(settings: dict[str, str], app_name: str) -> tuple[str, dict | None]
 
 
 def without_target(tags: dict[str, str]) -> dict[str, str]:
-    return {key: tag for key, tag in tags.items() if key not in (DEPLOY_TAG, SECRET_TAG)}
+    return {key: tag for key, tag in tags.items() if key not in LAST_TAGS}
 
 
 def place_values(settings: dict) -> dict[str, str]:
@@ -1377,7 +1377,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if skip_unchanged(app, held_tags, target, plan_only):
         return 0
     if only_secrets_changed(held_tags, target):
-        return deploy_secret(settings, name, job, values, without_target(held_tags) | target,
+        return deploy_secret(settings, name, job, values,
+                             without_target(held_tags) | target | owner_tags(app),
                              assume_yes, plan_only)
     cloud = build_in_cloud(app, "ACR Tasks", "linux/amd64")
     cron = config.cron_expression(app["schedule"])
@@ -1488,6 +1489,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                                   f'({console.value(size.describe())}): '
                                   f'"{console.value(cron)}" (UTC)'
                                   + (" (paused)" if app["pause"] else "")))
+    owner = owner_tags(app)
+    actions += owner_action(app, f"Container Apps Job {console.value(job)}", owner)
     cost = cost_estimate_for(settings["region"], cron, average_run_seconds(executions),
                              1 if values else 0, usage, state["price_read"], size)
     if plan_only:
@@ -1586,7 +1589,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     for lock in locks:
         lock.remove()
     delete_old_images(settings, name, pinned)
-    if not write_tags(settings, job, job_tags(name, fingerprint) | target):
+    if not write_tags(settings, job, job_tags(name, fingerprint) | target | owner):
         console.warn(f"Writing tag {console.value(DEPLOY_TAG)} on Container Apps Job "
                      f"{console.value(job)} failed, so the next deploy deploys every resource "
                      "again.")

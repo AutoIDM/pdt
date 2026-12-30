@@ -12,7 +12,7 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 | `pdt list [--names \| --json]` | Show every app with its profile, schedule, platform, enabled, and paused state |
 | `pdt validate [APP \| --all] [--json]` | Check project/app config files, PowerShell modules, and required env vars |
 | `pdt run APP [--deployed [--no-follow]]` | Run an app locally, or trigger/open a deployed app |
-| `pdt deploy APP [--plan \| --yes \| --run \| --rebuild \| --force]` | Preview or deploy an app (`--all [--skip-failures]` for all enabled apps) |
+| `pdt deploy APP [--plan \| --yes \| --run \| --rebuild \| --force] [--max-monthly-cost N] [--json]` | Preview or deploy an app (`--all [--skip-failures]` for all enabled apps) |
 | `pdt destroy APP [--yes]` | Remove all deployed resources for an app (`--all [--skip-failures]` for all deployed apps) |
 | `pdt login APP` | Sign in again to the app's cloud provider |
 | `pdt pause APP` / `pdt unpause APP` | Pause or resume a job's schedule, or stop/start a web app |
@@ -39,19 +39,21 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 
 ## Run and validate
 
-- **`pdt list [--names | --json]`** — Show every app in the project with its profile, schedule, platform, `enabled`, and `paused` status. `--names` prints only enabled app names (one per line). `--json` prints a JSON array of objects with `name`, `profile`, `schedule`, `platform`, `enabled`, `paused`, `error` (string or `null`), and `url`. `url` is the address of a web app that a deploy or `pdt health` on this computer recorded, and `null` for a job or an app with no record.
+- **`pdt list [--names | --json]`** — Show every app in the project with its profile, schedule, platform, `enabled`, and `paused` status. `--names` prints only enabled app names (one per line). `--json` prints a JSON array of objects with `name`, `profile`, `schedule`, `platform`, `enabled`, `paused`, `error` (string or `null`), `url`, and `owner` (the app's [`owner:`](settings.md#owner), or `null`). `url` is the address of a web app that a deploy or `pdt health` on this computer recorded, and `null` for a job or an app with no record.
 - **`pdt validate [APP] [--all] [--json]`** — Validate `pdt.yml` files, scan PowerShell scripts and modules, verify required env vars, and check email config. Exits `1` if any problem is found. With `APP`, checks the project `pdt.yml` and only that app. Inside an app folder, checks only that app unless `--all` is passed. `--json` prints `{"ok": true|false, "problems": [{"app": "..."|null, "message": "..."}]}`.
 - **`pdt run APP [--deployed [--follow | --no-follow]] [--no-sign-in]`** — Run `APP` locally using the project's config, `.env`, and `.pdt/storage/APP/`. For a web app, serves locally on `http://127.0.0.1:<port>/` and opens the browser; with `web.auth.provider: google` and your own OAuth client it [signs you in with Google](settings.md#signing-in-during-pdt-run) first, unless `--no-sign-in` is given. With `--deployed`, starts one run of a deployed job immediately (or opens a deployed web app's URL). Inside a running app whose [`permissions.start`](settings.md#permissions-keys) lists `APP`, `--deployed` starts the run as that app, the way [`jobs.start`](writing-apps.md#starting-another-job-pdtutilsjobs) does. At a terminal, `--deployed` on a job then streams the run's log until it ends and exits with the run's exit code (`0` on success, `1` on failure), as the run a deploy offers does; press `Ctrl+C` to stop watching, and the run keeps going. `--no-follow` only starts the run. With no terminal (a build server, a script, or an AI agent), it only starts the run unless you add `--follow`.
 
 ## Deploy
 
-- **`pdt deploy APP [--yes] [--plan] [--run] [--rebuild] [--force]`** — Validate, print a resource plan and monthly cost estimate, ask to proceed, build the image (or configure Task Scheduler on Windows), sync secrets, and reconcile cloud resources.
+- **`pdt deploy APP [--yes] [--plan] [--run] [--rebuild] [--force] [--max-monthly-cost N] [--json]`** — Validate, print a resource plan and monthly cost estimate, ask to proceed, build the image (or configure Task Scheduler on Windows), sync secrets, and reconcile cloud resources.
   - `--yes` (`-y`) skips confirmation prompts and starts no post-deploy run.
   - `--run` starts one run of a deployed job after deploy and follows its log without asking.
   - `--rebuild` builds and pushes the image again, and deploys the app even when it is unchanged.
   - `--force` deploys the app even when it is unchanged. On AWS, Azure, and Google Cloud, deploy skips unchanged apps.
   - `--plan` prints the plan and monthly cost estimate and exits `0` without changing any cloud resource, `pdt.yml`, or `.pdt/state`, signing in, or installing tools (except enabling free required Google Cloud APIs needed to price the project; local uv/price/scan caches may be written). Cannot be combined with `--all`, `--yes`, `--run`, or `--rebuild`. With `--force`, it shows the full plan of an unchanged app.
-- **`pdt deploy --all [--yes] [--skip-failures] [--run] [--rebuild] [--force]`** — Deploy every enabled app: one after the other at a terminal, and with `--yes` or no terminal one app alone, then the others at most 4 at once. Skips an app if you decline its plan; asks whether to skip and disable a failing app unless `--skip-failures` is set. With `--run`, runs and follows each deployed job one at a time after all deploys complete.
+  - `--max-monthly-cost N` stops the deploy with exit code `11`, before it changes anything, when the monthly cost estimate is above `N` or when there is no estimate. See [Setting a cost limit](deploy.md#setting-a-cost-limit---max-monthly-cost).
+  - `--json`, with `--plan` or `--yes`, prints one JSON object on stdout. See [the JSON of a deploy](#the-json-of-a-deploy). Cannot be combined with `--all` or `--run`.
+- **`pdt deploy --all [--yes] [--skip-failures] [--run] [--rebuild] [--force] [--max-monthly-cost N]`** — Deploy every enabled app: one after the other at a terminal, and with `--yes` or no terminal one app alone, then the others at most 4 at once. Skips an app if you decline its plan; asks whether to skip and disable a failing app unless `--skip-failures` is set. With `--run`, runs and follows each deployed job one at a time after all deploys complete. `--max-monthly-cost` checks each app alone, not the sum of the apps.
 - **`pdt destroy APP [--yes]`** — Print every cloud or Windows resource pdt will remove for `APP`, ask to confirm, and delete them (cleaning up shared resources once no app uses them). Leaves stored data in place; use `pdt storage APP destroy` to delete stored files.
 - **`pdt destroy --all [--yes] [--skip-failures]`** — Destroy every deployed app in order, confirming per app unless `--yes` is set.
 - **`pdt login APP`** — Sign in again to the app's cloud provider, or switch cloud accounts.
@@ -91,11 +93,38 @@ Inside an app folder, or any folder below it, leave `APP` off any command that t
 
 ## JSON output and exit codes
 
-With `--json`, `pdt list`, `pdt validate`, `pdt runs`, `pdt logs`, `pdt health`, and `pdt storage APP ls` print only JSON on stdout and send all other output (status lines, warnings, errors, sign-in prompts) to stderr. In a project with no enabled apps, `pdt runs`, `pdt logs`, `pdt health`, and `pdt storage APP ls` print `[]`. A command that has no JSON to print exits non-zero with stdout empty.
+With `--json`, `pdt list`, `pdt validate`, `pdt deploy`, `pdt runs`, `pdt logs`, `pdt health`, and `pdt storage APP ls` print only JSON on stdout and send all other output (status lines, warnings, errors, sign-in prompts) to stderr. In a project with no enabled apps, `pdt runs`, `pdt logs`, `pdt health`, and `pdt storage APP ls` print `[]`. A command that has no JSON to print exits non-zero with stdout empty.
 
 | Exit code | Meaning |
 | --- | --- |
 | `0` | Success (all checks valid, run/deploy succeeded, or all checked apps healthy) |
-| `1` | Operational error, validation problem, failed run, declined confirmation, or unhealthy app |
+| `1` | Operational error, validation problem, failed run, or unhealthy app |
 | `2` | Invalid CLI arguments or unknown command/option |
+| `10` | `pdt deploy` or `pdt destroy`: you declined the plan, or there was no one to ask |
+| `11` | `pdt deploy --max-monthly-cost N`: the estimate is above `N`, or there is no estimate; nothing was deployed |
 | `130` | Interrupted by `Ctrl+C` |
+
+### The JSON of a deploy
+
+`pdt deploy APP --plan --json` prints the plan. `cost` is `null` when the app is unchanged, and when a web app on Google Cloud could not get its prices.
+
+```json
+{
+  "app": "my-report",
+  "provider": "aws",
+  "place": {"region": "us-east-1", "account": "123456789012"},
+  "actions": ["create EventBridge schedule pdt-my-report: cron(0 6 * * ? *) (America/Chicago)"],
+  "unchanged": false,
+  "cost": {
+    "amount": 0.52,
+    "currency": "USD",
+    "prices": "us-east-1 list prices, before free tiers",
+    "excludes": "",
+    "items": [{"label": "Secrets Manager: 1 secret", "amount": 0.4}]
+  }
+}
+```
+
+`actions` holds the plan's lines in the words that a person reads. Do not sort them into creates and deletes: a line such as `reconcile the IAM roles` can be either. A plan above `--max-monthly-cost` also prints its JSON, and exits `11`.
+
+`pdt deploy APP --yes --json` prints `{"app", "ok", "url", "unchanged", "cost"}` after the deploy. `url` is the address of a web app, and `null` for a job or a failed deploy. A failed deploy prints `"ok": false` and exits non-zero; the reason is on stderr.

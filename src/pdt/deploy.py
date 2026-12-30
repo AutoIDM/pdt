@@ -27,7 +27,7 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from time import monotonic
 from typing import Iterator
@@ -36,7 +36,8 @@ from pdt import (__version__, alerts_cli, config, console, email_legacy, lifecyc
                  powershell, pwsh, regions, runs_cli)
 from pdt.config import ConfigError, can_prompt
 from pdt.deploy_common import (
-    CLOUD_NAME_ENV, FORCE_ENV, JOB_PAGE_ENV, REBUILD_ENV, URL_ENV, CostEstimate)
+    CLOUD_NAME_ENV, FORCE_ENV, JOB_PAGE_ENV, MAX_COST_ENV, OVER_COST, REBUILD_ENV, REPORT_ENV,
+    URL_ENV, CostEstimate, over_cost, report_plan)
 
 PROVIDERS = {
     "google-cloud": "deploy_google_cloud.py",
@@ -154,7 +155,8 @@ def dispatch_output(provider: str, command: str, app_name: str,
 
 
 def deploy(app_name: str, assume_yes: bool = False, run: bool | None = None,
-           rebuild: bool = False, plan_only: bool = False, force: bool = False) -> int:
+           rebuild: bool = False, plan_only: bool = False, force: bool = False,
+           max_cost: float | None = None, as_json: bool = False) -> int:
     """Deploy one app; then offer to start a run of it.
 
     `run` None asks a person at a terminal and starts nothing with `--yes` or
@@ -164,7 +166,60 @@ def deploy(app_name: str, assume_yes: bool = False, run: bool | None = None,
 
     `plan_only` prints the plan and the cost estimate, asks no question, and saves no
     config file (`config.plan_only`). `force` deploys every resource again, also when the
-    provider finds the app unchanged since its last deploy (`deploy_common.skip_unchanged`)."""
+    provider finds the app unchanged since its last deploy (`deploy_common.skip_unchanged`).
+
+    `max_cost` stops the deploy with OVER_COST before it changes anything when the estimate is
+    above it, or when there is none (`deploy_common.over_cost`). `as_json` prints one JSON
+    object on stdout, for a plan or for a deploy with `assume_yes`."""
+    with step_env(max_cost, as_json) as report:
+        code = _deploy_or_plan(app_name, assume_yes, run, rebuild, plan_only, force)
+        if as_json:
+            show_json(app_name, code, plan_only, report)
+    return code
+
+
+@contextmanager
+def step_env(max_cost: float | None, as_json: bool) -> Iterator[Path]:
+    """The environment that carries `max_cost` and `as_json` to the provider script, for one
+    deploy. Yields the file the script writes its plan to for `as_json`."""
+    names = (MAX_COST_ENV, REPORT_ENV, *(["PDT_JSON_OUTPUT"] if as_json else []))
+    before = {name: os.environ.pop(name) for name in names if name in os.environ}
+    with tempfile.TemporaryDirectory() as folder:
+        report = Path(folder) / "plan.json"
+        if max_cost is not None:
+            os.environ[MAX_COST_ENV] = str(max_cost).removesuffix(".0")
+        if as_json:
+            os.environ[REPORT_ENV] = str(report)
+            os.environ["PDT_JSON_OUTPUT"] = "1"
+        try:
+            yield report
+        finally:
+            for name in names:
+                os.environ.pop(name, None)
+            os.environ.update(before)
+
+
+def show_json(app_name: str, code: int, plan_only: bool, report: Path) -> None:
+    """The one JSON object of `pdt deploy APP --json`. A plan that failed prints none, as every
+    command with no JSON to print; a plan over the cost limit is still a plan."""
+    plan = json.loads(report.read_text(encoding="utf-8")) if report.is_file() else {}
+    if not plan_only:
+        console.data(json.dumps({
+            "app": app_name, "ok": code == 0,
+            "url": config.deployed_url(app_name) if code == 0 else None,
+            "unchanged": plan.get("unchanged", False), "cost": plan.get("cost")}))
+        return
+    if code not in (0, OVER_COST) or not plan:
+        return
+    platform = config.merged_app(app_name)["platform"]
+    place = config.place(resolved({**platform, **plan["found"]}))
+    console.data(json.dumps({
+        "app": app_name, "provider": place.pop("provider"), "place": place,
+        "actions": plan["actions"], "unchanged": plan["unchanged"], "cost": plan["cost"]}))
+
+
+def _deploy_or_plan(app_name: str, assume_yes: bool, run: bool | None, rebuild: bool,
+                    plan_only: bool, force: bool) -> int:
     if not plan_only:
         return _deploy(app_name, assume_yes, run, rebuild, False, force)
     with config.plan_only():
@@ -386,6 +441,13 @@ def leave_old_place(app_name: str, assume_yes: bool) -> int:
                            f"To choose what to do with the app currently deployed to {current}, "
                            f"deploy without --yes:")
         return 1
+    if os.environ.get(MAX_COST_ENV):
+        console.error(f"{console.value(app_name)} was not deployed: a move removes it from "
+                      f"{console.value(current)} before pdt knows the cost of the new place, so "
+                      f"{console.value('--max-monthly-cost')} cannot stop the move in time.")
+        console.next_steps([(f"pdt deploy {app_name}", "")],
+                           "To move it, deploy without --max-monthly-cost:")
+        return 1
     console.say(f"What do you want to do with the app currently deployed to "
                 f"{console.value(current)}?")
     labels = [f"Remove it from {current}, then deploy it to {target}", "Cancel"]
@@ -426,7 +488,7 @@ def provider_step(command: str, provider: str, app_name: str, assume_yes: bool,
     """Run `deploy` or `destroy` through the provider script between its STEP_EVENTS, and
     record whether the app is now deployed: a deploy records its place before and after the
     script, deploys to a found key the record keeps, and restores the old record when the
-    user declines; a destroy that succeeds forgets the app."""
+    user declines or the cost limit stopped it; a destroy that succeeds forgets the app."""
     started, completed, failed = STEP_EVENTS[command]
     if command == "deploy":
         was_deployed = config.is_deployed(app_name)
@@ -444,13 +506,16 @@ def provider_step(command: str, provider: str, app_name: str, assume_yes: bool,
             record_place(app_name, written)
         lifecycle.emit(failed, **params, reason="interrupted")
         raise
-    if command == "deploy" and code != DECLINED:
+    if command == "deploy" and code not in (DECLINED, OVER_COST):
         record_place(app_name, written)
     elif command == "deploy" and (before is not None or not was_deployed):
         config.mark_deployed(app_name, before)
     if code in (DECLINED, 130, -signal.SIGINT):
         lifecycle.emit(failed, **params, exit_code=code,
                        reason="declined" if code == DECLINED else "interrupted")
+        return code
+    if code == OVER_COST and command == "deploy":
+        lifecycle.emit(failed, **params, exit_code=code, reason="over the monthly cost limit")
         return code
     if code != 0:
         lifecycle.emit(failed, **params, exit_code=code)
@@ -841,7 +906,7 @@ def deploy_process(app_name: str, args: list[str], env: dict[str, str]) -> tuple
 
 
 def deploy_each(app_names: list[str], assume_yes: bool, rebuild: bool, force: bool,
-                env: dict[str, str]) -> Iterator[tuple[str, int]]:
+                env: dict[str, str], max_cost: float | None = None) -> Iterator[tuple[str, int]]:
     """Deploy the apps in parallel, DEPLOY_PARALLEL at once, and yield each app's name and exit
     code when its deploy ends.
 
@@ -849,6 +914,8 @@ def deploy_each(app_names: list[str], assume_yes: bool, rebuild: bool, force: bo
     the lines of two apps never mix. When the caller stops early, no other deploy starts, and
     the deploys already started finish and print their lines."""
     args = ["--yes"] * assume_yes + ["--rebuild"] * rebuild + ["--force"] * force
+    if max_cost is not None:
+        args += ["--max-monthly-cost", str(max_cost)]
     env = dict(env, PDT_PROJECT=str(config.find_project()))
     if console.color_system():
         env["PDT_COLOR_SYSTEM"] = console.color_system()
@@ -928,19 +995,28 @@ DECLINED = 10
 DECLINED = 10
 
 
-def confirm(actions: list[str], assume_yes: bool,
-            cost: CostEstimate | None = None) -> bool:
-    show_plan(actions, cost)
+def confirm(actions: list[str], assume_yes: bool, cost: CostEstimate | None = None,
+            before_price: bool = False) -> bool:
+    """Show the plan, then ask. Every plan of a deploy goes through here or, with `--plan`,
+    through show_plan, so `--max-monthly-cost` holds on every provider: it exits with OVER_COST
+    also for a plan with no `cost`. `before_price` marks the steps that cost nothing and that
+    pdt needs to read the prices (enabling a Google Cloud API)."""
+    code = show_plan(actions, cost, before_price)
+    if code != 0:
+        raise SystemExit(code)
     return proceed(assume_yes)
 
 
-def show_plan(actions: list[str], cost: CostEstimate | None = None) -> int:
+def show_plan(actions: list[str], cost: CostEstimate | None = None,
+              before_price: bool = False) -> int:
+    """Show the plan. The exit code of a `--plan`: 0, or OVER_COST."""
     console.heading("Plan:")
     for action in actions:
         console.bullet(action if isinstance(action, console.Markup) else console.escape(action))
     if cost is not None:
         cost.show()
-    return 0
+    report_plan(actions, cost)
+    return 0 if before_price else over_cost(cost)
 
 
 def proceed(assume_yes: bool) -> bool:

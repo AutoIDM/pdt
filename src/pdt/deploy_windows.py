@@ -223,7 +223,8 @@ def task_xml(app: dict, uv: str, on_machine_path: bool) -> tuple[str, str]:
     workdir = html.escape(str(Path(app["dir"]).resolve()))
     task_description = html.escape(
         f"Managed by pdt; runs {app['name']} from "
-        f"{Path(app['dir']).resolve()}")
+        f"{Path(app['dir']).resolve()}"
+        + (f"; owner {app['owner']}" if app.get("owner") else ""))
     xml = f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>{task_description}</Description></RegistrationInfo>

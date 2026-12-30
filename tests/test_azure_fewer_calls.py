@@ -4,9 +4,12 @@ import pytest
 from rich.text import Text
 
 from conftest import built_image, fake_azure_reads
+from pdt import deploy as deploy_module
 from pdt import deploy_azure
 from pdt import deploy_azure_container_apps as azure
-from pdt.deploy_common import CLOUD_NAME_ENV, DEPLOY_TAG, FORCE_ENV, REBUILD_ENV, SECRET_TAG
+from pdt.deploy_common import (
+    CLOUD_NAME_ENV, DEPLOY_TAG, FORCE_ENV, MAX_COST_ENV, OVER_COST, OWNER_TAG, REBUILD_ENV,
+    SECRET_TAG, CostEstimate)
 
 SUBSCRIPTION = "11111111-1111-1111-1111-111111111111"
 SHARED = deploy_azure.Environment("pdt-shared", "pdt-eastus2", True)
@@ -45,7 +48,7 @@ MISSING = {("identity", "create"): {"id": "/identity", "principalId": "runner"}}
 
 
 def deploy(monkeypatch, answers, job_after=None, plan_only=False, reconcile=None, target=None,
-           app=APP):
+           app=APP, cost=None, expected=0):
     calls = []
 
     def answer(args):
@@ -70,13 +73,19 @@ def deploy(monkeypatch, answers, job_after=None, plan_only=False, reconcile=None
     monkeypatch.setattr(azure, "gather_secrets", lambda app: {})
     monkeypatch.setattr(azure, "check_shared_names", lambda settings, resources: None)
     monkeypatch.setattr(azure, "image_action", lambda app, text, cloud_builder="": text)
-    monkeypatch.setattr(azure, "cost_estimate_for", lambda *args: None)
-    monkeypatch.setattr(azure, "confirm", lambda *args: True)
+    monkeypatch.setattr(azure, "cost_estimate_for", lambda *args: cost)
+    monkeypatch.setattr(azure, "confirm", deploy_module.confirm if cost else lambda *args: True)
     monkeypatch.setattr(azure, "build_image", lambda *args: None)
     monkeypatch.setattr(azure, "ensure_image", built_image)
     monkeypatch.setattr(azure, "pushed_image", lambda settings, name: f"{name}@sha256:1")
     monkeypatch.setattr(azure, "reconcile_job", reconcile or (lambda *args: job_after))
-    assert azure.deploy(app, True, plan_only) == 0
+    try:
+        code = azure.deploy(app, True, plan_only)
+    except SystemExit as stopped:
+        if expected == 0:
+            raise
+        code = stopped.code
+    assert code == expected
     return calls
 
 
@@ -375,3 +384,40 @@ def test_a_redeploy_reads_each_role_it_checks_at_once_and_a_first_deploy_reads_n
         ("runner", "Key Vault Secrets User"), ("deployer", deploy_azure.STORE_ROLE),
         ("job-principal", "Key Vault Secrets Officer"), ("job-principal", deploy_azure.STORE_ROLE)]
     assert wanted[1] == []
+
+
+def owned(tags):
+    return PRESENT | {("containerapp", "job", "show"): JOB | {"tags": JOB["tags"] | tags},
+                      ("rest", "--method", "patch"): {}}
+
+
+def test_the_owner_tag_is_written_last_as_it_is(monkeypatch):
+    answers = owned({DEPLOY_TAG: "old", OWNER_TAG: "old@example.com"})
+    calls = deploy(monkeypatch, answers, job_after=JOB,
+                   app=APP | {"owner": "jane.doe+it@example.com"})
+    [removed, written] = [json.loads(call[6])["tags"]
+                          for call in ran(calls, "rest", "--method", "patch")]
+    assert OWNER_TAG not in removed
+    assert written[OWNER_TAG] == "jane.doe+it@example.com"
+
+
+def test_a_deploy_of_the_secret_alone_keeps_the_owner_tag(monkeypatch):
+    calls = deploy(monkeypatch, owned({DEPLOY_TAG: "target", SECRET_TAG: "old",
+                                       OWNER_TAG: "jane@example.com"}),
+                   target={DEPLOY_TAG: "target", SECRET_TAG: "new"},
+                   app=APP | {"owner": "jane@example.com"})
+    assert json.loads(calls[-1][6])["tags"][OWNER_TAG] == "jane@example.com"
+
+
+@pytest.mark.parametrize("plan_only", [False, True])
+@pytest.mark.parametrize("secret_only", [False, True])
+def test_the_cost_limit_stops_a_job_before_any_change(monkeypatch, capsys, plan_only,
+                                                      secret_only):
+    monkeypatch.setenv(MAX_COST_ENV, "5")
+    held = {DEPLOY_TAG: "target", SECRET_TAG: "old"} if secret_only else {}
+    calls = deploy(monkeypatch, owned(held), plan_only=plan_only,
+                   target={DEPLOY_TAG: "target", SECRET_TAG: "new"},
+                   cost=CostEstimate([("Container Apps", 5.5)], "list prices"),
+                   expected=OVER_COST)
+    assert not any({"create", "set", "patch", "delete", "update"} & set(call) for call in calls)
+    assert "is above --max-monthly-cost 5" in " ".join(capsys.readouterr().out.split())
