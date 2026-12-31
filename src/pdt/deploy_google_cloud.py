@@ -14,6 +14,8 @@
 #     "google-auth",
 #     "google-cloud-logging==3.17.0",
 #     "duckdb",
+#     "cryptography",
+#     "pyjwt",
 # ]
 # ///
 """Deploy an app to Google Cloud as a scheduled Cloud Run job.
@@ -103,9 +105,9 @@ from pdt import regions
 from pdt.deploy import DECLINED, confirm, show_plan
 from pdt.deploy_common import (
     BUILD_TAG, DEPLOY_TAG, SECRET_TAG, STORE_TAGS, CostEstimate, build_in_cloud, cached_price,
-    convert_from_usd, ensure_image, fail, fetch_json, gather_secrets, image_action,
-    require_start_jobs,
-    only_secrets_changed, report_job_page, run_build, run_main, run_secrets, secret_contents,
+    cancel_registration, convert_from_usd, ensure_image, fail, fetch_json, gather_secrets,
+    held_registration, image_action, job_target, make_registration, reads_registration,
+    registration_secrets, require_start_jobs, only_secrets_changed, report_job_page, run_build, run_main, run_secrets, secret_contents,
     skip_unchanged, ssh_build_args, store_cost_label, store_kept_line, store_name,
     store_plan_lines, store_suffix, target_labels, warn_if_locked)
 from pdt import runs_cli
@@ -1322,10 +1324,14 @@ def run_job_identity(run_job: dict) -> tuple[str, str]:
     return value.rstrip("/").rsplit("/", 1)[-1], region
 
 
-def secret_value(project: str, sid: str) -> str | None:
+def secret_value(project: str, sid: str, required: bool = True) -> str | None:
+    """The latest value of the secret, or None when it has none or could not be read. In a
+    project with `managed_services` a failed read of a `required` value stops the command, so a
+    deploy never drops the AutoIDM cloud registration in the secret."""
+    describe = read_json_or_none if required and reads_registration() else describe_json
     answer = rest_json(f"{SECRET_API}/projects/{project}/secrets/{sid}/versions/latest:access",
-                       lambda: describe_json("secrets", "versions", "access", "latest",
-                                             "--secret", sid, "--project", project))
+                       lambda: describe("secrets", "versions", "access", "latest",
+                                        "--secret", sid, "--project", project))
     if answer is None:
         return None
     # The API answers in standard base64 and gcloud's JSON in URL-safe base64.
@@ -1933,12 +1939,12 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                     f"?project={project}")
     repo = os.environ.get("PDT_ARTIFACT_REGISTRY_REPO", "").strip() or "pdt"
     override = os.environ.get("PDT_CLOUD_RUN_SERVICE_ACCOUNT", "").strip()
-    target = target_labels(app, "linux/amd64", values, {
-        "project": project, "region": region, "repo": repo, "service_account": override})
+    place = {"project": project, "region": region, "repo": repo, "service_account": override}
     deployed = deployed_labels("jobs", job, region, project)
+    target = job_target(app, "linux/amd64", values, place, deployed)
     if skip_unchanged(app, deployed, target, plan_only):
         return 0
-    if only_secrets_changed(deployed, target):
+    if only_secrets_changed(deployed, target) and not reads_registration():
         return deploy_secret(name, values, region, project, target, assume_yes, plan_only)
     cloud = build_in_cloud(app, "Cloud Build", "linux/amd64")
     # A plan cannot read the project, or price it, before these APIs are on, so a plan enables
@@ -1977,7 +1983,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
             lambda: read_json_or_none("scheduler", "jobs", "describe", job,
                                       "--location", region, "--project", project))
         secret_read = submit(pool, secret_or_none, project, sid)
-        value_read = submit(pool, secret_value, project, sid) if values else None
+        value_read = (submit(pool, secret_value, project, sid)
+                      if values or reads_registration() else None)
         repository = repository_read()
         require_managed(repository, f"Artifact Registry repository {console.value(repo)}")
         repo_exists = repository is not None
@@ -2017,13 +2024,15 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         sched_exists = scheduler is not None
         secret = secret_read()
         require_managed(secret, f"Secret Manager secret {console.value(sid)}")
+        current = value_read() if secret and value_read else None
+        values.update(registration_secrets(current))
         payload = json.dumps(values, sort_keys=True)
         secret_state = None
         if values:
             if secret is None:
                 secret_state = "create"
             else:
-                secret_state = "unchanged" if value_read() == payload else "update"
+                secret_state = "unchanged" if current == payload else "update"
         # Every deploy removes what pdt-runner holds for this app and no remaining deploy that
         # runs as it uses, so a deploy that stopped halfway finishes the clean-up next time.
         runner_folder = runner_bucket = delete_runner = False
@@ -2209,7 +2218,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
                *(revoke_store_read(bucket, other, sa) for other in stale_reads),
                *(grant_start(project, region, other, sa) for other in app.get("permissions_start", [])),
                *(revoke_start(project, region, other, sa) for other in stale_starts)])
-    if secret_state:
+    values = make_registration(name, values, {
+        "provider": "google-cloud", "project": project, "region": region})
+    payload = json.dumps(values, sort_keys=True)
+    if values:
         if secret_state == "create":
             console.step(f"creating secret {console.value(sid)}")
             rest_write(f"{SECRET_API}/projects/{project}/secrets?secretId={sid}",
@@ -2334,7 +2346,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if delete_runner:
         console.step(f"deleting service account {console.value(runner)}")
         run_quiet("iam", "service-accounts", "delete", runner, "--project", project, "--quiet")
-    record_deploy("jobs", job, region, project, target)
+    record_deploy("jobs", job, region, project,
+                  target_labels(app, "linux/amd64", values, place))
     console.done(f"Deployed {console.value(name)}.")
     return 0
 
@@ -2584,8 +2597,10 @@ def destroy(app: dict, assume_yes: bool) -> int:
                   "--region", region, "--project", project, "--quiet",
                   slow=f"deleting: Cloud Run job {console.value(job)}")
     if delete_secret:
+        registration = held_registration(lambda: secret_value(project, sid, required=False))
         console.step(f"deleting secret {console.value(sid)}")
         run_quiet("secrets", "delete", sid, "--project", project, "--quiet")
+        cancel_registration(name, "google-cloud", registration)
     if delete_image:
         console.step(f"deleting Artifact Registry image {console.value(image)}")
         run_quiet("artifacts", "docker", "images", "delete", image,

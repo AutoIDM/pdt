@@ -62,8 +62,9 @@ from pdt.deploy_aws import (
     with_role_propagation_retry,
 )
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, ensure_image, fail,
-    gather_secrets, image_action, only_secrets_changed, report_job_page, require_start_jobs,
+    BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, cancel_registration,
+    ensure_image, fail, gather_secrets, held_registration, image_action, job_target, make_registration, only_secrets_changed,
+    reads_registration, registration_secrets, report_job_page, require_start_jobs,
     run_build, run_secrets, secret_contents, skip_unchanged, ssh_build_args, store_kept_line, store_name,
     store_plan_lines, store_suffix, target_labels, warn_if_locked,
 )
@@ -926,19 +927,19 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     clients = batch_clients(session)
     names = resource_names(app["name"])
     secrets = gather_secrets(app)
-    target = target_labels(app, DOCKER_PLATFORM, secrets,
-                           {"account": expected_account, "region": region})
     with console.waiting(f"reading: Batch job definition "
                          f"{console.value(names['job_definition'])}"):
         revisions = [item for item in active_job_definitions(clients["batch"], names["job_definition"])
                      if managed(item)]
     recorded = (revisions[0].get("tags") or {}) if revisions else {}
+    place = {"account": expected_account, "region": region}
+    target = job_target(app, DOCKER_PLATFORM, secrets, place, recorded)
     page = f"https://{region}.console.aws.amazon.com/batch/home?region={region}#job-definition/detail/"
     if revisions:
         report_job_page(console_url(session, page + revisions[0]["jobDefinitionArn"]))
     if skip_unchanged(app, recorded, target, plan_only):
         return 0
-    if only_secrets_changed(recorded, target):
+    if only_secrets_changed(recorded, target) and not reads_registration():
         return deploy_secret(app, clients, secrets, revisions[0]["jobDefinitionArn"], target,
                              assume_yes, plan_only)
     cloud = build_in_cloud(app, "CodeBuild", DOCKER_PLATFORM)
@@ -947,7 +948,6 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     cron = config.cron_expression(app["schedule"])
     size = sizes.size(app, "aws")
     expression = aws_schedule_expression(cron)
-    payload = json.dumps(secrets, sort_keys=True)
     image = f"{account}.dkr.ecr.{region}.amazonaws.com/{REPOSITORY}:{names['image_tag']}"
     bucket = store_name(account)
     store = deployer_store(app, session, account) if app["storage"] else None
@@ -994,6 +994,16 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     move_environment = bool(environment_groups) and environment_groups != [group_id]
     schedule_exists = found["schedule"]
     secret_exists = found["secret"]
+    if reads_registration():
+        current_secret = None
+        if secret_exists:
+            try:
+                current_secret = clients["secretsmanager"].get_secret_value(
+                    SecretId=names["secret"]).get("SecretString")
+            except ClientError as exc:
+                if not not_found(exc):
+                    raise
+        secrets.update(registration_secrets(current_secret))
     store_present, usage = found["store"] if store or read_apps else (False, None)
     if cloud:
         project = found["project"]
@@ -1076,7 +1086,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
         clients["batch"], subnets, security_group, move_environment)
     ensure_job_queue(clients["batch"], environment_arn)
     ensure_log_group(clients["logs"], names["log_group"])
-    secret_arn = ensure_secret(clients["secretsmanager"], names["secret"], payload)
+    secrets = make_registration(app["name"], secrets, {
+        "provider": "aws", "account": account, "region": region})
+    secret_arn = ensure_secret(clients["secretsmanager"], names["secret"],
+                               json.dumps(secrets, sort_keys=True))
     environment = {"PDT_ENV_SECRET_RESOURCE": secret_arn}
     grants = []
     if store or read_apps:
@@ -1117,7 +1130,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     definition = ensure_job_definition(clients["batch"], desired, image_digest, fingerprint)
     ensure_schedule(clients["scheduler"], names["schedule"], expression,
                     app["timezone"], scheduler_role, submit_job_target(names), app["pause"])
-    write_deploy_tags(clients["batch"], definition, names["job_definition"], target)
+    write_deploy_tags(clients["batch"], definition, names["job_definition"],
+                      target_labels(app, DOCKER_PLATFORM, secrets, place))
     report_job_page(console_url(session, page + definition))
     console.done(f"Deployed {console.value(app['name'])}.")
     return 0
@@ -1191,6 +1205,13 @@ def note_if_gone(label: str, deleted: bool) -> None:
         console.note(f"{label} was already gone")
 
 
+def delete_app_secret(client, app: str, name: str) -> None:
+    registration = held_registration(
+        lambda: client.get_secret_value(SecretId=name).get("SecretString"))
+    delete_secret(client, name)
+    cancel_registration(app, "aws", registration)
+
+
 def destroy(app: dict, assume_yes: bool) -> int:
     console.status("Checking your AWS sign-in...")
     session = ensure_session(app)
@@ -1218,7 +1239,8 @@ def destroy(app: dict, assume_yes: bool) -> int:
                          lambda: deregister_job_definitions(batch, revisions)))
         if resource_exists(clients["secretsmanager"], "describe_secret", SecretId=names["secret"]):
             plan.append((console.Markup(f"delete secret {console.value(names['secret'])}"),
-                         lambda: delete_secret(clients["secretsmanager"], names["secret"])))
+                         lambda: delete_app_secret(clients["secretsmanager"], app["name"],
+                                                   names["secret"])))
         plan += [
             (console.Markup(f"delete tagged log group {console.value(names['log_group'])}"),
              lambda: delete_log_group(clients["logs"], names["log_group"])),

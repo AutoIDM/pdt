@@ -33,7 +33,7 @@ from time import monotonic
 from typing import Iterator
 
 from pdt import (__version__, alerts_cli, config, console, email_legacy, lifecycle, local_runs,
-                 powershell, pwsh, regions, runs_cli)
+                 managed_services, powershell, pwsh, regions, runs_cli)
 from pdt.config import ConfigError, can_prompt
 from pdt.deploy_common import (
     CLOUD_NAME_ENV, FORCE_ENV, JOB_PAGE_ENV, REBUILD_ENV, URL_ENV, CostEstimate)
@@ -429,11 +429,18 @@ def provider_step(command: str, provider: str, app_name: str, assume_yes: bool,
     user declines; a destroy that succeeds forgets the app."""
     started, completed, failed = STEP_EVENTS[command]
     if command == "deploy":
+        # Before the provider script, so a missing registration warns here once, not again in it.
+        sender = managed_services.sender(app_name)
         was_deployed = config.is_deployed(app_name)
         before = config.deployed_platform(app_name)
         written = record_place(app_name, before)
         if written != resolved(config.merged_app(app_name)["platform"]):
             platform = written
+    else:
+        # The provider script tells AutoIDM with the app's own registration when this is None.
+        sender = managed_services.sender(app_name, warn=False)
+        destroyed_from = (platform or config.deployed_platform(app_name)
+                          or resolved(config.merged_app(app_name)["platform"]))
     params = lifecycle.app_params(app_name, provider)
     lifecycle.emit(started, **params)
     try:
@@ -458,6 +465,12 @@ def provider_step(command: str, provider: str, app_name: str, assume_yes: bool,
     if command == "destroy":
         config.mark_deployed(app_name, None)
     lifecycle.emit(completed, **params)
+    if sender is not None:
+        if command == "deploy":
+            sender.deployed(params, config.merged_app(app_name),
+                            config.deployed_platform(app_name))
+        else:
+            sender.destroyed(params, destroyed_from)
     return 0
 
 

@@ -158,12 +158,13 @@ class Log:
 
 
 class Process:
-    """A subprocess.Popen whose output goes to this process's own streams and to `log`. On
-    macOS and Linux an app whose output goes to a terminal still gets one, so it keeps its
-    colours. Windows gives it a pipe."""
+    """A subprocess.Popen whose output goes to this process's own streams, to `log`, and to the
+    function in the option `keep`. On macOS and Linux an app whose output goes to a terminal
+    still gets one, so it keeps its colours. Windows gives it a pipe."""
 
     def __init__(self, log: Log, command: list[str], options: dict) -> None:
         self.log = log
+        self.keep = options.pop("keep", None)
         streams = [sys.stdout] if _same_place(sys.stdout, sys.stderr) else [sys.stdout, sys.stderr]
         channels = [_channel(stream) for stream in streams]
         env = dict(options.pop("env", None) or os.environ)
@@ -211,6 +212,8 @@ class Process:
                     chunk = b""
                 if not chunk:
                     break
+                if self.keep is not None:
+                    self.keep(chunk)
                 out.write(chunk)
                 out.flush()
                 *complete, rest = (rest + chunk).split(b"\n")

@@ -73,7 +73,7 @@ from pdt.deploy_azure import (
     azure_settings, check_condition_size, check_shared_names, clean_name, cli_credential_store, cost_estimate,
     deleted_vault, delete_unless_locked,
     destroy_group, disable_secret_version, exchange_rate, ensure_group, ensure_group_and_vault,
-    ensure_secret, ensure_store, ensure_workspace, group_can_be_deleted, held_token_store, list_remaining,
+    ensure_secret, ensure_store, ensure_workspace, granted_secret_value, group_can_be_deleted, held_token_store, list_remaining,
     managed_by_pdt, note_if_unreadable, other_pdt_apps, owned_by, preflight,
     portal_url, purge_secret, purge_vault, report_shared_kept, refuse_profile_change, require_managed,
     resource_id, retail_price,
@@ -83,8 +83,9 @@ from pdt.deploy_azure import (
     store_url, store_usage, workspace_keys, workspace_resource,
 )
 from pdt.deploy_common import (
-    BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, convert_from_usd,
-    ensure_image, fail, gather_secrets, image_action, only_secrets_changed, report_cloud_name,
+    BUILD_TAG, DEPLOY_TAG, SECRET_TAG, CostEstimate, build_in_cloud, cancel_registration,
+    convert_from_usd, ensure_image, fail, gather_secrets, held_registration, image_action,
+    job_target, make_registration, only_secrets_changed, reads_registration, registration_secrets, report_cloud_name,
     report_job_page, require_start_jobs, run_build, run_secrets, secret_contents, skip_unchanged,
     ssh_build_args,
     store_cost_label, store_kept_line, target_labels, warn_if_locked)
@@ -1370,19 +1371,19 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     report_job_page(portal_url(settings, "resource" + resource_id(settings, "Microsoft.App", "jobs", job)
                                + "/overview"))
     values = gather_secrets(app)
-    target = target_labels(app, "linux/amd64", values, place_values(settings))
     with console.waiting(f"reading: Container Apps Job {console.value(job)}"):
         current_job = job_resource_or_none(settings, job)
     held_tags = (current_job or {}).get("tags") or {}
+    place = place_values(settings)
+    target = job_target(app, "linux/amd64", values, place, held_tags)
     if skip_unchanged(app, held_tags, target, plan_only):
         return 0
-    if only_secrets_changed(held_tags, target):
+    if only_secrets_changed(held_tags, target) and not reads_registration():
         return deploy_secret(settings, name, job, values, without_target(held_tags) | target,
                              assume_yes, plan_only)
     cloud = build_in_cloud(app, "ACR Tasks", "linux/amd64")
     cron = config.cron_expression(app["schedule"])
     size = sizes.size(app, "azure")
-    payload = json.dumps(values, sort_keys=True)
     sid = secret_name(name)
     rg = settings["resource_group"]
 
@@ -1394,8 +1395,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     read_apps = config.storage_read(app)
     has_own_store = bool(app["storage"])
     store = store_settings(settings) if (has_own_store or read_apps) else None
-    state = read_state(settings, name, bool(values),
-                       access_token(VAULT_RESOURCE) if values else "", locks, store,
+    wanted_secret = bool(values) or reads_registration()
+    state = read_state(settings, name, wanted_secret,
+                       access_token(VAULT_RESOURCE) if wanted_secret else "", locks, store,
                        held_token_store(settings, name, access_token(STORAGE_RESOURCE))
                        if has_own_store else None, regions.local_currency(),
                        (job, legacy, current_job))
@@ -1433,6 +1435,8 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     if not owned_by(legacy_job, name):
         legacy_job = None
     vault_exists, current_secret = secret_state(settings, sid, name, state["secret"])
+    values.update(registration_secrets(current_secret))
+    payload = json.dumps(values, sort_keys=True)
     store_present = False
     usage = None
     if store:
@@ -1511,6 +1515,9 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     vault_id = ensure_group_and_vault(
         settings, tuple(name for name in (*COMMON_PROVIDERS, *PROVIDERS) if not found[name]),
         vault_exists, group)
+    if vault_exists and current_secret is None and reads_registration():
+        current_secret = granted_secret_value(settings, sid)
+        values.update(registration_secrets(current_secret))
     if not registry_exists:
         console.step(f"creating ACR {console.value(settings['registry'])}")
         run_quiet("acr", "create", "--name", settings["registry"],
@@ -1558,6 +1565,10 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
 
     fingerprint = ensure_image(app, image, "linux/amd64", "ACR Tasks" if cloud else "",
                                deployed, current, build)
+    values = make_registration(name, values, {
+        "provider": "azure", "subscription": settings["subscription"],
+        "region": settings["region"]})
+    payload = json.dumps(values, sort_keys=True)
     secret_uri = ensure_secret(settings, sid, values, payload, current_secret, name)
     if legacy_job:
         retire_job(settings, legacy, legacy_job, store, sid)
@@ -1586,6 +1597,7 @@ def deploy(app: dict, assume_yes: bool, plan_only: bool = False) -> int:
     for lock in locks:
         lock.remove()
     delete_old_images(settings, name, pinned)
+    target = target_labels(app, "linux/amd64", values, place)
     if not write_tags(settings, job, job_tags(name, fingerprint) | target):
         console.warn(f"Writing tag {console.value(DEPLOY_TAG)} on Container Apps Job "
                      f"{console.value(job)} failed, so the next deploy deploys every resource "
@@ -1760,6 +1772,11 @@ def destroy(app: dict, assume_yes: bool) -> int:
             grant = console.Markup(f"revoke {console.value(job)}'s write access to "
                                    f"{console.value(f'{name}/')} in {store_description(store)}")
             warn_if_locked(deployer, name)
+
+    def secret_read() -> str | None:
+        current = secret_reads(settings, access_token(VAULT_RESOURCE), name, True)[1]
+        return current.get("value") if current else None
+
     held = held_read.result()
     unlock = [console.Markup(f"remove lock {console.value(lock.name)} from {lock.label}")
               for lock in held]
@@ -1792,6 +1809,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
         if not confirm(actions, assume_yes):
             console.warn("Aborted; nothing was changed.")
             return DECLINED
+        registration = held_registration(secret_read) if owned_secret else {}
         for lock in held:
             lock.remove()
         if grant:
@@ -1806,7 +1824,9 @@ def destroy(app: dict, assume_yes: bool) -> int:
             remove_app(settings, name, job, sid, managed_job, owned_secret, principal_id,
                        has_image(settings, name, registry_resource(settings)))
             list_remaining(rg)
+            cancel_registration(name, "azure", registration)
         else:
+            cancel_registration(name, "azure", registration)
             release_environment(settings, release)
         if deployer:
             console.say(kept_line(store, deployer, name))
@@ -1832,6 +1852,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
     if not confirm(actions, assume_yes):
         console.warn("Aborted; nothing was changed.")
         return DECLINED
+    registration = held_registration(secret_read) if owned_secret else {}
     for lock in held:
         lock.remove()
     if grant:
@@ -1839,6 +1860,7 @@ def destroy(app: dict, assume_yes: bool) -> int:
     for scope in revoke_starts:
         revoke_role(scope, principal_id, START_ROLE)
     remove_app(settings, name, job, sid, managed_job, owned_secret, principal_id, image_exists)
+    cancel_registration(name, "azure", registration)
     report_shared_kept(rg, others)
     if deployer:
         console.say(kept_line(store, deployer, name))

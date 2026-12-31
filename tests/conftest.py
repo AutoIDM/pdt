@@ -114,7 +114,7 @@ def plain(lines):
 
 
 def fake_azure_reads(monkeypatch, read):
-    from pdt import deploy_azure, deploy_azure_container_apps
+    from pdt import deploy_azure, deploy_azure_container_apps, managed_services
 
     def get(token, url, az_command, missing=(404,)):
         return read(*az_command)
@@ -127,8 +127,10 @@ def fake_azure_reads(monkeypatch, read):
                         lambda settings, repository: lambda path: read("acr", "manifest", path))
     monkeypatch.setattr(deploy_azure_container_apps, "read_held_roles", lambda *args: None)
     monkeypatch.setattr(deploy_azure_container_apps, "place_values", lambda settings: {})
-    monkeypatch.setattr(deploy_azure_container_apps, "target_labels",
-                        lambda *args: {deploy_common.DEPLOY_TAG: "target"})
+    for name in ("target_labels", "job_target"):
+        monkeypatch.setattr(deploy_azure_container_apps, name,
+                            lambda *args: {deploy_common.DEPLOY_TAG: "target"})
+    monkeypatch.setattr(managed_services, "settings", lambda: None)
     monkeypatch.setattr(deploy_azure_container_apps, "price_list",
                         lambda region, currency, secrets, storage: (
                             {"vCPU": 1.0, "memory": 1.0, "registry": 1.0, "Key Vault": 1.0,
