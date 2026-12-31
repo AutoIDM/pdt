@@ -115,7 +115,7 @@ def app_detail(request, name):
     params["app_name"] = name
     return render(request, "gui/app.html", {
         "project": project, "project_name": Path(project.path).name, "app": app,
-        "config": app_config(name), "health": health_row(app), "runs": numbered_runs(app),
+        "config": app_config(app.name), "health": health_row(app), "runs": numbered_runs(app),
         "grid": health.build_grid(project, **params),
         "running": app.runs.filter(status="running").exists(),
     })
