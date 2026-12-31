@@ -36,6 +36,19 @@ FOLDER_SDDL = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;{user})"
 # install of PowerShell does, and only an administrator can rename or replace registrations.
 PDT_FOLDER_SDDL = ("O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICIIO;GA;;;CO)"
                    "(A;OICI;0x1200a9;;;BU)(A;CI;DCLCRPCR;;;BU)")
+# SYSTEM, Administrators, and CREATOR OWNER, which Windows gives only to what an account adds.
+ADMINISTRATORS = ("S-1-5-18", "S-1-5-32-544", "S-1-3-0")
+# The rights that PDT_FOLDER_SDDL gives Users: on files, and on folders.
+FILE_RIGHTS, FOLDER_RIGHTS = 0x1200a9, 0x1201bf
+OBJECT_INHERIT = 2
+# One line for each entry of the access list: the account, Allow or Deny, the rights, and what
+# inherits them.
+SHOW_ACCESS = ("$ErrorActionPreference = 'Stop'; "
+               f"$folder = [IO.DirectoryInfo]$env:{service_access.PATH_ENV}; "
+               "foreach ($rule in $folder.GetAccessControl().GetAccessRules($true, $true, "
+               "[Security.Principal.SecurityIdentifier])) { '{0} {1} {2} {3}' -f "
+               "$rule.IdentityReference.Value, $rule.AccessControlType, "
+               "[int]$rule.FileSystemRights, [int]$rule.InheritanceFlags }")
 DEVICE_KEY = "pending-device.key"
 DEFAULT_POLL_SECONDS = 3
 GRANT_POLL_SECONDS = 5
@@ -50,7 +63,8 @@ SEND_QUESTIONS = {
 
 def make_folder(folder: Path) -> None:
     """Make `folder` and the pdt folder that holds it. On Windows, lock both, and delete each file
-    in `folder` that an administrator does not own."""
+    in `folder` that an administrator does not own. A pdt folder that is already locked keeps its
+    access list."""
     if os.name != "nt":
         folder.mkdir(parents=True, exist_ok=True)
         os.chmod(folder, 0o700)
@@ -59,7 +73,8 @@ def make_folder(folder: Path) -> None:
         path.mkdir(parents=True, exist_ok=True)
         if path.is_symlink() or path.is_junction():
             raise RuntimeError(f"{path} is a link to another folder; delete it")
-        restrict_folder(path, sddl)
+        if path == folder or not locked(path):
+            restrict_folder(path, sddl)
         if not autoidm.owned_by_administrators(path):
             raise RuntimeError(f"an administrator does not own {path}")
     for path in folder.iterdir():
@@ -67,6 +82,20 @@ def make_folder(folder: Path) -> None:
             path.unlink()
             console.warn(f"Deleted {console.value(path)}, because an administrator did not "
                          "own it.")
+
+
+def locked(folder: Path) -> bool:
+    """Whether an administrator owns `folder` and no other account has more rights than
+    PDT_FOLDER_SDDL gives Users."""
+    if not autoidm.owned_by_administrators(folder):
+        return False
+    shown = service_access.run_powershell(SHOW_ACCESS, {service_access.PATH_ENV: str(folder)})
+    for line in shown.splitlines():
+        account, kind, rights, inherit = line.split()
+        allowed = FILE_RIGHTS if int(inherit) & OBJECT_INHERIT else FOLDER_RIGHTS
+        if kind == "Allow" and account not in ADMINISTRATORS and int(rights) & ~allowed:
+            return False
+    return True
 
 
 def write_key(path: Path, key: Ed25519PrivateKey) -> None:

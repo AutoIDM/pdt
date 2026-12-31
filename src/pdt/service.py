@@ -220,16 +220,8 @@ def project_record(name: str, root: Path) -> dict:
 
 
 def checkin_projects(settings: dict, customer: str) -> list[dict]:
-    records = []
-    for name, root in projects_of(settings).items():
-        if project_customer(root) != customer:
-            continue
-        if service_commands.NAME.fullmatch(name):
-            records.append(project_record(name, root))
-        else:
-            say_once(f"The portal does not show the project folder {root}: its name starts with "
-                     "a dash. Rename the folder to use it from the portal.")
-    return records
+    return [project_record(name, root) for name, root in projects_of(settings).items()
+            if project_customer(root) == customer]
 
 
 def boot_time() -> str | None:

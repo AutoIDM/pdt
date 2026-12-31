@@ -635,11 +635,13 @@ def test_a_bad_name_warns_one_time_at_each_start(machine, portal):
     assert (service_runner.service_folder() / "service.log").read_text().count("My App") == 2
 
 
-def test_a_project_folder_with_a_leading_dash_stays_out(machine, portal):
+def test_a_project_folder_with_a_leading_dash_gets_a_name_the_portal_takes(machine, portal):
     dash = machine.parent / "-dash"
     dash.mkdir()
     (dash / "pdt.yml").write_text(f"managed_services:\n  customer: {CUSTOMER}\n")
-    assert [item["name"] for item in service.checkin_projects(settings(), CUSTOMER)] == ["example"]
+    names = [item["name"] for item in service.checkin_projects(settings(), CUSTOMER)]
+    assert "example" in names and len(names) == 2
+    assert all(service_commands.NAME.fullmatch(name) for name in names)
 
 
 def test_a_cancel_in_a_check_in_stops_the_running_command(machine, portal, monkeypatch):

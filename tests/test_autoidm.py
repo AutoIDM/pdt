@@ -331,6 +331,43 @@ def test_register_replaces_a_registration_that_no_administrator_owns(backend, ca
     assert capsys.readouterr().out.count("Deleted") == 2
 
 
+def set_access(path, sddl):
+    register_cli.subprocess.run(
+        [register_cli.service_access.windows_powershell(), "-NoProfile", "-NonInteractive", "-Command",
+         f"$folder = [IO.DirectoryInfo]'{path}'; $acl = $folder.GetAccessControl(); "
+         f"$acl.SetSecurityDescriptorSddlForm('{sddl}'); $folder.SetAccessControl($acl)"],
+        stdin=register_cli.subprocess.DEVNULL, capture_output=True, check=True)
+
+
+ADMINISTRATORS_ONLY = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+LOCAL_SERVICE_READS = f"{ADMINISTRATORS_ONLY}(A;OICI;0x1200a9;;;BU)(A;OICI;0x1200a9;;;LS)"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="reads a Windows access list")
+@pytest.mark.parametrize(("sddl", "kept"), [
+    (ADMINISTRATORS_ONLY, True),
+    (LOCAL_SERVICE_READS, True),
+    (register_cli.PDT_FOLDER_SDDL, True),
+    (f"{ADMINISTRATORS_ONLY}(A;;DT;;;BU)", False),
+    (f"{ADMINISTRATORS_ONLY}(A;OICI;0x1201bf;;;BU)", False),
+    (f"{ADMINISTRATORS_ONLY}(A;OICIIO;GA;;;BU)", False),
+    (f"{ADMINISTRATORS_ONLY}(A;OICI;FA;;;WD)", False),
+], ids=["administrators only", "read for local service", "what pdt sets", "delete in the folder",
+        "write to files", "all rights inherited", "everyone"])
+def test_register_keeps_the_access_list_of_a_pdt_folder_that_is_already_locked(folder, sddl,
+                                                                               kept):
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    set_access(folder.parent, sddl)
+    shown = {register_cli.service_access.PATH_ENV: str(folder.parent)}
+    before = register_cli.service_access.run_powershell(register_cli.SHOW_ACCESS, shown)
+    register_cli.make_folder(folder)
+    after = register_cli.service_access.run_powershell(register_cli.SHOW_ACCESS, shown)
+    assert (after == before) == kept
+    assert register_cli.locked(folder.parent)
+    own(folder.parent, "*S-1-5-32-545")
+    assert not register_cli.locked(folder.parent)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="finds the Windows system folder")
 def test_register_starts_powershell_from_the_system_folder(monkeypatch):
     monkeypatch.setenv("SystemRoot", r"C:\elsewhere")

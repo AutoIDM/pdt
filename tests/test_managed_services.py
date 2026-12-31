@@ -461,6 +461,8 @@ def test_autoidm_is_not_an_alerts_type():
     ("My Jobs", "My-Jobs-"),
     ("Lønn", "L-nn-"),
     ("..", "..-"),
+    ("-jobs", "jobs-"),
+    ("日本", ""),
     ("a" * 129, "a" * 119 + "-"),
 ])
 def test_a_name_autoidm_does_not_take_becomes_one_it_does(name, sent):

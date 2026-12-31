@@ -82,7 +82,7 @@ def test_a_deploy_keeps_the_registration_the_secret_holds(project, folder, warne
     monkeypatch.setenv("CI", ci)
     current = json.dumps({"A": "1", **REGISTRATION})
     assert deploy_common.registration_secrets(current) == REGISTRATION
-    assert deploy_common.make_registration({"A": "1", **REGISTRATION}, AWS) == {
+    assert deploy_common.make_registration("report", {"A": "1", **REGISTRATION}, AWS) == {
         "A": "1", **REGISTRATION}
     out = " ".join(capsys.readouterr().out.split())
     assert ("This computer is not registered to AutoIDM" in out) == (ci == "")
@@ -99,7 +99,7 @@ def test_a_deploy_replaces_a_registration_of_another_customer(project, backend, 
     assert values == {"A": "1", **dict.fromkeys(autoidm.SECRET_NAMES, "")}
     assert "ins_0000000007 of another customer" in " ".join(capsys.readouterr().out.split())
     answers.append((200, {"installation_id": "ins_0000000008"}))
-    made = deploy_common.make_registration(values, AWS)
+    made = deploy_common.make_registration("report", values, AWS)
     assert (made[autoidm.ID_ENV], made[autoidm.CUSTOMER_ENV]) == ("ins_0000000008", CUSTOMER)
     assert seen[0]["path"] == "/v1/installations"
 
@@ -110,7 +110,7 @@ def test_in_ci_a_registration_of_another_customer_is_dropped(project, folder, wa
     monkeypatch.setenv("CI", "true")
     other = {**REGISTRATION, autoidm.CUSTOMER_ENV: "cus_0000000002"}
     assert deploy_common.registration_secrets(json.dumps({"A": "1", **other})) == {}
-    assert deploy_common.make_registration({"A": "1"}, AWS) == {"A": "1"}
+    assert deploy_common.make_registration("report", {"A": "1"}, AWS) == {"A": "1"}
     out = " ".join(capsys.readouterr().out.split())
     assert "replaces it" not in out and "its runs send nothing to AutoIDM" in out
 
@@ -121,7 +121,7 @@ def test_an_installation_answer_without_an_id_is_a_warning(project, backend, war
     registered(url)
     answers.append((200, {"customer_id": CUSTOMER}))
     assert deploy_common.make_registration(
-        {"A": "1", **dict.fromkeys(autoidm.SECRET_NAMES, "")}, AWS) == {"A": "1"}
+        "report", {"A": "1", **dict.fromkeys(autoidm.SECRET_NAMES, "")}, AWS) == {"A": "1"}
     assert "/v1/installations without installation_id" in " ".join(
         capsys.readouterr().out.split())
 
@@ -131,12 +131,12 @@ def test_a_deploy_without_managed_services_or_in_ci_adds_nothing(project, backen
     url, seen, _answers = backend
     registered(url)
     assert deploy_common.registration_secrets(None) == {}
-    assert deploy_common.make_registration({"A": "1"}, AWS) == {"A": "1"}
+    assert deploy_common.make_registration("report", {"A": "1"}, AWS) == {"A": "1"}
     assert capsys.readouterr().out == ""
     managed(project)
     monkeypatch.setenv("CI", "true")
     assert deploy_common.registration_secrets(None) == {}
-    assert deploy_common.make_registration({"A": "1"}, AWS) == {"A": "1"}
+    assert deploy_common.make_registration("report", {"A": "1"}, AWS) == {"A": "1"}
     assert f"registered to AutoIDM for {CUSTOMER}" in " ".join(capsys.readouterr().out.split())
     assert seen == []
 
@@ -145,7 +145,7 @@ def test_an_unregistered_deploying_computer_warns_once_and_adds_nothing(project,
                                                                         capsys):
     managed(project)
     assert deploy_common.registration_secrets(None) == {}
-    assert deploy_common.make_registration({"A": "1"}, AWS) == {"A": "1"}
+    assert deploy_common.make_registration("report", {"A": "1"}, AWS) == {"A": "1"}
     out = " ".join(capsys.readouterr().out.split())
     assert out.count("This computer is not registered to AutoIDM") == 1
     assert out.count("its runs send nothing to AutoIDM") == 1
@@ -160,10 +160,11 @@ def test_a_deploy_makes_a_cloud_registration_signed_by_this_computer(project, ba
     assert values == {"A": "1", **dict.fromkeys(autoidm.SECRET_NAMES, "")}
     assert seen == []
     answers.append((200, {"installation_id": "ins_0000000008", "customer_id": CUSTOMER}))
-    made = deploy_common.make_registration(values, AWS)
+    made = deploy_common.make_registration("report", values, AWS)
     body = seen[0]["body"]
     assert seen[0]["path"] == "/v1/installations"
     assert body["version"] == 1 and body["hostname"] is None
+    assert (body["project"], body["app"]) == (project.name, "report")
     assert body["place"] == "aws:123456789012:us-east-2"
     assert (made["A"], made[autoidm.ID_ENV], made[autoidm.URL_ENV],
             made[autoidm.CUSTOMER_ENV]) == ("1", "ins_0000000008", url, CUSTOMER)
@@ -202,7 +203,7 @@ def test_a_refused_cloud_registration_is_a_warning_and_the_deploy_goes_on(projec
     registered(url)
     answers.append((401, {"error": "unauthorized"}))
     assert deploy_common.make_registration(
-        {"A": "1", **dict.fromkeys(autoidm.SECRET_NAMES, "")}, AWS) == {"A": "1"}
+        "report", {"A": "1", **dict.fromkeys(autoidm.SECRET_NAMES, "")}, AWS) == {"A": "1"}
     out = " ".join(capsys.readouterr().out.split())
     assert "AutoIDM did not make a cloud registration for aws:123456789012:us-east-2" in out
     assert f"AutoIDM refused the registration in {autoidm.files(CUSTOMER)[0]}" in out
@@ -407,6 +408,32 @@ def test_a_failed_cancel_is_a_warning(project, backend, warned, capsys):
     out = " ".join(capsys.readouterr().out.split())
     assert ("pdt did not cancel the AutoIDM cloud registration ins_0000000007: AutoIDM answered "
             "HTTP 503: try later") in out
+
+
+def test_a_destroy_event_that_fails_does_not_stop_the_cancel(project, backend, warned, capsys):
+    url, seen, answers = backend
+    managed(project)
+    kept = deploy_common.split_registration(deployed_secret(url))[0]
+    answers.append((503, {"error": "unavailable", "message": "try later"}))
+    deploy_common.cancel_registration("report", "aws", kept)
+    assert [request["path"] for request in seen] == ["/v1/events", "/v1/unregister"]
+    out = " ".join(capsys.readouterr().out.split())
+    assert ("AutoIDM did not get the app:destroy-completed event: AutoIDM answered HTTP 503: "
+            "try later") in out
+    assert "cancelled AutoIDM cloud registration ins_0000000007" in out
+
+
+@pytest.mark.parametrize("name", [autoidm.ID_ENV, autoidm.URL_ENV, autoidm.KEY_ENV])
+def test_a_number_in_the_registration_does_not_stop_a_destroy(project, backend, warned, capsys,
+                                                              name):
+    url, _seen, answers = backend
+    managed(project)
+    registered(url)
+    kept = deploy_common.split_registration(deployed_secret(url))[0]
+    answers.append((401, {"error": "unauthorized"}))
+    deploy_common.cancel_registration("report", "aws", {**kept, name: 7})
+    assert "pdt did not cancel the AutoIDM cloud registration" in " ".join(
+        capsys.readouterr().out.split())
 
 
 @pytest.mark.parametrize("code", [0, 1])
