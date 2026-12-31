@@ -222,15 +222,15 @@ def test_a_retry_after_a_crash_before_pdt_yml_is_saved_finishes_with_the_same_ke
     project.mkdir()
     (project / "pdt.yml").write_text("platform:\n  provider: windows\n")
     monkeypatch.chdir(project)
-    save = config.save_managed_customer
+    save = config.save_managed_services
     crashes = [KeyboardInterrupt]
 
-    def crash_once(customer):
+    def crash_once(customer, sends):
         if crashes:
             raise crashes.pop()
-        save(customer)
+        save(customer, sends)
 
-    monkeypatch.setattr(config, "save_managed_customer", crash_once)
+    monkeypatch.setattr(config, "save_managed_services", crash_once)
     for _ in range(2):
         answers.append((200, {"installation_id": "ins_4f8a1c2e9b", "customer_id": CUSTOMER}))
     with pytest.raises(KeyboardInterrupt):
@@ -263,15 +263,16 @@ SYSTEM_SDDL = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 def test_the_folder_gets_system_administrators_and_the_user_and_is_read_back(
         tmp_path, monkeypatch, found, error):
     def run(command, **kwargs):
-        return register_cli.subprocess.CompletedProcess(command, 0, found, "")
+        return register_cli.service_access.subprocess.CompletedProcess(command, 0, found, "")
 
-    monkeypatch.setattr(register_cli, "windows_powershell", lambda: "powershell")
-    monkeypatch.setattr(register_cli.subprocess, "run", run)
+    monkeypatch.setattr(register_cli.service_access, "windows_powershell", lambda: "powershell")
+    monkeypatch.setattr(register_cli.service_access.subprocess, "run", run)
+    monkeypatch.setattr(register_cli.service_access.os, "name", "nt")
     if error is None:
-        register_cli.restrict_folder(tmp_path, register_cli.FOLDER_SDDL)
+        register_cli.service_access.restrict_folder(tmp_path, register_cli.FOLDER_SDDL)
     else:
         with pytest.raises(RuntimeError, match=error):
-            register_cli.restrict_folder(tmp_path, register_cli.FOLDER_SDDL)
+            register_cli.service_access.restrict_folder(tmp_path, register_cli.FOLDER_SDDL)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="reads a Windows access list")
@@ -281,7 +282,7 @@ def test_after_register_the_registering_account_can_read_the_key(backend):
     assert register_cli.register("KQ7M-2RTX", url) == 0
     key = autoidm.files(CUSTOMER)[1]
     shown = register_cli.subprocess.run(
-        [register_cli.windows_powershell(), "-NoProfile", "-NonInteractive", "-Command",
+        [register_cli.service_access.windows_powershell(), "-NoProfile", "-NonInteractive", "-Command",
          "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
          f"([IO.FileInfo]'{key}').GetAccessControl().GetAccessRules($true, $true, "
          "[Security.Principal.SecurityIdentifier]) | "
@@ -332,7 +333,7 @@ def test_register_replaces_a_registration_that_no_administrator_owns(backend, ca
 
 def set_access(path, sddl):
     register_cli.subprocess.run(
-        [register_cli.windows_powershell(), "-NoProfile", "-NonInteractive", "-Command",
+        [register_cli.service_access.windows_powershell(), "-NoProfile", "-NonInteractive", "-Command",
          f"$folder = [IO.DirectoryInfo]'{path}'; $acl = $folder.GetAccessControl(); "
          f"$acl.SetSecurityDescriptorSddlForm('{sddl}'); $folder.SetAccessControl($acl)"],
         stdin=register_cli.subprocess.DEVNULL, capture_output=True, check=True)
@@ -357,9 +358,10 @@ def test_register_keeps_the_access_list_of_a_pdt_folder_that_is_already_locked(f
                                                                                kept):
     folder.parent.mkdir(parents=True, exist_ok=True)
     set_access(folder.parent, sddl)
-    before = register_cli.powershell(register_cli.SHOW_ACCESS, folder.parent)
+    shown = {register_cli.service_access.PATH_ENV: str(folder.parent)}
+    before = register_cli.service_access.run_powershell(register_cli.SHOW_ACCESS, shown)
     register_cli.make_folder(folder)
-    after = register_cli.powershell(register_cli.SHOW_ACCESS, folder.parent)
+    after = register_cli.service_access.run_powershell(register_cli.SHOW_ACCESS, shown)
     assert (after == before) == kept
     assert register_cli.locked(folder.parent)
     own(folder.parent, "*S-1-5-32-545")
@@ -369,7 +371,7 @@ def test_register_keeps_the_access_list_of_a_pdt_folder_that_is_already_locked(f
 @pytest.mark.skipif(os.name != "nt", reason="finds the Windows system folder")
 def test_register_starts_powershell_from_the_system_folder(monkeypatch):
     monkeypatch.setenv("SystemRoot", r"C:\elsewhere")
-    path = register_cli.windows_powershell().lower()
+    path = register_cli.service_access.windows_powershell().lower()
     assert path == r"c:\windows\system32\windowspowershell\v1.0\powershell.exe"
 
 
@@ -396,6 +398,19 @@ def test_a_folder_pdt_cannot_limit_gets_no_key(backend, monkeypatch, capsys, err
     assert register_cli.register("KQ7M-2RTX", url) == 1
     assert seen == [] and not autoidm.folder().exists()
     assert "so it wrote no key" in " ".join(capsys.readouterr().out.split())
+
+
+def test_a_folder_pdt_cannot_limit_names_the_powershell_error(backend, monkeypatch, capsys):
+    url, _seen, _answers = backend
+
+    def refused(folder):
+        raise register_cli.subprocess.CalledProcessError(
+            1, ["powershell"], stderr="Exception calling \"SetAccessControl\":\r\n  Access denied.")
+
+    monkeypatch.setattr(register_cli, "make_folder", refused)
+    assert register_cli.register("KQ7M-2RTX", url) == 1
+    out = " ".join(capsys.readouterr().out.split())
+    assert 'Exception calling "SetAccessControl": Access denied.' in out
 
 
 def test_an_interrupted_key_write_leaves_no_file(tmp_path, monkeypatch):
@@ -481,8 +496,9 @@ def test_register_for_a_customer_this_computer_has_stops_and_names_the_file(back
     assert autoidm.files(CUSTOMER)[1].read_bytes() == before
 
 
-def test_register_for_a_second_customer_keeps_the_first(backend):
+def test_register_for_a_second_customer_keeps_the_first(backend, monkeypatch):
     url, _seen, answers = backend
+    monkeypatch.setattr(register_cli, "service_wanted", lambda: False)
     registered(url)
     answers.append((200, {"installation_id": "ins_0000000009", "customer_id": "cus_0000000002"}))
     assert register_cli.register("KQ7M-2RTX", url) == 0
@@ -500,11 +516,67 @@ def test_register_in_a_project_adds_managed_services_to_pdt_yml(backend, tmp_pat
     answers.append((200, {"installation_id": "ins_4f8a1c2e9b", "customer_id": CUSTOMER}))
     assert register_cli.register("KQ7M-2RTX", url) == 0
     assert (project / "pdt.yml").read_text() == (
-        f"# keep\nplatform:\n  provider: windows\n\nmanaged_services:\n  customer: {CUSTOMER}\n")
+        f"# keep\nplatform:\n  provider: windows\n\nmanaged_services:\n  customer: {CUSTOMER}\n"
+        "  send_run_history: true\n  send_logs: true\n  send_artifacts: false\n")
     assert "Saved managed_services: with customer: " in " ".join(capsys.readouterr().out.split())
     answers.append((200, {"installation_id": "ins_4f8a1c2e9b", "customer_id": CUSTOMER}))
     assert register_cli.register("KQ7M-2RTX", url) == 1
     assert (project / "pdt.yml").read_text().count("managed_services:") == 1
+
+
+def answer_questions(monkeypatch, answers):
+    asked = []
+
+    def confirm(question, default=False, choices=""):
+        asked.append((question, default))
+        return answers.pop(0)
+
+    monkeypatch.setattr(register_cli, "can_prompt", lambda _interactive: True)
+    monkeypatch.setattr(register_cli.console, "confirm", confirm)
+    return asked
+
+
+def register_in(monkeypatch, project, url, answers, text, assume_yes=False):
+    project.mkdir()
+    (project / "pdt.yml").write_text(text)
+    monkeypatch.chdir(project)
+    answers.append((200, {"installation_id": "ins_4f8a1c2e9b", "customer_id": CUSTOMER}))
+    assert register_cli.register("KQ7M-2RTX", url, assume_yes, install_service=False) == 0
+    return config.load_yaml(project / "pdt.yml")["managed_services"]
+
+
+def test_register_asks_what_to_send_and_saves_each_answer(backend, tmp_path, monkeypatch):
+    url, _seen, answers = backend
+    asked = answer_questions(monkeypatch, [False, True, True])
+    found = register_in(monkeypatch, tmp_path / "project", url, answers, "apps: []\n")
+    assert asked == [("Send the start, the end, and the result of each run to AutoIDM?", True),
+                     ("Send the log of each run to AutoIDM?", True),
+                     ("Send the output files of each run to AutoIDM?", False)]
+    assert found == {"customer": CUSTOMER, "send_run_history": False, "send_logs": True,
+                     "send_artifacts": True}
+
+
+def test_register_with_yes_asks_nothing_and_takes_the_defaults(backend, tmp_path, monkeypatch):
+    url, _seen, answers = backend
+    asked = answer_questions(monkeypatch, [])
+    found = register_in(monkeypatch, tmp_path / "project", url, answers, "apps: []\n", assume_yes=True)
+    assert asked == []
+    assert found == {"customer": CUSTOMER, "send_run_history": True, "send_logs": True,
+                     "send_artifacts": False}
+
+
+def test_register_keeps_each_send_key_pdt_yml_has_and_asks_only_the_rest(backend, tmp_path,
+                                                                         monkeypatch):
+    url, _seen, answers = backend
+    asked = answer_questions(monkeypatch, [False])
+    found = register_in(monkeypatch, tmp_path / "project", url, answers,
+                        f"managed_services:\n    customer: {CUSTOMER}\n    send_logs: [report]\n"
+                        "    send_artifacts: true  # keep\n\napps: []\n")
+    assert asked == [("Send the start, the end, and the result of each run to AutoIDM?", True)]
+    assert found == {"customer": CUSTOMER, "send_logs": ["report"], "send_artifacts": True,
+                     "send_run_history": False}
+    assert "send_artifacts: true  # keep\n    send_run_history: false\n\napps: []\n" in (
+        tmp_path / "project" / "pdt.yml").read_text()
 
 
 def test_register_keeps_a_pdt_yml_that_names_another_customer(backend, tmp_path, monkeypatch,
@@ -515,10 +587,149 @@ def test_register_keeps_a_pdt_yml_that_names_another_customer(backend, tmp_path,
     text = "managed_services:\n  customer: cus_0000000002\n"
     (project / "pdt.yml").write_text(text)
     monkeypatch.chdir(project)
+    monkeypatch.setattr(register_cli, "can_prompt", lambda _interactive: False)
     answers.append((200, {"installation_id": "ins_4f8a1c2e9b", "customer_id": CUSTOMER}))
     assert register_cli.register("KQ7M-2RTX", url) == 0
     assert (project / "pdt.yml").read_text() == text
-    assert "names another customer" in " ".join(capsys.readouterr().out.split())
+    out = " ".join(capsys.readouterr().out.split())
+    assert "cus_0000000002" in out
+    assert CUSTOMER in out
+    assert f"is linked to cus_0000000002 in managed_services:, not {CUSTOMER}" in out
+
+
+def test_register_updates_another_customer_when_confirmed(backend, tmp_path, monkeypatch, capsys):
+    url, _seen, answers = backend
+    asked = answer_questions(monkeypatch, [True, False])
+    project = tmp_path / "project"
+    found = register_in(
+        monkeypatch, project, url, answers,
+        "managed_services:\n"
+        "    customer: cus_0000000002  # previous tenant\n"
+        "    send_logs: [report]\n"
+        "    send_artifacts: true  # keep\n\n"
+        "apps: []\n",
+    )
+    path = project / "pdt.yml"
+    assert asked == [
+        (f"{path} is currently linked to cus_0000000002, not {CUSTOMER}. "
+         f"Update managed_services.customer to {CUSTOMER}?", False),
+        ("Send the start, the end, and the result of each run to AutoIDM?", True),
+    ]
+    assert found == {"customer": CUSTOMER, "send_logs": ["report"], "send_artifacts": True,
+                     "send_run_history": False}
+    text = path.read_text()
+    assert f"    customer: {CUSTOMER}  # previous tenant\n" in text
+    assert "    send_artifacts: true  # keep\n    send_run_history: false\n\napps: []\n" in text
+    out = " ".join(capsys.readouterr().out.split())
+    assert f"Saved managed_services: with customer: {CUSTOMER}, send_run_history: false to" in out
+
+
+def test_register_keeps_another_customer_when_declined(backend, tmp_path, monkeypatch, capsys):
+    url, _seen, answers = backend
+    asked = answer_questions(monkeypatch, [False])
+    project = tmp_path / "project"
+    project.mkdir()
+    text = "managed_services:\n  customer: cus_0000000002\n  send_logs: true\n"
+    (project / "pdt.yml").write_text(text)
+    monkeypatch.chdir(project)
+    answers.append((200, {"installation_id": "ins_4f8a1c2e9b", "customer_id": CUSTOMER}))
+    assert register_cli.register("KQ7M-2RTX", url, install_service=False) == 0
+    assert len(asked) == 1
+    assert asked[0][1] is False
+    assert (project / "pdt.yml").read_text() == text
+    out = " ".join(capsys.readouterr().out.split())
+    assert "cus_0000000002" in out
+    assert CUSTOMER in out
+
+
+def test_register_keeps_another_customer_on_confirm_eof(tmp_path, monkeypatch, capsys):
+    project = tmp_path / "project"
+    project.mkdir()
+    text = "managed_services:\n  customer: cus_0000000002\n"
+    (project / "pdt.yml").write_text(text)
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(register_cli, "can_prompt", lambda _interactive: True)
+
+    def eof(*_args, **_kwargs):
+        raise EOFError
+
+    monkeypatch.setattr(register_cli.console, "confirm", eof)
+    register_cli.save_customer(CUSTOMER, assume_yes=False)
+    assert (project / "pdt.yml").read_text() == text
+    out = " ".join(capsys.readouterr().out.split())
+    assert "cus_0000000002" in out
+    assert CUSTOMER in out
+
+
+@pytest.mark.parametrize("assume_yes, interactive", [
+    (False, False),
+    (True, True),
+    (None, True),
+])
+def test_save_customer_never_overwrites_another_customer_silently(
+        tmp_path, monkeypatch, capsys, assume_yes, interactive):
+    project = tmp_path / "project"
+    project.mkdir()
+    text = "managed_services:\n  customer: cus_0000000002\n  send_logs: true\n"
+    (project / "pdt.yml").write_text(text)
+    monkeypatch.chdir(project)
+    asked = []
+
+    def fail_confirm(question, default=False, choices=""):
+        asked.append((question, default))
+        return True
+
+    monkeypatch.setattr(register_cli, "can_prompt", lambda _interactive: interactive)
+    monkeypatch.setattr(register_cli.console, "confirm", fail_confirm)
+    register_cli.save_customer(CUSTOMER, assume_yes=assume_yes)
+    assert asked == []
+    assert (project / "pdt.yml").read_text() == text
+    out = " ".join(capsys.readouterr().out.split())
+    assert "cus_0000000002" in out
+    assert CUSTOMER in out
+
+
+def test_save_customer_malformed_managed_services_uses_fallback_warning(
+        tmp_path, monkeypatch, capsys):
+    project = tmp_path / "project"
+    project.mkdir()
+    text = "managed_services: cus_0000000002\n"
+    (project / "pdt.yml").write_text(text)
+    monkeypatch.chdir(project)
+    asked = answer_questions(monkeypatch, [])
+    register_cli.save_customer(CUSTOMER, assume_yes=False)
+    assert asked == []
+    assert (project / "pdt.yml").read_text() == text
+    out = " ".join(capsys.readouterr().out.split())
+    assert "names another customer" in out
+    assert CUSTOMER in out
+
+
+def test_save_managed_services_updates_inline_and_missing_customer(tmp_path, monkeypatch):
+    inline_project = tmp_path / "inline"
+    inline_project.mkdir()
+    (inline_project / "pdt.yml").write_text(
+        "managed_services: {customer: cus_0000000002, send_logs: true}  # inline\napps: []\n"
+    )
+    monkeypatch.chdir(inline_project)
+    config.save_managed_services(CUSTOMER, {"send_artifacts": False}, update_customer=True)
+    assert config.load_yaml(inline_project / "pdt.yml") == {
+        "managed_services": {"customer": CUSTOMER, "send_logs": True, "send_artifacts": False},
+        "apps": [],
+    }
+    assert "managed_services:  # inline\n" in (inline_project / "pdt.yml").read_text()
+
+    missing_project = tmp_path / "missing"
+    missing_project.mkdir()
+    (missing_project / "pdt.yml").write_text(
+        "managed_services:\n  # keep\n  send_logs: true\n\napps: []\n"
+    )
+    monkeypatch.chdir(missing_project)
+    config.save_managed_services(CUSTOMER, {"send_artifacts": False}, update_customer=True)
+    assert (missing_project / "pdt.yml").read_text() == (
+        f"managed_services:\n  customer: {CUSTOMER}\n  # keep\n  send_logs: true\n"
+        "  send_artifacts: false\n\napps: []\n"
+    )
 
 
 def test_register_outside_a_project_says_what_to_add(backend, tmp_path, monkeypatch, capsys):
@@ -635,9 +846,14 @@ def test_a_slow_answer_ends_at_the_time_limit(folder, monkeypatch, head):
     assert time.monotonic() - began < 3
 
 
-def test_pdt_register_uses_pdt_autoidm_com_without_an_api_url():
+def test_pdt_register_defaults_the_api_url_and_pdt_api_url_overrides_it(monkeypatch):
     args = cli.build_parser().parse_args(["register", "--code", "KQ7M-2RTX"])
-    assert args.api_url == "https://pdt.autoidm.com"
+    assert (args.code, args.api_url) == ("KQ7M-2RTX", None)
+    assert cli.build_parser().parse_args(["register"]).code is None
+    monkeypatch.delenv(autoidm.URL_ENV, raising=False)
+    assert register_cli.default_api_url() == config.AUTOIDM_API_URL
+    monkeypatch.setenv(autoidm.URL_ENV, "https://portal.example")
+    assert register_cli.default_api_url() == "https://portal.example"
 
 
 def test_an_upload_sends_the_presigned_fields_and_the_file_as_multipart(backend):
@@ -659,3 +875,35 @@ def test_an_upload_sends_the_presigned_fields_and_the_file_as_multipart(backend)
     assert b'name="key"\r\n\r\nuploads/x/a.log\r\n' in raw
     assert raw.index(b'name="policy"') < raw.index(b'name="file"; filename="r1.log"')
     assert b"\r\n\r\nline one\n\r\n" in raw
+
+
+def test_the_tls_context_trusts_the_roots_of_certifi(tmp_path, monkeypatch):
+    import datetime
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "pdt test root")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    root = (x509.CertificateBuilder().subject_name(name).issuer_name(name)
+            .public_key(key.public_key()).serial_number(1).not_valid_before(now)
+            .not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .sign(key, hashes.SHA256()))
+    bundle = tmp_path / "cacert.pem"
+    bundle.write_bytes(root.public_bytes(Encoding.PEM))
+    monkeypatch.setattr(autoidm.certifi, "where", lambda: str(bundle))
+    found = autoidm.tls_context().get_ca_certs()
+    assert ((("commonName", "pdt test root"),),) in [cert["subject"] for cert in found]
+
+
+@pytest.mark.parametrize("filename, fields", [
+    ('a".log', {"key": "k"}), ("a\r\n.log", {"key": "k"}), ("a.log", {'k"ey': "k"}),
+    ("a.log", {"key\n": "k"})])
+def test_post_file_refuses_a_quote_or_a_new_line_in_a_name(filename, fields):
+    with pytest.raises(autoidm.AutoidmError, match="quote or a new line"):
+        autoidm.post_file({"url": "https://example.com/up", "fields": fields}, filename, b"x",
+                          "/v1/uploads")

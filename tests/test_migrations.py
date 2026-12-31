@@ -39,7 +39,7 @@ def test_each_migration_says_what_it_did_and_shows_the_old_and_new_shape():
 
 
 def test_a_change_of_the_agents_text_comes_with_a_new_migration():
-    migration_id, text = 1798144807, "3165b3650dfa"
+    migration_id, text = 1798586930, "b7f3c717dede"
     assert hashlib.sha256(scaffold.AGENTS_TEXT.encode()).hexdigest()[:12] == text, (
         "AGENTS_TEXT changed, so projects need a new migration that writes it. Add one the way "
         f"{migration_id} does it, then set its id and the new hash here. Never rename or change a "

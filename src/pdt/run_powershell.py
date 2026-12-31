@@ -20,8 +20,9 @@ runner, and the container image start it there; it also runs as
 It loads the app's config and env (PDT_ENV_JSON secrets become env vars),
 stops when an env var that pdt.yml lists as required, or that a script
 reads and pdt.yml does not list, is not set,
-exports an empty folder as PDT_OUTPUT_DIR and the app's merged `config:`
-section as JSON in PDT_CONFIG_JSON, then runs each entry script in
+exports an empty folder as PDT_OUTPUT_DIR (the one `lifecycle.run_job`
+names, else a temporary folder) and the app's merged `config:` section as
+JSON in PDT_CONFIG_JSON, then runs each entry script in
 order through pwsh. It stops at the first failure unless `continue_on_error`
 is true. The entry scripts are
 `run_scripts` from config when set, otherwise what `pdt.powershell` finds:
@@ -129,6 +130,9 @@ def main(argv: list[str]) -> int:
                 lease = store.pull("state/", state)
             except storage.StorageLocked as exc:
                 die(1, str(exc))
+            if storage.is_merge_request_run():
+                store.abort(lease)
+                lease = None
         try:
             code = run_entries(pwsh, app_dir, entries, app["continue_on_error"],
                                {**os.environ, "PDT_OUTPUT_DIR": str(output), "PDT_STATE_DIR": str(state),

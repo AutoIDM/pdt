@@ -207,6 +207,27 @@ def test_destroy_in_a_shared_group_finds_its_secret_when_the_latest_version_is_d
     assert f"delete and purge Key Vault secret {SID}" in plans[0]
 
 
+def test_destroy_of_the_last_app_in_a_group_the_grant_made_plans_each_delete(monkeypatch):
+    tagged = {"managed-by": "pdt"}
+    monkeypatch.setitem(FOUND, "/resourceGroups/pdt",
+                        {"tags": {**tagged, "pdt-lifecycle": "retain"}})
+    monkeypatch.setitem(FOUND, "/resourceGroups/pdt/resources", {"value": [
+        {"name": "pdtregistry", "type": "Microsoft.ContainerRegistry/registries", "tags": tagged},
+        {"name": "pdt-vault", "type": "Microsoft.KeyVault/vaults", "tags": tagged},
+        {"name": deploy_azure.GRANT_NAME, "type": "Microsoft.ManagedIdentity/userAssignedIdentities",
+         "tags": tagged},
+        {"name": JOB, "type": "Microsoft.App/jobs", "tags": MANAGED["tags"]}]})
+    monkeypatch.setattr(azure, "environment_release",
+                        lambda settings: azure.Release(environment=True))
+    monkeypatch.setitem(FOUND, "/deletedVaults/pdt-vault", {})
+    opener(monkeypatch, {"/deletedVaults/pdt-vault": 404})
+    plan = destroy(monkeypatch, confirmed=False)[0]
+    assert f"delete {JOB} (Microsoft.App/jobs)" in plan
+    assert "delete pdtregistry (Microsoft.ContainerRegistry/registries)" in plan
+    assert "delete and purge pdt-vault (Microsoft.KeyVault/vaults)" in plan
+    assert not any(deploy_azure.GRANT_NAME in line or "resource group pdt " in line
+                   for line in plan)
+    assert any(line.startswith("delete Container Apps environment") for line in plan)
 def test_destroy_of_a_job_still_deployed_as_a_web_app_stops(monkeypatch):
     monkeypatch.setitem(FOUND, "/resourceGroups/pdt/resources", {"value": [
         {"type": "Microsoft.App/containerApps", "tags": {"managed-by": "pdt", "pdt-app": "report"}}]})

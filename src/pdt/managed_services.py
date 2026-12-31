@@ -28,6 +28,7 @@ KEY = "managed_services"
 SEND_DEFAULTS = {"send_run_history": True, "send_logs": False, "send_artifacts": False}
 CUSTOMER = re.compile(r"cus_[0-9a-f]{10}")
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+MAX_LISTED_ARTIFACTS = 500
 WARNED_ENV = "PDT_MANAGED_SERVICES_WARNED"
 APP_DEPLOYED = "app:deployed"
 APP_DESTROYED = "app:destroy-completed"
@@ -59,6 +60,39 @@ def output_folder(app_dir: Path, run_id: str, fallback: Path) -> Path:
         fallback.parent.mkdir(parents=True, exist_ok=True)
         return fallback
     return folder
+
+
+def artifact_files(output: Path) -> list[Path]:
+    """Leaves out each link to a place outside `output`, so a run cannot send a file from
+    elsewhere on the computer."""
+    if not output.is_dir():
+        return []
+    if output.is_symlink() or output.is_junction():
+        console.warn(f"AutoIDM did not get the artifacts of this run: {console.value(output)} "
+                     "links to another place.")
+        return []
+    root = output.resolve()
+    files = []
+    for path in sorted(output.rglob("*")):
+        try:
+            inside = path.resolve().is_relative_to(root)
+        except (OSError, RuntimeError):
+            inside = False
+        if not inside:
+            console.warn(f"AutoIDM did not get {console.value(path)}: it links to a place "
+                         f"outside {console.value(output)}, or into a loop.")
+        elif path.is_file():
+            files.append(path)
+    return files
+
+
+def artifact_list(output: Path, files: list[Path]) -> dict[str, object]:
+    paths = sorted(path.relative_to(output).as_posix() for path in files)
+    listed = {"artifacts": [{"path": path, "size": (output / path).stat().st_size}
+                            for path in paths[:MAX_LISTED_ARTIFACTS]]}
+    if len(paths) > MAX_LISTED_ARTIFACTS:
+        listed["artifacts_more"] = len(paths) - MAX_LISTED_ARTIFACTS
+    return listed
 
 
 def parse(raw: object, where: str) -> dict:
@@ -172,15 +206,23 @@ class Sender:
 
     def run_ended(self, name: str, params: dict, duration: float, log: Path | None,
                   output: Path | None) -> None:
-        if self.wants("send_run_history"):
-            self.event(name, now(), {**params, "duration_seconds": round(duration, 1)})
         run_id = str(params["run_id"])
+        files = None
+        listed = {}
+        if output is not None and (self.wants("send_run_history") or self.wants("send_artifacts")):
+            try:
+                files = artifact_files(output)
+                listed = artifact_list(output, files)
+            except OSError as e:
+                console.warn(f"AutoIDM did not get the artifact list of this run: "
+                             f"{console.escape(str(e))}")
+        if self.wants("send_run_history"):
+            self.event(name, now(), {**params, "duration_seconds": round(duration, 1), **listed})
         if log is not None:
             self.upload_log(log, f"{run_id}.log", params)
-        if output is not None and not self.refused:
+        if files and self.wants("send_artifacts") and not self.refused:
             try:
-                if output.is_dir():
-                    self.upload_artifacts(output, f"{run_id}.zip", params)
+                self.upload_artifacts(output, files, f"{run_id}.zip", params)
             except (OSError, RuntimeError, ValueError, zipfile.BadZipFile,
                     zipfile.LargeZipFile) as e:
                 console.warn(f"AutoIDM did not get the artifacts {console.value(run_id + '.zip')}: "
@@ -203,25 +245,8 @@ class Sender:
         if data:
             self.upload("log", data, filename, params)
 
-    def upload_artifacts(self, output: Path, filename: str, params: dict) -> None:
-        """Leaves out each link to a place outside `output`, so a run cannot send a file from
-        elsewhere on the computer."""
-        if output.is_symlink() or output.is_junction():
-            console.warn(f"AutoIDM did not get the artifacts {console.value(filename)}: "
-                         f"{console.value(output)} links to another place.")
-            return
-        root = output.resolve()
-        files = []
-        for path in sorted(output.rglob("*")):
-            try:
-                inside = path.resolve().is_relative_to(root)
-            except (OSError, RuntimeError):
-                inside = False
-            if not inside:
-                console.warn(f"AutoIDM did not get {console.value(path)}: it links to a place "
-                             f"outside {console.value(output)}, or into a loop.")
-            elif path.is_file():
-                files.append(path)
+    def upload_artifacts(self, output: Path, files: list[Path], filename: str,
+                         params: dict) -> None:
         if not files:
             return
         with tempfile.TemporaryDirectory(prefix="pdt-artifacts-") as folder:

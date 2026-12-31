@@ -210,6 +210,25 @@ def test_a_run_number_at_the_project_root_is_not_an_app(project, monkeypatch, ca
     assert "no app named '3'" in capsys.readouterr().out
 
 
+def test_the_service_command_is_the_approved_set_and_sync_is_hidden():
+    parser = cli.build_parser()
+    sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    assert "grant" not in sub.choices and "sync" not in sub.choices and "register" in sub.choices
+    assert "unregister" in sub.choices
+    assert cli.COMMAND_GROUPS["Manage your apps from the pdt portal"] == [
+        "register", "unregister", "service"]
+    args = parser.parse_args(["unregister", "--customer", "cus_7a1c09e4b2", "-y", "--force"])
+    assert (args.customer, args.yes, args.force) == ("cus_7a1c09e4b2", True, True)
+    assert "sync" not in parser.format_help()
+
+    def actions(command):
+        return set(next(a for a in sub.choices[command]._actions
+                        if isinstance(a, argparse._SubParsersAction)).choices)
+
+    assert actions("service") == {"install", "start", "status", "remove"}
+    assert parser.parse_args(["run", "hello-world", "--kill"]).kill
+
+
 @pytest.mark.parametrize("argv, extra", [([], ["--open"]), (["2"], ["2", "--open"])])
 def test_logs_open_passes_the_run_number_only_when_one_is_given(project, monkeypatch, argv, extra):
     add_app(project, "hello-world", "schedule: daily\n")
@@ -234,9 +253,10 @@ def test_run_starts_a_powershell_app_through_the_wrapper(project, monkeypatch):
     assert command == ["uv", "run", "--project", str(project), "--script",
                        str(Path(cli.__file__).with_name("run_powershell.py")), str(folder)]
     assert kwargs["cwd"] == folder
+    output = folder / ".pdt" / "runs" / lifecycle.storage.RUN_ID / "output"
     assert os.environ["PSModulePath"] == "MODULE-PATH"
     assert kwargs["env"] == dict(os.environ, PDT_PROJECT=str(project), PYTHONUNBUFFERED="1",
-                                 PDT_RUN_ID=lifecycle.storage.RUN_ID)
+                                 PDT_RUN_ID=lifecycle.storage.RUN_ID, PDT_OUTPUT_DIR=str(output))
 
 
 def test_run_stops_when_a_powershell_module_does_not_install(project, monkeypatch, capsys):
@@ -267,9 +287,11 @@ def test_run_starts_the_run_py_that_replaces_the_wrapper(project, monkeypatch):
         (command, kwargs)) or subprocess.CompletedProcess(command, 0)))
     assert run_cli(monkeypatch, "run", "ps-report") == 0
     (command, kwargs), = calls
-    assert command == ["uv", "run", "--script", "run.py"]
+    assert command == ["uv", "run", "--isolated", "--script", "run.py"]
     assert kwargs["cwd"] == folder
     assert kwargs["env"]["PDT_RUN_ID"] == lifecycle.storage.RUN_ID
+    assert kwargs["env"]["PDT_OUTPUT_DIR"] == str(
+        folder / ".pdt" / "runs" / lifecycle.storage.RUN_ID / "output")
     assert os.environ["PSModulePath"] == "MODULE-PATH"
 
 

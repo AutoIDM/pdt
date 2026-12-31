@@ -12,6 +12,11 @@ it and no other, through `pdt.utils.env_secret`. When the project sets
 `managed_services`, the secret also holds the job's AutoIDM cloud
 registration.
 
+The hosted runner (`python -m pdt.hosted_runner`) deploys with KEEP_SECRET_ENV set, because its
+copy of the project holds no .env. Such a deploy reads and writes no secret value, and the app
+keeps the secret it has. When that secret holds no cloud registration, the deploy then runs the
+provider's `secrets` with REGISTER_ACTION, which adds one.
+
 A build context holds the app directory, pdt.yml, and in .pdt-lifecycle
 this pdt's lifecycle.py with the pdt modules it imports (LIFECYCLE_MODULES).
 The project pdt.yml and the app's own pdt.yml are written again by
@@ -147,9 +152,13 @@ WORKDIR /workspace/{{app}}
 """ + ENTRYPOINT
 # The PEP 723 script block, with the reference regex of the PEP.
 SCRIPT_HEADER = re.compile(r"(?m)^# /// script$\s(?:^#(?:| .*)$\s)+^# ///$")
+NO_METADATA_HEADER = "# /// script\n# dependencies = []\n# ///\n"
 LIFECYCLE_MODULES = ("__init__.py", "alert_message.py", "config.py", "console.py", "email_alert.py",
                      "lifecycle.py", "managed_services.py", "slack.py", "teams.py",
                      "utils/__init__.py", "utils/autoidm.py", "utils/storage.py")
+# What lifecycle.keep_output needs to reach the store of each cloud provider in its image.
+STORE_PACKAGES = {"aws": ("boto3", "s3fs>=2024"), "google-cloud": ("gcsfs", "google-cloud-storage"),
+                  "azure": ("adlfs", "azure-identity", "azure-storage-blob")}
 # Secret shapes and local state that never belong in an image. The version-control names are
 # the ones `az acr build` always leaves out, so every build place gets the same context.
 BUILD_EXCLUDES = (
@@ -162,6 +171,9 @@ BUILD_EXCLUDES = (
 )
 BUILD_TAG = "pdt-build"
 REBUILD_ENV = "PDT_REBUILD"
+KEEP_SECRET_ENV = "PDT_KEEP_DEPLOYED_SECRET"
+# The provider `secrets` action of a hosted runner deploy that adds the cloud registration.
+REGISTER_ACTION = "register"
 DEPLOY_TAG = "pdt-deploy"
 SECRET_TAG = "pdt-secret"
 FORCE_ENV = "PDT_FORCE"
@@ -229,12 +241,14 @@ def write_dockerfile(stage: Path, app: dict) -> None:
 def stage_script_header(stage: Path, app_dir: Path) -> None:
     """uv keeps a script's environment per script path, so the Dockerfile copies the
     folder to the app's own path, and `uv run --script run.py` finds that environment.
+    `uv sync --script` refuses a script with no metadata, which the Windows task runs, so such
+    a script gets an empty header here.
     """
     folder = stage / ".pdt-script"
     folder.mkdir()
     text = (app_dir / "run.py").read_text()
     header = SCRIPT_HEADER.search(text)
-    (folder / "run.py").write_text(header.group(0) + "\n" if header else text)
+    (folder / "run.py").write_text(header.group(0) + "\n" if header else NO_METADATA_HEADER)
     lock = app_dir / "run.py.lock"
     if lock.is_file():
         shutil.copy(lock, folder / lock.name)
@@ -423,6 +437,23 @@ def only_secrets_changed(deployed: dict, target: dict[str, str]) -> bool:
 def fail(message: str) -> None:
     console.error(message)
     raise SystemExit(1)
+
+
+def stop_on_sigterm() -> None:
+    """Take the first SIGTERM as a Ctrl+C, so the `finally` clean-up of an `mr-run` runs, and
+    ignore the next ones. A cancel or the run limit of the hosted runner sends SIGTERM to the
+    whole process group, and uv passes one more on to this script."""
+    def stop(_signum, _frame) -> None:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    signal.signal(signal.SIGTERM, stop)
+
+
+def ignore_sigterm() -> None:
+    """Called first in the clean-up of an `mr-run`, so a SIGTERM cannot cut it short. The
+    programs that the clean-up starts ignore SIGTERM too."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
 
 def require_start_jobs(app: dict, missing: list[str], what: str, plan_only: bool) -> None:
@@ -813,7 +844,18 @@ def secret_contents(values: dict[str, str]) -> str:
     return f"env vars {', '.join(map(console.value, sorted(values)))}" if values else "no env vars"
 
 
+def keeps_secret() -> bool:
+    return os.environ.get(KEEP_SECRET_ENV, "").strip() != ""
+
+
+def keep_paused(app: dict, exists: bool, paused_now: Callable[[], bool]) -> None:
+    if keeps_secret() and exists and not app["pause"]:
+        app["pause"] = paused_now()
+
+
 def gather_secrets(app: dict) -> dict[str, str]:
+    if keeps_secret():
+        return {}
     try:
         spec = config.env_spec(app)
     except config.ConfigError as e:
@@ -864,9 +906,9 @@ def split_registration(current: str | None) -> tuple[dict[str, str], str | None]
 
 def reads_registration() -> bool:
     """Whether the app's secret may hold an AutoIDM cloud registration: the project sets
-    `managed_services`."""
+    `managed_services`, or the hosted runner deploys the app."""
     from pdt import managed_services
-    return managed_services.settings() is not None
+    return keeps_secret() or managed_services.settings() is not None
 
 
 def registration_secrets(current: str | None) -> dict[str, str]:
@@ -876,6 +918,8 @@ def registration_secrets(current: str | None) -> dict[str, str]:
     replaces one that AutoIDM revoked."""
     from pdt import managed_services
     from pdt.utils import autoidm
+    if keeps_secret():
+        return {}
     found = managed_services.settings()
     if found is None:
         return {}
@@ -925,7 +969,7 @@ def make_registration(app: str, values: dict[str, str], platform: dict) -> dict[
     from pdt import managed_services
     from pdt.utils import autoidm
     found = managed_services.settings()
-    if found is None:
+    if found is None or keeps_secret():
         return values
     customer = found["customer"]
     if autoidm.ID_ENV not in values:
@@ -942,25 +986,35 @@ def make_registration(app: str, values: dict[str, str], platform: dict) -> dict[
         return values
     rest = {name: value for name, value in values.items() if name not in autoidm.SECRET_NAMES}
     place = managed_services.place(platform)
-    machine = autoidm.machine_registration(customer)
+    runner = os.environ.pop(autoidm.RUNNER_ENV, "")
+    machine = None if runner else autoidm.machine_registration(customer)
     key = Ed25519PrivateKey.generate()
     try:
-        answer = autoidm.answered(autoidm.post(machine, "/v1/installations", {
-            "version": 1, "public_key": autoidm.public_key(key), "place": place,
-            "project": managed_services.backend_name(config.project_name()),
-            "app": managed_services.backend_name(app), "hostname": None}), "/v1/installations", "installation_id")
+        if runner:
+            answer, api_url = autoidm.runner_installation(json.loads(runner),
+                                                          autoidm.public_key(key))
+            if answer["customer_id"] != customer:
+                raise autoidm.AutoidmError(f"the command is for {answer['customer_id']}, and "
+                                           f"pdt.yml names {customer}")
+        else:
+            answer = autoidm.answered(autoidm.post(machine, "/v1/installations", {
+                "version": 1, "public_key": autoidm.public_key(key), "place": place,
+                "project": managed_services.backend_name(config.project_name()),
+                "app": managed_services.backend_name(app), "hostname": None}),
+                "/v1/installations", "installation_id")
+            api_url = machine.api_url
     except autoidm.AutoidmError as e:
         console.warn(f"AutoIDM did not make a cloud registration for {console.value(place)}: "
                      f"{console.escape(str(e))}. The job sends nothing to AutoIDM until a "
                      "deploy makes one.")
-        if e.status == 401:
+        if e.status == 401 and machine is not None:
             console.warn(f"AutoIDM refused the registration in {console.value(machine.source)}. "
                          "Ask AutoIDM whether it was revoked.")
         return rest
     console.step(f"made AutoIDM cloud registration {console.value(answer['installation_id'])} "
                  f"for {console.value(place)}")
     return {**rest, autoidm.ID_ENV: answer["installation_id"],
-            autoidm.KEY_ENV: autoidm.private_pem(key).decode(), autoidm.URL_ENV: machine.api_url,
+            autoidm.KEY_ENV: autoidm.private_pem(key).decode(), autoidm.URL_ENV: api_url,
             autoidm.CUSTOMER_ENV: customer}
 
 
@@ -1052,6 +1106,14 @@ def run_secrets(action: str, app: dict, current: str | None,
     from pdt.deploy import proceed
     from pdt.utils import autoidm
     kept, current = split_registration(current)
+    if action == REGISTER_ACTION:
+        if kept.get(autoidm.ID_ENV) or not reads_registration():
+            return 0
+        made = make_registration(app["name"], dict.fromkeys(autoidm.SECRET_NAMES, ""),
+                                 app["platform"])
+        if made.get(autoidm.ID_ENV):
+            write({**json.loads(current or "{}"), **made})
+        return 0
     if action == "set" and name in autoidm.SECRET_NAMES:
         fail(f"pdt keeps {console.value(name)} in the secret itself, so "
              f"{console.value('pdt secrets ' + app['name'] + ' set')} does not change it.")
@@ -1194,6 +1256,11 @@ def stage_build_context(app: dict, note: bool = True) -> Path:
             target = stage / ".pdt-lifecycle" / "pdt" / module
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(Path(__file__).parent / module, target)
+        lifecycle_copy = stage / ".pdt-lifecycle" / "pdt" / "lifecycle.py"
+        packages = "".join(f'#     "{name}",\n'
+                           for name in STORE_PACKAGES.get(app["platform"].get("provider"), ()))
+        lifecycle_copy.write_text(lifecycle_copy.read_text(encoding="utf-8").replace(
+            '#     "fsspec",\n', '#     "fsspec",\n' + packages, 1), encoding="utf-8")
     except BaseException:
         shutil.rmtree(stage, ignore_errors=True)
         raise

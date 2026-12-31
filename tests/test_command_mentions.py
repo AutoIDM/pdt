@@ -1,3 +1,4 @@
+import argparse
 import ast
 import re
 from pathlib import Path
@@ -103,6 +104,10 @@ def problem(command: str) -> str:
         return ""
     rest = [word.strip("[](),.") for word in words[2:]]
     allowed = set(sub._option_string_actions)
+    for action in sub._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for nested in action.choices.values():
+                allowed |= set(nested._option_string_actions)
     if name == "storage":
         allowed |= set(re.findall(r"--[a-z-]+", storage_cli.USAGE))
     for word in rest:

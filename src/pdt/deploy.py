@@ -36,7 +36,8 @@ from pdt import (__version__, alerts_cli, config, console, email_legacy, lifecyc
                  managed_services, powershell, pwsh, regions, runs_cli)
 from pdt.config import ConfigError, can_prompt
 from pdt.deploy_common import (
-    CLOUD_NAME_ENV, FORCE_ENV, JOB_PAGE_ENV, REBUILD_ENV, URL_ENV, CostEstimate)
+    CLOUD_NAME_ENV, FORCE_ENV, JOB_PAGE_ENV, KEEP_SECRET_ENV, REBUILD_ENV, REGISTER_ACTION, URL_ENV,
+    CostEstimate, keeps_secret)
 
 PROVIDERS = {
     "google-cloud": "deploy_google_cloud.py",
@@ -44,6 +45,9 @@ PROVIDERS = {
     "azure": "deploy_azure.py",
     "windows": "deploy_windows.py",
 }
+
+
+MR_PROVIDERS = ("aws", "azure", "google-cloud")
 
 
 def _load(app_name: str):
@@ -181,10 +185,11 @@ def _deploy(app_name: str, assume_yes: bool, run: bool | None, rebuild: bool,
     problems = config.validate_app(app_name)
     sources = config.env_file_lines(app["dir"])
     config.load_env(app["dir"])
-    missing = config.missing_env(app)
+    missing = "" if keeps_secret() else config.missing_env(app)
     if missing != "":
         problems.append(missing)
-    problems.extend(email_legacy.app_problems(app))
+    if not keeps_secret():
+        problems.extend(email_legacy.app_problems(app))
     lines = [f"runs {console.value('run.py')}"]
     if not (app["dir"] / "run.py").is_file() and (app["dir"] / "Dockerfile").is_file():
         lines = [f"builds and runs {console.value('Dockerfile')}"]
@@ -209,6 +214,7 @@ def _deploy(app_name: str, assume_yes: bool, run: bool | None, rebuild: bool,
     if problem != "":
         console.error(f"{console.value(app_name)}: {console.escape(problem)}")
         return 1
+    choose_timezone(app, provider)
     code = leave_old_place(app_name, assume_yes)
     if code != 0:
         return code
@@ -219,13 +225,14 @@ def _deploy(app_name: str, assume_yes: bool, run: bool | None, rebuild: bool,
             console.done("Plan only; nothing was deployed. To deploy this plan, run:")
             console.command(f"pdt deploy {app_name} --yes")
         return code
-    try:
-        email_legacy.sign_in(app)
-    except email_legacy.SettingsError as e:
-        console.error(f"{console.value(app_name)}: {console.escape(str(e))}")
-        return 1
+    if not keeps_secret():
+        try:
+            email_legacy.sign_in(app)
+        except email_legacy.SettingsError as e:
+            console.error(f"{console.value(app_name)}: {console.escape(str(e))}")
+            return 1
     alerts_cli.offer(app_name, assume_yes)
-    with tempfile.TemporaryDirectory() as folder:
+    with config.project_lock(), tempfile.TemporaryDirectory() as folder:
         name_file = Path(folder) / "cloud-name"
         page_file = Path(folder) / "job-page"
         url_file = Path(folder) / "url"
@@ -244,6 +251,12 @@ def _deploy(app_name: str, assume_yes: bool, run: bool | None, rebuild: bool,
             config.record_url(app_name, url_file.read_text(encoding="utf-8"))
     if code != 0:
         return code
+    from pdt.utils import autoidm
+    if os.environ.get(autoidm.RUNNER_ENV):
+        # A deploy from a registered computer writes the cloud registration with the secret;
+        # the hosted runner keeps the secret, so it reads the secret and adds the registration after.
+        os.environ.pop(KEEP_SECRET_ENV, None)
+        dispatch(provider, "secrets", app_name, True, [REGISTER_ACTION])
     if app["app_profile"] == "web":
         web_next_steps(app)
         return 0
@@ -255,6 +268,8 @@ def _deploy(app_name: str, assume_yes: bool, run: bool | None, rebuild: bool,
 
 # The schedule a deploy suggests for an app that sets none.
 DEFAULT_SCHEDULE = "daily"
+# The time zone of the person's browser, which the hosted runner gives a portal deploy.
+TIMEZONE_ENV = "PDT_TIMEZONE"
 
 
 def choose_schedule(app: dict, assume_yes: bool) -> str:
@@ -319,6 +334,22 @@ def choose_schedule(app: dict, assume_yes: bool) -> str:
         console.note(f"Using schedule {console.value(schedule)}. A deploy saves it to "
                      f"{console.value(saved)}; this plan changes no file.")
     return ""
+
+
+def choose_timezone(app: dict, provider: str) -> None:
+    """When the app has a schedule and no time zone, save one in the app's pdt.yml, so every
+    later deploy uses the same one: the time zone in TIMEZONE_ENV (the person's browser, for a
+    portal deploy by the hosted runner), else this computer's. A Windows task runs on local time."""
+    if provider == "windows" or app["schedule"] is None or app["timezone_set"]:
+        return
+    zone = os.environ.get(TIMEZONE_ENV, "").strip() or regions.local_timezone()
+    saved = config.save_app_key(app, "timezone", zone).relative_to(config.find_project())
+    app["timezone"] = zone
+    if config.unsaved() is None:
+        console.done(f"Saved time zone {console.value(zone)} to {console.value(saved)}.")
+    else:
+        console.note(f"Using time zone {console.value(zone)}. A deploy saves it to "
+                     f"{console.value(saved)}; this plan changes no file.")
 
 
 def describe_place(place: dict[str, str]) -> str:
@@ -428,6 +459,7 @@ def provider_step(command: str, provider: str, app_name: str, assume_yes: bool,
     script, deploys to a found key the record keeps, and restores the old record when the
     user declines; a destroy that succeeds forgets the app."""
     started, completed, failed = STEP_EVENTS[command]
+    sender = None
     if command == "deploy":
         # Before the provider script, so a missing registration warns here once, not again in it.
         sender = managed_services.sender(app_name)
@@ -693,6 +725,33 @@ def pause(app_name: str, paused: bool) -> int:
     return code
 
 
+def mr_run(app_name: str, iid: str) -> int:
+    try:
+        _app, provider = _load(app_name)
+    except ConfigError as e:
+        console.error(console.escape(str(e)))
+        return 1
+    if provider not in MR_PROVIDERS:
+        console.error(f"The {console.value(provider)} provider has no merge request run on a "
+                      "hosted runner.")
+        return 1
+    return dispatch(provider, "mr-run", app_name, True, [iid])
+
+
+def kill(app_name: str) -> int:
+    try:
+        app, provider = _load(app_name)
+    except ConfigError as e:
+        console.error(console.escape(str(e)))
+        return 1
+    if not config.is_deployed(app_name):
+        console.error(f"{console.value(app_name)} is not deployed; "
+                      f"run {console.value(f'pdt deploy {app_name}')} first")
+        return 1
+    config.load_env(app["dir"])
+    return dispatch(provider, "kill", app_name, False)
+
+
 def start(app_name: str, follow: bool | None = None) -> int:
     """Start one run of the deployed job now. With `follow` None, follow its log when a person
     is at the terminal, as a deploy does after its `Start a run now` question."""
@@ -922,13 +981,15 @@ def destroy(app_name: str, assume_yes: bool = False) -> int:
         return 1
     config.load_env(app["dir"])
     recorded = config.deployed_platform(app_name)
-    if recorded is None:
-        return provider_step("destroy", provider, app_name, assume_yes)
-    if moved(recorded, app["platform"]):
-        say_places(app, recorded)
-        console.say(f"pdt destroys it where it is deployed: "
-                    f"{console.value(describe_place(config.place(recorded)))}.")
-    return provider_step("destroy", recorded["provider"], app_name, assume_yes, platform=recorded)
+    with config.project_lock([app_name]):
+        if recorded is None:
+            return provider_step("destroy", provider, app_name, assume_yes)
+        if moved(recorded, app["platform"]):
+            say_places(app, recorded)
+            console.say(f"pdt destroys it where it is deployed: "
+                        f"{console.value(describe_place(config.place(recorded)))}.")
+        return provider_step("destroy", recorded["provider"], app_name, assume_yes,
+                             platform=recorded)
 
 
 # The exit code of a provider script whose plan the user declined, so provider_step can

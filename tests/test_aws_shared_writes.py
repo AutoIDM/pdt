@@ -102,7 +102,7 @@ class FakeS3:
         self.tags_after = tags_after
         self.writes = []
 
-    def head_bucket(self, Bucket):
+    def head_bucket(self, Bucket, ExpectedBucketOwner):
         if not self.exists:
             raise client_error("404")
 
@@ -118,13 +118,14 @@ class FakeS3:
 
 def test_a_bucket_another_deploy_just_created_is_used_once_it_has_its_tag():
     s3 = FakeS3(tags_after=2)
-    deploy_aws.ensure_store(s3, "pdt-data-1", "us-east-2")
+    deploy_aws.ensure_store(s3, "pdt-data-1", "123456789012", "us-east-2")
     assert s3.tags_after == 0
 
 
 def test_a_bucket_that_never_gets_the_tag_stops_the_deploy():
     with pytest.raises(SystemExit):
-        deploy_aws.ensure_store(FakeS3(exists=True, tags_after=99), "pdt-data-1", "us-east-2")
+        deploy_aws.ensure_store(FakeS3(exists=True, tags_after=99), "pdt-data-1",
+                                "123456789012", "us-east-2")
 
 
 class FakeLogs:

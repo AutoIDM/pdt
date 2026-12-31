@@ -268,7 +268,7 @@ def test_run_and_deploy_renew_the_sign_in_and_save_it_before_the_app_starts(
 
     if command == "run":
         monkeypatch.setattr(cli.local_runs, "recorded", start)
-        cli.cmd_run(types.SimpleNamespace(app="report", deployed=False))
+        cli.cmd_run(types.SimpleNamespace(app="report", deployed=False, kill=False))
     else:
         monkeypatch.setattr(deploy, "choose_schedule", lambda *_args: "")
         monkeypatch.setattr(deploy, "leave_old_place", lambda *_args: 0)

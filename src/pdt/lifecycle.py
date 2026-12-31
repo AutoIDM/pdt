@@ -7,6 +7,8 @@
 #     "rich",
 #     "cryptography",
 #     "pyjwt",
+#     "certifi",
+#     "fsspec",
 # ]
 # ///
 """Lifecycle events: a name, the UTC time, and a few parameters.
@@ -54,14 +56,15 @@ its own event with pdt.utils.alerts.send or `pdt alert`, under a name
 RESERVED_GROUPS. `emit` takes any name, so an app that calls it directly still
 works. The standard parameters are
 project, app, and provider (the configured one), and for a `job:run-*` event
-run_id, deployed (false for a local `pdt run`), and trigger (`schedule` or
-`manual`). `app:secrets-updated` adds action and count, and no env var name or value.
+run_id, deployed (false for a local `pdt run`), and trigger (`schedule`, `manual`,
+or `mr` for a test of a merge request, which adds mr_iid). `app:secrets-updated` adds action and count, and no env var name or value.
 
 `run_job` runs an app's command between `job:run-started` and
 `job:run-completed` or `job:run-failed`, and gives the
 command PDT_RUN_ID so the app's `runs/` folder ends with the run_id of the
 events. A SIGINT or SIGTERM to `run_job` goes on to the command, and the
-run ends with `job:run-failed` and reason=interrupted once the command exits. A deployed web
+run ends with `job:run-failed` and reason=interrupted once the command exits; on Windows a
+Ctrl+Break does the same. A deployed web
 app is a server, which its platform stops with SIGTERM when no request needs it, so that stop
 ends the run with `job:run-completed`, reason=stopped, and exit code 0, when the server exits
 with 0 or by that SIGTERM; any other exit code is `job:run-failed`. A web app whose
@@ -78,9 +81,13 @@ the PATH, which a cloud image installs at the deploying pdt's release. With no s
 before uv has made the run.py's environment, the line is `pdt: version not found`. A SIGKILL, a Windows task that Task Scheduler ends, or a
 power loss stops pdt at once, so no event fires.
 
+Every run of a job gets an empty output folder in PDT_OUTPUT_DIR. When the command
+ends, `keep_output` copies the files it left there to runs/<time>-<run id>/ of the
+app's store.
+
 When the project sets `managed_services`, `run_job` also gives the run to
-pdt.managed_services: its events, its output, and its output folder, which
-the command gets in PDT_OUTPUT_DIR. No failure there changes the exit code.
+pdt.managed_services: its events, its output, and its output folder. No failure
+there changes the exit code.
 """
 
 from __future__ import annotations
@@ -130,6 +137,8 @@ RESERVED_GROUPS = ("app", "job")
 CUSTOM_EVENT = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*:[a-z0-9]+(-[a-z0-9]+)*")
 # Set to `manual` for one execution by the pdt command that starts a deployed run.
 TRIGGER_ENV = "PDT_TRIGGER"
+MR_TRIGGER = "mr"
+MR_IID_ENV = "PDT_MR_IID"
 SIGNIN_ENDS_ENV = "PDT_SIGNIN_ENDS"
 SIGNIN_WARN_DAYS = 14
 DAY_SECONDS = 24 * 3600
@@ -405,47 +414,92 @@ def signin_problem(app: str) -> str:
             f"run pdt deploy {app}")
 
 
+def output_folder(app_dir: Path) -> Path | None:
+    """The run's PDT_OUTPUT_DIR: .pdt/runs/<run id>/output in the app folder, or a temporary
+    folder when pdt cannot write there."""
+    fallback = Path(tempfile.gettempdir()) / f"pdt-{storage.RUN_ID}" / "output"
+    try:
+        folder = managed_services.output_folder(app_dir, storage.RUN_ID, fallback)
+        folder.mkdir(parents=True, exist_ok=True)
+    except Exception as e:
+        console.warn(f"pdt cannot make the output folder of this run: "
+                     f"{console.escape(f'{type(e).__name__}: {e}')}")
+        return None
+    return folder
+
+
+def keep_output(app: str, output: Path) -> None:
+    """Copy the files the command left in `output` to runs/<time>-<run id>/ of the app's store,
+    unless this run's folder is there already, because the command sent it itself
+    (storage.sync, run_powershell.py)."""
+    try:
+        files = [path for path in output.rglob("*") if path.is_file()]
+        if not files or not config.merged_app(app)["storage"]:
+            return
+        url = os.environ.get("PDT_STORAGE_URL", "").strip()
+        if url == "":
+            url = (config.find_project() / ".pdt" / "storage" / app).as_uri() + "/"
+        store = storage.Store(url)
+        if store.has_run_folder():
+            return
+        folder = store.run_folder()
+        store.push(output, folder)
+    except Exception as e:
+        console.warn(f"pdt did not keep the output files of this run: "
+                     f"{console.escape(f'{type(e).__name__}: {e}')}")
+        return
+    console.note(f"kept {len(files)} output file(s) in {console.value(f'{store.url}{folder}')}")
+
+
 def run_job(app: str, provider: str, command: list[str], cwd: Path,
             env: dict[str, str] | None = None, deployed: bool = False,
             server: bool = False, popen: Callable | None = None) -> int:
     """Run `command` as one run of the job. `deployed` is True for the deployed job (a cloud
     image, the Windows task), whose trigger is `manual` when PDT_TRIGGER says so, else
-    `schedule`; a local `pdt run` is always `manual`. `server` is True for a deployed web
+    `schedule`; a local `pdt run` is `manual`. A test of a merge request is `mr`. `server` is True for a deployed web
     app. `popen` starts the command in place of subprocess.Popen, and passes what the command
     prints to its `keep` option."""
-    trigger = "manual" if not deployed or os.environ.get(TRIGGER_ENV) == "manual" else "schedule"
+    asked = os.environ.get(TRIGGER_ENV)
+    if asked == MR_TRIGGER:
+        trigger = MR_TRIGGER
+    elif not deployed or asked == "manual":
+        trigger = "manual"
+    else:
+        trigger = "schedule"
     params = {**app_params(app, provider), "run_id": storage.RUN_ID, "deployed": deployed,
               "trigger": trigger}
+    if trigger == MR_TRIGGER:
+        params["mr_iid"] = os.environ.get(MR_IID_ENV, "")
     # A deployed web app has no cloud registration, and its run ends only when it stops.
     sender = None if server else monitored("this run", lambda: managed_services.sender(app))
     event = emit(JOB_RUN_STARTED, **params)
     if sender is not None:
         monitored(f"the {console.value(event.name)} event",
                   lambda: sender.run_started(event.at, event.name, params))
-    scratch = log = output = None
-    if sender is not None and (sender.wants("send_logs") or sender.wants("send_artifacts")):
+    scratch = log = None
+    if sender is not None and sender.wants("send_logs"):
         try:
             scratch = Path(tempfile.mkdtemp(prefix=f"pdt-{storage.RUN_ID}-"))
-            if sender.wants("send_logs"):
-                log = OutputLog(scratch / f"{storage.RUN_ID}.log")
+            log = OutputLog(scratch / f"{storage.RUN_ID}.log")
         except OSError as e:
-            console.warn(f"pdt cannot keep the output or the artifacts of this run for AutoIDM: "
+            console.warn(f"pdt cannot keep the output of this run for AutoIDM: "
                          f"{console.escape(str(e))}")
-    if scratch is not None and sender.wants("send_artifacts"):
-        output = monitored("the artifacts of this run", lambda: managed_services.output_folder(
-            cwd, storage.RUN_ID, scratch / "output"))
+    output = None if server else output_folder(cwd)
     began = time.monotonic()
     stopped: list[int] = []
     child: subprocess.Popen | None = None
 
     def stop(signum: int, _frame: object) -> None:
         stopped.append(signum)
-        # A Ctrl+C in a Windows console reaches the command too, and Windows has no SIGTERM.
+        # A Ctrl+C or Ctrl+Break in a Windows console reaches the command too, and Windows has
+        # no SIGTERM.
         if child is not None and os.name != "nt":
             child.send_signal(signum)
 
+    # SIGBREAK is the stop of a Windows task's run (run_windows_task.STOP_REQUEST).
+    stops = (signal.SIGINT, signal.SIGTERM, *([signal.SIGBREAK] if os.name == "nt" else []))
     # Before Popen, so the command does not inherit a SIGINT that a cloud image's sh ignores.
-    previous = {signum: signal.signal(signum, stop) for signum in (signal.SIGINT, signal.SIGTERM)}
+    previous = {signum: signal.signal(signum, stop) for signum in stops}
     try:
         child_env = {**(env or os.environ), "PDT_RUN_ID": storage.RUN_ID}
         child_env.pop("PDT_OUTPUT_DIR", None)
@@ -476,6 +530,8 @@ def run_job(app: str, provider: str, command: list[str], cwd: Path,
             copier.join(DRAIN_SECONDS)
         if code < 0:
             code = 128 - code
+        if output is not None:
+            keep_output(app, output)
         state = f"runs/*-{storage.RUN_ID}/"
         if (stopped and server and stopped[0] == signal.SIGTERM
                 and code in (0, 128 + signal.SIGTERM)):

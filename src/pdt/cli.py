@@ -3,7 +3,7 @@
 Inside an app folder, leave <app> off any command that takes one and pdt uses that app.
 Anywhere else, leave it off or mistype it and pdt lists the apps it found.
 
-Every command except init, examples, upgrade, completion, register, aws, az, and gcloud needs a project.
+Every command except init, examples, upgrade, completion, register, unregister, service, aws, az, and gcloud needs a project.
 pdt finds it by walking up from the working directory to the nearest pdt.yml that is not in an app folder (an app folder holds its own pdt.yml).
 """
 
@@ -28,14 +28,15 @@ from pdt.config import ConfigError
 
 if not completion.COMPLETING:
     from pdt import (alerts_cli, console, deploy, email_legacy, gui_cli, help_cli, jobs_cli,
-                     lifecycle, local_runs, migrations, powershell, pwsh, register_cli, runs_cli,
-                     scaffold, storage_cli, upgrade)
+                     lifecycle, local_runs, migrations, powershell, pwsh, register_cli,
+                     run_windows_task, runs_cli, scaffold, service, storage_cli, upgrade)
     from pdt.config import can_prompt
     from pdt.utils import alerts, jobs
 
 # The commands that need no project. `pdt upgrade` runs the migrations itself, after it raises
 # the app pins, and `pdt migrate` is the migrations.
-NO_PROJECT_COMMANDS = {"init", "examples", "upgrade", "completion", "register"}
+NO_PROJECT_COMMANDS = {"init", "examples", "upgrade", "completion", "register", "unregister",
+                       "service"}
 OWN_MIGRATIONS = {"upgrade", "migrate"}
 # Commands that work but stay out of `pdt --help`, tab completion, and docs/commands.md. `pdt
 # migrate` is for pdt's own support: every command already migrates the project first.
@@ -99,16 +100,19 @@ APP_HELP = ("the app's folder name; leave it off inside an app folder to use tha
             "or anywhere else to see the choices")
 
 
-def choose_app(name: str | None, command: str, quiet: bool = False) -> str | None:
+def choose_app(name: str | None, command: str, quiet: bool = False,
+               deployed_too: bool = False) -> str | None:
     """Return the app `pdt <command>` should act on, or None after guiding the user.
 
     Every command that takes an app name goes through here. Inside an app folder
     a missing name means that app. Elsewhere, leaving the name off or mistyping
     it gives the same answer everywhere: the apps this project has, and the
     exact command to run next. `quiet` keeps --json output free of the line
-    that names the app pdt picked.
+    that names the app pdt picked. `deployed_too` also offers a disabled app that is
+    deployed, as `destroy` does, so `pdt run APP --kill` can stop its job.
     """
-    apps = config.destroyable_apps() if command == "destroy" else config.find_apps()
+    apps = (config.destroyable_apps() if command == "destroy" or deployed_too
+            else config.find_apps())
     if not apps:
         say_no_apps()
         return None
@@ -337,9 +341,11 @@ def run_web(app: dict, sign_in: bool = True, popen: Callable = subprocess.Popen)
 def cmd_run(args) -> int:
     if args.deployed and os.environ.get(jobs.START_TARGETS_ENV):
         return jobs_cli.start_from_app(args.app)
-    name = choose_app(args.app, "run")
+    name = choose_app(args.app, "run", deployed_too=args.kill)
     if name is None:
         return 1
+    if args.kill:
+        return deploy.kill(name)
     if args.deployed:
         return deploy.start(name, args.follow)
     app = config.merged_app(name)
@@ -381,14 +387,15 @@ def cmd_run(args) -> int:
     if app.get("permissions_start", []):
         run_env[jobs.START_TARGETS_ENV] = json.dumps(jobs_cli.local_targets(app), sort_keys=True)
     if (app["dir"] / "run.py").is_file():
-        command = ["uv", "run", "--script", "run.py"]
+        command = run_windows_task.script_command("uv", app["dir"])
     else:
         wrapper = Path(__file__).with_name("run_powershell.py")
         run_env["PDT_PROJECT"] = str(config.find_project())
         command = ["uv", "run", "--project", str(Path.cwd()), "--script", str(wrapper),
                    str(app["dir"])]
-    code = local_runs.recorded(name, lambda popen: lifecycle.run_job(
-        name, provider, command, app["dir"], run_env, popen=popen))
+    with config.run_lock(name):
+        code = local_runs.recorded(name, lambda popen: lifecycle.run_job(
+            name, provider, command, app["dir"], run_env, popen=popen))
     if (code == 0 and name == scaffold.STARTER
             and not config.is_deployed(name)):
         console.say()
@@ -687,7 +694,21 @@ def cmd_alerts(args) -> int:
 
 
 def cmd_register(args) -> int:
-    return register_cli.register(args.code, args.api_url)
+    return register_cli.register(args.code, args.api_url, args.yes)
+
+
+def cmd_unregister(args) -> int:
+    return register_cli.unregister(args.customer, args.yes, args.force)
+
+
+def cmd_service(args) -> int:
+    actions = {
+        "install": lambda: service.install(args.projects, args.proxy, args.yes),
+        "status": lambda: service.status(args.json),
+        "start": service.start,
+        "remove": lambda: service.remove(args.yes),
+    }
+    return actions[args.action]()
 
 
 def cmd_alert(args) -> int:
@@ -797,11 +818,12 @@ class HelpFormatter(rich_argparse.RawDescriptionRichHelpFormatter):
 
 
 COMMAND_GROUPS = {
-    "Get started": ["init", "examples", "new", "register", "upgrade", "completion", "help"],
+    "Get started": ["init", "examples", "new", "upgrade", "completion", "help"],
     "Run and validate": ["list", "validate", "run"],
     "Deploy": ["deploy", "destroy", "login", "pause", "unpause"],
     "Check a deployed app": ["health", "runs", "logs", "alerts", "alert", "gui"],
     "Manage app data": ["secrets", "storage"],
+    "Manage your apps from the pdt portal": ["register", "unregister", "service"],
     "Cloud CLIs": ["aws", "az", "gcloud"],
 }
 
@@ -867,6 +889,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "turns it off; a run on this machine always does")
     p.add_argument("--no-sign-in", action="store_true",
                    help="serve a web app with no Google sign-in in front of it")
+    p.add_argument("--kill", action="store_true",
+                   help="stop each run of the deployed job that runs now, with its child processes")
     p.set_defaults(func=cmd_run)
     p = add_parser("deploy", help="deploy an app")
     app = p.add_argument("app", nargs="?", help=APP_HELP)
@@ -930,9 +954,11 @@ def build_parser() -> argparse.ArgumentParser:
     app = p.add_argument("app", nargs="?", help=APP_HELP)
     app.completer = completion.apps
     rest = p.add_argument("rest", nargs=argparse.REMAINDER,
-                          help="ls [PATH] [--recursive] [--json], get PATH [DEST], query SQL, "
-                               "unlock [--yes], destroy [--yes], or --open (after get: open the file); "
-                               "with --local, the files of `pdt run` on this computer")
+                          help="ls [PATH] [--recursive] [--json], get PATH [DEST] (a file or a "
+                               "folder), get --run N [DEST] (the output folder of run N of pdt "
+                               "runs), query SQL, unlock [--yes], destroy [--yes], or --open "
+                               "(after get: open what get saved); with --local, the files of "
+                               "`pdt run` on this computer")
     rest.completer = completion.storage_args
     p.set_defaults(func=cmd_storage)
     p = add_parser("runs", help="list a deployed app's recent runs")
@@ -992,12 +1018,49 @@ def build_parser() -> argparse.ArgumentParser:
         "test", help="send a test message to every alert that is set up",
         formatter_class=HelpFormatter)
     p.set_defaults(func=cmd_alerts)
-    p = add_parser("register", help="connect this computer to AutoIDM managed services")
-    p.add_argument("--code", required=True,
-                   help="the one-time code from AutoIDM, such as KQ7M-2RTX")
-    p.add_argument("--api-url", default=config.AUTOIDM_API_URL,
-                   help=f"the AutoIDM address (default: {config.AUTOIDM_API_URL})")
+    p = add_parser("register",
+                   help="connect this computer to AutoIDM managed services")
+    p.add_argument("--code",
+                   help="the one-time enrollment code from AutoIDM, such as KQ7M-2RTX; leave it "
+                        "off to sign in through a browser")
+    p.add_argument("--api-url",
+                   help=f"the AutoIDM address (default: PDT_API_URL, else {config.AUTOIDM_API_URL})")
+    p.add_argument("-y", "--yes", action="store_true",
+                   help="install the service without asking, and do not wait for the Connect pages")
     p.set_defaults(func=cmd_register)
+    p = add_parser("unregister",
+                   help="disconnect this computer from the pdt portal and delete its local key")
+    p.add_argument("--customer", metavar="CUS",
+                   help="which customer registration to remove (default: the current project's "
+                        "customer, or the only registration on this computer)")
+    p.add_argument("-y", "--yes", action="store_true", help="skip the confirmation prompt")
+    p.add_argument("--force", action="store_true",
+                   help="remove the local registration files even if AutoIDM cannot be reached")
+    p.set_defaults(func=cmd_unregister)
+    p = add_parser("service", help="manage your apps from the pdt portal on this computer")
+    actions = p.add_subparsers(dest="action", metavar="<action>", required=True, prog="pdt service")
+
+    def add_action(group, name: str, **kwargs):
+        return group.add_parser(
+            name, formatter_class=rich_argparse.RawDescriptionRichHelpFormatter, **kwargs)
+
+    q = add_action(actions, "install", help="start the service now and at each boot")
+    projects = q.add_argument("--projects", metavar="DIR",
+                              help="one project to serve, or the folder that holds the projects "
+                                   "to serve (default: the current project, and the folder "
+                                   "service/projects in pdt's data folder)")
+    projects.completer = completion.directories
+    q.add_argument("--proxy", metavar="URL",
+                   help="the proxy for the service and its jobs (default: the proxy of this "
+                        "computer's settings)")
+    q.add_argument("-y", "--yes", action="store_true", help="skip the confirmation prompt")
+    q = add_action(actions, "status", help="show the service, its last checks, and running commands")
+    q.add_argument("--json", action="store_true", help="print JSON for a script or an agent")
+    add_action(actions, "start", help="start the installed service through its service manager")
+    q = add_action(actions, "remove", help="stop the service and remove it from this computer; "
+                                           "the registration stays")
+    q.add_argument("-y", "--yes", action="store_true", help="skip the confirmation prompt")
+    p.set_defaults(func=cmd_service)
     p = add_parser("alert", help="send an alert of your app's own to the alerts that select it")
     p.add_argument("name", help="the event name, <group>:<name>, for example reports:over-limit")
     p.add_argument("text", help="the summary line of the message")
@@ -1077,6 +1140,8 @@ def run() -> int:
         return args.func(args)
     except ConfigError as e:
         console.error(console.escape(str(e)))
+        if isinstance(e, config.LockHeld) and os.environ.get(config.SERVICE_CHILD_ENV):
+            return config.LOCKED_EXIT
         return 1
     except KeyboardInterrupt:
         console.say()

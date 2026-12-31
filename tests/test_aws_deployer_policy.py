@@ -26,6 +26,7 @@ SERVICE_LINKED_ARN = f"arn:aws:iam::{ACCOUNT}:role/aws-service-role/batch.amazon
 # A security group's ARN holds its id, not its name, so a condition scopes it instead.
 GROUP_ARN = SECURITY_GROUP_ARN.format(region=REGION, account=ACCOUNT)
 VPC_ARN = f"arn:aws:ec2:{REGION}:{ACCOUNT}:vpc/*"
+JOB_ARN = f"arn:aws:batch:{REGION}:{ACCOUNT}:job/*"
 BROAD_POLICY = {"Version": "2012-10-17", "Statement": [
     {"Effect": "Allow", "Action": DEPLOYER_ACTIONS, "Resource": "*"}]}
 # The resource types AWS accepts for these actions. SimulatePrincipalPolicy denies any
@@ -61,7 +62,7 @@ def test_only_actions_aws_cannot_scope_use_a_wildcard_resource():
 def test_every_scoped_arn_names_a_pdt_resource():
     for statement in policy()["Statement"]:
         for arn in listed(statement["Resource"]):
-            if arn in ("*", SERVICE_LINKED_ARN, GROUP_ARN, VPC_ARN) or arn in CALLER_ARNS:
+            if arn in ("*", SERVICE_LINKED_ARN, GROUP_ARN, VPC_ARN, JOB_ARN) or arn in CALLER_ARNS:
                 continue
             assert "pdt" in arn, statement
             assert ACCOUNT in arn or arn.startswith("arn:aws:s3:::"), arn
@@ -169,4 +170,5 @@ def test_the_policy_holds_every_iam_call_pdt_makes():
     calls = set(re.findall(r"\biam\.([a-z_]+)\(", source))
     assert "get_role_policy" in calls
     actions = {"iam:" + "".join(word.title() for word in call.split("_")) for call in calls}
-    assert actions - set(DEPLOYER_ACTIONS) == set()
+    # Only a deploy with an AutoIDM grant sets a boundary, and the grant holds that action.
+    assert actions - set(DEPLOYER_ACTIONS) == {"iam:PutRolePermissionsBoundary"}
